@@ -2,10 +2,15 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.Media;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Octopus.App.Common;
 using Octopus.App.Localization;
 using TKCode.Arc;
+using TKCode.Arc.Icons.Lucide;
+using TKCode.Arc.Localization;
+using TKCode.Arc.Motion;
 
 namespace Octopus.App.Sidebar;
 
@@ -40,10 +45,29 @@ public partial class ProjectRailView : UserControl
     private Control? _markView;
     private DropMark _mark;
     private DeviceSwitcherViewModel? _boundDevices;
+    private ProjectRailViewModel? _boundModel;
+    private readonly DispatcherTimer _overflowCloseTimer;
+    private bool _overflowContextMenuOpen;
+    private MotionValue<double>? _overflowOpenness;
+    private double _overflowContentHeight;
+    private int _overflowGeneration;
+    private readonly TransformGroup _drawerTransform;
+    private readonly ScaleTransform _drawerScale;
+    private readonly TranslateTransform _drawerTranslate;
 
     public ProjectRailView()
     {
         InitializeComponent();
+        _drawerScale = new ScaleTransform(1, 1);
+        _drawerTranslate = new TranslateTransform(0, 0);
+        _drawerTransform = new TransformGroup { Children = [_drawerScale, _drawerTranslate] };
+        OverflowDrawerContent.RenderTransform = _drawerTransform;
+        _overflowCloseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
+        _overflowCloseTimer.Tick += OnOverflowCloseTick;
+        OverflowDockHost.PointerEntered += OnOverflowPointerEntered;
+        OverflowDockHost.PointerExited += OnOverflowPointerExited;
+        OverflowDockHost.AddHandler(PointerPressedEvent, OnOverflowPointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
+        ArcLanguage.Changed += OnLanguageChanged;
         // Squares and folders are buttons that take the press themselves: listen on the way down.
         AddHandler(PointerPressedEvent, OnPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
         AddHandler(PointerMovedEvent, OnMoved, RoutingStrategies.Tunnel, handledEventsToo: true);
@@ -56,16 +80,189 @@ public partial class ProjectRailView : UserControl
 
     private ProjectRailViewModel? Model => DataContext as ProjectRailViewModel;
 
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        var open = _boundModel?.IsOverflowOpen == true;
+        _overflowOpenness = new MotionValue<double>(this, open ? 1 : 0, MotionVectors.Double);
+        _overflowOpenness.Changed += ApplyOverflowFrame;
+        RestOverflow(open);
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnDetachedFromVisualTree(e);
+        _overflowGeneration++;
+        _overflowCloseTimer.Stop();
+        _overflowOpenness?.Dispose();
+        _overflowOpenness = null;
+        RestOverflow(_boundModel?.IsOverflowOpen == true);
+    }
+
     protected override void OnDataContextChanged(EventArgs e)
     {
         base.OnDataContextChanged(e);
+        _boundModel?.PropertyChanged -= OnModelPropertyChanged;
         _boundDevices?.Changed -= OnDevicesChanged;
         _boundDevices = null;
+        _boundModel = Model;
+        if (_boundModel is not null)
+        {
+            _boundModel.PropertyChanged += OnModelPropertyChanged;
+            AttachMarketplaceMenus();
+            _overflowOpenness?.Jump(_boundModel.IsOverflowOpen ? 1 : 0);
+            RestOverflow(_boundModel.IsOverflowOpen);
+        }
         _boundDevices = Model?.Devices;
         if (_boundDevices is not null)
         {
             _boundDevices.Changed += OnDevicesChanged;
             AttachDeviceMenu();
+        }
+    }
+
+    private void OnLanguageChanged(object? sender, LanguageChangedEventArgs e) =>
+        UiContext.Run(AttachMarketplaceMenus);
+
+    private void OnModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(ProjectRailViewModel.IsPluginMarketplacePinned))
+        {
+            AttachMarketplaceMenus();
+        }
+        else if (e.PropertyName == nameof(ProjectRailViewModel.IsOverflowOpen) && _boundModel is not null)
+        {
+            AnimateOverflow(_boundModel.IsOverflowOpen);
+        }
+    }
+
+    /// <summary>
+    /// Springs the bottom-left overflow drawer upward (height + fade + subtle rise/scale) while keeping
+    /// velocity continuous on mid-flight hover exits and respecting Arc's reduced-motion setting.
+    /// </summary>
+    private async void AnimateOverflow(bool open)
+    {
+        if (_overflowOpenness is not { } openness)
+        {
+            RestOverflow(open);
+            return;
+        }
+        OverflowDrawerClip.IsVisible = true;
+        OverflowDrawerClip.Height = double.NaN;
+        OverflowDrawerClip.InvalidateMeasure();
+        OverflowDrawerClip.Measure(new Size(44, double.PositiveInfinity));
+        var measured = OverflowDrawerClip.DesiredSize.Height;
+        if (measured > 0)
+        {
+            _overflowContentHeight = measured;
+        }
+        if (_overflowContentHeight <= 0)
+        {
+            RestOverflow(open);
+            return;
+        }
+        ApplyOverflowFrame(openness.Value);
+        var generation = ++_overflowGeneration;
+        var spec = open ? MotionSpec.Spring(ArcSpring.Settle) : MotionSpec.Spring(ArcSpring.Smooth);
+        var arrived = await openness.AnimateTo(open ? 1 : 0, spec);
+        if (arrived && generation == _overflowGeneration)
+        {
+            RestOverflow(open);
+        }
+    }
+
+    private void ApplyOverflowFrame(double value)
+    {
+        var t = Math.Clamp(value, 0, 1);
+        OverflowDrawerClip.Height = Math.Max(0, _overflowContentHeight * value);
+        // Slightly delayed fade-in so items emerge cleanly instead of looking squashed at tiny heights.
+        OverflowDrawerContent.Opacity = Math.Clamp((t - 0.12) / 0.88, 0, 1);
+        var scale = 0.90 + 0.10 * t;
+        _drawerScale.ScaleX = scale;
+        _drawerScale.ScaleY = scale;
+        _drawerTranslate.Y = (1 - t) * 10;
+        OverflowHandleButton.Opacity = 1.0 - 0.35 * t;
+    }
+
+    private void RestOverflow(bool open)
+    {
+        OverflowDrawerClip.IsVisible = open;
+        OverflowDrawerClip.Height = open ? double.NaN : 0;
+        OverflowDrawerContent.Opacity = open ? 1 : 0;
+        _drawerScale.ScaleX = 1;
+        _drawerScale.ScaleY = 1;
+        _drawerTranslate.Y = 0;
+        OverflowHandleButton.Opacity = open ? 0.65 : 1;
+    }
+
+    private void AttachMarketplaceMenus()
+    {
+        if (_boundModel is not { } model)
+        {
+            return;
+        }
+        var pinLabel = AppLangResources.Get(
+            model.IsPluginMarketplacePinned ? AppLangResourceKind.UnpinPluginMarketplace : AppLangResourceKind.PinPluginMarketplace);
+        var pinGlyph = Lucide.Geometry(model.IsPluginMarketplacePinned ? LucideIconKind.PinOff : LucideIconKind.Pin);
+        MenuFactory.Entry[] entries =
+        [
+            new(pinLabel, model.TogglePluginMarketplacePinCommand, Glyph: pinGlyph),
+        ];
+        MenuFactory.Attach(OverflowMarketplaceButton, entries);
+        MenuFactory.Attach(PinnedMarketplaceButton, entries);
+    }
+
+    private void OnOverflowPointerEntered(object? sender, PointerEventArgs e)
+    {
+        _overflowCloseTimer.Stop();
+        if (Model is { ShowOverflowDock: true } model)
+        {
+            model.IsOverflowOpen = true;
+        }
+    }
+
+    private void OnOverflowPointerExited(object? sender, PointerEventArgs e)
+    {
+        if (_overflowContextMenuOpen)
+        {
+            return;
+        }
+        _overflowCloseTimer.Stop();
+        _overflowCloseTimer.Start();
+    }
+
+    private void OnOverflowPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint(this).Properties.IsRightButtonPressed || e.Source is not Visual source)
+        {
+            return;
+        }
+        var menu = source.FindAncestorOfType<Avalonia.Controls.Button>(includeSelf: true)?.ContextMenu;
+        if (menu is null)
+        {
+            return;
+        }
+        _overflowContextMenuOpen = true;
+        _overflowCloseTimer.Stop();
+        void OnClosed(object? s, RoutedEventArgs args)
+        {
+            menu.Closed -= OnClosed;
+            _overflowContextMenuOpen = false;
+            if (!OverflowDockHost.IsPointerOver)
+            {
+                _overflowCloseTimer.Stop();
+                _overflowCloseTimer.Start();
+            }
+        }
+        menu.Closed += OnClosed;
+    }
+
+    private void OnOverflowCloseTick(object? sender, EventArgs e)
+    {
+        _overflowCloseTimer.Stop();
+        if (!_overflowContextMenuOpen && !OverflowDockHost.IsPointerOver && Model is { } model)
+        {
+            model.IsOverflowOpen = false;
         }
     }
 
@@ -181,10 +378,18 @@ public partial class ProjectRailView : UserControl
     {
         for (var visual = source; visual is not null && !ReferenceEquals(visual, this); visual = visual.GetVisualParent())
         {
+            if (ReferenceEquals(visual, OverflowDockHost))
+            {
+                return new(OverflowDockHost, DropMark.Into, m => Done(() => m.DropOnOverflowDock(projectId)));
+            }
             switch (visual)
             {
                 case ProjectChipView { DataContext: ProjectChipViewModel chip } view:
                 {
+                    if (chip.IsHidden)
+                    {
+                        return new(OverflowDockHost, DropMark.Into, m => Done(() => m.DropOnOverflowDock(projectId)));
+                    }
                     if (chip.Id == projectId)
                     {
                         return null;
@@ -246,7 +451,7 @@ public partial class ProjectRailView : UserControl
         SetMark(_markView, mark);
     }
 
-    private static void SetMark(Control? view, DropMark mark)
+    private void SetMark(Control? view, DropMark mark)
     {
         switch (view)
         {
@@ -255,6 +460,9 @@ public partial class ProjectRailView : UserControl
                 break;
             case ProjectGroupView group:
                 group.ShowDropMark(mark);
+                break;
+            case Border border when ReferenceEquals(border, OverflowDockHost):
+                OverflowDropMark.IsVisible = mark == DropMark.Into;
                 break;
         }
     }

@@ -33,10 +33,11 @@ public sealed class PluginManifest
     public string? DescriptionFor(string? language) => Localized.Pick(language, "description") ?? Description;
 }
 
-/// <summary>Which versions of the plugin API and of Octopus the plugin works with.</summary>
+/// <summary>Which versions of the plugin API, plugin engine, and Octopus app the plugin works with.</summary>
 /// <param name="Api">Major version of the plugin API the plugin was written for.</param>
-/// <param name="Octopus">Optional version range of the app, e.g. <c>&gt;=0.4.0</c>.</param>
-public sealed record PluginEngines(int Api, string? Octopus);
+/// <param name="Octopus">Optional version range of the desktop app, e.g. <c>&gt;=0.4.0</c>.</param>
+/// <param name="Engine">Optional semantic version range of the Octopus Plugin Engine, e.g. <c>&gt;=2.0.0 &lt;3.0.0</c>.</param>
+public sealed record PluginEngines(int Api, string? Octopus, string? Engine = null);
 
 /// <summary>Where a plugin package was found. Also decides which copy wins when two share an id: dev, then file, then builtin.</summary>
 public enum PluginSource

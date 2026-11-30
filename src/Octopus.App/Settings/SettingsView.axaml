@@ -6,16 +6,22 @@
              xmlns:local="using:Octopus.App.Settings"
              xmlns:agents="using:Octopus.App.Settings.Agents"
              xmlns:providers="using:Octopus.App.Settings.Providers"
+             xmlns:mcp="using:Octopus.App.Settings.Mcp"
+             xmlns:skills="using:Octopus.App.Settings.Skills"
+             xmlns:budget="using:Octopus.App.Settings.Budget"
              xmlns:general="using:Octopus.App.Settings.General"
              xmlns:terminal="using:Octopus.App.Settings.Terminal"
              xmlns:ssh="using:Octopus.App.Settings.Ssh"
              xmlns:remote="using:Octopus.App.Settings.Remote"
              xmlns:appearance="using:Octopus.App.Settings.Appearance"
+             xmlns:appAppearance="using:Octopus.App.Appearance"
              xmlns:shortcuts="using:Octopus.App.Settings.Shortcuts"
              xmlns:workspaces="using:Octopus.App.Settings.Workspaces"
+             xmlns:sandboxes="using:Octopus.App.Settings.Sandboxes"
              xmlns:experiments="using:Octopus.App.Settings.Experiments"
              xmlns:about="using:Octopus.App.Settings.About"
              xmlns:pluginSettings="using:Octopus.App.Plugins.Settings"
+             xmlns:shell="using:Octopus.App.Shell"
              x:Class="Octopus.App.Settings.SettingsView"
              x:DataType="local:SettingsViewModel"
              Focusable="True">
@@ -64,11 +70,23 @@
         <DataTemplate DataType="providers:ProvidersSettingsViewModel">
             <providers:ProvidersPageView />
         </DataTemplate>
+        <DataTemplate DataType="mcp:McpSettingsViewModel">
+            <mcp:McpPageView />
+        </DataTemplate>
+        <DataTemplate DataType="skills:SkillsSettingsViewModel">
+            <skills:SkillsPageView />
+        </DataTemplate>
+        <DataTemplate DataType="budget:BudgetSettingsViewModel">
+            <budget:BudgetPageView />
+        </DataTemplate>
         <DataTemplate DataType="general:GeneralSettingsViewModel">
             <general:GeneralPageView />
         </DataTemplate>
         <DataTemplate DataType="workspaces:WorkspaceCleanupSettingsViewModel">
             <workspaces:WorkspaceCleanupPageView />
+        </DataTemplate>
+        <DataTemplate DataType="sandboxes:SandboxesSettingsViewModel">
+            <sandboxes:SandboxesPageView />
         </DataTemplate>
         <DataTemplate DataType="terminal:TerminalSettingsViewModel">
             <terminal:TerminalPageView />
@@ -88,6 +106,9 @@
         <DataTemplate DataType="appearance:AppearanceSettingsViewModel">
             <appearance:AppearancePageView />
         </DataTemplate>
+        <DataTemplate DataType="shell:LayoutCustomizerViewModel">
+            <shell:LayoutCustomizerView />
+        </DataTemplate>
         <DataTemplate DataType="pluginSettings:PluginsSettingsViewModel">
             <pluginSettings:PluginsPageView />
         </DataTemplate>
@@ -102,11 +123,14 @@
         </DataTemplate>
     </UserControl.DataTemplates>
 
-    <Grid ColumnDefinitions="Auto,*" Background="{arc:ArcDesignTokenResource Background}">
+    <Panel>
+        <appAppearance:ThemeGlassBackdrop CornerRadius="0" BlurSigma="26" SheenOpacity="0.45" />
+        <Grid ColumnDefinitions="Auto,*" Background="{DynamicResource OctopusThemeSettingsBackground}">
         <!-- Arc's sidebar: one section per group, filled from the view model's groups in SettingsView.axaml.cs. -->
         <arc:Sidebar x:Name="Nav"
                      Grid.Column="0"
                      ExpandedWidth="230"
+                     Background="{DynamicResource OctopusThemeSettingsSideBarBackground}"
                      IsCollapseButtonVisible="False"
                      IsFilterVisible="False"
                      SelectedKey="{Binding SelectedKey, Mode=TwoWay}">
@@ -137,5 +161,6 @@
                 <ContentControl Content="{Binding Page}" />
             </Border>
         </arc:ScrollArea>
-    </Grid>
+        </Grid>
+    </Panel>
 </UserControl>

@@ -5,6 +5,8 @@ using Octopus.Remote.Client;
 using Octopus.Remote.Security;
 using Octopus.Storage;
 
+using Octopus.Remote.Protocol;
+
 namespace Octopus.App.Remote;
 
 /// <summary>This computer's device key, shared by its two roles (a host for other devices, a device for other hosts). Made on first use.</summary>
@@ -83,22 +85,34 @@ public sealed class RemoteClientRuntime : RemoteHostConnections
         RemoteIdentityProvider identity,
         ISettingsStore settings,
         RelayAccess? relay = null,
-        IModelProviderService? providers = null)
+        IModelProviderService? providers = null,
+        ICoWorkProviderBridge? cowork = null)
         : base(
             identity.GetAsync,
             () => new PairedPeerStore(Path.Combine(identity.Folder, "hosts.json")),
             () => new DeviceDescription(string.IsNullOrWhiteSpace(settings.Current.Remote.DeviceName) ? Environment.MachineName : settings.Current.Remote.DeviceName!.Trim(), DeviceKind.Desktop),
-            RemoteHostRuntime.Hello,
+            new HelloMessage
+            {
+                AppVersion = RemoteHostRuntime.Hello.AppVersion,
+                Protocol = RemoteHostRuntime.Hello.Protocol,
+                MinProtocol = RemoteHostRuntime.Hello.MinProtocol,
+                MaxProtocol = RemoteHostRuntime.Hello.MaxProtocol,
+                Transport = RemoteHostRuntime.Hello.Transport,
+                TerminalBuild = RemoteHostRuntime.Hello.TerminalBuild,
+                Capabilities = [.. RemoteHostRuntime.Hello.Capabilities.Where(c => c != RemoteMethods.CapabilityAcpV2)],
+            },
             relay)
     {
         _localIdentity = identity;
         if (providers is not null)
         {
-            LlmProxy = new RemoteLlmProxyHandler(new LocalProviderTunnelResolver(providers));
+            LlmProxy = new RemoteLlmProxyHandler(new LocalProviderTunnelResolver(providers, cowork));
         }
     }
 
-    private sealed class LocalProviderTunnelResolver(IModelProviderService providers) : ILlmTunnelProviderResolver
+    private sealed class LocalProviderTunnelResolver(
+        IModelProviderService providers,
+        ICoWorkProviderBridge? cowork) : ILlmTunnelProviderResolver
     {
         public async Task<ResolvedTunnelUpstream?> ResolveUpstreamAsync(string providerId, CancellationToken cancellationToken = default)
         {
@@ -107,10 +121,36 @@ public sealed class RemoteClientRuntime : RemoteHostConnections
             {
                 return null;
             }
-            var secret = await providers.ReadSecretAsync(provider.Id, cancellationToken).ConfigureAwait(false) ?? "";
+
+            string baseUrl;
+            string secret;
+            if (CoWorkProviderIds.IsCoWorkProvider(provider.Id))
+            {
+                if (cowork is null)
+                {
+                    return null;
+                }
+
+                // CoWork providers run through an in-process ephemeral loopback proxy whose port & key
+                // change on every app launch — always resolve the live endpoint instead of the persisted URL.
+                var runtime = await cowork.ResolveRuntimeEndpointAsync(provider.Protocol, cancellationToken).ConfigureAwait(false);
+                if (runtime is null || string.IsNullOrWhiteSpace(runtime.BaseUrl))
+                {
+                    return null;
+                }
+
+                baseUrl = runtime.BaseUrl;
+                secret = runtime.LocalApiKey;
+            }
+            else
+            {
+                baseUrl = provider.BaseUrl;
+                secret = await providers.ReadSecretAsync(provider.Id, cancellationToken).ConfigureAwait(false) ?? "";
+            }
+
             return new ResolvedTunnelUpstream(
                 ProviderProtocolNames.ToConfigName(provider.Protocol),
-                provider.BaseUrl,
+                baseUrl,
                 secret,
                 provider.AuthEnvPreference,
                 provider.Headers.Count > 0 ? provider.Headers : null,

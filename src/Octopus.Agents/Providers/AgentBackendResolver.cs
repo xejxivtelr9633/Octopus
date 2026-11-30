@@ -84,6 +84,27 @@ public sealed class AgentBackendResolver(
         return null;
     }
 
+    public string? ResolveEffectiveAccountId(
+        AgentDefinition definition,
+        AgentProfile profile,
+        Project? project = null,
+        AgentLaunchOptions? launch = null)
+    {
+        // Runtime tunnel materialization runs before saved backend refs in ResolveAsync.
+        if (launch?.TunnelProvider is not null
+            && !string.IsNullOrWhiteSpace(launch.TunnelLoopbackBaseUrl)
+            && definition.SupportsManagedProviders)
+        {
+            return null;
+        }
+        var chosenRef = PickEffectiveBackendRef(definition, profile, project, launch);
+        if (!IsUsableBackend(definition, chosenRef))
+        {
+            return null;
+        }
+        return AgentBackendRefs.TryParseAccount(chosenRef, out var accountId) ? accountId : null;
+    }
+
     public async Task<ResolvedAgentBackend> ResolveAsync(
         AgentDefinition definition,
         AgentProfile profile,
@@ -113,7 +134,8 @@ public sealed class AgentBackendResolver(
                 Provider: syntheticProvider,
                 Environment: materialized.Environment,
                 UnsetEnvironment: materialized.UnsetEnvironment,
-                ModelPrefix: materialized.ModelPrefix);
+                ModelPrefix: materialized.ModelPrefix,
+                ExtraArgs: materialized.ExtraArgs);
         }
 
         var chosenRef = PickEffectiveBackendRef(definition, profile, project, launch);
@@ -149,7 +171,8 @@ public sealed class AgentBackendResolver(
                     Provider: provider,
                     Environment: mat.Environment,
                     UnsetEnvironment: mat.UnsetEnvironment,
-                    ModelPrefix: mat.ModelPrefix);
+                    ModelPrefix: mat.ModelPrefix,
+                    ExtraArgs: mat.ExtraArgs);
             }
         }
 

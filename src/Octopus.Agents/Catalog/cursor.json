@@ -75,6 +75,8 @@
       "minIntervalSec": 86400
     }
   },
+  // No cliMcp route yet. A private --plugin-dir MCP plugin is deferred to a separate live-verified PR: dual
+  // --plugin-dir with the signal hooks, positional-prompt ordering, env expansion and MCP approval are unverified.
   "acp": {
     "mode": "native",
     "args": [

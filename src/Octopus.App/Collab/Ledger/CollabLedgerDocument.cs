@@ -17,6 +17,10 @@ internal sealed class CollabLedgerDocument
     [JsonPropertyName("threads")] public List<CollabThreadDocument> Threads { get; set; } = [];
     /// <summary>Per caller: task/thread id → the sequence number await_events last reported.</summary>
     [JsonPropertyName("seen")] public Dictionary<string, Dictionary<string, long>> Seen { get; set; } = [];
+    /// <summary>Durable, owner-scoped events (reports and other transitions) read by await_events(after_seq). Additive in v1.</summary>
+    [JsonPropertyName("inbox")] public List<CollabEventDocument> Inbox { get; set; } = [];
+    /// <summary>Applied idempotency keys: caller + tool + key → the event they produced. Additive in v1.</summary>
+    [JsonPropertyName("idempotency")] public List<CollabIdempotencyDocument> Idempotency { get; set; } = [];
 }
 
 internal sealed class CollabTaskDocument
@@ -34,6 +38,15 @@ internal sealed class CollabTaskDocument
     [JsonPropertyName("status")] public string? Status { get; set; }
     [JsonPropertyName("activity")] public string? Activity { get; set; }
     [JsonPropertyName("result")] public string? Result { get; set; }
+    [JsonPropertyName("reported_summary")] public string? ReportedSummary { get; set; }
+    [JsonPropertyName("delivery_id")] public string? DeliveryId { get; set; }
+    [JsonPropertyName("result_delivery_id")] public string? ResultDeliveryId { get; set; }
+    [JsonPropertyName("outcome")] public string? Outcome { get; set; }
+    /// <summary>Typed terminal reason; absent in documents written before it existed.</summary>
+    [JsonPropertyName("exit_reason")] public string? ExitReason { get; set; }
+    [JsonPropertyName("artifacts")] public List<string>? Artifacts { get; set; }
+    [JsonPropertyName("modified_files")] public List<string>? ModifiedFiles { get; set; }
+    [JsonPropertyName("account_id")] public string? AccountId { get; set; }
     [JsonPropertyName("created")] public DateTimeOffset? Created { get; set; }
     [JsonPropertyName("completed")] public DateTimeOffset? Completed { get; set; }
     [JsonPropertyName("seq")] public long Seq { get; set; }
@@ -64,8 +77,46 @@ internal sealed class CollabMessageDocument
     [JsonPropertyName("round")] public int Round { get; set; }
     [JsonPropertyName("text")] public string Text { get; set; } = "";
     [JsonPropertyName("status")] public string? Status { get; set; }
+    [JsonPropertyName("outcome")] public string? Outcome { get; set; }
+    [JsonPropertyName("summary")] public string? Summary { get; set; }
+    [JsonPropertyName("artifacts")] public List<string>? Artifacts { get; set; }
+    [JsonPropertyName("modified_files")] public List<string>? ModifiedFiles { get; set; }
+    [JsonPropertyName("delivery_id")] public string? DeliveryId { get; set; }
+    [JsonPropertyName("exit_reason")] public string? ExitReason { get; set; }
     [JsonPropertyName("user")] public bool User { get; set; }
     [JsonPropertyName("at")] public DateTimeOffset? At { get; set; }
+}
+
+/// <summary>
+/// One durable inbox event. <see cref="Owner"/> is the only session allowed to read it through await_events(after_seq);
+/// <see cref="Seq"/> is the ledger's monotonic sequence and <see cref="EventId"/> stays the same across retries and restarts.
+/// </summary>
+internal sealed class CollabEventDocument
+{
+    [JsonPropertyName("event_id")] public string EventId { get; set; } = "";
+    [JsonPropertyName("seq")] public long Seq { get; set; }
+    [JsonPropertyName("owner")] public string Owner { get; set; } = "";
+    [JsonPropertyName("actor")] public string? Actor { get; set; }
+    /// <summary>The tool that produced a keyed event; null for events restored from older files.</summary>
+    [JsonPropertyName("tool")] public string? Tool { get; set; }
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "";
+    [JsonPropertyName("thread_id")] public string? ThreadId { get; set; }
+    [JsonPropertyName("task_id")] public string? TaskId { get; set; }
+    [JsonPropertyName("delivery_id")] public string? DeliveryId { get; set; }
+    /// <summary><c>recorded</c>, <c>dispatching</c>, <c>delivered</c>, <c>skipped</c>, <c>failed</c>, or <c>ambiguous</c>.</summary>
+    [JsonPropertyName("state")] public string State { get; set; } = "";
+    /// <summary>The event payload as a JSON object string (kept as text so the source-generated context stays reflection-free).</summary>
+    [JsonPropertyName("payload")] public string? Payload { get; set; }
+    [JsonPropertyName("at")] public DateTimeOffset? At { get; set; }
+}
+
+/// <summary>An applied idempotency key: <see cref="Caller"/> + <see cref="Tool"/> + <see cref="Key"/> produced <see cref="EventId"/>.</summary>
+internal sealed class CollabIdempotencyDocument
+{
+    [JsonPropertyName("caller")] public string Caller { get; set; } = "";
+    [JsonPropertyName("tool")] public string Tool { get; set; } = "";
+    [JsonPropertyName("key")] public string Key { get; set; } = "";
+    [JsonPropertyName("event_id")] public string EventId { get; set; } = "";
 }
 
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]

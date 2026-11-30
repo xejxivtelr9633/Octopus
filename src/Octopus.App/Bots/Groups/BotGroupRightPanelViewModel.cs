@@ -97,11 +97,15 @@ public sealed partial class BotGroupRightPanelViewModel : ObservableObject, IDis
     private readonly IDialogService _dialogs;
     private readonly IAgentCatalog _catalog;
     private readonly IProjectIconStore? _icons;
+    private readonly EventHandler<BotGroupChangedEventArgs> _onGroupsChanged;
+    private readonly EventHandler<BotChangedEventArgs> _onBotsChanged;
     private bool _hydrating;
     private bool _disposed;
     private int _optionsVersion;
     private IReadOnlyList<BotGroupBotOption> _memberOptions = [];
     private string? _optionsGroupId;
+    private string? _lastGroupId;
+    private int _lastGroupRevision = -1;
 
     public BotGroupRightPanelViewModel(
         IBotGroupService groups,
@@ -125,8 +129,43 @@ public sealed partial class BotGroupRightPanelViewModel : ObservableObject, IDis
         _catalog = catalog;
         _icons = bots as IProjectIconStore ?? icons;
 
-        _groups.Changed += OnGroupsChanged;
-        _bots.Changed += OnBotsChanged;
+        _onGroupsChanged = (_, e) =>
+        {
+            // Right panel only displays group settings, members, and aggregated bot work items;
+            // room messages and tool approvals never affect it.
+            if (e.Kind is BotGroupChangeKind.Messages or BotGroupChangeKind.Approvals)
+            {
+                return;
+            }
+            UiContext.Run(() =>
+            {
+                if (_disposed) return;
+                var current = _groups.CurrentGroup;
+                if (e.Kind == BotGroupChangeKind.Groups
+                    && current is not null
+                    && string.Equals(current.Id, _lastGroupId, StringComparison.Ordinal)
+                    && current.Revision == _lastGroupRevision)
+                {
+                    return;
+                }
+                Refresh();
+                _ = RefreshMemberOptionsAsync();
+            });
+        };
+        _onBotsChanged = (_, e) =>
+        {
+            if (e.Kind is BotChangeKind.Files or BotChangeKind.ActiveChat or BotChangeKind.Schedules)
+            {
+                return;
+            }
+            UiContext.Run(() =>
+            {
+                if (!_disposed) { Refresh(); _ = RefreshMemberOptionsAsync(); }
+            });
+        };
+
+        _groups.Changed += _onGroupsChanged;
+        _bots.Changed += _onBotsChanged;
         ArcLanguage.Changed += OnLanguageChanged;
 
         BuildStaticOptions();
@@ -135,19 +174,19 @@ public sealed partial class BotGroupRightPanelViewModel : ObservableObject, IDis
 
     private void OnLanguageChanged(object? sender, LanguageChangedEventArgs e) => UiContext.Run(() =>
     {
+        if (_disposed) return;
         BuildStaticOptions();
         Refresh();
     });
 
-    private void OnGroupsChanged(object? sender, BotGroupChangedEventArgs e) => UiContext.Run(() => { Refresh(); _ = RefreshMemberOptionsAsync(); });
-    private void OnBotsChanged(object? sender, BotChangedEventArgs e) => UiContext.Run(() => { Refresh(); _ = RefreshMemberOptionsAsync(); });
     public void Dispose()
     {
+        if (_disposed) return;
         _disposed = true;
         _optionsVersion++;
+        _groups.Changed -= _onGroupsChanged;
+        _bots.Changed -= _onBotsChanged;
         ArcLanguage.Changed -= OnLanguageChanged;
-        _groups.Changed -= OnGroupsChanged;
-        _bots.Changed -= OnBotsChanged;
     }
 
     public ObservableCollection<BotGroupAvatarTile> GroupAvatars { get; } = [];
@@ -300,6 +339,8 @@ public sealed partial class BotGroupRightPanelViewModel : ObservableObject, IDis
         }
         if (group is null)
         {
+            _lastGroupId = null;
+            _lastGroupRevision = -1;
             HasGroup = false;
             GroupName = "";
             MemberCountText = "";
@@ -310,6 +351,9 @@ public sealed partial class BotGroupRightPanelViewModel : ObservableObject, IDis
             NeedsCount = 0;
             return;
         }
+
+        _lastGroupId = group.Id;
+        _lastGroupRevision = group.Revision;
 
         _hydrating = true;
         try

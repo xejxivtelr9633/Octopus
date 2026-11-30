@@ -6,88 +6,240 @@
   "description": "Subscription windows of the coding agents installed on this machine, from their official sources, and the balance and quota of API providers you add a key for.",
   "publisher": "Octopus",
   "icon": "lucide:gauge",
-  "engines": { "api": 0 },
+  "engines": {
+    "api": 0,
+    "engine": ">=2.0.0"
+  },
   "main": "main.js",
   "builtin": true,
-
   "activation": [
-    "onAgentInstalled:claude", "onAgentInstalled:codex", "onAgentInstalled:agy",
-    "onAgentInstalled:copilot", "onAgentInstalled:grok", "onAgentInstalled:cursor",
-    "onAgentInstalled:opencode"
+    "onAgentInstalled:claude",
+    "onAgentInstalled:codex",
+    "onAgentInstalled:agy",
+    "onAgentInstalled:copilot",
+    "onAgentInstalled:grok",
+    "onAgentInstalled:cursor",
+    "onAgentInstalled:opencode",
+    "onAgentInstalled:devin"
   ],
-
   "permissions": {
     "agents": {
       "signals": {
-        "claude": ["statusline"]
+        "claude": [
+          "statusline"
+        ]
       },
       "probes": {
-        "claude": ["account"],
-        "codex": ["rateLimits"],
-        "agy": ["usage"],
-        "copilot": ["quota"],
-        "cursor": ["account"]
+        "claude": [
+          "account"
+        ],
+        "codex": [
+          "rateLimits"
+        ],
+        "agy": [
+          "usage"
+        ],
+        "copilot": [
+          "quota"
+        ],
+        "cursor": [
+          "account"
+        ],
+        "devin": [
+          "account"
+        ]
       }
     },
     "fs": {
       "agentData": [
-        { "agent": "claude", "include": ["projects/**/*.jsonl"], "access": "read", "optional": true,
+        {
+          "agent": "claude",
+          "include": [
+            "projects/**/*.jsonl"
+          ],
+          "access": "read",
+          "optional": true,
           "reason": "Usage history: time, model and token counts of each reply (never the conversation).",
-          "localized": { "zh-CN": { "reason": "用量历史：只读每次回复的时间、模型和 token 数，不读对话内容。" } } },
-        { "agent": "codex", "include": ["sessions/**/*.jsonl"], "access": "read", "optional": true,
+          "localized": {
+            "zh-CN": {
+              "reason": "用量历史：只读每次回复的时间、模型和 token 数，不读对话内容。"
+            }
+          }
+        },
+        {
+          "agent": "codex",
+          "include": [
+            "sessions/**/*.jsonl"
+          ],
+          "access": "read",
+          "optional": true,
           "reason": "Usage history: time, model and token counts of each turn (never the conversation).",
-          "localized": { "zh-CN": { "reason": "用量历史：只读每轮的时间、模型和 token 数，不读对话内容。" } } },
-        { "agent": "agy", "include": ["brain/*/.system_generated/logs/transcript.jsonl"], "access": "read", "optional": true,
+          "localized": {
+            "zh-CN": {
+              "reason": "用量历史：只读每轮的时间、模型和 token 数，不读对话内容。"
+            }
+          }
+        },
+        {
+          "agent": "agy",
+          "include": [
+            "brain/*/.system_generated/logs/transcript.jsonl"
+          ],
+          "access": "read",
+          "optional": true,
           "reason": "Usage history: time, model and token counts of each reply (never the conversation).",
-          "localized": { "zh-CN": { "reason": "用量历史：只读每次回复的时间、模型和 token 数，不读对话内容。" } } },
-        { "agent": "copilot", "include": ["session-state/**/events.jsonl"], "access": "read", "optional": true,
+          "localized": {
+            "zh-CN": {
+              "reason": "用量历史：只读每次回复的时间、模型和 token 数，不读对话内容。"
+            }
+          }
+        },
+        {
+          "agent": "copilot",
+          "include": [
+            "session-state/**/events.jsonl"
+          ],
+          "access": "read",
+          "optional": true,
           "reason": "Usage history: time, model and token counts of each turn (never the conversation).",
-          "localized": { "zh-CN": { "reason": "用量历史：只读每轮的时间、模型和 token 数，不读对话内容。" } } },
-        { "agent": "grok", "include": ["sessions/**/usage.json"], "access": "read", "optional": true,
+          "localized": {
+            "zh-CN": {
+              "reason": "用量历史：只读每轮的时间、模型和 token 数，不读对话内容。"
+            }
+          }
+        },
+        {
+          "agent": "grok",
+          "include": [
+            "sessions/**/usage.json"
+          ],
+          "access": "read",
+          "optional": true,
           "reason": "Usage history: time, model, token counts and cost of each turn (never the conversation).",
-          "localized": { "zh-CN": { "reason": "用量历史：只读每轮的时间、模型、token 数和费用，不读对话内容。" } } }
+          "localized": {
+            "zh-CN": {
+              "reason": "用量历史：只读每轮的时间、模型、token 数和费用，不读对话内容。"
+            }
+          }
+        }
       ]
     },
     "projects": "read",
     "net": {
       "hosts": [
-        "api.deepseek.com", "api.moonshot.cn", "api.moonshot.ai", "openrouter.ai",
-        "api.siliconflow.cn", "api.siliconflow.com", "open.bigmodel.cn", "api.z.ai"
+        "api.deepseek.com",
+        "api.moonshot.cn",
+        "api.moonshot.ai",
+        "openrouter.ai",
+        "api.siliconflow.cn",
+        "api.siliconflow.com",
+        "open.bigmodel.cn",
+        "api.z.ai"
       ],
       "optional": true
     },
-    "secrets": { "optional": true },
-    "shell": { "open": ["cursor.com", "github.com", "platform.deepseek.com", "platform.moonshot.cn", "openrouter.ai", "cloud.siliconflow.cn", "bigmodel.cn"] },
-    "notifications": { "optional": true }
+    "secrets": {
+      "optional": true
+    },
+    "shell": {
+      "open": [
+        "cursor.com",
+        "app.devin.ai",
+        "github.com",
+        "platform.deepseek.com",
+        "platform.moonshot.cn",
+        "openrouter.ai",
+        "cloud.siliconflow.cn",
+        "bigmodel.cn"
+      ]
+    },
+    "notifications": {
+      "optional": true
+    }
   },
-
   "contributes": {
     "usageProviders": [
-      { "id": "octopus.agent-usage.claude", "agent": "claude" },
-      { "id": "octopus.agent-usage.codex", "agent": "codex" },
-      { "id": "octopus.agent-usage.agy", "agent": "agy" },
-      { "id": "octopus.agent-usage.copilot", "agent": "copilot" },
-      { "id": "octopus.agent-usage.grok", "agent": "grok" },
-      { "id": "octopus.agent-usage.cursor", "agent": "cursor" },
-      { "id": "octopus.agent-usage.opencode", "agent": "opencode" }
+      {
+        "id": "octopus.agent-usage.claude",
+        "agent": "claude"
+      },
+      {
+        "id": "octopus.agent-usage.codex",
+        "agent": "codex"
+      },
+      {
+        "id": "octopus.agent-usage.agy",
+        "agent": "agy"
+      },
+      {
+        "id": "octopus.agent-usage.copilot",
+        "agent": "copilot"
+      },
+      {
+        "id": "octopus.agent-usage.grok",
+        "agent": "grok"
+      },
+      {
+        "id": "octopus.agent-usage.cursor",
+        "agent": "cursor"
+      },
+      {
+        "id": "octopus.agent-usage.opencode",
+        "agent": "opencode"
+      },
+      {
+        "id": "octopus.agent-usage.devin",
+        "agent": "devin"
+      }
     ],
     "indicators": [
-      { "id": "octopus.agent-usage.indicator", "title": "Agent usage", "icon": "lucide:gauge",
-        "localized": { "zh-CN": { "title": "智能体用量" } } }
+      {
+        "id": "octopus.agent-usage.indicator",
+        "title": "Agent usage",
+        "icon": "lucide:gauge",
+        "localized": {
+          "zh-CN": {
+            "title": "智能体用量"
+          }
+        }
+      }
     ],
     "views": [
-      { "id": "octopus.agent-usage.history", "title": "Usage history", "icon": "lucide:chart-column",
-        "launcher": true, "singleton": "app", "restore": true,
-        "localized": { "zh-CN": { "title": "用量历史" } } }
+      {
+        "id": "octopus.agent-usage.history",
+        "title": "Usage history",
+        "icon": "lucide:chart-column",
+        "launcher": true,
+        "singleton": "app",
+        "restore": true,
+        "localized": {
+          "zh-CN": {
+            "title": "用量历史"
+          }
+        }
+      }
     ],
     "commands": [
-      { "id": "octopus.agent-usage.refresh", "title": "Refresh agent usage", "category": "Agent Usage",
-        "localized": { "zh-CN": { "title": "刷新智能体用量" } } }
+      {
+        "id": "octopus.agent-usage.refresh",
+        "title": "Refresh agent usage",
+        "category": "Agent Usage",
+        "localized": {
+          "zh-CN": {
+            "title": "刷新智能体用量"
+          }
+        }
+      }
     ],
     "configuration": {
       "properties": {
         "octopus.agent-usage.style": {
-          "type": "enum", "options": ["compact", "comfortable"], "default": "compact",
+          "type": "enum",
+          "options": [
+            "compact",
+            "comfortable"
+          ],
+          "default": "compact",
           "label": "Popover style",
           "description": "Compact fits a window on one short line (5h, 4h07) and keeps the details in tooltips, so more accounts fit at once. Comfortable spells everything out with more room.",
           "localized": {
@@ -97,11 +249,19 @@
               "option.compact": "紧凑",
               "option.comfortable": "宽松"
             },
-            "en": { "option.compact": "Compact", "option.comfortable": "Comfortable" }
+            "en": {
+              "option.compact": "Compact",
+              "option.comfortable": "Comfortable"
+            }
           }
         },
         "octopus.agent-usage.claude.source": {
-          "type": "enum", "options": ["statusline", "command"], "default": "statusline",
+          "type": "enum",
+          "options": [
+            "statusline",
+            "command"
+          ],
+          "default": "statusline",
           "label": "Claude usage source",
           "description": "The status line is Claude Code's own report: from sessions started in Octopus, and from every session of the configurations connected above. A custom command can query anything you choose (a gateway, a script) and print JSON.",
           "localized": {
@@ -111,7 +271,10 @@
               "option.statusline": "Claude 状态行（官方）",
               "option.command": "自定义命令"
             },
-            "en": { "option.statusline": "Claude status line (official)", "option.command": "Custom command" }
+            "en": {
+              "option.statusline": "Claude status line (official)",
+              "option.command": "Custom command"
+            }
           }
         },
         "octopus.agent-usage.claude.command": {
@@ -126,15 +289,32 @@
           }
         },
         "octopus.agent-usage.claude.interval": {
-          "type": "number", "default": 5, "label": "Run the command every (minutes)",
-          "localized": { "zh-CN": { "label": "命令的查询间隔（分钟）" } }
+          "type": "number",
+          "default": 5,
+          "label": "Run the command every (minutes)",
+          "localized": {
+            "zh-CN": {
+              "label": "命令的查询间隔（分钟）"
+            }
+          }
         },
         "octopus.agent-usage.notifyAt": {
-          "type": "list", "default": ["80", "95"], "label": "Notify at (%)",
-          "localized": { "zh-CN": { "label": "提醒阈值（%）" } }
+          "type": "list",
+          "default": [
+            "80",
+            "95"
+          ],
+          "label": "Notify at (%)",
+          "localized": {
+            "zh-CN": {
+              "label": "提醒阈值（%）"
+            }
+          }
         },
         "octopus.agent-usage.notifyInterval": {
-          "type": "number", "default": 30, "label": "Pause between reminders (minutes)",
+          "type": "number",
+          "default": 30,
+          "label": "Pause between reminders (minutes)",
           "description": "A threshold is announced once per window cycle. This is the least time between two reminders about the same window; 0 turns the pause off.",
           "localized": {
             "zh-CN": {
@@ -144,17 +324,28 @@
           }
         },
         "octopus.agent-usage.notifyOnReset": {
-          "type": "bool", "default": true, "label": "Notify when a window resets",
-          "localized": { "zh-CN": { "label": "窗口重置时提醒" } }
+          "type": "bool",
+          "default": true,
+          "label": "Notify when a window resets",
+          "localized": {
+            "zh-CN": {
+              "label": "窗口重置时提醒"
+            }
+          }
         },
         "octopus.agent-usage.hidden": {
-          "type": "list", "default": [], "label": "Hide these tabs (agent ids, or \"api\" for API balances)",
-          "localized": { "zh-CN": { "label": "不显示这些标签（智能体 id；填 api 隐藏 API 余额）" } }
+          "type": "list",
+          "default": [],
+          "label": "Hide these tabs (agent ids, or \"api\" for API balances)",
+          "localized": {
+            "zh-CN": {
+              "label": "不显示这些标签（智能体 id；填 api 隐藏 API 余额）"
+            }
+          }
         }
       }
     }
   },
-
   "localized": {
     "zh-CN": {
       "name": "智能体用量",

@@ -36,7 +36,20 @@ public sealed record UpdateBotGroupRequest(
     IReadOnlyList<string>? BotIds = null,
     BotGroupReplyMode? ReplyMode = null,
     int? MaxHops = null,
+    string? PermissionMode = null,
+    bool UpdatePermissionMode = false,
     IReadOnlyList<BotGroupMemberReference>? Members = null);
+
+public sealed record BotGroupImpactedFile(
+    string Path,
+    string Kind,
+    string BotId,
+    string BotName,
+    string BotColor,
+    string ChatId,
+    int AddedLines,
+    int RemovedLines,
+    DateTimeOffset UpdatedAt);
 
 public sealed record BotGroupRoomPage(
     BotGroupDefinition Group,
@@ -93,6 +106,7 @@ public interface IBotGroupService
     BotGroupDefinition? FindGroup(string groupId);
     BotGroupDefinition CreateGroup(CreateBotGroupRequest request);
     Task<BotGroupDefinition> UpdateGroupAsync(UpdateBotGroupRequest request, CancellationToken cancellationToken = default);
+    Task<BotGroupDefinition> SetPermissionModeAsync(string groupId, string? permissionMode, CancellationToken cancellationToken = default);
     Task DeleteGroupAsync(string groupId, CancellationToken cancellationToken = default);
     Task<BotGroupThread> CreateThreadAsync(string groupId, CancellationToken cancellationToken = default);
     Task DeleteThreadAsync(string groupId, string threadId, CancellationToken cancellationToken = default);
@@ -113,16 +127,23 @@ public interface IBotGroupService
 
     Task StopAsync(string groupId, string? threadId = null, string? botId = null, CancellationToken cancellationToken = default);
 
+    /// <summary>Stops all active and queued turns across the main room and every thread of <paramref name="groupId"/>.</summary>
+    Task StopAllRoomsAsync(string groupId, CancellationToken cancellationToken = default);
+
     Task<bool> ContinueHandoffAsync(string groupId, string pausedMessageId, int extraHops = 3, CancellationToken cancellationToken = default);
 
     IReadOnlyList<BotGroupPendingApproval> GetPendingApprovals(string? groupId = null, string? threadId = null);
     bool RespondApproval(string approvalId, string? optionId);
 
     string? GetStreamingPreview(string operationId);
+    IReadOnlyList<BotGroupImpactedFile> GetImpactedFiles(string groupId, string? threadId = null);
     int TotalPendingApprovalCount();
     bool HasWorkingGroups();
     bool IsGroupWorking(string groupId);
 
     /// <summary>Opens the backing member chat tab so the user can inspect the bot's detailed tool/thinking transcript.</summary>
     void OpenMemberSessionInspector(string botId, string chatId);
+
+    /// <summary>Resolves the requester bot's reply content for a mention handoff (including legacy messages persisted without <see cref="BotGroupMessage.HandoffContent"/>).</summary>
+    string? ResolveHandoffContent(string groupId, BotGroupMessage message);
 }

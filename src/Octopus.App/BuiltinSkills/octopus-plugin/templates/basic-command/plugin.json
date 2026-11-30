@@ -7,17 +7,26 @@
   "publisher": "acme",
   "category": "workflow",
   "license": "MIT",
-  "engines": { "api": 0 },
+  "engines": {
+    "api": 0,
+    "engine": ">=2.0.0"
+  },
   "main": "main.js",
   "permissions": {
-    "notifications": { "optional": true }
+    "notifications": {
+      "optional": true
+    }
   },
   "contributes": {
     "commands": [
       {
         "id": "acme.hello.run",
         "title": "Hello Octopus",
-        "localized": { "zh-CN": { "title": "你好 Octopus" } }
+        "localized": {
+          "zh-CN": {
+            "title": "你好 Octopus"
+          }
+        }
       }
     ]
   },

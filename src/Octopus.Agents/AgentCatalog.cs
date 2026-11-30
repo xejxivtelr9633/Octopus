@@ -24,6 +24,7 @@ public sealed class AgentCatalog : IAgentCatalog
     private readonly object _gate = new();
     private IReadOnlyList<AgentDefinition> _definitions = [];
     private Dictionary<string, AgentDefinition> _byId = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, AgentDefinition> _builtIns = new(StringComparer.OrdinalIgnoreCase);
     private IReadOnlyList<string> _loadErrors = [];
 
     private readonly IReadOnlyList<IAgentDefinitionSource> _sources;
@@ -46,14 +47,19 @@ public sealed class AgentCatalog : IAgentCatalog
     public AgentDefinition? Find(string agentId) =>
         _byId.TryGetValue(agentId, out var def) ? def : null;
 
+    public AgentDefinition? FindBuiltIn(string agentId) =>
+        _builtIns.TryGetValue(agentId, out var def) ? def : null;
+
     public void Reload()
     {
         var errors = new List<string>();
         var list = new List<AgentDefinition>();
+        var builtIns = new Dictionary<string, AgentDefinition>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var def in LoadBuiltIn(errors))
         {
             list.Add(def);
+            builtIns[def.Id] = def;
         }
         list.Sort((a, b) => OrderOf(a.Id).CompareTo(OrderOf(b.Id)));
 
@@ -73,6 +79,18 @@ public sealed class AgentCatalog : IAgentCatalog
             var index = list.FindIndex(d => string.Equals(d.Id, def.Id, StringComparison.OrdinalIgnoreCase));
             if (index >= 0)
             {
+                // User files replace how a built-in agent is launched, but host integration blocks they do not
+                // mention still come from the built-in definition. The editor writes complete snapshots, so without
+                // this an old copy would silently lose newly added signals, account discovery or official probes.
+                // Writing an explicit empty block remains an opt-out.
+                var existing = list[index];
+                if (existing is { IsCustom: false, Origin: null })
+                {
+                    def.Signals ??= existing.Signals;
+                    def.Accounts ??= existing.Accounts;
+                    def.ProviderSupport ??= existing.ProviderSupport;
+                    def.Probes ??= existing.Probes;
+                }
                 list[index] = def;
             }
             else
@@ -88,6 +106,7 @@ public sealed class AgentCatalog : IAgentCatalog
         {
             _definitions = list;
             _byId = byId;
+            _builtIns = builtIns;
             _loadErrors = errors;
         }
         Changed?.Invoke(this, EventArgs.Empty);
@@ -201,6 +220,7 @@ public sealed class AgentCatalog : IAgentCatalog
 
     private static bool Validate(AgentDefinition def, string source, List<string> errors)
     {
+        NormalizeDetection(def);
         if (string.IsNullOrWhiteSpace(def.Id))
         {
             errors.Add($"{source}: missing id");
@@ -211,5 +231,25 @@ public sealed class AgentCatalog : IAgentCatalog
             def.Name = def.Id;
         }
         return true;
+    }
+
+    /// <summary>
+    /// A hand-written or migrated file can carry <c>"detect": null</c> or a null list. Keep the definition usable for
+    /// editing and launch planning: no names means nothing is detected, and the defaults match an omitted block.
+    /// </summary>
+    private static void NormalizeDetection(AgentDefinition def)
+    {
+        // Remember an explicit null before filling it in: an inherited route must not reinterpret this file as if it
+        // had declared the built-in detection names.
+        def.HasMalformedDetection = def.Detect is null || def.Detect.Executables is null;
+        def.Detect ??= new AgentDetect();
+        var detect = def.Detect;
+        detect.Executables ??= [];
+        detect.Executables = detect.Executables.Where(name => !string.IsNullOrWhiteSpace(name)).ToList();
+        detect.VersionArgs ??= ["--version"];
+        detect.ExtraDirs ??= [];
+        detect.ExtraDirs = detect.ExtraDirs.Where(directory => !string.IsNullOrWhiteSpace(directory)).ToList();
+        detect.ProbeEnv ??= [];
+        detect.InstallHints ??= [];
     }
 }

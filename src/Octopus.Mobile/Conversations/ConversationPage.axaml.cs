@@ -1,12 +1,19 @@
+using System.ComponentModel;
 using Avalonia;
+using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using CommunityToolkit.Mvvm.Input;
+using Octopus.Mobile.Common;
 using Octopus.Mobile.Localization;
 using Octopus.Mobile.Shell;
 using Octopus.Mobile.Voice;
 using Octopus.Mobile.Workspace;
+using TKCode.Arc;
 using TKCode.Arc.Mobile;
+using Page = TKCode.Arc.Mobile.Page;
 
 namespace Octopus.Mobile.Conversations;
 
@@ -14,12 +21,19 @@ namespace Octopus.Mobile.Conversations;
 public partial class ConversationPage : Page, IClosablePage
 {
     private const double BottomPinTolerance = 36;
+    private const double MinTimelineBottomClearance = 136;
+    private const double TimelineBottomDockMargin = 8;
+    private const double TimelineBottomExtraWhitespace = 32;
+    private const double PromptMultilineHeightThreshold = 52;
     /// <summary>How far above the bar the finger must go to be over "cancel" or "send" (the targets sit about this high).</summary>
     private const double TargetRise = 72;
 
     private readonly ConversationViewModel _viewModel;
+    private readonly LongPress _timelineLongPress;
     private bool _pinnedToBottom = true;
     private bool _scrollQueued;
+    private bool _pointerPressedInTimeline;
+    private bool _adjustingScroll;
     private Point _holdOrigin;
     private bool _holding;
 
@@ -33,11 +47,30 @@ public partial class ConversationPage : Page, IClosablePage
             () => MobileHost.PickFile(Avalonia.Controls.TopLevel.GetTopLevel(this)));
         viewModel.OptionPickerRequested += OnOptionPickerRequested;
         viewModel.AttachPickerRequested += OnAttachPickerRequested;
+        viewModel.ComposerOptionsSynced += SyncEffortSliderMarks;
         viewModel.TimelineChanged += OnTimelineChanged;
         viewModel.ScrollToBottomRequested += ScrollToBottomOnEntry;
+        viewModel.PropertyChanged += OnViewModelPropertyChanged;
+        EffortSlider.ValueFormatter = FormatEffortSliderValue;
+        SyncEffortSliderMarks();
+        ScrollToBottomButton.Click += OnScrollToBottomClick;
+        SelectTextCopyAllButton.Click += OnSelectTextCopyAllClick;
         TimelineScroll.ScrollChanged += OnTimelineScrollChanged;
+        TimelineScroll.AddHandler(PointerPressedEvent, OnTimelinePointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
+        TimelineScroll.AddHandler(PointerReleasedEvent, OnTimelinePointerReleased, RoutingStrategies.Tunnel, handledEventsToo: true);
+        TimelineScroll.AddHandler(PointerCaptureLostEvent, OnTimelinePointerCaptureLost, RoutingStrategies.Tunnel, handledEventsToo: true);
+        _timelineLongPress = new LongPress(
+            TimelineScroll,
+            OnTimelineLongPress,
+            delay: TimeSpan.FromMilliseconds(650),
+            ignoreInteractiveControls: true,
+            edgeGuard: 16,
+            scrollViewer: TimelineScroll);
         PromptField.AddHandler(KeyDownEvent, OnPromptKeyDown, RoutingStrategies.Tunnel);
         PromptField.GotFocus += OnPromptGotFocus;
+        PromptField.SizeChanged += OnPromptFieldSizeChanged;
+        ExpandedPromptField.AddHandler(KeyDownEvent, OnPromptKeyDown, RoutingStrategies.Tunnel);
+        BottomDockContent.SizeChanged += OnBottomDockSizeChanged;
         HoldToTalkBar.PointerPressed += OnHoldPressed;
         HoldToTalkBar.PointerMoved += OnHoldMoved;
         HoldToTalkBar.PointerReleased += OnHoldReleased;
@@ -48,18 +81,41 @@ public partial class ConversationPage : Page, IClosablePage
     /// <summary>True while the model/mode/effort picker sheet is open, for tests.</summary>
     public bool IsOptionSheetOpen => OptionSheet.IsOpen;
 
+    /// <summary>True while the unified model &amp; Codex effort slider sheet is open, for tests.</summary>
+    public bool IsComposerSettingsOpen => ComposerSettingsSheet.IsOpen;
+
+    /// <summary>True while the free text selection sheet is open, for tests.</summary>
+    public bool IsSelectTextSheetOpen => SelectTextSheet.IsOpen;
+
+    /// <summary>True while the WeChat-style expanded multiline composer sheet is open, for tests.</summary>
+    public bool IsExpandedComposerOpen => ExpandedComposerSheet.IsOpen;
+
+    /// <summary>Current bottom margin applied to the timeline content stack to clear the floating bottom dock, for tests.</summary>
+    internal double TimelineBottomClearance => TimelineContentStack.Margin.Bottom;
+
     /// <summary>The option labels last shown in the picker sheet, for tests.</summary>
     public IReadOnlyList<string> OptionSheetLabels => [.. OptionSheet.Actions.Select(action => action.Content?.ToString() ?? "")];
 
     public void OnClosed()
     {
+        _timelineLongPress.Dispose();
         _viewModel.OptionPickerRequested -= OnOptionPickerRequested;
         _viewModel.AttachPickerRequested -= OnAttachPickerRequested;
+        _viewModel.ComposerOptionsSynced -= SyncEffortSliderMarks;
         _viewModel.TimelineChanged -= OnTimelineChanged;
         _viewModel.ScrollToBottomRequested -= ScrollToBottomOnEntry;
+        _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
+        ScrollToBottomButton.Click -= OnScrollToBottomClick;
+        SelectTextCopyAllButton.Click -= OnSelectTextCopyAllClick;
         TimelineScroll.ScrollChanged -= OnTimelineScrollChanged;
+        TimelineScroll.RemoveHandler(PointerPressedEvent, OnTimelinePointerPressed);
+        TimelineScroll.RemoveHandler(PointerReleasedEvent, OnTimelinePointerReleased);
+        TimelineScroll.RemoveHandler(PointerCaptureLostEvent, OnTimelinePointerCaptureLost);
         PromptField.RemoveHandler(KeyDownEvent, OnPromptKeyDown);
         PromptField.GotFocus -= OnPromptGotFocus;
+        PromptField.SizeChanged -= OnPromptFieldSizeChanged;
+        ExpandedPromptField.RemoveHandler(KeyDownEvent, OnPromptKeyDown);
+        BottomDockContent.SizeChanged -= OnBottomDockSizeChanged;
         HoldToTalkBar.PointerPressed -= OnHoldPressed;
         HoldToTalkBar.PointerMoved -= OnHoldMoved;
         HoldToTalkBar.PointerReleased -= OnHoldReleased;
@@ -70,6 +126,7 @@ public partial class ConversationPage : Page, IClosablePage
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
+        UpdateTimelineBottomClearance();
         ScrollToBottomOnEntry();
     }
 
@@ -77,7 +134,76 @@ public partial class ConversationPage : Page, IClosablePage
     internal void ScrollToBottomOnEntry()
     {
         _pinnedToBottom = true;
+        UpdateScrollToBottomVisibility();
+        UpdateTimelineBottomClearance();
         PostScrollToBottom();
+    }
+
+    private void OnBottomDockSizeChanged(object? sender, SizeChangedEventArgs e) => UpdateTimelineBottomClearance();
+
+    private void UpdateTimelineBottomClearance()
+    {
+        var dockHeight = BottomDockContent.Bounds.Height;
+        var clearance = dockHeight > 0
+            ? Math.Max(MinTimelineBottomClearance, Math.Ceiling(dockHeight) + TimelineBottomDockMargin + TimelineBottomExtraWhitespace)
+            : MinTimelineBottomClearance;
+        if (Math.Abs(TimelineContentStack.Margin.Bottom - clearance) > 0.5)
+        {
+            TimelineContentStack.Margin = new Thickness(14, 10, 14, clearance);
+            if (_pinnedToBottom && !_pointerPressedInTimeline) PostScrollToBottom();
+        }
+    }
+
+    private void OnPromptFieldSizeChanged(object? sender, SizeChangedEventArgs e)
+    {
+        var wrapped = !string.IsNullOrEmpty(_viewModel.PromptText) && e.NewSize.Height > PromptMultilineHeightThreshold;
+        if (_viewModel.IsPromptWrappedMultiline != wrapped) _viewModel.IsPromptWrappedMultiline = wrapped;
+    }
+
+    private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(ConversationViewModel.IsExpandedComposerOpen) || !_viewModel.IsExpandedComposerOpen) return;
+
+        // Flush any uncommitted text from the inline composer before focusing the expanded sheet.
+        var currentText = PromptField.Text ?? _viewModel.PromptText;
+        if (!string.Equals(_viewModel.PromptText, currentText, StringComparison.Ordinal))
+        {
+            _viewModel.PromptText = currentText;
+        }
+        if (!string.Equals(ExpandedPromptField.Text, _viewModel.PromptText, StringComparison.Ordinal))
+        {
+            ExpandedPromptField.Text = _viewModel.PromptText;
+        }
+
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!_viewModel.IsExpandedComposerOpen) return;
+            ExpandedPromptField.Focus();
+            var textLength = ExpandedPromptField.Text?.Length ?? 0;
+            ExpandedPromptField.CaretIndex = Math.Clamp(_viewModel.PromptCaretIndex, 0, textLength);
+        }, DispatcherPriority.Loaded);
+    }
+
+    private void OnScrollToBottomClick(object? sender, RoutedEventArgs e) => ScrollToBottomOnEntry();
+
+    private void UpdateScrollToBottomVisibility() => ScrollToBottomButton.IsVisible = !_pinnedToBottom;
+
+    private string FormatEffortSliderValue(double value)
+    {
+        var efforts = _viewModel.Composer.Efforts;
+        if (efforts.Count == 0) return "";
+        var idx = Math.Clamp((int)Math.Round(value), 0, efforts.Count - 1);
+        return efforts[idx].Label;
+    }
+
+    private void SyncEffortSliderMarks()
+    {
+        var efforts = _viewModel.Composer.Efforts;
+        EffortSlider.Marks.Clear();
+        for (var i = 0; i < efforts.Count; i++)
+        {
+            EffortSlider.Marks.Add(new SliderMark { Value = i, Label = efforts[i].Label });
+        }
     }
 
     // ActionSheets take their rows as controls, not from an ItemsSource.
@@ -100,33 +226,143 @@ public partial class ConversationPage : Page, IClosablePage
 
     private void OnAttachPickerRequested()
     {
-        OptionSheet.Title = MobileLangResources.Get(MobileLangResourceKind.ConversationAttach);
+        OptionSheet.Title = MobileLangResources.Get(
+            _viewModel.Voice.IsSupported
+                ? MobileLangResourceKind.ConversationPlusMenu
+                : MobileLangResourceKind.ConversationAttach);
+        OptionSheet.Actions.Clear();
+        if (_viewModel.CanAttach && !_viewModel.IsUploading)
+        {
+            OptionSheet.Actions.Add(new ActionSheetItem
+            {
+                Content = MobileLangResources.Get(MobileLangResourceKind.ConversationAttachImage),
+                Command = _viewModel.AttachImageCommand,
+            });
+            OptionSheet.Actions.Add(new ActionSheetItem
+            {
+                Content = MobileLangResources.Get(MobileLangResourceKind.ConversationAttachFile),
+                Command = _viewModel.AttachFileCommand,
+            });
+        }
+        if (_viewModel.Voice.IsSupported)
+        {
+            OptionSheet.Actions.Add(new ActionSheetItem
+            {
+                Content = MobileLangResources.Get(MobileLangResourceKind.VoiceSwitchToVoice),
+                Command = _viewModel.Voice.ToggleVoiceModeCommand,
+            });
+        }
+        if (OptionSheet.Actions.Count > 0) OptionSheet.IsOpen = true;
+    }
+
+    private void OnTimelinePointerPressed(object? sender, PointerPressedEventArgs e) => _pointerPressedInTimeline = true;
+
+    private void OnTimelinePointerReleased(object? sender, PointerReleasedEventArgs e) => _pointerPressedInTimeline = false;
+
+    private void OnTimelinePointerCaptureLost(object? sender, PointerCaptureLostEventArgs e) => _pointerPressedInTimeline = false;
+
+    private bool OnTimelineLongPress(StyledElement pressed)
+    {
+        var text = ExtractCopyableText(pressed);
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        ShowMessageActionsPopup(text);
+        return true;
+    }
+
+    internal void ShowMessageActionsPopup(string text)
+    {
+        MobileHost.Haptic(Voice.HapticKind.Light);
+        OptionSheet.Title = MobileLangResources.Get(MobileLangResourceKind.ConversationMessageActions);
         OptionSheet.Actions.Clear();
         OptionSheet.Actions.Add(new ActionSheetItem
         {
-            Content = MobileLangResources.Get(MobileLangResourceKind.ConversationAttachImage),
-            Command = _viewModel.AttachImageCommand,
+            Content = MobileLangResources.Get(MobileLangResourceKind.ConversationCopyMessage),
+            Command = new RelayCommand(() => _ = CopyTextAsync(text)),
         });
         OptionSheet.Actions.Add(new ActionSheetItem
         {
-            Content = MobileLangResources.Get(MobileLangResourceKind.ConversationAttachFile),
-            Command = _viewModel.AttachFileCommand,
+            Content = MobileLangResources.Get(MobileLangResourceKind.ConversationSelectText),
+            Command = new RelayCommand(() => OpenSelectTextSheet(text)),
         });
         OptionSheet.IsOpen = true;
     }
 
+    private void OpenSelectTextSheet(string text)
+    {
+        SelectTextField.Text = text;
+        SelectTextSheet.IsOpen = true;
+    }
+
+    private void OnSelectTextCopyAllClick(object? sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(SelectTextField.Text)) return;
+        SelectTextSheet.IsOpen = false;
+        _ = CopyTextAsync(SelectTextField.Text);
+    }
+
+    private string? ExtractCopyableText(StyledElement pressed)
+    {
+        for (var element = pressed; element is not null && !ReferenceEquals(element, TimelineScroll); element = element.Parent)
+        {
+            switch (element.DataContext)
+            {
+                case ConversationMarkdownSegment segment when !string.IsNullOrWhiteSpace(segment.Text):
+                    return segment.Text;
+                case ConversationNoticeSegment notice when !string.IsNullOrWhiteSpace(notice.Text):
+                    return notice.Text;
+                case ConversationUserEntry user when !string.IsNullOrWhiteSpace(user.DisplayText):
+                    return user.DisplayText;
+                case ConversationAssistantEntry assistant:
+                {
+                    if (assistant.UsesInterleavedSegments)
+                    {
+                        var parts = assistant.Segments
+                            .OfType<ConversationMarkdownSegment>()
+                            .Select(s => s.Text)
+                            .Where(t => !string.IsNullOrWhiteSpace(t))
+                            .ToList();
+                        if (parts.Count > 0) return string.Join("\n\n", parts);
+                    }
+                    if (!string.IsNullOrWhiteSpace(assistant.Text)) return assistant.Text;
+                    return null;
+                }
+            }
+        }
+        return null;
+    }
+
+    private async Task CopyTextAsync(string text)
+    {
+        try
+        {
+            if (TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
+            {
+                await clipboard.SetTextAsync(text);
+                CopyToast.Show(MobileLangResources.Get(MobileLangResourceKind.DiagnosticsCopiedShort));
+                return;
+            }
+        }
+        catch
+        {
+            // Clipboard may be unavailable on headless or restricted environments.
+        }
+        CopyToast.Show(MobileLangResources.Get(MobileLangResourceKind.DiagnosticsCopyUnavailable));
+    }
+
     private void OnTimelineChanged()
     {
-        if (_pinnedToBottom) PostScrollToBottom();
+        if (_pinnedToBottom && !_pointerPressedInTimeline) PostScrollToBottom();
     }
 
     private void OnTimelineScrollChanged(object? sender, Avalonia.Controls.ScrollChangedEventArgs e)
     {
+        if (_adjustingScroll) return;
         var extentY = TimelineScroll.Extent.Height;
         var viewportY = TimelineScroll.Viewport.Height;
         if (extentY <= viewportY + 1)
         {
             _pinnedToBottom = true;
+            UpdateScrollToBottomVisibility();
             return;
         }
 
@@ -138,35 +374,47 @@ public partial class ConversationPage : Page, IClosablePage
         if (e.OffsetDelta.Y < -(maxLayoutClampDrop + 1.0) && distanceFromBottom > 1.0)
         {
             _pinnedToBottom = false;
+            UpdateScrollToBottomVisibility();
             return;
         }
 
         if (!_pinnedToBottom && e.OffsetDelta.Y > 0.5 && distanceFromBottom <= BottomPinTolerance)
         {
             _pinnedToBottom = true;
+            UpdateScrollToBottomVisibility();
             return;
         }
 
         if (Math.Abs(e.ExtentDelta.Y) > 0.5 || Math.Abs(e.ViewportDelta.Y) > 0.5)
         {
-            if (_pinnedToBottom && distanceFromBottom > 0.5) TimelineScroll.ScrollToEnd();
+            if (_pinnedToBottom && !_pointerPressedInTimeline && distanceFromBottom > 0.5)
+            {
+                _adjustingScroll = true;
+                try { TimelineScroll.ScrollToEnd(); }
+                finally { _adjustingScroll = false; }
+            }
+            UpdateScrollToBottomVisibility();
             return;
         }
 
         if (Math.Abs(e.OffsetDelta.Y) > 0.5)
         {
             _pinnedToBottom = distanceFromBottom <= BottomPinTolerance;
+            UpdateScrollToBottomVisibility();
         }
     }
 
     private void PostScrollToBottom()
     {
-        if (_scrollQueued) return;
+        if (_scrollQueued || _pointerPressedInTimeline) return;
         _scrollQueued = true;
         Dispatcher.UIThread.Post(() =>
         {
             _scrollQueued = false;
-            if (_pinnedToBottom) TimelineScroll.ScrollToEnd();
+            if (!_pinnedToBottom || _pointerPressedInTimeline) return;
+            _adjustingScroll = true;
+            try { TimelineScroll.ScrollToEnd(); }
+            finally { _adjustingScroll = false; }
         }, DispatcherPriority.Background);
     }
 

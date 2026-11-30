@@ -117,22 +117,8 @@ public sealed class PluginCatalog(PluginPaths paths, IPluginStateStore state, Pl
         return new PluginPackage(id, directory, source, manifest, issues, enabled ? PluginStatus.Enabled : PluginStatus.Disabled);
     }
 
-    private string? Incompatibility(PluginManifest manifest)
-    {
-        if (manifest.Engines.Api > host.ApiVersion)
-        {
-            return $"needs plugin API {manifest.Engines.Api}; this version of Octopus offers API {host.ApiVersion}. Update Octopus.";
-        }
-        if (manifest.Engines.Api < PluginApi.MinimumVersion)
-        {
-            return $"was written for plugin API {manifest.Engines.Api}, which this version of Octopus no longer supports.";
-        }
-        if (manifest.Engines.Octopus is { } text && VersionRange.TryParse(text, out var range) && !range.Contains(host.AppVersion))
-        {
-            return $"needs Octopus {text}; this is {host.AppVersion}.";
-        }
-        return null;
-    }
+    private string? Incompatibility(PluginManifest manifest) =>
+        PluginCompatibility.Check(manifest, host);
 
     /// <summary>Sub-directories of a root, skipping hidden ones (staging and backups start with a dot).</summary>
     private static IEnumerable<string> PackageDirectories(string root)

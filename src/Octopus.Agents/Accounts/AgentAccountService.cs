@@ -147,6 +147,44 @@ public sealed class AgentAccountService : IAgentAccountService
             return new ResolvedAgentAccount(null, null, null);
         }
 
+        var resolved = Describe(definition, profile, project, launch);
+        if (string.Equals(cap.Mode, AccountModes.GlobalKeyring, StringComparison.OrdinalIgnoreCase)
+            || string.IsNullOrEmpty(cap.Env))
+        {
+            return resolved;
+        }
+        if (resolved.Account is { } account)
+        {
+            EnsurePrepared(definition, account);
+            var legacyLaunchEnv = string.IsNullOrWhiteSpace(launch?.AccountId)
+                && launch?.Env is not null
+                && launch.Env.TryGetValue(cap.Env, out var explicitDir)
+                && !string.IsNullOrWhiteSpace(explicitDir);
+            if (!legacyLaunchEnv
+                && !string.IsNullOrWhiteSpace(account.Directory)
+                && Directory.Exists(account.Directory))
+            {
+                _signals?.RegisterAccount(definition.Id, account.Directory, account.IsDefaultOrigin ? null : account.Label);
+            }
+        }
+        return resolved;
+    }
+
+    /// <summary>
+    /// The account and environment a launch would use, without preparing directories or registering signals. Used by
+    /// account-selection preflight so its prediction and the real launch share one resolution.
+    /// </summary>
+    public ResolvedAgentAccount Describe(
+        AgentDefinition definition,
+        AgentProfile profile,
+        Project? project = null,
+        AgentLaunchOptions? launch = null)
+    {
+        if (definition.Accounts is not { } cap)
+        {
+            return new ResolvedAgentAccount(null, null, null);
+        }
+
         var unsets = cap.UnsetEnv is { Count: > 0 } list ? (IReadOnlyList<string>)list : null;
 
         if (string.Equals(cap.Mode, AccountModes.GlobalKeyring, StringComparison.OrdinalIgnoreCase))
@@ -172,10 +210,6 @@ public sealed class AgentAccountService : IAgentAccountService
             var matching = GetAccounts(definition).FirstOrDefault(a =>
                 !string.IsNullOrEmpty(a.Directory)
                 && PathEquals(SignalAccounts.NormalizeDirectory(a.Directory, _home), normalizedExplicit));
-            if (matching is not null)
-            {
-                EnsurePrepared(definition, matching);
-            }
             return new ResolvedAgentAccount(
                 matching,
                 new Dictionary<string, string>(StringComparer.Ordinal) { [cap.Env] = normalizedExplicit },
@@ -191,12 +225,6 @@ public sealed class AgentAccountService : IAgentAccountService
             AgentAccountRecord.DefaultId) ?? AgentAccountRecord.DefaultId;
 
         var account = all.FirstOrDefault(a => a.Id == effectiveId) ?? all[0];
-        EnsurePrepared(definition, account);
-
-        if (!string.IsNullOrWhiteSpace(account.Directory) && Directory.Exists(account.Directory))
-        {
-            _signals?.RegisterAccount(definition.Id, account.Directory, account.IsDefaultOrigin ? null : account.Label);
-        }
 
         // When no additional accounts are configured (only the implicit default exists), leave the user's shell
         // API keys and config directory variables intact so third-party API gateways work out of the box.
@@ -722,7 +750,8 @@ public sealed class AgentAccountService : IAgentAccountService
             var name = i >= 0 ? installedPath[(i + 1)..] : installedPath;
             if (name.Length > 0) return name;
         }
-        return def.Detect.Executables.Count > 0 ? def.Detect.Executables[0] : def.Id;
+        var first = def.Detect?.Executables?.FirstOrDefault(name => !string.IsNullOrWhiteSpace(name));
+        return string.IsNullOrWhiteSpace(first) ? def.Id : first;
     }
 
     private static AgentAccountRecord CloneRecord(AgentAccountRecord r) => new()

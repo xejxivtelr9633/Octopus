@@ -1,0 +1,75 @@
+{
+  "schema": 1,
+  "id": "octopus.session-telemetry",
+  "name": "Session Telemetry",
+  "version": "1.0.0",
+  "description": "Displays live tokens per second (TPS), prompt cache hit rate, token breakdown, and context window metrics for the active agent session in the bottom status bar.",
+  "publisher": "Octopus",
+  "icon": "lucide:zap",
+  "engines": { "api": 0, "engine": ">=2.0.0" },
+  "main": "main.js",
+  "builtin": true,
+  "localized": {
+    "zh-CN": {
+      "name": "会话性能遥测 (TPS & 缓存)",
+      "description": "在底部状态栏实时显示当前智能体会话的生成速度 (TPS)、提示词缓存命中率、Token 明细与上下文占用。"
+    }
+  },
+  "activation": ["onStartup"],
+  "contributes": {
+    "statusBar": [
+      {
+        "id": "octopus.session-telemetry.metrics",
+        "title": "Session TPS & Cache",
+        "icon": "lucide:zap",
+        "alignment": "left",
+        "order": 10,
+        "localized": {
+          "zh-CN": {
+            "title": "会话 TPS 与缓存命中率"
+          }
+        }
+      }
+    ],
+    "configuration": {
+      "properties": {
+        "octopus.session-telemetry.showTps": {
+          "type": "bool",
+          "default": true,
+          "label": "Show TPS",
+          "description": "Display live and last-turn generation speed (tokens/sec) in the status bar.",
+          "localized": {
+            "zh-CN": {
+              "label": "显示生成速度 (TPS)",
+              "description": "在状态栏中显示实时与上一轮的每秒输出 Token 数 (tok/s)。"
+            }
+          }
+        },
+        "octopus.session-telemetry.showCacheHitRate": {
+          "type": "bool",
+          "default": true,
+          "label": "Show cache hit rate",
+          "description": "Display prompt cache hit rate percentage in the status bar when reported by the provider.",
+          "localized": {
+            "zh-CN": {
+              "label": "显示缓存命中率",
+              "description": "在模型返回缓存统计时，于状态栏显示提示词缓存命中百分比。"
+            }
+          }
+        },
+        "octopus.session-telemetry.showTokens": {
+          "type": "bool",
+          "default": false,
+          "label": "Show total tokens",
+          "description": "Append cumulative session token count to the status bar text.",
+          "localized": {
+            "zh-CN": {
+              "label": "显示会话总 Token",
+              "description": "在状态栏文字末尾附带当前会话累计 Token 总量。"
+            }
+          }
+        }
+      }
+    }
+  }
+}

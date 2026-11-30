@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using Avalonia;
 using Avalonia.Threading;
+using Octopus.App.Appearance;
 using Octopus.Core.Plugins;
 using Octopus.Plugins.Catalog;
 using Octopus.Plugins.Themes;
@@ -9,6 +10,7 @@ using Octopus.Storage;
 using Octopus.Terminal.Avalonia;
 using TKCode.Arc;
 using TKCode.Arc.DesignTokens;
+using TKCode.Arc.Themes.Corners;
 
 namespace Octopus.App.Plugins;
 
@@ -19,27 +21,74 @@ public sealed record PluginThemeOption(string Key, string PluginId, string Label
 /// Applies plugin color themes (design/plugins/07-主题.md): the theme chosen for light and the one for dark, then the
 /// runtime overrides plugins set, are composed (<see cref="ThemeComposer"/>) into one Arc preset with a light and a
 /// dark half, so switching appearance needs nothing from here. A theme whose text would be unreadable is refused and
-/// the previous colors stay. Accent, density and corners stay the user's (the appearance page).
+/// the previous colors stay. Accent, density and corners stay the user's (the appearance page), unless a theme declares
+/// an explicit corner scale.
 /// </summary>
 public sealed class PluginThemes
 {
     public const string PresetName = "octopus.plugin-theme";
+    /// <summary>Sentinel value for <see cref="PluginThemeChoice.TerminalLight"/> / <see cref="PluginThemeChoice.TerminalDark"/> forcing Octopus's built-in terminal palette regardless of the active UI theme.</summary>
+    public const string BuiltinDefaultTerminalKey = "__default__";
 
     private static ComposedTheme? s_lightTheme;
     private static ComposedTheme? s_darkTheme;
     private static bool s_trackingAppearance;
+    private static double? s_appliedCornerScale;
+    private static bool s_isNativeGlassBackdropActive;
+    private static bool s_isWindowActive = true;
+    private static bool s_reduceTransparency;
+    private static bool s_reduceMotion;
 
-    /// <summary>Raised on the UI thread whenever the active theme's visual effects or appearance change.</summary>
+    /// <summary>Raised on the UI thread whenever the active theme's visual effects, glass state, or appearance change.</summary>
     public static event EventHandler? ActiveEffectsChanged;
 
     /// <summary>The composed theme currently matching the app's active light/dark appearance.</summary>
     public static ComposedTheme? ActiveComposed => ArcTheme.Manager.IsDark ? s_darkTheme : s_lightTheme;
 
-    /// <summary>Declarative visual effects (input glow, ambient grid, HUD corners) for the active theme, or null.</summary>
+    /// <summary>Declarative chrome geometry (floating islands, capsule tabs, composer radius) for the active theme, or null.</summary>
+    public static ThemeChrome? CurrentChrome => ActiveComposed?.Chrome;
+
+    /// <summary>Declarative visual effects (input glow, ambient grid, HUD corners, glass) for the active theme, or null.</summary>
     public static ThemeEffects? CurrentEffects => ActiveComposed?.Effects;
+
+    /// <summary>Declarative Apple-style glass settings for the active theme, or null.</summary>
+    public static GlassEffect? CurrentGlass => CurrentEffects?.Glass;
+
+    /// <summary>True when the active theme requests glass rendering.</summary>
+    public static bool IsGlassActive => CurrentGlass is not null;
+
+    /// <summary>True when the OS compositor actively grants native blur/vibrancy to the main window.</summary>
+    public static bool IsNativeGlassBackdropActive => s_isNativeGlassBackdropActive;
+
+    /// <summary>True when the main window currently has OS focus (used for macOS inactive-window breathing).</summary>
+    public static bool IsWindowActive => s_isWindowActive;
+
+    /// <summary>True when OS accessibility Reduce Transparency is enabled.</summary>
+    public static bool IsReduceTransparencyEnabled => s_reduceTransparency;
+
+    /// <summary>True when OS accessibility Reduce Motion is enabled.</summary>
+    public static bool IsReduceMotionEnabled => s_reduceMotion;
 
     /// <summary>Primary accent color hex from the active plugin theme, if any.</summary>
     public static string? CurrentAccentHex => ActiveComposed?.Colors.GetValueOrDefault("Accent") ?? ActiveComposed?.Accent;
+
+    /// <summary>Updates runtime window glass telemetry from <c>MainWindow</c> and notifies overlays on change.</summary>
+    public static void UpdateWindowGlassRuntime(bool nativeBackdropActive, bool windowActive, bool reduceTransparency, bool reduceMotion)
+    {
+        if (s_isNativeGlassBackdropActive == nativeBackdropActive
+            && s_isWindowActive == windowActive
+            && s_reduceTransparency == reduceTransparency
+            && s_reduceMotion == reduceMotion)
+        {
+            return;
+        }
+        s_isNativeGlassBackdropActive = nativeBackdropActive;
+        s_isWindowActive = windowActive;
+        s_reduceTransparency = reduceTransparency;
+        s_reduceMotion = reduceMotion;
+        WorkbenchThemeResources.Apply(Application.Current, ActiveComposed);
+        ActiveEffectsChanged?.Invoke(null, EventArgs.Empty);
+    }
 
     private readonly IPluginCatalog _catalog;
     private readonly IPluginStateStore _state;
@@ -56,7 +105,12 @@ public sealed class PluginThemes
         if (!s_trackingAppearance)
         {
             s_trackingAppearance = true;
-            ArcTheme.Manager.StateChanged += (_, _) => Dispatcher.UIThread.Post(() => ActiveEffectsChanged?.Invoke(null, EventArgs.Empty));
+            ArcTheme.Manager.StateChanged += (_, _) => Dispatcher.UIThread.Post(() =>
+            {
+                SyncCornerScale();
+                WorkbenchThemeResources.Apply(Application.Current, ActiveComposed);
+                ActiveEffectsChanged?.Invoke(null, EventArgs.Empty);
+            });
         }
     }
 
@@ -91,6 +145,17 @@ public sealed class PluginThemes
     {
         if (appearance == ThemeAppearance.Light) d.Themes.Light = key;
         else d.Themes.Dark = key;
+    });
+
+    /// <summary>
+    /// Chooses an independent terminal palette for <paramref name="appearance"/>.
+    /// Pass <c>null</c> to follow the active UI theme, <see cref="BuiltinDefaultTerminalKey"/> to force Octopus's
+    /// built-in terminal palette, or a plugin theme key (<c>&lt;plugin&gt;/&lt;theme&gt;</c>).
+    /// </summary>
+    public void ChooseTerminal(ThemeAppearance appearance, string? key) => _state.Update(d =>
+    {
+        if (appearance == ThemeAppearance.Light) d.Themes.TerminalLight = key;
+        else d.Themes.TerminalDark = key;
     });
 
     // ---------------------------------------------------------------- run-time themes from plugins
@@ -160,13 +225,21 @@ public sealed class PluginThemes
             Changed?.Invoke(this, EventArgs.Empty);
             return;
         }
-        var empty = light.Colors.Count == 0 && dark.Colors.Count == 0 && light.Controls.Count == 0 && dark.Controls.Count == 0;
+        var empty = light.Colors.Count == 0 && dark.Colors.Count == 0
+            && light.Controls.Count == 0 && dark.Controls.Count == 0
+            && string.IsNullOrWhiteSpace(light.UiFont) && string.IsNullOrWhiteSpace(dark.UiFont)
+            && string.IsNullOrWhiteSpace(light.MonoFont) && string.IsNullOrWhiteSpace(dark.MonoFont);
+        s_lightTheme = light;
+        s_darkTheme = dark;
+        var desiredCorners = ResolveCornerScale();
+        s_appliedCornerScale = desiredCorners;
         try
         {
             ArcTheme.Apply(b =>
             {
                 b.RemovePreset(PresetName);
                 if (!empty) b.Preset(Preset(light, dark, withControls: true));
+                b.Corners(ArcCornerStyle.Scale(desiredCorners));
             });
             Problem = null;
         }
@@ -175,20 +248,84 @@ public sealed class PluginThemes
             // A control token Arc does not know: keep the colors, drop the per-control part.
             try
             {
-                ArcTheme.Apply(b => b.RemovePreset(PresetName).Preset(Preset(light, dark, withControls: false)));
+                ArcTheme.Apply(b =>
+                {
+                    b.RemovePreset(PresetName).Preset(Preset(light, dark, withControls: false));
+                    b.Corners(ArcCornerStyle.Scale(desiredCorners));
+                });
                 Problem = PluginText.Get("主题里有 Arc 不认识的控件设置，已忽略：", "The theme has control settings Arc does not know; they were ignored: ") + e.Message;
             }
             catch (ArcThemeException inner)
             {
-                ArcTheme.Apply(b => b.RemovePreset(PresetName));
+                ArcTheme.Apply(b =>
+                {
+                    b.RemovePreset(PresetName);
+                    b.Corners(ArcCornerStyle.Scale(desiredCorners));
+                });
                 Problem = inner.Message;
             }
         }
-        s_lightTheme = light;
-        s_darkTheme = dark;
-        TerminalPalettes.SetCustomOverrides(BuildTerminalPalette(light, dark: false), BuildTerminalPalette(dark, dark: true));
+        var (lightTermPalette, lightTermOpacity, lightTermSelection) = ResolveTerminalOverride(
+            Choice.TerminalLight, light, dark: false, available);
+        var (darkTermPalette, darkTermOpacity, darkTermSelection) = ResolveTerminalOverride(
+            Choice.TerminalDark, dark, dark: true, available);
+        TerminalPalettes.SetCustomOverrides(
+            lightTermPalette,
+            darkTermPalette,
+            lightTermOpacity,
+            darkTermOpacity,
+            lightTermSelection,
+            darkTermSelection);
+        WorkbenchThemeResources.Apply(Application.Current, ActiveComposed);
         ActiveEffectsChanged?.Invoke(null, EventArgs.Empty);
         Changed?.Invoke(this, EventArgs.Empty);
+    }
+
+    private (TKCode.Terminal.Core.TerminalPalette? Palette, double Opacity, Avalonia.Media.Color? Selection) ResolveTerminalOverride(
+        string? terminalChoiceKey,
+        ComposedTheme uiTheme,
+        bool dark,
+        IReadOnlyList<PluginThemeOption> available)
+    {
+        if (string.Equals(terminalChoiceKey, BuiltinDefaultTerminalKey, StringComparison.Ordinal))
+        {
+            return (null, 1.0, null);
+        }
+
+        if (!string.IsNullOrWhiteSpace(terminalChoiceKey)
+            && available.FirstOrDefault(o => string.Equals(o.Key, terminalChoiceKey, StringComparison.Ordinal)) is { } opt
+            && opt.Load() is { } def)
+        {
+            var termAppearance = def.Appearance ?? opt.Appearance;
+            var termDark = termAppearance == ThemeAppearance.Dark;
+            var composed = ThemeComposer.Compose(termAppearance, def, UserAppearance.FollowTheme, [.. _overrides.Values], BaseColors(termDark));
+            if (composed.IsAcceptable)
+            {
+                var opacity = s_reduceTransparency ? 1.0 : (composed.Effects?.Glass?.TerminalOpacity ?? 1.0);
+                return (BuildTerminalPalette(composed, termDark), opacity, BuildSelectionColor(composed));
+            }
+        }
+
+        var fallbackOpacity = s_reduceTransparency ? 1.0 : (uiTheme.Effects?.Glass?.TerminalOpacity ?? 1.0);
+        return (BuildTerminalPalette(uiTheme, dark), fallbackOpacity, BuildSelectionColor(uiTheme));
+    }
+
+    private static Avalonia.Media.Color? BuildSelectionColor(ComposedTheme theme)
+    {
+        var raw = theme.Terminal?.Selection;
+        if (!ThemeColor.TryParse(raw, out var c)) return null;
+        return Avalonia.Media.Color.FromArgb(c.A, c.R, c.G, c.B);
+    }
+
+    private static double ResolveCornerScale() =>
+        ActiveComposed?.ExplicitCorners ?? ThemeService.CurrentMetrics.CornerScale;
+
+    private static void SyncCornerScale()
+    {
+        var desired = ResolveCornerScale();
+        if (s_appliedCornerScale is { } current && Math.Abs(current - desired) < 0.001) return;
+        s_appliedCornerScale = desired;
+        ArcTheme.Apply(b => b.Corners(ArcCornerStyle.Scale(desired)));
     }
 
     private static TKCode.Terminal.Core.TerminalPalette? BuildTerminalPalette(ComposedTheme theme, bool dark)
@@ -234,14 +371,26 @@ public sealed class PluginThemes
         foreach (var (name, value) in theme.Colors)
         {
             // Only names Arc has: the reader already warned about the others.
-            if (Enum.TryParse<ArcDesignTokenKind>(name, ignoreCase: false, out _)) builder.Token(name, value);
+            if (Enum.TryParse<ArcDesignTokenKind>(name, ignoreCase: false, out _)) builder.Token(name, ToAvaloniaColorValue(value));
+        }
+        if (!string.IsNullOrWhiteSpace(theme.UiFont))
+        {
+            builder.Token(nameof(ArcDesignTokenKind.BodyFontFamily), theme.UiFont);
+            builder.Token(nameof(ArcDesignTokenKind.DisplayFontFamily), theme.UiFont);
+        }
+        if (!string.IsNullOrWhiteSpace(theme.MonoFont))
+        {
+            builder.Token(nameof(ArcDesignTokenKind.MonoFontFamily), theme.MonoFont);
         }
         if (!withControls) return;
         foreach (var (control, tokens) in theme.Controls)
         {
-            foreach (var (name, value) in tokens) builder.Token(control, name, value);
+            foreach (var (name, value) in tokens) builder.Token(control, name, ToAvaloniaColorValue(value));
         }
     }
+
+    private static string ToAvaloniaColorValue(string value) =>
+        ThemeColor.TryParse(value, out var tc) ? tc.ToAvaloniaHex() : value;
 
     private static string Hex(Avalonia.Media.Color c) => $"#{c.R:X2}{c.G:X2}{c.B:X2}";
 

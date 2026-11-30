@@ -5,7 +5,9 @@ using Octopus.App.Common;
 using Octopus.App.Localization;
 using Octopus.Core.Agents;
 using Octopus.Core.Projects;
+using Octopus.Core.Sandboxes;
 using Octopus.Git;
+using Octopus.Sandbox;
 using Octopus.Storage;
 
 namespace Octopus.App.Services.Workspaces;
@@ -25,7 +27,10 @@ public sealed record CreateWorkspaceRequest(
     WorkspaceTaskLink? Task,
     bool InjectTaskPrompt,
     WorkspaceAfterCreate AfterCreate,
-    string? CustomBaseDirectory = null);
+    string? CustomBaseDirectory = null,
+    string? SandboxProfileIdOverride = null,
+    SandboxNetworkPolicy? SandboxNetworkOverride = null,
+    SandboxGitMountMode? SandboxGitMountOverride = null);
 
 public sealed record CreateWorkspaceResult(bool Succeeded, ProjectWorkspace? Workspace = null, string? Error = null);
 
@@ -96,7 +101,8 @@ public sealed class WorkspaceManager(
     IAgentScanner scanner,
     ISettingsStore settings,
     PathComparer paths,
-    WorkspaceRootOptions? options = null) : IWorkspaceManager
+    WorkspaceRootOptions? options = null,
+    ISandboxManager? sandboxes = null) : IWorkspaceManager
 {
     public string HomeDirectory => string.IsNullOrWhiteSpace(options?.HomeDirectory)
         ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
@@ -145,7 +151,8 @@ public sealed class WorkspaceManager(
         {
             if (actualByPath.TryGetValue(NormalizeReal(ws.Path), out var matched) || actualByPath.TryGetValue(ws.Path, out matched))
             {
-                if (!string.IsNullOrWhiteSpace(matched.Branch) && ws.Branch != matched.Branch)
+                // Cleanup uses the registered delegation branch to detect a different worktree at the same path.
+                if (!ws.IsDelegated && !string.IsNullOrWhiteSpace(matched.Branch) && ws.Branch != matched.Branch)
                 {
                     var updated = new ProjectWorkspace
                     {
@@ -157,6 +164,7 @@ public sealed class WorkspaceManager(
                         Task = ws.Task,
                         IsCollapsed = ws.IsCollapsed,
                         IsPinned = ws.IsPinned,
+                        IsDelegated = ws.IsDelegated,
                         InitialHead = ws.InitialHead,
                         LastActivityAt = ws.LastActivityAt,
                         CreatedAt = ws.CreatedAt,
@@ -308,6 +316,28 @@ public sealed class WorkspaceManager(
             LastActivityAt = now,
         };
 
+        // Bind a dedicated per-worktree sandbox when enabled on the project and supported by the selected provider.
+        if (project.Sandbox is { Enabled: true, WorktreeMode: SandboxWorktreeMode.PerWorktree })
+        {
+            var probeWorkspace = new ProjectWorkspace
+            {
+                Id = workspace.Id,
+                Sandbox = new WorkspaceSandboxBinding { ProfileIdOverride = request.SandboxProfileIdOverride },
+            };
+            var resolvedProfile = sandboxes?.ResolveProfile(project, probeWorkspace);
+            if (resolvedProfile is not null && sandboxes!.SupportsPerWorktree(project, resolvedProfile))
+            {
+                workspace.Sandbox = new WorkspaceSandboxBinding
+                {
+                    ProfileIdOverride = string.IsNullOrWhiteSpace(request.SandboxProfileIdOverride) ? null : request.SandboxProfileIdOverride.Trim(),
+                    NetworkPolicyOverride = request.SandboxNetworkOverride,
+                    GitMountModeOverride = request.SandboxGitMountOverride,
+                    ProviderKind = resolvedProfile.ProviderKind,
+                    State = SandboxInstanceState.NotCreated,
+                };
+            }
+        }
+
         var saved = workspace;
         await RunOnUiAsync(() =>
         {
@@ -373,6 +403,12 @@ public sealed class WorkspaceManager(
         bool forceDeleteBranch = false,
         CancellationToken cancellationToken = default)
     {
+        // Destroy any dedicated worktree sandbox before removing the directory so bind mounts are released cleanly.
+        if (sandboxes is not null && (workspace.Sandbox is not null || project.Sandbox is { Enabled: true, WorktreeMode: SandboxWorktreeMode.PerWorktree }))
+        {
+            await sandboxes.DestroyWorkspaceSandboxAsync(project, workspace, cancellationToken).ConfigureAwait(false);
+        }
+
         var repoRoot = await git.FindRepositoryRootAsync(project.Path, cancellationToken).ConfigureAwait(false);
         if (repoRoot is not null && Directory.Exists(workspace.Path))
         {

@@ -42,6 +42,10 @@ public interface IProjectService
     void SetProjectAgentAccount(string projectId, string agentId, string? accountId);
     /// <summary>Binds an agent's default backend (<c>account:*</c>, <c>provider:*</c>, or <c>tunnel:*</c>) for one project; null clears the override.</summary>
     void SetProjectAgentBackend(string projectId, string agentId, string? backendRef);
+    /// <summary>Sets or clears a project's sandbox execution configuration.</summary>
+    void SetProjectSandbox(string projectId, Octopus.Core.Sandboxes.ProjectSandboxConfig? sandbox);
+    /// <summary>Hides a project into the rail's bottom-left overflow drawer or restores it to the main rail.</summary>
+    void SetProjectHidden(string projectId, bool hidden);
     void SetCurrent(string projectId);
 
     /// <summary>Adds a port forward to a project on an SSH host (design/11-SSH隧道.md); saved after a pause.</summary>
@@ -88,6 +92,13 @@ public interface IProjectService
 
     Project? FindProjectOf(string itemId);
     ProjectItem? FindItem(string itemId);
+    /// <summary>
+    /// The canonical key one working directory has for per-project spend accounting: the path of the local project it
+    /// belongs to — the directory is the project root or inside it, or inside one of its branch workspaces — the
+    /// normalized directory itself when no local project owns it, and null when there is no directory. Keys that are
+    /// not paths at all (the <c>"?"</c> unattributed bucket) come back unchanged.
+    /// </summary>
+    string? ProjectKeyOf(string? path);
     /// <summary>True for an item that was loaded from the saved file in this run (not created in it).</summary>
     bool WasRestored(string itemId);
 

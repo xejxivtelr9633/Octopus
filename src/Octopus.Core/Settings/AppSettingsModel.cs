@@ -1,4 +1,6 @@
 using Octopus.Core.Agents;
+using Octopus.Core.Mcp;
+using Octopus.Core.Usage;
 
 namespace Octopus.Core.Settings;
 
@@ -9,6 +11,7 @@ public sealed class AppSettingsModel
     public AppearanceSettings Appearance { get; set; } = new();
     public WindowSettings? Window { get; set; }
     public SidebarSettings Sidebar { get; set; } = new();
+    public WorkbenchLayoutSettings Layout { get; set; } = new();
     public RightPanelSettings RightPanel { get; set; } = new();
     public TerminalSettings Terminal { get; set; } = new();
     public AgentSettings Agents { get; set; } = new();
@@ -19,7 +22,39 @@ public sealed class AppSettingsModel
     public WorkspaceSettings Workspaces { get; set; } = new();
     public WorkspaceCleanupSettings WorkspaceCleanup { get; set; } = new();
     public ExperimentalSettings Experiments { get; set; } = new();
+    public CacheSettings Cache { get; set; } = new();
     public StarPromptSettings StarPrompt { get; set; } = new();
+    public CoWorkPromptSettings CoWorkPrompt { get; set; } = new();
+    public UsageBudgetSettings UsageBudget { get; set; } = new();
+}
+
+/// <summary>Disk cache preferences for Markdown and cross-machine remote images.</summary>
+public sealed class CacheSettings
+{
+    public const int DefaultImageCacheMaxMb = 512;
+    public const int MinImageCacheMaxMb = 64;
+    public const int MaxImageCacheMaxMb = 2048;
+
+    /// <summary>Maximum disk cache size (in MiB) for Markdown and remote host images.</summary>
+    public int ImageCacheMaxMb { get; set; } = DefaultImageCacheMaxMb;
+}
+
+/// <summary>Local-only frequency-control state for the non-intrusive CoWork binding reminder pill.</summary>
+public sealed class CoWorkPromptSettings
+{
+    public const int DefaultFirstSnoozeDays = 7;
+    public const int DefaultSecondSnoozeDays = 14;
+    public const int DefaultThirdSnoozeDays = 30;
+    public const int DefaultMaxPromptCount = 3;
+
+    /// <summary>Octopus account ID this prompt state belongs to; switching accounts resets counters.</summary>
+    public string? AccountId { get; set; }
+    /// <summary>Number of times the reminder has been shown and snoozed/dismissed for this account.</summary>
+    public int PromptCount { get; set; }
+    /// <summary>Earliest UTC timestamp when the reminder may appear again after a snooze.</summary>
+    public DateTimeOffset? SnoozeUntilUtc { get; set; }
+    /// <summary>True once the user dismissed the reminder forever or reached the prompt cap.</summary>
+    public bool DismissedForever { get; set; }
 }
 
 /// <summary>Local-only state for the non-intrusive GitHub Star reminder pill (no telemetry).</summary>
@@ -133,6 +168,12 @@ public sealed class RemoteSettings
     /// the person turns it off; the password itself is in the keystore.
     /// </summary>
     public bool PasswordAccessEnabled { get; set; } = true;
+
+    /// <summary>
+    /// Automatically provision (first time) or wake a hibernated Octopus Cloud machine when signed in to an account
+    /// (design/cloud/01 §8.3). Enabled by default on desktop clients.
+    /// </summary>
+    public bool AutoStartCloud { get; set; } = true;
 }
 
 public static class TrayCloseActions
@@ -215,6 +256,58 @@ public sealed class SidebarSettings
 {
     public bool IsCollapsed { get; set; }
     public double Width { get; set; } = 260;
+    /// <summary>When true, the Plugin Marketplace icon is pinned permanently above Settings on the left rail instead of tucked into the overflow drawer.</summary>
+    public bool IsPluginMarketplacePinned { get; set; }
+}
+
+/// <summary>Well-known built-in workbench layout preset ids.</summary>
+public static class WorkbenchLayoutPresets
+{
+    public const string Classic = "classic";
+    public const string Codex = "codex";
+    public const string Focus = "focus";
+    public const string Custom = "custom";
+}
+
+/// <summary>Well-known primary sidebar rendering modes (<c>plugin:&lt;layoutId&gt;</c> delegates to a plugin).</summary>
+public static class SidebarLayoutModes
+{
+    public const string Classic = "classic";
+    public const string CodexTree = "codex-tree";
+    public const string PluginPrefix = "plugin:";
+
+    public static string ForPlugin(string layoutId) => PluginPrefix + layoutId;
+
+    public static bool TryParsePlugin(string? mode, out string layoutId)
+    {
+        if (mode is not null && mode.StartsWith(PluginPrefix, StringComparison.Ordinal) && mode.Length > PluginPrefix.Length)
+        {
+            layoutId = mode[PluginPrefix.Length..];
+            return true;
+        }
+        layoutId = "";
+        return false;
+    }
+}
+
+/// <summary>Slot-based workbench layout, sidebar sections, custom project menus, and status bar preferences.</summary>
+public sealed class WorkbenchLayoutSettings
+{
+    public string Preset { get; set; } = WorkbenchLayoutPresets.Classic;
+    /// <summary>Whether the 54 px leftmost activity rail is shown (false enters single-column Codex-style mode).</summary>
+    public bool ShowActivityBar { get; set; } = true;
+    /// <summary>Primary sidebar mode: <c>classic</c>, <c>codex-tree</c>, or <c>plugin:&lt;layoutId&gt;</c>.</summary>
+    public string SidebarMode { get; set; } = SidebarLayoutModes.Classic;
+    /// <summary>Whether the bottom status bar is visible.</summary>
+    public bool ShowStatusBar { get; set; } = true;
+    /// <summary>Ordered sidebar section ids (built-in: <c>projects</c>, <c>recent</c>, <c>bots</c>, plus plugin section ids).</summary>
+    public List<string> SidebarSectionOrder { get; set; } = [];
+    /// <summary>Sidebar section ids hidden by the user.</summary>
+    public List<string> HiddenSidebarSections { get; set; } = [];
+    /// <summary>Project context/popover menu item ids hidden by the user (built-in or plugin command ids).</summary>
+    public List<string> HiddenProjectMenuItems { get; set; } = [];
+    /// <summary>Status bar item ids hidden by the user (built-in or plugin status bar ids).</summary>
+    public List<string> HiddenStatusBarItems { get; set; } = [];
 }
 
 /// <summary>The panel on the right: files of the project folder and, in a git repository, source control.</summary>
@@ -240,6 +333,14 @@ public sealed class TerminalSettings
     public bool ResumeAgentsOnRestart { get; set; } = true;
     /// <summary>Ask before pasting text with several lines into a program that does not use bracketed paste.</summary>
     public bool ConfirmMultilinePaste { get; set; } = true;
+    /// <summary>Render inline terminal images via Kitty graphics and iTerm2 (OSC 1337) protocols.</summary>
+    public bool EnableInlineImages { get; set; } = true;
+    /// <summary>Per-terminal memory cap (MB) for inline image cache (LRU evicted above this limit).</summary>
+    public int InlineImageMaxMemoryMb { get; set; } = 32;
+    /// <summary>Maximum decoded size (MB) allowed for a single inline image.</summary>
+    public int InlineImageMaxSingleMb { get; set; } = 8;
+    /// <summary>Inject OSC 133/633 shell integration hooks and show interactive command blocks in terminals (Issue #67).</summary>
+    public bool EnableShellIntegration { get; set; } = true;
 }
 
 public sealed class AgentSettings
@@ -259,13 +360,15 @@ public sealed class AgentSettings
     public bool AcpEnableClientTerminal { get; set; }
     /// <summary>Global MCP servers forwarded to ACP agents in <c>session/new</c>, <c>session/load</c>, <c>session/resume</c>, and <c>session/fork</c>.</summary>
     public List<AcpMcpServerConfig> AcpMcpServers { get; set; } = [];
+    /// <summary>Unified user-managed MCP server registry (stdio + http/sse) with per-agent assignment (Issue #77).</summary>
+    public List<McpServerRecord> McpServers { get; set; } = [];
     /// <summary>Multi-agent delegation, @-mention routing, and cross-session collaboration settings.</summary>
     public CollabSettings Collab { get; set; } = new();
     /// <summary>The permission level of every agent that has none of its own.</summary>
     public string DefaultPermission { get; set; } = PermissionModes.Default;
     /// <summary>
-    /// Agents started here use the operating system's proxy, unless their environment already names one
-    /// (<c>HTTP_PROXY</c>, <c>HTTPS_PROXY</c> or <c>ALL_PROXY</c>). Off: agents start with the environment as it is.
+    /// Agents and local terminals started here use the operating system's proxy, unless their environment already names
+    /// one (<c>HTTP_PROXY</c>, <c>HTTPS_PROXY</c> or <c>ALL_PROXY</c>). Off: they start with the environment as it is.
     /// </summary>
     public bool UseSystemProxy { get; set; } = true;
     public Dictionary<string, AgentProfile> Profiles { get; set; } = [];

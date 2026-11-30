@@ -1,3 +1,4 @@
+using Avalonia.Media;
 using TKCode.Terminal.Core;
 
 namespace Octopus.Terminal.Avalonia;
@@ -5,6 +6,9 @@ namespace Octopus.Terminal.Avalonia;
 /// <summary>Light and dark 256-colour palettes. Entries 16-255 follow xterm's cube and grey ramp.</summary>
 public static class TerminalPalettes
 {
+    /// <summary>Default semi-transparent blue highlight drawn behind selected terminal cells.</summary>
+    public static readonly Color DefaultSelectionColor = Color.FromArgb(0x70, 0x4C, 0x8D, 0xF6);
+
     private static readonly int[] Base16Dark =
     [
         0x1A1A1A, 0xCD3131, 0x0DBC79, 0xE5E510, 0x2472C8, 0xBC3FBC, 0x11A8CD, 0xE5E5E5,
@@ -20,6 +24,10 @@ public static class TerminalPalettes
 
     private static TerminalPalette? s_customDark;
     private static TerminalPalette? s_customLight;
+    private static double s_customDarkBgOpacity = 1.0;
+    private static double s_customLightBgOpacity = 1.0;
+    private static Color? s_customDarkSelection;
+    private static Color? s_customLightSelection;
 
     /// <summary>Raised on the UI thread when plugin themes install or clear custom terminal palettes.</summary>
     public static event EventHandler? Changed;
@@ -33,13 +41,39 @@ public static class TerminalPalettes
     /// <summary>The palette for a theme (uses the active plugin theme's override when installed).</summary>
     public static TerminalPalette For(bool dark) => dark ? (s_customDark ?? Dark) : (s_customLight ?? Light);
 
-    /// <summary>Installs or clears custom palettes provided by plugin themes.</summary>
-    public static void SetCustomOverrides(TerminalPalette? light, TerminalPalette? dark)
+    /// <summary>Background opacity (0.70–1.0) for glass themes; 1.0 for opaque themes.</summary>
+    public static double BackgroundOpacityFor(bool dark) => dark ? s_customDarkBgOpacity : s_customLightBgOpacity;
+
+    /// <summary>Selection highlight color for a theme (uses <c>terminal.selection</c> when provided by a plugin theme).</summary>
+    public static Color SelectionColorFor(bool dark) => dark
+        ? (s_customDarkSelection ?? DefaultSelectionColor)
+        : (s_customLightSelection ?? DefaultSelectionColor);
+
+    /// <summary>Installs or clears custom palettes, background opacities, and selection colors provided by plugin themes.</summary>
+    public static void SetCustomOverrides(
+        TerminalPalette? light,
+        TerminalPalette? dark,
+        double lightBgOpacity = 1.0,
+        double darkBgOpacity = 1.0,
+        Color? lightSelection = null,
+        Color? darkSelection = null)
     {
         s_customLight = light;
         s_customDark = dark;
+        s_customLightBgOpacity = Math.Clamp(lightBgOpacity, 0.70, 1.0);
+        s_customDarkBgOpacity = Math.Clamp(darkBgOpacity, 0.70, 1.0);
+        s_customLightSelection = NormalizeSelectionColor(lightSelection);
+        s_customDarkSelection = NormalizeSelectionColor(darkSelection);
         Changed?.Invoke(null, EventArgs.Empty);
     }
+
+    /// <summary>
+    /// Ensures opaque hex selection colors (<c>#RRGGBB</c>) remain translucent enough for underlying terminal text to
+    /// stay readable, while honoring explicit alpha values (<c>#RRGGBBAA</c>).
+    /// </summary>
+    internal static Color? NormalizeSelectionColor(Color? color) => color is { } c
+        ? (c.A == 255 ? Color.FromArgb(0x70, c.R, c.G, c.B) : c)
+        : null;
 
     /// <summary>Builds a 256-colour palette starting from the built-in dark or light base and overriding any provided fields.</summary>
     public static TerminalPalette BuildCustom(bool dark, int? foreground = null, int? background = null, int? cursor = null, IReadOnlyList<int>? ansi16 = null)

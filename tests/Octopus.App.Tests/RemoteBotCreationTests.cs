@@ -42,7 +42,7 @@ public sealed partial class RemoteBotCreationTests
             Assert.DoesNotContain(dialog.AgentOptions, option => Equals(option.Value, "terminal"));
             Assert.Contains(dialog.ModelOptions, option => Equals(option.Value, "host-model-a"));
             Assert.Contains(dialog.ModelOptions, option => Equals(option.Value, "host-profile-model"));
-            var modelSelect = ((NewBotDialogView)window.Content!).FindControl<Select>("ModelSelect")!;
+            var modelSelect = ((NewBotDialogView)window.Content!).FindControl<Octopus.App.Common.SearchableSelect>("ModelSelect")!;
             Assert.True(modelSelect.IsEffectivelyVisible);
             Assert.True(modelSelect.Bounds.Height > 0);
             dialog.SelectedModelId = "host-model-a";

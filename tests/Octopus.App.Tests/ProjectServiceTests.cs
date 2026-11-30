@@ -352,4 +352,68 @@ public class ProjectServiceTests
         Assert.All(service.Projects, p => Assert.Null(p.GroupId));
         Assert.Null(service.ExpandedGroupId);
     }
+
+    [Fact]
+    public void ProjectKeyOf_maps_a_working_directory_to_its_project()
+    {
+        var (service, _) = Create();
+        var project = service.AddProject("/tmp/octopus-a");
+        service.AddWorkspace(project, new ProjectWorkspace { Name = "feature", Path = "/tmp/octopus-workspaces/feature" });
+
+        // The project root, a subdirectory of it and a branch workspace all belong to the project; the workspace is
+        // outside the root, so only the workspace list can attribute it.
+        Assert.Equal("/tmp/octopus-a", service.ProjectKeyOf("/tmp/octopus-a"));
+        Assert.Equal("/tmp/octopus-a", service.ProjectKeyOf("/tmp/octopus-a/src/deep"));
+        Assert.Equal("/tmp/octopus-a", service.ProjectKeyOf("/tmp/octopus-workspaces/feature"));
+        Assert.Equal("/tmp/octopus-a", service.ProjectKeyOf("/tmp/octopus-workspaces/feature/sub"));
+
+        // A trailing separator still resolves (usage records trim it).
+        Assert.Equal("/tmp/octopus-a", service.ProjectKeyOf("/tmp/octopus-a/"));
+
+        // A directory no project owns is its own key (normalized: trimmed, no trailing separator).
+        Assert.Equal("/tmp/elsewhere", service.ProjectKeyOf("/tmp/elsewhere/"));
+        // A look-alike prefix is not "inside": /tmp/octopus-ab is not under /tmp/octopus-a.
+        Assert.Equal("/tmp/octopus-ab", service.ProjectKeyOf("/tmp/octopus-ab"));
+
+        // No directory, and the unattributed bucket key.
+        Assert.Null(service.ProjectKeyOf(null));
+        Assert.Null(service.ProjectKeyOf("  "));
+        Assert.Equal("?", service.ProjectKeyOf("?"));
+    }
+
+    [Fact]
+    public void ProjectKeyOf_skips_remote_and_ssh_projects_and_uses_the_longest_root()
+    {
+        var (service, _) = Create();
+        var local = service.AddProject("/tmp/octopus-a");
+        service.AddRemoteProject("host-1", "r-1", "/tmp/octopus-a/inner", "remote-p");
+        service.AddProject("/srv/ssh-p", sshHost: "nas");
+
+        // Remote and SSH projects live on other machines: their paths can never own a local working directory.
+        Assert.Equal("/tmp/octopus-a", service.ProjectKeyOf("/tmp/octopus-a/inner/deep"));
+        Assert.Equal("/srv/ssh-p", service.ProjectKeyOf("/srv/ssh-p"));
+
+        // A branch workspace nested inside another project's directory still belongs to its own project, because the
+        // longest matching root wins over the outer project's own root.
+        service.AddWorkspace(local, new ProjectWorkspace { Name = "nested", Path = "/tmp/octopus-a/inner/ws" });
+        var outer = service.AddProject("/tmp/octopus-a/inner");
+        Assert.Equal("/tmp/octopus-a", service.ProjectKeyOf("/tmp/octopus-a/inner/ws"));
+        Assert.Equal("/tmp/octopus-a/inner", service.ProjectKeyOf("/tmp/octopus-a/inner/other"));
+    }
+
+    [Fact]
+    public void Plugin_project_context_refreshes_workspace_paths_on_workspace_changes()
+    {
+        var (service, _) = Create();
+        var project = service.AddProject("/tmp/octopus-a");
+        var context = new Octopus.App.Plugins.AppProjectContext(service);
+        Assert.Equal([], Assert.Single(context.All).WorkspacePaths!);
+
+        service.AddWorkspace(project, new ProjectWorkspace { Name = "feature", Path = "/tmp/octopus-workspaces/feature" });
+        Assert.Equal(["/tmp/octopus-workspaces/feature"], Assert.Single(context.All).WorkspacePaths!);
+
+        var workspace = project.Workspaces[0];
+        service.RemoveWorkspace(project, workspace.Id);
+        Assert.Equal([], Assert.Single(context.All).WorkspacePaths!);
+    }
 }

@@ -40,6 +40,9 @@ public sealed class Harness : IAsyncDisposable, IAppPaths
     /// <summary>More host modules for a test (fakes of the app's).</summary>
     public List<IPluginApiModule> ExtraModules { get; } = [];
 
+    /// <summary>The budget guard <c>usage.reportSpend</c> feeds; null leaves spend reports unused (the app's default).</summary>
+    public Octopus.Core.Usage.IUsageBudgetGuard? BudgetGuard { get; set; }
+
     public PluginManagerOptions Options { get; set; } = new()
     {
         RestartDelays = [TimeSpan.FromMilliseconds(50)],
@@ -83,7 +86,7 @@ public sealed class Harness : IAsyncDisposable, IAppPaths
         var catalog = new PluginCatalog(Paths, State, host, new PluginCatalogOptions { BuiltinRoots = [BuiltinRoot] });
         IPluginApiModule[] modules =
         [
-            new EnvModule(host, Settings), new StorageModule(), new ConfigModule(Config, Commands), new UsageModule(Usage), new ModelPricesModule(Prices), Captured,
+            new EnvModule(host, Settings), new StorageModule(), new ConfigModule(Config, Commands), new UsageModule(Usage, BudgetGuard), new ModelPricesModule(Prices), Captured,
             .. ExtraModules,
         ];
         _manager = new PluginManager(catalog, State, new JauntPluginRuntimeFactory(), modules, Paths, Options, Consent);

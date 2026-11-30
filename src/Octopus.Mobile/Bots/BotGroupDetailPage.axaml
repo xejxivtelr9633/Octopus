@@ -1,5 +1,6 @@
 <arcm:Page xmlns="https://github.com/avaloniaui"
            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+           xmlns:shell="using:Octopus.Mobile.Shell"
            xmlns:arc="https://github.com/AIDotNet/TKCode.Arc"
            xmlns:arcm="https://github.com/AIDotNet/TKCode.Arc.Mobile"
            xmlns:l="using:Octopus.Mobile.Localization"
@@ -8,6 +9,10 @@
            x:Class="Octopus.Mobile.Bots.BotGroupDetailPage"
            x:DataType="vm:BotGroupDetailViewModel"
            AvoidKeyboard="True">
+    <arcm:Page.Styles>
+        <shell:MobileMarkdownStyles />
+        <shell:MobileCardStyles />
+    </arcm:Page.Styles>
     <arcm:Page.Resources>
         <StreamGeometry x:Key="GroupUsersGlyph">M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M22 21v-2a4 4 0 0 0-3-3.87 M16 3.13a4 4 0 0 1 0 7.75</StreamGeometry>
         <StreamGeometry x:Key="StopGlyph">M6 8a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2z</StreamGeometry>
@@ -334,15 +339,20 @@
 
                 <!-- Message input + Stop + Send -->
                 <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6">
-                    <arcm:TextField Name="GroupComposerField"
-                                    Grid.Column="0"
-                                    Text="{Binding ComposerText, Mode=TwoWay}"
-                                    TextWrapping="Wrap"
-                                    Height="NaN"
-                                    MinHeight="42"
-                                    MaxHeight="120"
-                                    PlaceholderText="{l:MobileLangResource BotGroupsComposerPlaceholder}"
-                                    VerticalAlignment="Center" />
+                    <arcm:TextArea Name="GroupComposerField"
+                                   Grid.Column="0"
+                                   Text="{Binding ComposerText, Mode=TwoWay}"
+                                   AcceptsReturn="True"
+                                   TextWrapping="Wrap"
+                                   ShowClearButton="False"
+                                   MinLines="1"
+                                   FontSize="15"
+                                   LineHeight="22"
+                                   Height="NaN"
+                                   MinHeight="42"
+                                   MaxHeight="164"
+                                   PlaceholderText="{l:MobileLangResource BotGroupsComposerPlaceholder}"
+                                   VerticalAlignment="Center" />
                     <arcm:IconButton Name="GroupStopButton"
                                      Grid.Column="1"
                                      Variant="Tinted"

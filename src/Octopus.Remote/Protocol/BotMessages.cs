@@ -15,6 +15,8 @@ public sealed class BotMessage
     public bool NotifyNeedsPermission { get; set; } = true;
     public bool NotifyTaskCompleted { get; set; } = true;
     public bool NotifyUnableToComplete { get; set; } = true;
+    public string? DefaultModelId { get; set; }
+    public bool CanEditDefaultModel { get; set; }
     public string Color { get; set; } = "#5b5bd6";
     public string? Icon { get; set; }
     public string? Image { get; set; }
@@ -103,6 +105,17 @@ public sealed class BotRefMessage
     public string BotId { get; set; } = "";
 }
 
+public sealed class BotDefaultModelsRequest
+{
+    public string BotId { get; set; } = "";
+    public string AgentId { get; set; } = "";
+}
+
+public sealed class BotDefaultModelsMessage
+{
+    public List<AgentChoiceMessage> Models { get; set; } = [];
+}
+
 public sealed class UpdateBotMessage
 {
     public string BotId { get; set; } = "";
@@ -117,6 +130,8 @@ public sealed class UpdateBotMessage
     public bool? NotifyNeedsPermission { get; set; }
     public bool? NotifyTaskCompleted { get; set; }
     public bool? NotifyUnableToComplete { get; set; }
+    /// <summary>Null leaves the model unchanged; an empty string follows the harness default.</summary>
+    public string? DefaultModelId { get; set; }
     public bool? IsPaused { get; set; }
     public bool? LookAroundEnabled { get; set; }
     public bool? TidyUpMemoryEnabled { get; set; }

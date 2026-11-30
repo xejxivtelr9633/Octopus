@@ -848,6 +848,75 @@ public sealed class DevinAcpDialect : IAcpDialect
 {
     public string Id => "devin";
     public IReadOnlyCollection<string> WithheldCommands { get; } = ["login", "logout", "mode"];
+
+    public AcpRuntimeEvent? TryTranslateNotification(string method, JsonElement? parameters)
+    {
+        if (method is not ("_cognition.ai/turn_stats" or "cognition.ai/turn_stats")
+            || parameters is not { ValueKind: JsonValueKind.Object } obj
+            || !obj.TryGetProperty("responseDimensions", out var dimensions)
+            || dimensions.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        long input = 0, output = 0, cachedRead = 0, cachedWrite = 0, thought = 0;
+        var found = false;
+        foreach (var dimension in dimensions.EnumerateArray())
+        {
+            var value = CumulativeDimensionValue(dimension);
+            if (value is not > 0) continue;
+            switch (DialectJsonHelpers.Str(dimension, "uid"))
+            {
+                case "input_tokens": input = value.Value; found = true; break;
+                case "output_tokens": output = value.Value; found = true; break;
+                case "cached_input_tokens":
+                case "cache_read_input_tokens":
+                case "cached_read_tokens": cachedRead = value.Value; found = true; break;
+                case "cache_creation_input_tokens":
+                case "cached_write_tokens": cachedWrite = value.Value; found = true; break;
+                case "reasoning_tokens":
+                case "thought_tokens": thought = value.Value; found = true; break;
+            }
+        }
+        if (!found) return null;
+        return new AcpCumulativeUsageEvent(new AcpUsage
+        {
+            InputTokens = input,
+            OutputTokens = output,
+            CachedReadTokens = cachedRead,
+            CachedWriteTokens = cachedWrite,
+            ThoughtTokens = thought,
+            TotalTokens = input + output + cachedRead + cachedWrite + thought,
+        });
+    }
+
+    private static long? CumulativeDimensionValue(JsonElement dimension)
+    {
+        var kind = DialectJsonHelpers.Obj(dimension, "kind");
+        return kind is null ? null : NumericValue(kind.Value);
+    }
+
+    private static long? NumericValue(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Object) return null;
+        foreach (var property in element.EnumerateObject())
+        {
+            if (property.NameEquals("value")
+                && property.Value.ValueKind is JsonValueKind.Number
+                && property.Value.TryGetDouble(out var number))
+            {
+                return (long)Math.Round(number);
+            }
+        }
+        foreach (var property in element.EnumerateObject())
+        {
+            if (property.Value.ValueKind == JsonValueKind.Object && NumericValue(property.Value) is { } nested)
+            {
+                return nested;
+            }
+        }
+        return null;
+    }
 }
 
 /// <summary>Hermes (<c>hermes acp</c>, Orca <c>hermes-dialect.ts</c>).</summary>

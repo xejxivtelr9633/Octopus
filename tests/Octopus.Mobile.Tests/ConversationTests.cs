@@ -1039,11 +1039,19 @@ public class ConversationTests
         });
         Phone.Pump();
 
-        // The assistant message renders through MobileMarkdownView with a real table card in the visual tree.
+        // The assistant message renders through Arc's native Markdown control with a real StreamMark table and inline image.
         var mdView = page.GetVisualDescendants().OfType<MobileMarkdownView>().First(v => v.Name == "AssistantMarkdown");
         Assert.Contains(mdView.Blocks, b => b.Kind == MarkdownBlockKind.Table);
         Assert.Contains(mdView.Blocks, b => b.Kind == MarkdownBlockKind.Image);
-        Assert.Contains(mdView.GetVisualDescendants().OfType<Border>(), b => b.Classes.Contains("mdTableCard"));
+        Assert.True(Phone.Until(() => mdView.ArcMarkdown.IsDocumentReady));
+        Assert.Contains(mdView.GetVisualDescendants().OfType<StreamMark.Avalonia.Rendering.TableBlockView>(), _ => true);
+        var expectedImgUrl = MobileMarkdownImageUri.BuildHostUri(session.Project.Host.Id, session.Project.Path + "/assets/logo.png")!;
+        var pipeline = MobileMarkdownImagePipeline.Resolve(phone.Workspace);
+        Assert.True(Phone.Until(() =>
+        {
+            using var lease = pipeline.Images.TryGetCached(expectedImgUrl, 0);
+            return lease is not null;
+        }));
 
         // 1) Web link opens browser.
         vm.OpenLinkCommand.Execute("https://octopus.example/docs");
@@ -1170,59 +1178,104 @@ public class ConversationTests
     }
 
     [AvaloniaFact]
-    public void Merged_right_button_switches_between_stop_and_send_with_immediate_send_and_multiline_input()
+    public void Merged_right_button_switches_between_stop_and_send_without_inline_send_now_and_manages_queue_tray()
     {
         using var phone = new Phone();
         var (page, vm, session) = OpenDemoConversation(phone);
+        // Keep the demo turn from draining the queue while we assert its intermediate state.
+        phone.Workspace.ConversationStep = TimeSpan.FromMinutes(1);
 
-        var field = page.FindControl<TextField>("PromptField")!;
+        var field = page.FindControl<TextArea>("PromptField")!;
         var stopButton = page.FindControl<Control>("StopButton")!;
         var sendButton = page.FindControl<Control>("SendButton")!;
-        var sendNowButton = page.FindControl<Control>("SendNowButton")!;
+        var queueTray = page.FindControl<Control>("QueuedPromptsTray")!;
+        var queueBody = page.FindControl<Control>("QueuedPromptsBody")!;
 
-        // Multi-line input is enabled.
+        // Multi-line input is enabled, and no inline SendNowButton clutters the composer row.
         Assert.True(field.AcceptsReturn);
         Assert.Null(page.FindControl<Control>("MentionButton"));
+        Assert.Null(page.FindControl<Control>("SendNowButton"));
 
         // While active (Waiting) and input is empty: only Stop is shown (never both Stop and Send).
         Assert.True(vm.CanStop);
         Assert.True(vm.ShowComposerStop);
         Assert.False(vm.ShowComposerSend);
-        Assert.False(vm.CanSendNow);
         Assert.True(stopButton.IsVisible);
         Assert.False(sendButton.IsVisible);
-        Assert.False(sendNowButton.IsVisible);
+        Assert.False(queueTray.IsVisible);
 
-        // Typing multi-line text flips the single right button to Send (default queue) and exposes Send Now.
+        // Typing multi-line text flips the single Stop button to Send without showing a separate inline Send Now button.
         vm.PromptText = "第一行\n第二行";
         Phone.Pump();
         Assert.False(vm.ShowComposerStop);
         Assert.True(vm.ShowComposerSend);
-        Assert.True(vm.CanSendNow);
         Assert.False(stopButton.IsVisible);
         Assert.True(sendButton.IsVisible);
-        Assert.True(sendNowButton.IsVisible);
 
-        // Default Send queues while active.
+        // Sending while active queues the prompt and exposes the collapsible queue tray.
         vm.SendCommand.Execute(null);
-        Assert.True(Phone.Until(() => vm.QueuedCount == 1));
+        Assert.True(Phone.Until(() => vm.QueuedCount == 1 && vm.QueuedPrompts.Count == 1));
         var demo = phone.Workspace.Conversations[session.Id];
         Assert.Equal("第一行\n第二行", demo.Sent[^1]);
         Assert.False(demo.SentImmediate[^1]);
+        Phone.Pump();
+        Assert.True(queueTray.IsVisible);
+        Assert.False(vm.IsQueueExpanded);
+        Assert.False(queueBody.IsVisible);
+        Assert.Equal("第一行 第二行", vm.FirstQueuedPreview);
 
         // Clearing back to empty while still active flips back to Stop.
         Assert.True(vm.ShowComposerStop);
         Assert.True(stopButton.IsVisible);
         Assert.False(sendButton.IsVisible);
 
-        // SendNow interrupts immediately instead of queueing.
-        vm.PromptText = "紧急插队消息";
+        // Queue a second and third prompt, then expand the queue tray to manage them.
+        vm.PromptText = "第二条排队消息";
+        vm.SendCommand.Execute(null);
+        Assert.True(Phone.Until(() => vm.QueuedPrompts.Count == 2));
+        vm.PromptText = "第三条排队消息";
+        vm.SendCommand.Execute(null);
+        Assert.True(Phone.Until(() => vm.QueuedPrompts.Count == 3));
+
+        vm.ToggleQueueExpandedCommand.Execute(null);
         Phone.Pump();
-        Assert.True(vm.CanSendNow);
-        vm.SendNowCommand.Execute(null);
-        Assert.True(Phone.Until(() => demo.Sent.Count >= 2 && demo.SentImmediate[^1]));
-        Assert.Equal("紧急插队消息", demo.Sent[^1]);
-        Assert.Contains(vm.Entries.OfType<ConversationUserEntry>(), u => u.Text == "紧急插队消息");
+        Assert.True(vm.IsQueueExpanded);
+        Assert.True(queueBody.IsVisible);
+
+        // Move the second item up to position 1.
+        vm.MoveQueuedUpCommand.Execute(vm.QueuedPrompts[1]);
+        Assert.True(Phone.Until(() => vm.QueuedPrompts[0].Text == "第二条排队消息"));
+        Assert.True(vm.QueuedPrompts[0].IsNext);
+        Assert.False(vm.QueuedPrompts[0].CanMoveUp);
+        Assert.True(vm.QueuedPrompts[0].CanMoveDown);
+
+        // Move it back down to position 2.
+        vm.MoveQueuedDownCommand.Execute(vm.QueuedPrompts[0]);
+        Assert.True(Phone.Until(() => vm.QueuedPrompts[1].Text == "第二条排队消息"));
+
+        // Edit moves the queued item back into the composer and removes it from the queue.
+        vm.EditQueuedCommand.Execute(vm.QueuedPrompts[1]);
+        Assert.True(Phone.Until(() => vm.QueuedPrompts.Count == 2));
+        Assert.Equal("第二条排队消息", vm.PromptText);
+        Assert.False(vm.IsQueueExpanded);
+        vm.PromptText = "";
+        Phone.Pump();
+
+        // Send a specific queued item immediately from the queue tray.
+        vm.ToggleQueueExpandedCommand.Execute(null);
+        Phone.Pump();
+        var urgent = vm.QueuedPrompts[1];
+        Assert.Equal("第三条排队消息", urgent.Text);
+        vm.SendQueuedNowCommand.Execute(urgent);
+        Assert.True(Phone.Until(() => vm.QueuedPrompts.Count == 1 && demo.SentImmediate[^1]));
+        Assert.Equal("第三条排队消息", demo.Sent[^1]);
+        Assert.Contains(vm.Entries.OfType<ConversationUserEntry>(), u => u.Text == "第三条排队消息");
+
+        // Clear remaining queued items hides the tray.
+        vm.ClearQueuedCommand.Execute(null);
+        Assert.True(Phone.Until(() => vm.QueuedCount == 0 && vm.QueuedPrompts.Count == 0));
+        Phone.Pump();
+        Assert.False(queueTray.IsVisible);
     }
 
     [AvaloniaFact]
@@ -1266,13 +1319,13 @@ public class ConversationTests
             Assert.True(vm.HasPendingAttachments);
             Assert.True(vm.CanSend);
             Assert.False(vm.ShowComposerStop);
-            Assert.True(vm.CanSendNow);
+            Assert.True(vm.ShowComposerSend);
 
-            // Remove one attachment and send the remaining one immediately.
+            // Remove one attachment and send the remaining one.
             vm.RemoveAttachmentCommand.Execute(vm.PendingAttachments[0]);
             Assert.Single(vm.PendingAttachments);
 
-            vm.SendNowCommand.Execute(null);
+            vm.SendCommand.Execute(null);
             var demo = phone.Workspace.Conversations[session.Id];
             Assert.True(Phone.Until(() => demo.SentAttachments.Count > 0 && demo.SentAttachments[^1].Count == 1));
             Assert.Empty(vm.PendingAttachments);
@@ -1282,5 +1335,225 @@ public class ConversationTests
             MobileHost.PickImage = savedPickImage;
             MobileHost.PickFile = savedPickFile;
         }
+    }
+
+    [AvaloniaFact]
+    public void Floating_glass_composer_expands_and_Codex_effort_slider_updates_effort()
+    {
+        using var phone = new Phone();
+        var (page, vm, _) = OpenDemoConversation(phone);
+
+        var composerBar = page.FindControl<TKCode.Arc.GlassCard>("ComposerBar");
+        var promptField = page.FindControl<TextArea>("PromptField");
+        var expandedPromptField = page.FindControl<TextArea>("ExpandedPromptField");
+        var inlineTrigger = page.FindControl<Control>("ModelEffortTrigger");
+        var expandedRow = page.FindControl<Control>("ComposerExpandedRow");
+        var expandButton = page.FindControl<Control>("ExpandComposerButton");
+        var effortSlider = page.FindControl<TKCode.Arc.ElasticSlider>("EffortSlider");
+        var bottomDock = page.FindControl<Control>("BottomDockContent");
+
+        Assert.NotNull(composerBar);
+        Assert.NotNull(promptField);
+        Assert.NotNull(expandedPromptField);
+        Assert.NotNull(inlineTrigger);
+        Assert.NotNull(expandedRow);
+        Assert.NotNull(expandButton);
+        Assert.NotNull(effortSlider);
+        Assert.NotNull(bottomDock);
+
+        // Default empty state: compact single-row capsule with inline Model + Effort trigger and no expand button.
+        Assert.False(vm.IsComposerExpanded);
+        Assert.False(vm.IsPromptMultiline);
+        Assert.False(expandButton!.IsVisible);
+        Assert.True(inlineTrigger!.IsVisible);
+        Assert.False(expandedRow!.IsVisible);
+        Assert.True(page.TimelineBottomClearance >= bottomDock!.Bounds.Height + 36);
+
+        // Inline TextArea actually wraps text (unlike TextField's hardcoded NoWrap) and displays at least 4 lines comfortably.
+        var promptPresenter = promptField!.GetVisualDescendants().OfType<Avalonia.Controls.Presenters.TextPresenter>().FirstOrDefault();
+        Assert.NotNull(promptPresenter);
+        Assert.Equal(Avalonia.Media.TextWrapping.Wrap, promptPresenter!.TextWrapping);
+
+        // Soft-wrapped paragraph without explicit newlines expands to multi-line height and reveals the expand button.
+        vm.PromptText = "请帮我把手机端聊天输入框改成支持至少四行文本自动换行显示，这样输入一段完整需求时可以直接核对全部内容，不用左右来回拖光标。";
+        Phone.Pump();
+        Assert.True(vm.IsPromptMultiline);
+        Assert.True(vm.IsComposerExpanded);
+        Assert.True(expandButton.IsVisible);
+        Assert.True(promptField.Bounds.Height >= 80, $"Expected wrapped inline composer to grow to multi-line height, actual={promptField.Bounds.Height:0.0}px.");
+
+        // 4 explicit lines stay fully visible inside the inline composer without hitting the cap prematurely.
+        vm.PromptText = "第一行需求背景\n第二行具体改动\n第三行边界条件\n第四行验收标准";
+        Phone.Pump();
+        Assert.True(vm.IsPromptMultiline);
+        Assert.True(vm.IsComposerExpanded);
+        Assert.True(expandButton.IsVisible);
+        Assert.False(inlineTrigger.IsVisible);
+        Assert.True(expandedRow.IsVisible);
+        Assert.True(promptField.Bounds.Height >= 92, $"Expected 4-line inline composer height >= 92px, actual={promptField.Bounds.Height:0.0}px.");
+        Assert.True(page.TimelineBottomClearance >= bottomDock.Bounds.Height + 36);
+
+        // Tapping the expand button opens the full-height multiline TextArea sheet with the existing input visibly rendered.
+        vm.OpenExpandedComposerCommand.Execute(null);
+        Phone.Pump();
+        Assert.True(page.IsExpandedComposerOpen);
+        Assert.NotNull(expandedPromptField!.Template);
+        Assert.Equal(vm.PromptText, expandedPromptField.Text);
+        var expandedPresenter = expandedPromptField.GetVisualDescendants().OfType<Avalonia.Controls.Presenters.TextPresenter>().FirstOrDefault();
+        Assert.NotNull(expandedPresenter);
+        Assert.Equal(vm.PromptText, expandedPresenter!.Text);
+
+        // Editing inside the expanded sheet syncs back to the inline composer when collapsed.
+        expandedPromptField.Text = vm.PromptText + "\n第五行补充说明";
+        Phone.Pump();
+        vm.CloseExpandedComposerCommand.Execute(null);
+        Phone.Pump();
+        Assert.False(page.IsExpandedComposerOpen);
+        Assert.Equal("第一行需求背景\n第二行具体改动\n第三行边界条件\n第四行验收标准\n第五行补充说明", promptField.Text);
+
+        // Opening the unified sheet populates Codex-style ElasticSlider marks and updates Effort when slid.
+        vm.OpenComposerSettingsCommand.Execute(null);
+        Phone.Pump();
+        Assert.True(page.IsComposerSettingsOpen);
+        Assert.Equal(vm.Composer.Efforts.Count, effortSlider!.Marks.Count);
+        Assert.True(vm.FilteredModelItems.Count > 0);
+
+        vm.EffortSliderIndex = 0;
+        Assert.True(Phone.Until(() => vm.Composer.Effort == vm.Composer.Efforts[0].Id));
+        Assert.Equal(vm.Composer.Efforts[0].Label, vm.CompactEffortLabel);
+    }
+
+    [AvaloniaFact]
+    public void Home_uses_floating_LiquidTabBar_with_gliding_lens_badges_directional_slide_and_contextual_FAB()
+    {
+        using var phone = new Phone();
+        var hostsPage = phone.Top<Hosts.HostsPage>();
+        var hostsVm = (Hosts.HostsViewModel)hostsPage.DataContext!;
+
+        var tabBar = hostsPage.FindControl<TKCode.Arc.LiquidTabBar>("MainTabbar");
+        var activityTab = hostsPage.FindControl<TKCode.Arc.LiquidTabBarItem>("ActivityTab");
+        var botsTab = hostsPage.FindControl<TKCode.Arc.LiquidTabBarItem>("BotsTab");
+        var fab = hostsPage.FindControl<Avalonia.Controls.Button>("HomeContextFab");
+        Assert.NotNull(tabBar);
+        Assert.NotNull(activityTab);
+        Assert.NotNull(botsTab);
+        Assert.NotNull(fab);
+        Assert.Equal(TKCode.Arc.LiquidTabBarLabels.Active, tabBar!.Labels);
+        Assert.Equal(4, tabBar.Items.Count);
+        Assert.Equal(2, hostsVm.ActivityTabBadgeCount);
+        Assert.Equal("2", hostsVm.ActivityTabBadge);
+        Assert.True(activityTab!.Bounds.Width > botsTab!.Bounds.Width,
+            $"Expected active LiquidTabBarItem ('Activity') to widen for its label ({activityTab.Bounds.Width:0.0}px vs {botsTab.Bounds.Width:0.0}px).");
+
+        // Switching forward (Activity -> Bots) expands BotsTab, shrinks ActivityTab, updates contextual FAB icon, and runs directional slide.
+        var activityIcon = hostsVm.HomeFabIcon;
+        hostsVm.SelectedTab = Hosts.HostsViewModel.TabBots;
+        Phone.Pump();
+        var botsIcon = hostsVm.HomeFabIcon;
+        Assert.NotSame(activityIcon, botsIcon);
+        Assert.True(Phone.Until(() => botsTab.Bounds.Width > activityTab.Bounds.Width),
+            "Expected BotsTab to expand and ActivityTab to collapse when switching tabs.");
+        Assert.True(Phone.Until(() => Math.Abs(hostsPage.ActiveTabSlideOffsetX) < 0.5),
+            "Expected tab content slide offset to settle back to 0.");
+
+        hostsVm.SelectedTab = Hosts.HostsViewModel.TabAccount;
+        Phone.Pump();
+        var meIcon = hostsVm.HomeFabIcon;
+        Assert.NotSame(botsIcon, meIcon);
+
+        // Tapping FAB on Me opens the Usage page.
+        hostsVm.RunHomeFabCommand.Execute(null);
+        Phone.Pump();
+        Assert.IsType<Platform.UsagePage>(phone.Shell.Top);
+    }
+
+    [AvaloniaFact]
+    public void Conversation_mode_and_new_session_agent_effort_pickers_wrap_without_truncating_labels()
+    {
+        using var phone = new Phone();
+
+        // 1. Conversation model/permission sheet: ModeSegmented wraps all permission labels without clipping.
+        var (convPage, convVm, _) = OpenDemoConversation(phone);
+        convVm.OpenComposerSettingsCommand.Execute(null);
+        Phone.Settle(300);
+
+        var modePicker = convPage.FindControl<ListBox>("ModeSegmented");
+        Assert.NotNull(modePicker);
+        Assert.Contains("chipPicker", modePicker!.Classes);
+        Assert.True(modePicker.Items.Count > 0);
+        Assert.Equal(convVm.ModeOptionLabels.Count, modePicker.Items.Count);
+        var modeItems = modePicker.GetVisualDescendants().OfType<ListBoxItem>().ToList();
+        Assert.Equal(modePicker.Items.Count, modeItems.Count);
+        foreach (var item in modeItems)
+        {
+            var tb = item.GetVisualDescendants().OfType<TextBlock>().FirstOrDefault();
+            Assert.NotNull(tb);
+            Assert.True(item.Bounds.Width >= tb!.DesiredSize.Width,
+                $"Mode chip '{tb.Text}' clipped: chip width {item.Bounds.Width:0.0} < text width {tb.DesiredSize.Width:0.0}.");
+        }
+
+        // 2. HostPage New Session sheet: KindChoice (agents) and EffortChoice wrap full labels without clipping.
+        phone.Shell.Back();
+        Phone.Settle(300);
+
+        var hostPage = phone.Top<Hosts.HostPage>();
+        var hostVm = (Hosts.HostViewModel)hostPage.DataContext!;
+        hostVm.OpenNewSessionCommand.Execute(null);
+        Phone.Settle(300);
+
+        var kindPicker = hostPage.FindControl<ListBox>("KindChoice");
+        var effortPicker = hostPage.FindControl<ListBox>("EffortChoice");
+        Assert.NotNull(kindPicker);
+        Assert.Contains("chipPicker", kindPicker!.Classes);
+        Assert.True(kindPicker.Items.Count > 0);
+        Assert.NotNull(effortPicker);
+        Assert.Contains("chipPicker", effortPicker!.Classes);
+        Assert.True(effortPicker.Items.Count > 0);
+
+        var kindItems = kindPicker.GetVisualDescendants().OfType<ListBoxItem>().ToList();
+        Assert.Equal(kindPicker.Items.Count, kindItems.Count);
+        foreach (var item in kindItems)
+        {
+            var tb = item.GetVisualDescendants().OfType<TextBlock>().FirstOrDefault();
+            Assert.NotNull(tb);
+            Assert.True(item.Bounds.Width >= tb!.DesiredSize.Width,
+                $"Agent chip '{tb.Text}' clipped: chip width {item.Bounds.Width:0.0} < text width {tb.DesiredSize.Width:0.0}.");
+        }
+
+        var effortItems = effortPicker.GetVisualDescendants().OfType<ListBoxItem>().ToList();
+        Assert.Equal(effortPicker.Items.Count, effortItems.Count);
+        foreach (var item in effortItems)
+        {
+            var tb = item.GetVisualDescendants().OfType<TextBlock>().FirstOrDefault();
+            Assert.NotNull(tb);
+            Assert.True(item.Bounds.Width >= tb!.DesiredSize.Width,
+                $"Effort chip '{tb.Text}' clipped: chip width {item.Bounds.Width:0.0} < text width {tb.DesiredSize.Width:0.0}.");
+        }
+    }
+
+    [AvaloniaFact]
+    public void Message_long_press_opens_action_sheet_and_free_text_selection_sheet()
+    {
+        using var phone = new Phone();
+        var (page, _, _) = OpenDemoConversation(phone);
+
+        page.ShowMessageActionsPopup("第一行\n需要局部复制的文本");
+        Phone.Pump();
+
+        Assert.True(page.IsOptionSheetOpen);
+        Assert.Equal(2, page.OptionSheetLabels.Count);
+
+        var sheet = page.FindControl<ActionSheet>("OptionSheet")!;
+        sheet.Actions[1].Command!.Execute(null);
+        Phone.Pump();
+
+        Assert.True(page.IsSelectTextSheetOpen);
+        var selectField = page.FindControl<TextArea>("SelectTextField")!;
+        Assert.True(selectField.IsReadOnly);
+        Assert.NotNull(selectField.Template);
+        Assert.Equal("第一行\n需要局部复制的文本", selectField.Text);
+        var selectPresenter = selectField.GetVisualDescendants().OfType<Avalonia.Controls.Presenters.TextPresenter>().FirstOrDefault();
+        Assert.NotNull(selectPresenter);
+        Assert.Equal("第一行\n需要局部复制的文本", selectPresenter!.Text);
     }
 }

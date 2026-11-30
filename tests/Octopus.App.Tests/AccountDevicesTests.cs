@@ -250,6 +250,8 @@ public class AccountDevicesTests
         await Wait(page.Loaded);
         await Wait(runtime.ApplyAsync());
         var me = runtime.Service!.Identity.Id;
+        // The relay sees registration before the client installs its control socket.
+        await Until(() => runtime.RelayState == RelayLinkState.Online, "the host can publish feature changes");
         await Until(() => relay.FeaturesOf(me).Contains(RelayHostFeatures.PasswordAccess), "registered with password access");
 
         page.PasswordAccessEnabled = false;

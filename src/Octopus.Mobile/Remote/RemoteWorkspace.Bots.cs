@@ -52,16 +52,20 @@ internal sealed partial class RemoteWorkspace
         bool? tidyUpMemoryEnabled = null,
         string? agentId = null,
         string? name = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? defaultModelId = null)
     {
         try
         {
             var client = _connections.ClientOf(bot.Host.Id) ?? await _connections.ConnectAsync(bot.Host.Id).ConfigureAwait(false);
+            if (defaultModelId is not null && !bot.CanEditDefaultModel)
+                throw new IOException("This host does not support editing the Bot's default model.");
             var updated = await client.UpdateBotAsync(new UpdateBotMessage
             {
                 BotId = bot.Id,
                 Name = name,
                 AgentId = agentId,
+                DefaultModelId = defaultModelId,
                 IsPaused = isPaused,
                 LookAroundEnabled = lookAroundEnabled,
                 TidyUpMemoryEnabled = tidyUpMemoryEnabled,
@@ -71,6 +75,28 @@ internal sealed partial class RemoteWorkspace
         catch (RemoteException e)
         {
             throw new IOException(e.Message, e);
+        }
+    }
+
+    public async Task<IReadOnlyList<BotModelChoice>> ListBotDefaultModelsAsync(RemoteBot bot, string agentId, CancellationToken cancellationToken = default)
+    {
+        if (!bot.CanEditDefaultModel) return [];
+        try
+        {
+            var client = _connections.ClientOf(bot.Host.Id) ?? await _connections.ConnectAsync(bot.Host.Id).ConfigureAwait(false);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(CallTimeout);
+            var reply = await client.ListBotDefaultModelsAsync(new BotDefaultModelsRequest { BotId = bot.Id, AgentId = agentId },
+                deadline.Token).ConfigureAwait(false);
+            return [.. reply.Models.Select(m => new BotModelChoice(m.Id, m.Label))];
+        }
+        catch (RemoteException e)
+        {
+            throw new IOException(e.Message, e);
+        }
+        catch (OperationCanceledException e) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new IOException("The host took too long to return the model list.", e);
         }
     }
 
@@ -233,6 +259,8 @@ internal sealed partial class RemoteWorkspace
         bot.Name = msg.Name;
         bot.Slug = msg.Slug;
         bot.AgentId = msg.AgentId;
+        bot.DefaultModelId = msg.DefaultModelId;
+        bot.CanEditDefaultModel = msg.CanEditDefaultModel;
         bot.Color = string.IsNullOrWhiteSpace(msg.Color) ? "#5b5bd6" : msg.Color;
         bot.Icon = msg.Icon;
         bot.SoulSummary = msg.SoulSummary;
@@ -305,6 +333,7 @@ internal sealed partial class RemoteWorkspace
 
     private static void SyncBotChatFields(RemoteBotChat chat, BotChatMessage msg)
     {
+        chat.Kind = msg.Kind;
         chat.Title = msg.Title;
         chat.AgentId = msg.AgentId;
         chat.Subtitle = msg.Subtitle;

@@ -474,6 +474,12 @@ public sealed class PluginHost : IPluginRuntimeSink, IAsyncDisposable
             "editor" => c.Editors.Any(e => e.Id == id),
             "panel" => c.Panels.Any(p => p.Id == id),
             "sidebarSection" => c.SidebarSections.Any(s => s.Id == id),
+            "sidebarLayout" => c.SidebarLayouts.Any(l => l.Id == id),
+            "mcpTool" => c.McpTools.Any(t => t.Id == id),
+            "mcpServer" => c.McpServers.Any(s => s.Id == id),
+            "contextProvider" => c.ContextProviders.Any(p => p.Id == id),
+            "launchContributor" => c.LaunchContributors.Any(l => l.Id == id),
+            "approvalHook" => c.ApprovalHooks.Any(a => a.Id == id),
             _ => false,
         };
     }

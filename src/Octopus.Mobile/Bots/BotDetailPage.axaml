@@ -1,5 +1,6 @@
 <arcm:Page xmlns="https://github.com/avaloniaui"
            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+           xmlns:shell="using:Octopus.Mobile.Shell"
            xmlns:arc="https://github.com/AIDotNet/TKCode.Arc"
            xmlns:arcm="https://github.com/AIDotNet/TKCode.Arc.Mobile"
            xmlns:l="using:Octopus.Mobile.Localization"
@@ -7,6 +8,9 @@
            x:Class="Octopus.Mobile.Bots.BotDetailPage"
            x:DataType="vm:BotDetailViewModel"
            IsScrollable="True">
+    <arcm:Page.Styles>
+        <shell:MobileCardStyles />
+    </arcm:Page.Styles>
     <arcm:Page.Header>
         <arcm:Navbar Title="{Binding BotName}"
                      ShowBack="True"
@@ -274,11 +278,12 @@
             <!-- ==================== Tab 3: 设置 ==================== -->
             <StackPanel Name="BotSettingsTab" Spacing="16" IsVisible="{Binding IsSettingsTab}">
                 <arcm:ListGroup>
-                    <arcm:ListItem Icon="{x:Static arc:ArcIcons.Sparkles}" Content="{l:MobileLangResource BotsSettingsAgent}">
-                        <arcm:ListItem.Trailing>
-                            <TextBlock Classes="secondary" Text="{Binding AgentName}" VerticalAlignment="Center" />
-                        </arcm:ListItem.Trailing>
-                    </arcm:ListItem>
+                    <arcm:ListItem Name="DefaultAgentRow"
+                                   Icon="{x:Static arc:ArcIcons.Sparkles}"
+                                   Content="{l:MobileLangResource BotsSettingsAgent}"
+                                   Subtitle="{Binding AgentName}"
+                                   ShowChevron="{Binding CanSelectDefaultAgent}"
+                                   Command="{Binding OpenDefaultAgentPickerCommand}" />
                     <arcm:ListItem Icon="{x:Static arc:ArcIcons.Monitor}" Content="{l:MobileLangResource BotsSettingsHost}">
                         <arcm:ListItem.Trailing>
                             <TextBlock Classes="secondary" Text="{Binding HostName}" VerticalAlignment="Center" />
@@ -329,14 +334,45 @@
 
     <arcm:Page.Overlay>
         <Panel>
+            <arcm:Sheet Name="DefaultAgentSheet"
+                        IsOpen="{Binding IsDefaultAgentPickerOpen, Mode=TwoWay}"
+                        Title="{l:MobileLangResource BotsSettingsAgent}">
+                <StackPanel Margin="16,4,16,20" Spacing="12">
+                    <StackPanel Spacing="6" IsVisible="{Binding ShowDefaultModels}">
+                        <TextBlock Classes="secondary" Text="{Binding DefaultModelSummary}" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <ListBox Name="DefaultAgentOptions" Classes="chipPicker"
+                             ItemsSource="{Binding DefaultAgentNames}"
+                             SelectedIndex="{Binding SelectedDefaultAgentIndex, Mode=TwoWay}" />
+                    <StackPanel Spacing="6" IsVisible="{Binding ShowDefaultModels}">
+                        <TextBlock Classes="fieldLabel" Text="{l:MobileLangResource BotsSettingsModel}" />
+                        <TextBlock Classes="secondary" IsVisible="{Binding IsLoadingDefaultModels}"
+                                   Text="{l:MobileLangResource BotsModelLoading}" />
+                        <TextBlock Classes="secondary" IsVisible="{Binding HasDefaultModelError}"
+                                   Text="{Binding DefaultModelError}" TextWrapping="Wrap" />
+                        <ScrollViewer MaxHeight="220" HorizontalScrollBarVisibility="Disabled">
+                            <ListBox Name="DefaultModelOptions" Classes="chipPicker"
+                                     ItemsSource="{Binding DefaultModelNames}"
+                                     SelectedIndex="{Binding SelectedDefaultModelIndex, Mode=TwoWay}" />
+                        </ScrollViewer>
+                    </StackPanel>
+                    <arcm:Button Name="SaveDefaultAgentButton" IsEnabled="{Binding CanSaveDefaultSettings}" Variant="Filled"
+                                 HorizontalAlignment="Stretch"
+                                 HorizontalContentAlignment="Center"
+                                 Content="{l:MobileLangResource Save}"
+                                 Command="{Binding ConfirmDefaultAgentCommand}" />
+                </StackPanel>
+            </arcm:Sheet>
+
             <!-- New sub-chat Sheet -->
             <arcm:Sheet Name="NewBotChatSheet"
                         IsOpen="{Binding IsNewChatOpen, Mode=TwoWay}"
                         Title="{l:MobileLangResource BotsNewChatTitle}">
                 <StackPanel Margin="16,4,16,20" Spacing="12">
                     <TextBlock Classes="fieldLabel" Text="{l:MobileLangResource BotsNewChatAgentLabel}" />
-                    <arcm:Segmented ItemsSource="{Binding AgentNames}"
-                                    SelectedIndex="{Binding SelectedAgentIndex, Mode=TwoWay}" />
+                    <ListBox Classes="chipPicker"
+                             ItemsSource="{Binding AgentNames}"
+                             SelectedIndex="{Binding SelectedAgentIndex, Mode=TwoWay}" />
 
                     <TextBlock Classes="fieldLabel" Text="{l:MobileLangResource BotsNewChatTitleLabel}" />
                     <arcm:TextField Text="{Binding NewChatTitle, Mode=TwoWay}"

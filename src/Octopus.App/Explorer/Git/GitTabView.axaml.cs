@@ -5,6 +5,7 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Octopus.App.Localization;
 using TKCode.Arc;
 
@@ -24,6 +25,7 @@ public partial class GitTabView : UserControl
     private ScrollViewer? _scrollViewer;
     private BranchGraph? _branchGraph;
     private bool _subscribed;
+    private bool _branchMenuDirty = true;
 
     public GitTabView()
     {
@@ -33,6 +35,8 @@ public partial class GitTabView : UserControl
             : AppLangResourceKind.ExplorerCommitMessageOther);
         MessageBox.Label = MessageBox.Placeholder;
         MessageBox.AddHandler(KeyDownEvent, OnMessageKeyDown, RoutingStrategies.Tunnel);
+        BranchButton.AddHandler(PointerPressedEvent, OnBranchButtonPointerPressed, RoutingStrategies.Tunnel);
+        BranchButton.AddHandler(KeyDownEvent, OnBranchButtonKeyDown, RoutingStrategies.Tunnel);
         List.TemplateApplied += OnListTemplateApplied;
     }
 
@@ -43,7 +47,7 @@ public partial class GitTabView : UserControl
         {
             _model.PropertyChanged += OnModelChanged;
             _subscribed = true;
-            BuildBranchMenu();
+            _branchMenuDirty = true;
             BuildMoreMenu();
             UpdateSectionLayout();
             SyncBranchGraphView();
@@ -69,6 +73,7 @@ public partial class GitTabView : UserControl
             _subscribed = false;
         }
         _model = DataContext as GitPanelViewModel;
+        _branchMenuDirty = true;
         if (_model is null)
         {
             DetachBranchGraph();
@@ -76,7 +81,6 @@ public partial class GitTabView : UserControl
         }
         _model.PropertyChanged += OnModelChanged;
         _subscribed = true;
-        BuildBranchMenu();
         BuildMoreMenu();
         UpdateSectionLayout();
         SyncBranchGraphView();
@@ -117,8 +121,8 @@ public partial class GitTabView : UserControl
     {
         switch (e.PropertyName)
         {
-            case nameof(GitPanelViewModel.Branches):
-                BuildBranchMenu();
+            case nameof(GitPanelViewModel.Branches) or nameof(GitPanelViewModel.BranchName):
+                _branchMenuDirty = true;
                 break;
             case nameof(GitPanelViewModel.IsAmend) or nameof(GitPanelViewModel.StashCount):
                 BuildMoreMenu();
@@ -194,6 +198,23 @@ public partial class GitTabView : UserControl
         _branchGraph = null;
     }
 
+    private void EnsureBranchMenuBuilt()
+    {
+        if (!_branchMenuDirty || _model is null) return;
+        _branchMenuDirty = false;
+        BuildBranchMenu();
+    }
+
+    private void OnBranchButtonPointerPressed(object? sender, PointerPressedEventArgs e) => EnsureBranchMenuBuilt();
+
+    private void OnBranchButtonKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key is Key.Enter or Key.Space or Key.Down or Key.Up)
+        {
+            EnsureBranchMenuBuilt();
+        }
+    }
+
     /// <summary>The local branches to switch to (the current one checked), the remote ones in a submenu, then create and delete.</summary>
     private void BuildBranchMenu()
     {
@@ -228,6 +249,28 @@ public partial class GitTabView : UserControl
             HasSeparatorBefore = menu.Items.Count > 0,
         });
         var deletable = model.LocalBranches.Where(b => !b.IsCurrent).ToList();
+        var mergeTargets = model.LocalBranches.Where(b => !b.IsCurrent).Concat(remotes).ToList();
+        if (mergeTargets.Count > 0)
+        {
+            var mergeMenu = new MenuEntry
+            {
+                Header = Plugins.PluginText.Get("合并到此分支…", "Merge into current…"),
+                Icon = ArcIcons.GitBranch,
+                HasSeparatorBefore = true,
+            };
+            var rebaseMenu = new MenuEntry
+            {
+                Header = Plugins.PluginText.Get("变基到…", "Rebase onto…"),
+                Icon = ArcIcons.GitBranch,
+            };
+            foreach (var branch in mergeTargets)
+            {
+                mergeMenu.Items.Add(new MenuEntry { Header = branch.Name, Icon = ArcIcons.GitBranch, Command = model.MergeBranchCommand, CommandParameter = branch });
+                rebaseMenu.Items.Add(new MenuEntry { Header = branch.Name, Icon = ArcIcons.GitBranch, Command = model.RebaseOntoCommand, CommandParameter = branch });
+            }
+            menu.Items.Add(mergeMenu);
+            menu.Items.Add(rebaseMenu);
+        }
         if (deletable.Count > 0)
         {
             var delete = new MenuEntry { Header = AppLangResources.Get(AppLangResourceKind.ExplorerDeleteBranch), Icon = ArcIcons.Trash2 };
@@ -275,8 +318,108 @@ public partial class GitTabView : UserControl
         if (model.CommitCommand.CanExecute(null)) model.CommitCommand.Execute(null);
     }
 
+    private static bool IsActionButtonSource(RoutedEventArgs e) =>
+        e.Source is Visual visual && visual.FindAncestorOfType<Avalonia.Controls.Button>(includeSelf: true) is not null;
+
+    private void OnToggleChangesSectionClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is GitPanelViewModel model && model.ToggleChangesSectionCommand.CanExecute(null))
+        {
+            model.ToggleChangesSectionCommand.Execute(null);
+        }
+    }
+
+    private void OnToggleCommitsSectionClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is GitPanelViewModel model && model.ToggleCommitsSectionCommand.CanExecute(null))
+        {
+            model.ToggleCommitsSectionCommand.Execute(null);
+        }
+    }
+
+    private void OnLoadMoreCommitsClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is GitPanelViewModel model && model.LoadMoreCommitsCommand.CanExecute(null))
+        {
+            model.LoadMoreCommitsCommand.Execute(null);
+        }
+    }
+
+    private void OnDiscardGroupClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is GitPanelViewModel model && sender is Control { DataContext: GitChangeGroupViewModel group }
+            && model.DiscardGroupCommand.CanExecute(group))
+        {
+            model.DiscardGroupCommand.Execute(group);
+        }
+    }
+
+    private void OnStageGroupClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is GitPanelViewModel model && sender is Control { DataContext: GitChangeGroupViewModel group }
+            && model.StageGroupCommand.CanExecute(group))
+        {
+            model.StageGroupCommand.Execute(group);
+        }
+    }
+
+    private void OnDiscardRowClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is GitPanelViewModel model && sender is Control { DataContext: GitChangeRowViewModel row }
+            && model.DiscardCommand.CanExecute(row))
+        {
+            model.DiscardCommand.Execute(row);
+        }
+    }
+
+    private void OnToggleStageRowClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is GitPanelViewModel model && sender is Control { DataContext: GitChangeRowViewModel row }
+            && model.ToggleStageCommand.CanExecute(row))
+        {
+            model.ToggleStageCommand.Execute(row);
+        }
+    }
+
+    private void OnResolveUseOursClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is GitPanelViewModel model && sender is Control { DataContext: GitChangeRowViewModel row }
+            && model.ResolveUseOursCommand.CanExecute(row))
+        {
+            model.ResolveUseOursCommand.Execute(row);
+        }
+    }
+
+    private void OnResolveUseTheirsClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is GitPanelViewModel model && sender is Control { DataContext: GitChangeRowViewModel row }
+            && model.ResolveUseTheirsCommand.CanExecute(row))
+        {
+            model.ResolveUseTheirsCommand.Execute(row);
+        }
+    }
+
+    private void OnOpenMergeViewClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is GitPanelViewModel model && sender is Control { DataContext: GitChangeRowViewModel row }
+            && model.OpenMergeViewCommand.CanExecute(row))
+        {
+            model.OpenMergeViewCommand.Execute(row);
+        }
+    }
+
+    private void OnCherryPickCommitClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is GitPanelViewModel model && sender is Control { DataContext: GitCommitRowViewModel row }
+            && model.CherryPickCommitCommand.CanExecute(row))
+        {
+            model.CherryPickCommitCommand.Execute(row);
+        }
+    }
+
     private void OnChangePressed(object? sender, PointerPressedEventArgs e)
     {
+        if (IsActionButtonSource(e)) return;
         if (DataContext is GitPanelViewModel model && sender is Control { DataContext: GitChangeRowViewModel row })
         {
             model.SelectedChange = row;
@@ -286,6 +429,7 @@ public partial class GitTabView : UserControl
 
     private void OnChangeDoubleTapped(object? sender, TappedEventArgs e)
     {
+        if (IsActionButtonSource(e)) return;
         if (DataContext is GitPanelViewModel model && sender is Control { DataContext: GitChangeRowViewModel row })
         {
             model.RequestOpen(row);
@@ -294,6 +438,7 @@ public partial class GitTabView : UserControl
 
     private void OnCommitPressed(object? sender, PointerPressedEventArgs e)
     {
+        if (IsActionButtonSource(e)) return;
         if (DataContext is GitPanelViewModel model && sender is Control { DataContext: GitCommitRowViewModel row }
             && e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
         {

@@ -96,6 +96,13 @@ public class RightPanelTests
         Assert.Equal(ShellViewModel.MinRightPanelWidth, shell.RightPanelWidth);
     }
 
+    private static void WaitForRoots(ExplorerPanelView panel, params string[] expected)
+    {
+        Assert.True(
+            Frames.Until(() => panel.Model.Files.Roots.Select(n => n.Name).SequenceEqual(expected)),
+            $"expected [{string.Join(", ", expected)}], got [{string.Join(", ", panel.Model.Files.Roots.Select(n => n.Name))}]");
+    }
+
     [AvaloniaFact]
     public void The_panel_follows_the_current_project()
     {
@@ -107,15 +114,15 @@ public class RightPanelTests
         var a = projects.AddProject(Folder("a.txt"));
         Assert.Equal(a.Path, panel.Model.ProjectPath);
         Assert.Equal(a.Name, panel.Model.ProjectName);
-        Assert.Equal(["a.txt"], panel.Model.Files.Roots.Select(n => n.Name).ToArray());
+        WaitForRoots(panel, "a.txt");
 
         var b = projects.AddProject(Folder("b.txt"));
         Assert.Equal(b.Path, panel.Model.ProjectPath);
-        Assert.Equal(["b.txt"], panel.Model.Files.Roots.Select(n => n.Name).ToArray());
+        WaitForRoots(panel, "b.txt");
 
         projects.SetCurrent(a.Id);
         Assert.Equal(a.Path, panel.Model.ProjectPath);
-        Assert.Equal(["a.txt"], panel.Model.Files.Roots.Select(n => n.Name).ToArray());
+        WaitForRoots(panel, "a.txt");
 
         projects.RenameProject(a.Id, "Renamed");
         Assert.Equal("Renamed", panel.Model.ProjectName);
@@ -139,7 +146,7 @@ public class RightPanelTests
 
         OpenPanel(window, panel);
         Assert.Equal(a.Path, panel.Model.ProjectPath);
-        Assert.Equal(["a.txt"], panel.Model.Files.Roots.Select(n => n.Name).ToArray());
+        WaitForRoots(panel, "a.txt");
 
         // Closed again: a file added meanwhile shows when it opens, and what was read stays.
         AppHost.Get<ShellViewModel>().ToggleRightPanelCommand.Execute(null);
@@ -147,7 +154,7 @@ public class RightPanelTests
         Assert.False(panel.IsVisible);
         File.WriteAllText(Path.Combine(a.Path, "b.txt"), "x");
         OpenPanel(window, panel);
-        Assert.Equal(["a.txt", "b.txt"], panel.Model.Files.Roots.Select(n => n.Name).ToArray());
+        WaitForRoots(panel, "a.txt", "b.txt");
     }
 
     [AvaloniaFact]
@@ -157,6 +164,7 @@ public class RightPanelTests
         OpenPanel(window, panel);
         var projects = AppHost.Get<IProjectService>();
         var project = projects.AddProject(Folder("a.txt", "b.txt"));
+        WaitForRoots(panel, "a.txt", "b.txt");
         var a = panel.Model.Files.Roots.Single(n => n.Name == "a.txt");
         var b = panel.Model.Files.Roots.Single(n => n.Name == "b.txt");
 

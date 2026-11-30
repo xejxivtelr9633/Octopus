@@ -7,8 +7,10 @@ using Avalonia.Input.Platform;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Microsoft.Extensions.DependencyInjection;
+using Octopus.App.Activity;
 using Octopus.App.Plugins.Rendering;
 using Octopus.App.Services;
+using Octopus.App.Shell;
 using Octopus.Core.Agents;
 using Octopus.Core.Projects;
 using Octopus.Plugins.Runtime;
@@ -27,13 +29,24 @@ public sealed class WorkbenchModule(IServiceProvider services) : IPluginApiModul
 {
     private readonly ConcurrentDictionary<(string Plugin, string Id), string> _progress = new();
     private readonly ConcurrentDictionary<(string Plugin, string Id), Dialog> _dialogs = new();
+    private readonly ConcurrentDictionary<PluginHost, byte> _layoutListeners = new();
+    private readonly ConcurrentDictionary<PluginHost, byte> _telemetryListeners = new();
+    private readonly ConcurrentDictionary<(string Event, PluginHost Plugin), byte> _sessionEventListeners = new();
+    private int _layoutWired;
+    private int _telemetryWired;
+    private int _sessionEventsWired;
     private volatile JsonObject _appState = new();
 
     private PluginWorkbench Workbench => services.GetRequiredService<PluginWorkbench>();
     private IProjectService Projects => services.GetRequiredService<IProjectService>();
     private PluginIndicators Indicators => services.GetRequiredService<PluginIndicators>();
+    private PluginStatusBar StatusBar => services.GetRequiredService<PluginStatusBar>();
     private PluginPanels Panels => services.GetRequiredService<PluginPanels>();
     private PluginThemes Themes => services.GetRequiredService<PluginThemes>();
+    private PluginMcpServer? PluginMcp => services.GetService<PluginMcpServer>();
+    private PluginAgentBridge? PluginAgents => services.GetService<PluginAgentBridge>();
+    private WorkbenchLayoutService? Layout => services.GetService<WorkbenchLayoutService>();
+    private ISessionTelemetryService? Telemetry => services.GetService<ISessionTelemetryService>();
 
     private TopLevel Window => services.GetRequiredService<IWindowAccessor>().Window
         ?? throw new PluginApiException("Unavailable", "The main window is not open.");
@@ -120,6 +133,83 @@ public sealed class WorkbenchModule(IServiceProvider services) : IPluginApiModul
         });
         router.Notify("indicators.remove", call => Indicators.Remove(call.Plugin, call.RequiredString("id")));
 
+        // bottom status bar items
+        router.Notify("statusBar.create", call => StatusBar.Create(call.Plugin, call.RequiredString("id")));
+        router.Notify("statusBar.update", call =>
+        {
+            if (Take(call, "state") is JsonObject state) StatusBar.Update(call.Plugin, call.RequiredString("id"), state);
+        });
+        router.Notify("statusBar.remove", call => StatusBar.Remove(call.Plugin, call.RequiredString("id")));
+
+        // workbench layout
+        router.Sync("layout.current", _ => Layout?.ToPluginJson().ToJsonString() ?? "null");
+        router.Request("layout.applyPreset", (call, _) =>
+        {
+            var presetId = call.RequiredString("presetId");
+            return OnUi(() =>
+            {
+                var applied = Layout?.ApplyPreset(presetId) ?? false;
+                if (!applied)
+                {
+                    throw new PluginApiException("NotFound", $"Layout preset \"{presetId}\" was not found.");
+                }
+                return Task.FromResult(PluginReply.Of(Layout!.ToPluginJson()));
+            });
+        });
+
+        // live session telemetry & session control (TPS, cache hit rate, list, prompt, cancel)
+        router.Sync("sessions.activeTelemetry", _ => Telemetry?.Active?.ToJson().ToJsonString() ?? "null");
+        router.Sync("sessions.active", call =>
+        {
+            call.Plugin.Grants.Require("agents.sessions.read");
+            return PluginAgents?.ActiveSessionJson()?.ToJsonString() ?? "null";
+        });
+        router.Request("sessions.list", (call, _) =>
+        {
+            call.Plugin.Grants.Require("agents.sessions.read");
+            return Task.FromResult(PluginReply.Of(PluginAgents?.ListSessionsJson() ?? new JsonArray()));
+        });
+        router.Request("sessions.sendPrompt", async (call, ct) =>
+        {
+            call.Plugin.Grants.Require("agents.sessions.control");
+            var itemId = call.RequiredString("itemId");
+            var prompt = call.RequiredString("prompt");
+            var delivered = PluginAgents is not null && await PluginAgents.SendPromptAsync(itemId, prompt, ct).ConfigureAwait(false);
+            if (!delivered)
+            {
+                throw new PluginApiException("NotFound", $"Agent session \"{itemId}\" is not active or could not accept the prompt.");
+            }
+            return PluginReply.Of(true);
+        });
+        router.Request("sessions.cancel", async (call, _) =>
+        {
+            call.Plugin.Grants.Require("agents.sessions.control");
+            var itemId = call.RequiredString("itemId");
+            var ok = PluginAgents is not null && await PluginAgents.CancelSessionAsync(itemId).ConfigureAwait(false);
+            return PluginReply.Of(ok);
+        });
+
+        // plugin MCP tools & servers
+        router.Notify("mcp.tool.meta", call =>
+        {
+            if (!call.Plugin.Grants.Has("mcp.tools")) return;
+            PluginMcp?.SetToolMeta(
+                call.Plugin,
+                call.RequiredString("id"),
+                call.String("name"),
+                call.String("description"),
+                Take(call, "inputSchema") as JsonObject);
+        });
+        router.Notify("mcp.tool.remove", call => PluginMcp?.RemoveToolMeta(call.Plugin, call.RequiredString("id")));
+        router.Request("mcp.servers.list", (call, _) =>
+        {
+            if (!call.Plugin.Grants.Has("mcp.servers") && !call.Plugin.Grants.Has("mcp.tools"))
+            {
+                call.Plugin.Grants.Require("mcp.tools");
+            }
+            return Task.FromResult(PluginReply.Of(PluginMcp?.ListConfiguredServersJson() ?? new JsonArray()));
+        });
+
         // right panels
         router.Notify("panels.badge", call =>
         {
@@ -157,9 +247,72 @@ public sealed class WorkbenchModule(IServiceProvider services) : IPluginApiModul
         });
     }
 
+    public void Subscribed(PluginHost plugin, PluginSubscription subscription)
+    {
+        if (subscription.Event == "layout.changed")
+        {
+            _layoutListeners[plugin] = 0;
+            if (Interlocked.CompareExchange(ref _layoutWired, 1, 0) == 0 && Layout is { } layout)
+            {
+                layout.Changed += (_, _) =>
+                {
+                    var snapshot = layout.ToPluginJson();
+                    foreach (var target in _layoutListeners.Keys) target.Emit("layout.changed", snapshot.DeepClone());
+                };
+            }
+        }
+        else if (subscription.Event == "sessions.telemetry")
+        {
+            _telemetryListeners[plugin] = 0;
+            if (Interlocked.CompareExchange(ref _telemetryWired, 1, 0) == 0 && Telemetry is { } telemetry)
+            {
+                telemetry.Changed += (_, snapshot) =>
+                {
+                    var payload = snapshot?.ToJson();
+                    foreach (var target in _telemetryListeners.Keys) target.Emit("sessions.telemetry", payload?.DeepClone());
+                };
+            }
+        }
+        else if (subscription.Event is "sessions.started" or "sessions.ended" or "sessions.turnStarted" or "sessions.turnFinished" or "sessions.toolCalled")
+        {
+            if (!plugin.Grants.Has("agents.sessions.read"))
+            {
+                plugin.Write(PluginLogLevel.Warn, $"{subscription.Event}: requires \"agents.sessions.read\" permission.");
+                return;
+            }
+            _sessionEventListeners[(subscription.Event, plugin)] = 0;
+            if (Interlocked.CompareExchange(ref _sessionEventsWired, 1, 0) == 0 && PluginAgents is { } agents)
+            {
+                void Broadcast(string evt, JsonObject payload)
+                {
+                    foreach (var (e, target) in _sessionEventListeners.Keys)
+                    {
+                        if (e == evt && target.Grants.Has("agents.sessions.read"))
+                        {
+                            target.Emit(evt, payload.DeepClone());
+                        }
+                    }
+                }
+                agents.SessionStarted += (_, p) => Broadcast("sessions.started", p);
+                agents.SessionEnded += (_, p) => Broadcast("sessions.ended", p);
+                agents.TurnStarted += (_, p) => Broadcast("sessions.turnStarted", p);
+                agents.TurnFinished += (_, p) => Broadcast("sessions.turnFinished", p);
+                agents.ToolCalled += (_, p) => Broadcast("sessions.toolCalled", p);
+            }
+        }
+    }
+
     public void Reset(PluginHost plugin)
     {
+        _layoutListeners.TryRemove(plugin, out _);
+        _telemetryListeners.TryRemove(plugin, out _);
+        foreach (var key in _sessionEventListeners.Keys.Where(k => ReferenceEquals(k.Plugin, plugin)).ToList())
+        {
+            _sessionEventListeners.TryRemove(key, out _);
+        }
+        PluginMcp?.RemoveAll(plugin);
         Indicators.RemoveAll(plugin);
+        StatusBar.RemoveAll(plugin);
         Panels.RemoveBadgesFor(plugin);
         Themes.Forget(plugin.Id);
         foreach (var key in _progress.Keys.Where(k => k.Plugin == plugin.Id).ToList())

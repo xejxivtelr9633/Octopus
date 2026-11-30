@@ -80,7 +80,10 @@ public class App : Application
         {
             desktop.MainWindow = new MainWindow();
             StartupTrace.Log("app:initialize:main-window");
-            var protocolServer = ProtocolActivation.StartServer(uri => HandleProtocolUri(desktop, uri));
+            var protocolServer = ProtocolActivation.StartServer(
+                uri => HandleProtocolUri(desktop, uri),
+                () => ActivateMainWindow(desktop),
+                ProtocolActivation.ResolvePipeName());
             StartupTrace.Log("app:initialize:protocol-server");
             if (TryGetFeature(typeof(IActivatableLifetime)) is IActivatableLifetime activatable)
             {
@@ -108,6 +111,8 @@ public class App : Application
             {
                 _ = Task.Run(AppHost.Get<Remote.RemoteHostRuntime>().ApplyAsync);
             }
+            // Automatically prewarm/start the user's Octopus Cloud machine when signed in (default on).
+            AppHost.Get<Remote.CloudAutoStartService>().Start();
             // Plugins start once the window exists: views, dialogs and indicators need it.
             Avalonia.Threading.Dispatcher.UIThread.Post(() =>
             {
@@ -127,13 +132,15 @@ public class App : Application
             {
                 StartupTrace.Log("app:background:cleanup:begin");
                 AppHost.Get<Octopus.App.Services.Workspaces.IWorkspaceCleanupService>().Start();
+                AppHost.Get<Octopus.App.Services.Sandboxes.SandboxLifecycleCoordinator>().Start();
                 StartupTrace.Log("app:background:cleanup:end");
             }, Avalonia.Threading.DispatcherPriority.Background);
-            // Non-intrusive GitHub Star reminder tracking starts once the window is up.
+            // Non-intrusive GitHub Star and CoWork binding reminders start once the window is up.
             Avalonia.Threading.Dispatcher.UIThread.Post(() =>
             {
                 StartupTrace.Log("app:background:star-prompt:begin");
                 AppHost.Get<StarPrompt.StarPromptViewModel>().Start();
+                AppHost.Get<CoWorkPrompt.CoWorkPromptViewModel>().Start();
                 StartupTrace.Log("app:background:star-prompt:end");
             }, Avalonia.Threading.DispatcherPriority.Background);
             // Synchronize the OS login item with the user's LaunchAtLogin preference (enabled by default).
@@ -167,6 +174,7 @@ public class App : Application
                 // Settings and bots are written a moment after each change: the last ones go to disk before an installer starts.
                 AppHost.Get<Octopus.Storage.ISettingsStore>().Flush();
                 AppHost.Get<Octopus.Storage.IBotStore>().Flush();
+                AppHost.Get<Octopus.Storage.IBotGroupStore>().Flush();
                 Updates.UpdateLifecycle.InstallOnExit();
                 AppHost.Reset();
             };
@@ -175,24 +183,21 @@ public class App : Application
         StartupTrace.Log("app:initialize:end");
     }
 
+    private static void ActivateMainWindow(IClassicDesktopStyleApplicationLifetime desktop)
+    {
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            BringToFront(desktop.MainWindow);
+            Updates.UpdateLifecycle.PresentNotes();
+        });
+    }
+
     private static void HandleProtocolUri(IClassicDesktopStyleApplicationLifetime desktop, Uri uri)
     {
         if (!string.Equals(uri.Scheme, "octopus", StringComparison.OrdinalIgnoreCase)) return;
         Avalonia.Threading.Dispatcher.UIThread.Post(() =>
         {
-            if (desktop.MainWindow is not { } window) return;
-            if (window.WindowState == Avalonia.Controls.WindowState.Minimized)
-            {
-                window.WindowState = Avalonia.Controls.WindowState.Normal;
-            }
-            window.Show();
-            window.Activate();
-            if (!OperatingSystem.IsMacOS())
-            {
-                var wasTopmost = window.Topmost;
-                window.Topmost = true;
-                window.Topmost = wasTopmost;
-            }
+            BringToFront(desktop.MainWindow);
 
             if (Bots.BotShareCodec.IsBotImportUri(uri))
             {
@@ -203,6 +208,23 @@ public class App : Application
                 _ = AppHost.Get<Plugins.PluginDeepLinkInstaller>().HandleInstallUriAsync(uri);
             }
         });
+    }
+
+    private static void BringToFront(Avalonia.Controls.Window? window)
+    {
+        if (window is null) return;
+        if (!window.IsVisible) window.Show();
+        if (window.WindowState == Avalonia.Controls.WindowState.Minimized)
+        {
+            window.WindowState = Avalonia.Controls.WindowState.Normal;
+        }
+        window.Activate();
+        if (!OperatingSystem.IsMacOS())
+        {
+            var wasTopmost = window.Topmost;
+            window.Topmost = true;
+            window.Topmost = wasTopmost;
+        }
     }
 
     private static async Task HandleBotImportUriAsync(Uri uri)

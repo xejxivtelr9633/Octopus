@@ -179,6 +179,7 @@ public sealed partial class BotDetailViewModel : ObservableObject, IDisposable
         ];
 
         _bot.PropertyChanged += OnBotChanged;
+        _bot.Host.PropertyChanged += OnHostChanged;
         _bot.Chats.CollectionChanged += OnCollectionChanged;
         _bot.Items.CollectionChanged += OnCollectionChanged;
         _bot.Connectors.CollectionChanged += OnCollectionChanged;
@@ -205,6 +206,23 @@ public sealed partial class BotDetailViewModel : ObservableObject, IDisposable
     [ObservableProperty] public partial IBrush BotAvatarBrush { get; private set; } = SolidColorBrush.Parse("#5B5BD6");
     [ObservableProperty] public partial string HostName { get; private set; } = "";
     [ObservableProperty] public partial string AgentName { get; private set; } = "";
+    [ObservableProperty] public partial IReadOnlyList<string> DefaultAgentNames { get; private set; } = [];
+    [ObservableProperty] public partial int SelectedDefaultAgentIndex { get; set; } = -1;
+    [ObservableProperty] public partial bool IsDefaultAgentPickerOpen { get; set; }
+    private AgentOption[] _defaultAgentChoices = [];
+    private IReadOnlyList<BotModelChoice> _defaultModelChoices = [];
+    private CancellationTokenSource? _defaultModelRequest;
+    [ObservableProperty] public partial IReadOnlyList<string> DefaultModelNames { get; private set; } = [];
+    [ObservableProperty] public partial int SelectedDefaultModelIndex { get; set; } = -1;
+    [ObservableProperty] public partial bool IsLoadingDefaultModels { get; private set; }
+    [ObservableProperty] public partial string? DefaultModelError { get; private set; }
+    [ObservableProperty] public partial string? DefaultModelSummary { get; private set; }
+
+    public bool ShowDefaultModels => _bot.CanEditDefaultModel;
+    public bool CanSaveDefaultSettings => CanSelectDefaultAgent && !IsLoadingDefaultModels;
+    public bool HasDefaultModelError => DefaultModelError is not null;
+    private bool _changingDefaultAgent;
+    public bool CanSelectDefaultAgent => !_changingDefaultAgent && _bot.Host.IsOnline && _bot.Host.Agents.Count > 0;
     [ObservableProperty] public partial string SoulSummary { get; private set; } = "";
     [ObservableProperty] public partial bool HasSoul { get; private set; }
     [ObservableProperty] public partial string ShareLinkText { get; private set; } = "";
@@ -267,6 +285,120 @@ public sealed partial class BotDetailViewModel : ObservableObject, IDisposable
     partial void OnErrorMessageChanged(string? value) => OnPropertyChanged(nameof(HasError));
     partial void OnHasWorkItemsChanged(bool value) => OnPropertyChanged(nameof(HasNoWorkItems));
     partial void OnHasConnectorsChanged(bool value) => OnPropertyChanged(nameof(HasNoConnectors));
+
+    [RelayCommand(CanExecute = nameof(CanSelectDefaultAgent))]
+    private void OpenDefaultAgentPicker()
+    {
+        // Keep the choices stable while the sheet is open. A background host refresh must
+        // not remap the selected index to a different agent before Save is tapped.
+        _defaultAgentChoices = _bot.Host.Agents.ToArray();
+        DefaultAgentNames = _defaultAgentChoices.Select(a => a.Name).ToArray();
+        SelectedDefaultAgentIndex = Array.FindIndex(_defaultAgentChoices,
+            a => string.Equals(a.Id, _bot.AgentId, StringComparison.OrdinalIgnoreCase));
+        IsDefaultAgentPickerOpen = true;
+    }
+
+    partial void OnSelectedDefaultAgentIndexChanged(int value)
+    {
+        if (IsDefaultAgentPickerOpen) _ = LoadDefaultModelsAsync(value);
+    }
+
+    partial void OnIsDefaultAgentPickerOpenChanged(bool value)
+    {
+        if (value) _ = LoadDefaultModelsAsync(SelectedDefaultAgentIndex);
+        else CancelDefaultModelRequest();
+    }
+
+    partial void OnIsLoadingDefaultModelsChanged(bool value) => OnPropertyChanged(nameof(CanSaveDefaultSettings));
+    partial void OnDefaultModelErrorChanged(string? value) => OnPropertyChanged(nameof(HasDefaultModelError));
+
+    private void CancelDefaultModelRequest()
+    {
+        _defaultModelRequest?.Cancel();
+        _defaultModelRequest = null;
+        IsLoadingDefaultModels = false;
+    }
+
+    private async Task LoadDefaultModelsAsync(int index)
+    {
+        CancelDefaultModelRequest();
+        _defaultModelChoices = [];
+        DefaultModelNames = [];
+        SelectedDefaultModelIndex = -1;
+        DefaultModelError = null;
+        if (!ShowDefaultModels || index < 0 || index >= _defaultAgentChoices.Length) return;
+        var agent = _defaultAgentChoices[index].Id;
+        using var request = new CancellationTokenSource();
+        _defaultModelRequest = request;
+        IsLoadingDefaultModels = true;
+        try
+        {
+            var choices = await _workspace.ListBotDefaultModelsAsync(_bot, agent, request.Token);
+            if (!ReferenceEquals(_defaultModelRequest, request)) return;
+            _defaultModelChoices = [new("", MobileLangResources.Get(MobileLangResourceKind.BotsModelFollowAgent)), .. choices];
+            var current = string.Equals(agent, _bot.AgentId, StringComparison.OrdinalIgnoreCase) ? _bot.DefaultModelId ?? "" : "";
+            DefaultModelNames = _defaultModelChoices.Select(m => m.Label).ToArray();
+            SelectedDefaultModelIndex = _defaultModelChoices.ToList().FindIndex(m => string.Equals(m.Id, current, StringComparison.Ordinal));
+        }
+        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+        catch (IOException)
+        {
+            if (ReferenceEquals(_defaultModelRequest, request))
+                DefaultModelError = MobileLangResources.Get(MobileLangResourceKind.BotsModelLoadFailed);
+        }
+        finally
+        {
+            if (ReferenceEquals(_defaultModelRequest, request))
+            {
+                _defaultModelRequest = null;
+                IsLoadingDefaultModels = false;
+            }
+        }
+    }
+
+    [RelayCommand]
+    private async Task ConfirmDefaultAgentAsync()
+    {
+        var index = SelectedDefaultAgentIndex;
+        if (!IsDefaultAgentPickerOpen || !CanSaveDefaultSettings || index < 0 || index >= _defaultAgentChoices.Length) return;
+        var agent = _defaultAgentChoices[index].Id;
+        if (!_bot.Host.Agents.Any(a => string.Equals(a.Id, agent, StringComparison.OrdinalIgnoreCase)))
+        {
+            OpenDefaultAgentPicker();
+            return;
+        }
+
+        var agentChanged = !string.Equals(agent, _bot.AgentId, StringComparison.OrdinalIgnoreCase);
+        var model = ShowDefaultModels && SelectedDefaultModelIndex >= 0 && SelectedDefaultModelIndex < _defaultModelChoices.Count
+            ? _defaultModelChoices[SelectedDefaultModelIndex].Id : null;
+        if (model is not null && string.Equals(model, agentChanged ? "" : _bot.DefaultModelId ?? "", StringComparison.Ordinal))
+            model = null;
+        IsDefaultAgentPickerOpen = false;
+        if (agentChanged || model is not null)
+            await ChangeDefaultAgentAsync(agent, model);
+    }
+
+    private void RefreshDefaultAgentAvailability()
+    {
+        OnPropertyChanged(nameof(CanSelectDefaultAgent));
+        OnPropertyChanged(nameof(CanSaveDefaultSettings));
+        OpenDefaultAgentPickerCommand.NotifyCanExecuteChanged();
+    }
+
+    private async Task ChangeDefaultAgentAsync(string agent, string? model)
+    {
+        _changingDefaultAgent = true;
+        RefreshDefaultAgentAvailability();
+        try
+        {
+            await RunAsync(() => _workspace.UpdateBotAsync(_bot, agentId: agent, defaultModelId: model));
+        }
+        finally
+        {
+            _changingDefaultAgent = false;
+            RebuildAll();
+        }
+    }
 
     partial void OnIsBotEnabledChanged(bool value)
     {
@@ -453,7 +585,14 @@ public sealed partial class BotDetailViewModel : ObservableObject, IDisposable
             BotSubtitle = MobileLangResources.Format(MobileLangResourceKind.BotsActiveSessionsSubtitle, _bot.Host.Name, openCount);
             BotInitial = _bot.Name.Length > 0 ? _bot.Name[..1].ToUpperInvariant() : "B";
             BotAvatarBrush = BotUiHelpers.ParseBrush(_bot.Color, "#5B5BD6");
-            AgentName = _bot.Host.Agents.FirstOrDefault(a => a.Id == _bot.AgentId)?.Name ?? _bot.AgentId;
+            var agents = _bot.Host.Agents;
+            var selectedDefault = -1;
+            for (var i = 0; i < agents.Count; i++)
+                if (string.Equals(agents[i].Id, _bot.AgentId, StringComparison.OrdinalIgnoreCase)) selectedDefault = i;
+            AgentName = selectedDefault < 0 ? _bot.AgentId : agents[selectedDefault].Name;
+            DefaultModelSummary = _bot.DefaultModelId;
+            OnPropertyChanged(nameof(ShowDefaultModels));
+            RefreshDefaultAgentAvailability();
             SoulSummary = _bot.SoulSummary?.Trim() ?? "";
             HasSoul = SoulSummary.Length > 0;
             ShareLinkText = _bot.ShareLink ?? "";
@@ -570,11 +709,17 @@ public sealed partial class BotDetailViewModel : ObservableObject, IDisposable
     }
 
     private void OnBotChanged(object? sender, PropertyChangedEventArgs e) => RebuildAll();
+    private void OnHostChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(RemoteHost.IsOnline) or nameof(RemoteHost.Agents)) RebuildAll();
+    }
     private void OnCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e) => RebuildAll();
 
     public void Dispose()
     {
+        CancelDefaultModelRequest();
         _bot.PropertyChanged -= OnBotChanged;
+        _bot.Host.PropertyChanged -= OnHostChanged;
         _bot.Chats.CollectionChanged -= OnCollectionChanged;
         _bot.Items.CollectionChanged -= OnCollectionChanged;
         _bot.Connectors.CollectionChanged -= OnCollectionChanged;

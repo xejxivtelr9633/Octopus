@@ -9,7 +9,8 @@ namespace Octopus.Plugins.Runtime.Modules;
 public sealed class ProjectsModule : IPluginApiModule
 {
     private readonly IPluginProjectContext _projects;
-    private readonly ConcurrentDictionary<PluginHost, byte> _listeners = new();
+    private readonly ConcurrentDictionary<PluginHost, byte> _currentListeners = new();
+    private readonly ConcurrentDictionary<PluginHost, byte> _listListeners = new();
 
     public ProjectsModule(IPluginProjectContext projects)
     {
@@ -17,21 +18,55 @@ public sealed class ProjectsModule : IPluginApiModule
         projects.CurrentChanged += (_, _) =>
         {
             var current = Json(projects.Current);
-            foreach (var plugin in _listeners.Keys) plugin.Emit("projects.current", current?.DeepClone());
+            foreach (var plugin in _currentListeners.Keys) plugin.Emit("projects.current", current?.DeepClone());
+        };
+        projects.ProjectsChanged += (_, _) =>
+        {
+            foreach (var plugin in _listListeners.Keys)
+            {
+                if (!plugin.Grants.Has("projects")) continue;
+                var all = new JsonArray();
+                foreach (var p in projects.All) all.Add((JsonNode?)Json(p));
+                plugin.Emit("projects.changed", all);
+            }
         };
     }
 
-    public static JsonObject? Json(PluginProjectInfo? project) => project is null ? null : new JsonObject
+    public static JsonObject? Json(PluginProjectInfo? project)
     {
-        ["id"] = project.Id,
-        ["name"] = project.Name,
-        ["path"] = project.Path,
-        ["color"] = project.Color,
-        ["deviceKey"] = project.DeviceKey,
-        ["locationKind"] = project.LocationKind,
-        ["sshHost"] = project.SshHost,
-        ["remoteHost"] = project.RemoteHost,
-    };
+        if (project is null) return null;
+        var items = new JsonArray();
+        if (project.Items is { } list)
+        {
+            foreach (var item in list)
+            {
+                items.Add((JsonNode)new JsonObject
+                {
+                    ["id"] = item.Id,
+                    ["kind"] = item.Kind,
+                    ["title"] = item.Title,
+                    ["isActive"] = item.IsActive,
+                    ["tabClosed"] = item.TabClosed,
+                    ["agentId"] = item.AgentId,
+                });
+            }
+        }
+        return new JsonObject
+        {
+            ["id"] = project.Id,
+            ["name"] = project.Name,
+            ["path"] = project.Path,
+            ["color"] = project.Color,
+            ["deviceKey"] = project.DeviceKey,
+            ["locationKind"] = project.LocationKind,
+            ["sshHost"] = project.SshHost,
+            ["remoteHost"] = project.RemoteHost,
+            ["isHidden"] = project.IsHidden,
+            ["itemCount"] = items.Count,
+            ["items"] = items,
+            ["workspaces"] = new JsonArray((project.WorkspacePaths ?? []).Select(p => (JsonNode)JsonValue.Create(p)).ToArray()),
+        };
+    }
 
     public void Register(PluginApiRouter router)
     {
@@ -43,14 +78,46 @@ public sealed class ProjectsModule : IPluginApiModule
             foreach (var project in _projects.All) all.Add((JsonNode?)Json(project));
             return Task.FromResult(PluginReply.Of(all));
         });
+        router.Request("projects.items", (call, _) =>
+        {
+            call.Plugin.Grants.Require("projects");
+            var projectId = call.String("projectId") ?? _projects.Current?.Id;
+            var project = projectId is null ? null : _projects.All.FirstOrDefault(p => p.Id == projectId);
+            var json = Json(project);
+            return Task.FromResult(PluginReply.Of(json?["items"]?.DeepClone() ?? new JsonArray()));
+        });
+        router.Request("projects.select", (call, _) =>
+        {
+            call.Plugin.Grants.Require("projects");
+            _projects.SelectProject(call.RequiredString("projectId"));
+            return Task.FromResult(PluginReply.Empty);
+        });
+        router.Request("projects.setHidden", (call, _) =>
+        {
+            call.Plugin.Grants.Require("projects");
+            var hidden = call["hidden"] is JsonValue hv && hv.TryGetValue<bool>(out var h) ? h : true;
+            _projects.SetProjectHidden(call.RequiredString("projectId"), hidden);
+            return Task.FromResult(PluginReply.Empty);
+        });
+        router.Request("projects.activateItem", (call, _) =>
+        {
+            call.Plugin.Grants.Require("projects");
+            _projects.ActivateItem(call.RequiredString("itemId"));
+            return Task.FromResult(PluginReply.Empty);
+        });
     }
 
     public void Subscribed(PluginHost plugin, PluginSubscription subscription)
     {
-        if (subscription.Event == "projects.current") _listeners[plugin] = 0;
+        if (subscription.Event == "projects.current") _currentListeners[plugin] = 0;
+        else if (subscription.Event == "projects.changed") _listListeners[plugin] = 0;
     }
 
-    public void Reset(PluginHost plugin) => _listeners.TryRemove(plugin, out _);
+    public void Reset(PluginHost plugin)
+    {
+        _currentListeners.TryRemove(plugin, out _);
+        _listListeners.TryRemove(plugin, out _);
+    }
 }
 
 /// <summary><c>octopus.git</c>: read-only state of the current project's repository (the <c>git</c> permission).</summary>

@@ -149,6 +149,12 @@
     "isolateConfigDirEnv": "CLAUDE_CONFIG_DIR",
     "unsetEnv": ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
   },
+  // A private --mcp-config file per item/lease under the cache directory; ${VAR} references keep the bearer token
+  // in the process environment instead of the file. Shipped since #57 and covered by CollabCredentialsTests.
+  "cliMcp": {
+    "mode": "claudeConfig",
+    "note": "--mcp-config with a private session file; Claude Code expands ${VAR} from the process environment. Offline tests only."
+  },
   "acp": {
     "mode": "adapter",
     "dialect": "claude-acp",

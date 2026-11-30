@@ -30,6 +30,7 @@ public class AcpTransportTests
 
         string? observedAuthHeader = null;
         int? observedClientVersion = null;
+        var replyReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var serverTask = Task.Run(async () =>
         {
             var ctx = await http.GetContextAsync();
@@ -118,6 +119,7 @@ public class AcpTransportTests
                 });
             }
 
+            await replyReceived.Task.WaitAsync(TimeSpan.FromSeconds(10));
             try
             {
                 await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None);
@@ -126,9 +128,13 @@ public class AcpTransportTests
         });
 
         var events = new ConcurrentQueue<AcpRuntimeEvent>();
+        // This fixture listens only on loopback; it must not inherit a runner's proxy.
+        var client = new ClientWebSocket();
+        client.Options.Proxy = new WebProxy();
+        client.Options.SetRequestHeader("Authorization", "Bearer ws-secret");
         await using var transport = new AcpWebSocketTransport(
             new Uri($"ws://127.0.0.1:{port}/acp/"),
-            headers: new Dictionary<string, string> { ["Authorization"] = "Bearer ws-secret" });
+            socket: client);
         await using var runtime = new AcpSessionRuntime(
             transport,
             new AcpSessionRuntimeOptions { PreferredProtocolVersion = 2 });
@@ -141,6 +147,7 @@ public class AcpTransportTests
         Assert.Equal("Bearer ws-secret", observedAuthHeader);
 
         var promptResult = await runtime.PromptAsync("ping");
+        replyReceived.TrySetResult();
         await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.Equal("end_turn", promptResult.StopReason);

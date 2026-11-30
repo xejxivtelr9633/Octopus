@@ -44,6 +44,10 @@ public sealed class AcpLaunchResolver(
         || string.Equals(transport, "http", StringComparison.OrdinalIgnoreCase)
         || string.Equals(transport, "streamable-http", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>The login environment this resolver starts every ACP process from, shared with launch preflight.</summary>
+    public Task<IReadOnlyDictionary<string, string>> GetLoginEnvironmentAsync(CancellationToken cancellationToken = default) =>
+        loginEnvironment.GetAsync(cancellationToken);
+
     public bool CanLaunchAcp(AgentDefinition? definition, AgentInstallation? installation, AgentSettings settings)
     {
         if (definition?.Acp is not { } acp) return false;
@@ -95,7 +99,9 @@ public sealed class AcpLaunchResolver(
         Action<string>? onProgress = null,
         IReadOnlyDictionary<string, string>? launchEnv = null,
         string? initialModelId = null,
-        string? initialEffortId = null)
+        string? initialEffortId = null,
+        IReadOnlyList<string>? extraArgs = null,
+        IReadOnlyList<string>? forceUnsetEnvironment = null)
     {
         if (definition.Acp is not { } acp)
         {
@@ -105,7 +111,7 @@ public sealed class AcpLaunchResolver(
         var envComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         var loginEnv = await loginEnvironment.GetAsync(cancellationToken).ConfigureAwait(false);
         var env = new Dictionary<string, string>(loginEnv, envComparer);
-        var searchPath = BuildSearchPath(env, definition.Detect.ExtraDirs, installation?.Path);
+        var searchPath = BuildSearchPath(env, definition.Detect?.ExtraDirs ?? [], installation?.Path);
         if (!string.IsNullOrEmpty(searchPath))
         {
             env["PATH"] = searchPath;
@@ -129,7 +135,7 @@ public sealed class AcpLaunchResolver(
                 protectedKeys.Add(k);
             }
         }
-        ApplyFeatureEnvironment(definition.Capabilities.Features, profile, env, protectedKeys);
+        AgentLaunchEnvironment.ApplyFeatureEnvironment(definition.Capabilities.Features, profile, env, protectedKeys);
         foreach (var (k, v) in profile.Env)
         {
             SetMergedEnv(env, k, v);
@@ -155,6 +161,20 @@ public sealed class AcpLaunchResolver(
             foreach (var k in unsetEnv)
             {
                 if (string.IsNullOrWhiteSpace(k) || protectedKeys.Contains(k)) continue;
+                env.Remove(k);
+                if (!effectiveUnsets.Contains(k, envComparer))
+                {
+                    effectiveUnsets.Add(k);
+                }
+            }
+        }
+        // A default subscription account needs its configuration variable absent even when a profile, launch or ACP
+        // override set it: pointing CLAUDE_CONFIG_DIR at the usual directory still redirects Claude's auth file.
+        if (forceUnsetEnvironment is not null)
+        {
+            foreach (var k in forceUnsetEnvironment)
+            {
+                if (string.IsNullOrWhiteSpace(k)) continue;
                 env.Remove(k);
                 if (!effectiveUnsets.Contains(k, envComparer))
                 {
@@ -210,10 +230,16 @@ public sealed class AcpLaunchResolver(
                 throw new InvalidOperationException(
                     $"{definition.Name} {installation.Version} is below the minimum ACP version ({acp.MinVersion}). Please upgrade {definition.Name} or use Terminal mode.");
             }
-            var (cmdExe, cmdPrefix) = SplitOverrideOrDefault(profile.Command, installation?.Path ?? definition.Detect.Executables.FirstOrDefault() ?? definition.Id);
+            var (cmdExe, cmdPrefix) = SplitOverrideOrDefault(profile.Command, installation?.Path ?? definition.Detect?.Executables?.FirstOrDefault() ?? definition.Id);
             executable = ResolveExecutablePath(cmdExe, searchPath);
             args.AddRange(cmdPrefix);
             args.AddRange(acp.Args);
+            if (extraArgs is { Count: > 0 })
+            {
+                var stdioIdx = args.IndexOf("stdio");
+                if (stdioIdx >= 0) args.InsertRange(stdioIdx, extraArgs);
+                else args.AddRange(extraArgs);
+            }
             if (effectivePermissionMode == PermissionModes.Full && acp.FullAccessArgs.Count > 0)
             {
                 // Insert full-access flags before trailing subcommand like "stdio" when present (e.g. grok agent --always-approve stdio).
@@ -365,38 +391,6 @@ public sealed class AcpLaunchResolver(
             sourceLabel,
             installation?.Version,
             initTimeout);
-    }
-
-    private static void ApplyFeatureEnvironment(
-        IReadOnlyList<AgentFeature> features,
-        AgentProfile profile,
-        Dictionary<string, string> env,
-        HashSet<string> protectedKeys)
-    {
-        foreach (var feature in features)
-        {
-            if (string.IsNullOrEmpty(feature.Env)) continue;
-            if (!profile.Features.TryGetValue(feature.Id, out var raw) || string.IsNullOrWhiteSpace(raw)) continue;
-
-            switch (feature.Type)
-            {
-                case "bool":
-                    if (!string.Equals(raw.Trim(), "true", StringComparison.OrdinalIgnoreCase)) continue;
-                    env[feature.Env] = string.IsNullOrEmpty(feature.EnvValue) ? "true" : feature.EnvValue;
-                    protectedKeys.Add(feature.Env);
-                    break;
-                case "list":
-                    var items = raw.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                    if (items.Length == 0) continue;
-                    env[feature.Env] = string.Join(',', items);
-                    protectedKeys.Add(feature.Env);
-                    break;
-                default:
-                    env[feature.Env] = raw;
-                    protectedKeys.Add(feature.Env);
-                    break;
-            }
-        }
     }
 
     private async Task<string?> TryInstallRegistryBinaryQuietlyAsync(

@@ -5,13 +5,18 @@ using Octopus.App.Localization;
 using Octopus.App.Settings.About;
 using Octopus.App.Settings.Agents;
 using Octopus.App.Settings.Appearance;
+using Octopus.App.Settings.Budget;
 using Octopus.App.Settings.Experiments;
 using Octopus.App.Settings.General;
+using Octopus.App.Settings.Mcp;
 using Octopus.App.Settings.Providers;
+using Octopus.App.Settings.Sandboxes;
 using Octopus.App.Settings.Shortcuts;
+using Octopus.App.Settings.Skills;
 using Octopus.App.Settings.Ssh;
 using Octopus.App.Settings.Terminal;
 using Octopus.App.Settings.Workspaces;
+using Octopus.App.Shell;
 using TKCode.Arc.Icons.Lucide;
 using TKCode.Arc.Localization;
 
@@ -29,11 +34,15 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         [
             new("agents", LucideIconKind.Bot, AppLangResourceKind.SettingsNavAgents, () => ActivatorUtilities.CreateInstance<AgentsSettingsViewModel>(services)),
             new("providers", LucideIconKind.Plug, AppLangResourceKind.SettingsNavProviders, () => ActivatorUtilities.CreateInstance<ProvidersSettingsViewModel>(services)),
+            new("mcp", LucideIconKind.Blocks, () => Plugins.PluginText.Get("MCP 服务", "MCP Servers"), () => ActivatorUtilities.CreateInstance<McpSettingsViewModel>(services)),
+            new("skills", LucideIconKind.Sparkles, () => Plugins.PluginText.Get("技能与记忆", "Skills & Memory"), () => ActivatorUtilities.CreateInstance<SkillsSettingsViewModel>(services)),
+            new("budget", LucideIconKind.ShieldAlert, () => Plugins.PluginText.Get("用量预算", "Usage Budget"), () => ActivatorUtilities.CreateInstance<BudgetSettingsViewModel>(services)),
         ];
         General =
         [
             new("general", LucideIconKind.SlidersHorizontal, AppLangResourceKind.SettingsNavGeneral, () => ActivatorUtilities.CreateInstance<GeneralSettingsViewModel>(services)),
             new("workspace-cleanup", LucideIconKind.FolderGit2, AppLangResourceKind.SettingsNavWorkspaces, () => ActivatorUtilities.CreateInstance<WorkspaceCleanupSettingsViewModel>(services)),
+            new("sandboxes", LucideIconKind.Box, AppLangResourceKind.SettingsNavSandboxes, () => ActivatorUtilities.CreateInstance<SandboxesSettingsViewModel>(services)),
             new("terminal", LucideIconKind.SquareTerminal, AppLangResourceKind.SettingsNavTerminal, () => ActivatorUtilities.CreateInstance<TerminalSettingsViewModel>(services)),
             new("ssh", LucideIconKind.Server, AppLangResourceKind.SettingsNavSsh, () => ActivatorUtilities.CreateInstance<SshSettingsViewModel>(services)),
             new("account-devices", LucideIconKind.User, AppLangResourceKind.SettingsNavAccountDevices, () => ActivatorUtilities.CreateInstance<Remote.AccountDevicesSettingsViewModel>(services)),
@@ -43,6 +52,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         Interface =
         [
             new("appearance", LucideIconKind.Palette, AppLangResourceKind.SettingsNavAppearance, () => ActivatorUtilities.CreateInstance<AppearanceSettingsViewModel>(services)),
+            new("workbench-layout", LucideIconKind.SlidersHorizontal, () => Plugins.PluginText.Get("工作台布局", "Workbench Layout"), () => ActivatorUtilities.CreateInstance<LayoutCustomizerViewModel>(services)),
             new("shortcuts", LucideIconKind.Keyboard, AppLangResourceKind.SettingsNavShortcuts, () => ActivatorUtilities.CreateInstance<ShortcutsViewModel>(services)),
             new("plugins", LucideIconKind.Puzzle, () => Plugins.PluginText.Get("插件", "Plugins"), () => ActivatorUtilities.CreateInstance<Plugins.Settings.PluginsSettingsViewModel>(services)),
         ];

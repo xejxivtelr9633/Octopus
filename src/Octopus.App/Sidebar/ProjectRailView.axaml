@@ -7,7 +7,8 @@
              xmlns:vm="using:Octopus.App.Sidebar"
              x:Class="Octopus.App.Sidebar.ProjectRailView"
              x:DataType="vm:ProjectRailViewModel">
-    <Grid Width="{DynamicResource OctopusRailWidth}" RowDefinitions="Auto,*,Auto" Background="{arc:ArcDesignTokenResource SurfaceMuted}">
+    <Grid Width="{DynamicResource OctopusRailWidth}" RowDefinitions="Auto,*,Auto"
+          Background="{DynamicResource OctopusThemeActivityBarBackground}">
         <!-- Top section: Circular device switcher badge, followed by the rounded-square Bot entry, then a fine divider above projects. -->
         <StackPanel HorizontalAlignment="Center" Margin="0,6,0,2" Spacing="6">
             <Grid IsVisible="{Binding HasDeviceSwitcher}" Width="{DynamicResource OctopusProjectSlotSize}" Height="{DynamicResource OctopusProjectSlotSize}" HorizontalAlignment="Center">
@@ -101,12 +102,12 @@
                         BorderThickness="1.5" BorderBrush="{arc:ArcDesignTokenResource Border}"
                         CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" />
                 <!-- Active Bot mode: accent highlight ring matching project chips -->
-                <Border IsVisible="{Binding IsBotMode}" IsHitTestVisible="False"
+                <Border IsVisible="{Binding ShowBotEntryActive}" IsHitTestVisible="False"
                         BorderThickness="2" BorderBrush="{arc:ArcDesignTokenResource Accent}"
                         CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" />
 
                 <Button x:Name="BotEntryButton" Classes="bot-rail-chip"
-                        Classes.active="{Binding IsBotMode}"
+                        Classes.active="{Binding ShowBotEntryActive}"
                         Classes.has-bots="{Binding HasAnyBot}"
                         Width="{DynamicResource OctopusProjectChipSize}" Height="{DynamicResource OctopusProjectChipSize}"
                         Opacity="{Binding BotChipOpacity}"
@@ -226,11 +227,186 @@
                 </arc:Button>
             </StackPanel>
         </arc:ScrollArea>
-        <arc:Button Grid.Row="2" Classes="icon" Variant="Ghost" HorizontalAlignment="Center" Margin="{DynamicResource OctopusRailBottomMargin}"
-                    Command="{Binding OpenSettingsCommand}"
-                    AutomationProperties.Name="{l:AppLangResource Settings}"
-                    arc:Tooltip.Tip="{l:AppLangResource Settings}" arc:Tooltip.Side="Right">
-            <lucide:LucideIcon Kind="Settings" Size="{DynamicResource OctopusTopIconSize}" />
-        </arc:Button>
+        <!-- Bottom utility dock (Scheme D): "..." hover drawer (hidden projects + Plugin Marketplace) + pinned Marketplace + Settings -->
+        <StackPanel Grid.Row="2" ZIndex="20" HorizontalAlignment="Center" Spacing="4"
+                    Margin="0,4,0,8" ClipToBounds="False">
+            <Border Width="24" Height="1" Background="{arc:ArcDesignTokenResource BorderSubtle}" HorizontalAlignment="Center" Margin="0,0,0,2" />
+
+            <!-- Scheme D: "..." overflow trigger that expands upward on hover into an elevated capsule (no overlap with Settings) -->
+            <Border x:Name="OverflowDockHost"
+                    IsVisible="{Binding ShowOverflowDock}"
+                    Classes="rail-overflow-capsule"
+                    Classes.open="{Binding IsOverflowOpen}"
+                    HorizontalAlignment="Center"
+                    Width="44"
+                    MinHeight="28">
+                <Panel>
+                    <!-- Drop highlight when dragging a project chip onto "..." to hide it -->
+                    <Border x:Name="OverflowDropMark"
+                            IsVisible="False"
+                            IsHitTestVisible="False"
+                            Background="{arc:ArcDesignTokenResource Accent}"
+                            Opacity="0.22"
+                            CornerRadius="9" />
+                    <StackPanel Spacing="4" HorizontalAlignment="Center">
+                        <!-- Top handle: "..." glides upward when expanded -->
+                        <Grid HorizontalAlignment="Center">
+                            <Button x:Name="OverflowHandleButton"
+                                    Classes="rail-overflow-handle"
+                                    Command="{Binding ToggleOverflowCommand}"
+                                    AutomationProperties.Name="{Binding OverflowTooltip}">
+                                <lucide:LucideIcon Kind="Ellipsis" Size="16" />
+                            </Button>
+                            <!-- Attention dot when a hidden project waits on input or updates are available -->
+                            <Ellipse Width="6" Height="6"
+                                     IsVisible="{Binding ShowOverflowBadgeDot}"
+                                     IsHitTestVisible="False"
+                                     HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,3,3,0"
+                                     Fill="{arc:ArcDesignTokenResource Accent}" />
+                            <!-- Working spinner when a hidden project is actively running -->
+                            <Border IsVisible="{Binding ShowHiddenWorking}"
+                                    IsHitTestVisible="False"
+                                    Width="12" Height="12" CornerRadius="6"
+                                    HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,1,1,0"
+                                    Background="{arc:ArcDesignTokenResource SurfaceMuted}">
+                                <arc:ArcSpinner Width="8" Height="8" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                Foreground="{arc:ArcDesignTokenResource Accent}" />
+                            </Border>
+                            <!-- Quiet count pill when hidden projects are tucked inside -->
+                            <Border IsVisible="{Binding ShowOverflowHiddenCount}"
+                                    IsHitTestVisible="False"
+                                    MinWidth="14" Height="14" Padding="3,0" CornerRadius="7"
+                                    HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,0,1,0"
+                                    Background="{arc:ArcDesignTokenResource Border}"
+                                    BorderBrush="{arc:ArcDesignTokenResource SurfaceMuted}" BorderThickness="1">
+                                <TextBlock FontSize="8.5" FontWeight="SemiBold"
+                                           Foreground="{arc:ArcDesignTokenResource TextSecondary}"
+                                           HorizontalAlignment="Center" VerticalAlignment="Center"
+                                           Text="{Binding HiddenCountBadgeText}" />
+                            </Border>
+                        </Grid>
+
+                        <!-- Expanded upward tray content (spring-animated height + slide/scale in ProjectRailView.axaml.cs) -->
+                        <Border x:Name="OverflowDrawerClip"
+                                IsVisible="False"
+                                ClipToBounds="True"
+                                VerticalAlignment="Bottom">
+                            <StackPanel x:Name="OverflowDrawerContent"
+                                        Spacing="5"
+                                        Margin="0,2,0,0"
+                                        HorizontalAlignment="Center"
+                                        RenderTransformOrigin="0.5,1">
+                                <!-- Hidden project squares (clickable to open; right-click to unhide) -->
+                                <ScrollViewer IsVisible="{Binding HasHiddenProjects}"
+                                              MaxHeight="210"
+                                              HorizontalScrollBarVisibility="Disabled"
+                                              VerticalScrollBarVisibility="Auto">
+                                    <ItemsControl ItemsSource="{Binding HiddenChips}">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <StackPanel Spacing="4" HorizontalAlignment="Center" />
+                                            </ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:ProjectChipViewModel">
+                                                <vm:ProjectChipView />
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+
+                                <!-- Divider between hidden projects and unpinned Plugin Marketplace -->
+                                <Border IsVisible="{Binding ShowOverflowSeparator}"
+                                        Width="22" Height="1"
+                                        Background="{arc:ArcDesignTokenResource BorderSubtle}"
+                                        HorizontalAlignment="Center" />
+
+                                <!-- Unpinned Plugin Marketplace icon with Scheme D corner Pin button -->
+                                <Grid IsVisible="{Binding ShowMarketplaceInOverflow}"
+                                      Width="38" Height="38"
+                                      HorizontalAlignment="Center">
+                                    <Button x:Name="OverflowMarketplaceButton"
+                                            Classes="rail-util-btn"
+                                            Classes.active="{Binding IsPluginMarketplaceMode}"
+                                            HorizontalAlignment="Center" VerticalAlignment="Center"
+                                            Command="{Binding TogglePluginMarketplaceCommand}"
+                                            AutomationProperties.Name="{l:AppLangResource PluginMarketplace}"
+                                            arc:Tooltip.Tip="{l:AppLangResource PluginMarketplace}" arc:Tooltip.Side="Right">
+                                        <lucide:LucideIcon Kind="Blocks" Size="17" />
+                                    </Button>
+                                    <Border IsVisible="{Binding HasMarketplaceUpgrades}"
+                                            IsHitTestVisible="False"
+                                            MinWidth="14" Height="14" Padding="3,0" CornerRadius="7"
+                                            HorizontalAlignment="Left" VerticalAlignment="Top" Margin="0,-1,0,0"
+                                            Background="{arc:ArcDesignTokenResource Accent}"
+                                            BorderBrush="{arc:ArcDesignTokenResource Surface}" BorderThickness="1">
+                                        <TextBlock FontSize="8.5" FontWeight="Bold" Foreground="White"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                   Text="{Binding MarketplaceUpgradeBadgeText}" />
+                                    </Border>
+                                    <Button Classes="rail-pin-mini"
+                                            HorizontalAlignment="Right" VerticalAlignment="Top"
+                                            Margin="0,-1,-1,0"
+                                            Command="{Binding TogglePluginMarketplacePinCommand}"
+                                            AutomationProperties.Name="{Binding MarketplacePinTooltip}"
+                                            arc:Tooltip.Tip="{Binding MarketplacePinTooltip}" arc:Tooltip.Side="Right">
+                                        <lucide:LucideIcon Kind="Pin" Size="8.5" />
+                                    </Button>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </Panel>
+            </Border>
+
+            <!-- Pinned or active Plugin Marketplace button sitting persistently above Settings -->
+            <Grid x:Name="PinnedMarketplaceSlot"
+                  IsVisible="{Binding ShowPinnedMarketplace}"
+                  Width="40" Height="36"
+                  HorizontalAlignment="Center">
+                <Border IsVisible="{Binding IsPluginMarketplaceMode}"
+                        IsHitTestVisible="False"
+                        Width="3" Height="18" CornerRadius="0,3,3,0"
+                        HorizontalAlignment="Left" VerticalAlignment="Center"
+                        Margin="-7,0,0,0"
+                        Background="{arc:ArcDesignTokenResource Accent}" />
+                <Button x:Name="PinnedMarketplaceButton"
+                        Classes="rail-util-btn"
+                        Classes.active="{Binding IsPluginMarketplaceMode}"
+                        HorizontalAlignment="Center" VerticalAlignment="Center"
+                        Command="{Binding TogglePluginMarketplaceCommand}"
+                        AutomationProperties.Name="{l:AppLangResource PluginMarketplace}"
+                        arc:Tooltip.Tip="{l:AppLangResource PluginMarketplace}" arc:Tooltip.Side="Right">
+                    <lucide:LucideIcon Kind="Blocks" Size="17" />
+                </Button>
+                <Border IsVisible="{Binding HasMarketplaceUpgrades}"
+                        IsHitTestVisible="False"
+                        MinWidth="14" Height="14" Padding="3,0" CornerRadius="7"
+                        HorizontalAlignment="Left" VerticalAlignment="Top" Margin="1,-1,0,0"
+                        Background="{arc:ArcDesignTokenResource Accent}"
+                        BorderBrush="{arc:ArcDesignTokenResource SurfaceMuted}" BorderThickness="1">
+                    <TextBlock FontSize="8.5" FontWeight="Bold" Foreground="White"
+                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                               Text="{Binding MarketplaceUpgradeBadgeText}" />
+                </Border>
+                <Button Classes="rail-pin-mini"
+                        Classes.pinned="{Binding IsPluginMarketplacePinned}"
+                        HorizontalAlignment="Right" VerticalAlignment="Top"
+                        Margin="0,-2,-1,0"
+                        Command="{Binding TogglePluginMarketplacePinCommand}"
+                        AutomationProperties.Name="{Binding MarketplacePinTooltip}"
+                        arc:Tooltip.Tip="{Binding MarketplacePinTooltip}" arc:Tooltip.Side="Right">
+                    <lucide:LucideIcon Kind="Pin" Size="9" />
+                </Button>
+            </Grid>
+
+            <!-- Settings gear at the very bottom -->
+            <arc:Button x:Name="SettingsButton" Classes="icon" Variant="Ghost" HorizontalAlignment="Center"
+                        Command="{Binding OpenSettingsCommand}"
+                        AutomationProperties.Name="{l:AppLangResource Settings}"
+                        arc:Tooltip.Tip="{l:AppLangResource Settings}" arc:Tooltip.Side="Right">
+                <lucide:LucideIcon Kind="Settings" Size="{DynamicResource OctopusTopIconSize}" />
+            </arc:Button>
+        </StackPanel>
     </Grid>
 </UserControl>

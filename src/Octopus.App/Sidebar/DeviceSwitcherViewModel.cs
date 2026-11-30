@@ -32,6 +32,7 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
     private readonly RemoteProjects? _remoteProjects;
     private readonly ISshHostCatalog? _sshCatalog;
     private readonly ISettingsStore? _settings;
+    private readonly CloudAutoStartService? _cloud;
 
     public DeviceSwitcherViewModel(
         IProjectService projects,
@@ -42,7 +43,8 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
         RemoteClientRuntime? remoteRuntime = null,
         RemoteProjects? remoteProjects = null,
         ISshHostCatalog? sshCatalog = null,
-        ISettingsStore? settings = null)
+        ISettingsStore? settings = null,
+        CloudAutoStartService? cloud = null)
     {
         _projects = projects;
         _dialogs = dialogs;
@@ -53,24 +55,60 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
         _remoteProjects = remoteProjects;
         _sshCatalog = sshCatalog;
         _settings = settings;
+        _cloud = cloud;
 
         _projects.Changed += OnProjectsChanged;
-        _activity?.Changed += (_, _) => UiContext.Run(RefreshActivity);
+        _activity?.Changed += OnActivityChanged;
         if (_remoteRuntime is not null)
         {
-            _remoteRuntime.StateChanged += _ => UiContext.Run(Rebuild);
-            _remoteRuntime.Hosts.Changed += () => UiContext.Run(Rebuild);
+            _remoteRuntime.StateChanged += OnRemoteStateChanged;
+            _remoteRuntime.Hosts.Changed += OnRemoteHostsChanged;
         }
-        _sshCatalog?.Changed += (_, _) => UiContext.Run(Rebuild);
-        _settings?.Changed += (_, _) => UiContext.Run(Rebuild);
+        _cloud?.Changed += OnCloudChanged;
+        _sshCatalog?.Changed += OnSshCatalogChanged;
+        _lastDeviceName = _settings?.Current.Remote.DeviceName ?? "";
+        _settings?.Changed += OnSettingsChanged;
         ArcLanguage.Changed += OnLanguageChanged;
 
         Rebuild();
     }
 
+    private string _lastDeviceName = "";
+    private string? _builtDeviceKey;
+
+    private void OnActivityChanged(object? sender, string itemId) => UiContext.Run(RefreshActivity);
+    private void OnRemoteStateChanged(string hostId) => UiContext.Run(Rebuild);
+    private void OnRemoteHostsChanged() => UiContext.Run(Rebuild);
+    private void OnSshCatalogChanged(object? sender, EventArgs e) => UiContext.Run(Rebuild);
+    private void OnSettingsChanged(object? sender, EventArgs e) => UiContext.Run(() =>
+    {
+        var name = _settings?.Current.Remote.DeviceName ?? "";
+        if (string.Equals(name, _lastDeviceName, StringComparison.Ordinal))
+        {
+            return;
+        }
+        _lastDeviceName = name;
+        Rebuild();
+    });
+
+    private void OnCloudChanged() => UiContext.Run(Rebuild);
+
     private void OnLanguageChanged(object? sender, LanguageChangedEventArgs e) => UiContext.Run(Rebuild);
 
-    public void Dispose() => ArcLanguage.Changed -= OnLanguageChanged;
+    public void Dispose()
+    {
+        _projects.Changed -= OnProjectsChanged;
+        _activity?.Changed -= OnActivityChanged;
+        if (_remoteRuntime is not null)
+        {
+            _remoteRuntime.StateChanged -= OnRemoteStateChanged;
+            _remoteRuntime.Hosts.Changed -= OnRemoteHostsChanged;
+        }
+        _sshCatalog?.Changed -= OnSshCatalogChanged;
+        _settings?.Changed -= OnSettingsChanged;
+        ArcLanguage.Changed -= OnLanguageChanged;
+        _cloud?.Changed -= OnCloudChanged;
+    }
 
     public ObservableCollection<DeviceEntryViewModel> LocalDevices { get; } = [];
     public ObservableCollection<DeviceEntryViewModel> RemoteDevices { get; } = [];
@@ -104,9 +142,31 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
 
     public bool ShowOfflineBanner => CurrentDevice is { IsRemote: true } d && (d.IsOffline || d.IsConnecting);
 
-    public string OfflineBannerTitle => CurrentDevice is { IsConnecting: true }
-        ? AppLangResources.Get(AppLangResourceKind.DeviceOfflineConnecting)
-        : AppLangResources.Get(AppLangResourceKind.DeviceOfflineTitle);
+    public string OfflineBannerTitle
+    {
+        get
+        {
+            if (CurrentDevice is { IsCloud: true } cloudEntry)
+            {
+                if (cloudEntry.IsConnecting)
+                {
+                    var stage = _cloud?.ActiveWakeProgress?.Stage ?? _cloud?.Machine?.Stage;
+                    return !string.IsNullOrWhiteSpace(stage)
+                        ? AppLangResources.Format(AppLangResourceKind.DeviceCloudWakingBanner, FormatCloudStage(stage))
+                        : AppLangResources.Get(AppLangResourceKind.DeviceCloudStarting);
+                }
+
+                if (_cloud?.Machine is { State: "hibernated" })
+                {
+                    return AppLangResources.Get(AppLangResourceKind.DeviceCloudHibernated);
+                }
+            }
+
+            return CurrentDevice is { IsConnecting: true }
+                ? AppLangResources.Get(AppLangResourceKind.DeviceOfflineConnecting)
+                : AppLangResources.Get(AppLangResourceKind.DeviceOfflineTitle);
+        }
+    }
 
     public string CurrentBadgeTip
     {
@@ -134,15 +194,27 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
 
     private void OnProjectsChanged(object? sender, ProjectChangedEventArgs e)
     {
-        if (e.Kind is ProjectChangeKind.Projects or ProjectChangeKind.Device or ProjectChangeKind.CurrentProject or ProjectChangeKind.Items)
+        if (e.Kind is ProjectChangeKind.Projects or ProjectChangeKind.Device)
         {
             Rebuild();
+        }
+        else if (e.Kind == ProjectChangeKind.CurrentProject)
+        {
+            if (!string.Equals(_builtDeviceKey, _projects.ActiveDeviceKey, StringComparison.Ordinal))
+            {
+                Rebuild();
+            }
+        }
+        else if (e.Kind == ProjectChangeKind.Items)
+        {
+            RefreshActivity();
         }
     }
 
     public void Rebuild()
     {
         var activeKey = _projects.ActiveDeviceKey;
+        _builtDeviceKey = activeKey;
         LocalDevices.Clear();
         RemoteDevices.Clear();
         SshDevices.Clear();
@@ -155,13 +227,22 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
 
         var (activeKind, activeTarget) = DeviceKeys.Parse(activeKey);
 
-        // 2. Paired remote Octopus hosts + any remote host referenced by existing projects (or currently selected)
+        // 2. Paired remote Octopus hosts + account's Cloud computer (even when hibernated or before initial pairing)
+        var cloudMachine = _cloud?.Machine;
+        var cloudDeviceId = cloudMachine?.DeviceId;
         var remoteIds = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(cloudDeviceId))
+        {
+            remoteIds[cloudDeviceId] = cloudMachine!.Name;
+        }
         if (_remoteRuntime is not null)
         {
             foreach (var peer in _remoteRuntime.Hosts.Peers.OrderBy(p => p.Name, StringComparer.CurrentCultureIgnoreCase))
             {
-                remoteIds[peer.Id] = peer.Name;
+                if (!remoteIds.ContainsKey(peer.Id))
+                {
+                    remoteIds[peer.Id] = peer.Name;
+                }
             }
         }
         foreach (var project in _projects.Projects)
@@ -175,9 +256,12 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
         {
             remoteIds[activeRemote] = _remoteRuntime?.HostName(activeRemote) ?? activeRemote;
         }
-        foreach (var (hostId, name) in remoteIds.OrderBy(kv => kv.Value, StringComparer.CurrentCultureIgnoreCase))
+        foreach (var (hostId, name) in remoteIds
+            .OrderByDescending(kv => string.Equals(kv.Key, cloudDeviceId, StringComparison.Ordinal))
+            .ThenBy(kv => kv.Value, StringComparer.CurrentCultureIgnoreCase))
         {
-            var entry = BuildRemoteDevice(hostId, name, activeKey);
+            var isCloud = string.Equals(hostId, cloudDeviceId, StringComparison.Ordinal);
+            var entry = BuildRemoteDevice(hostId, name, activeKey, isCloud ? cloudMachine : null);
             RemoteDevices.Add(entry);
             AllDevices.Add(entry);
         }
@@ -279,33 +363,54 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
             changeIcon: ChangeDeviceIconAsync);
     }
 
-    private DeviceEntryViewModel BuildRemoteDevice(string hostId, string name, string activeKey)
+    private DeviceEntryViewModel BuildRemoteDevice(string hostId, string name, string activeKey, Octopus.Remote.Relay.CloudMachineInfo? cloudMachine = null)
     {
         var key = DeviceKeys.Remote(hostId);
         var state = _remoteRuntime?.StateOf(hostId) ?? RemoteHostState.Disconnected;
         var throughRelay = _remoteRuntime?.IsThroughRelay(hostId) ?? false;
         var peer = _remoteRuntime?.Hosts.Peers.FirstOrDefault(p => p.Id == hostId);
-        var address = throughRelay
-            ? AppLangResources.Get(AppLangResourceKind.SettingsRemoteHostsViaRelay)
-            : peer?.Addresses.FirstOrDefault() ?? hostId;
+        var isCloud = cloudMachine is not null;
+        var address = isCloud
+            ? AppLangResources.Get(AppLangResourceKind.AccountCloudDeviceBadge)
+            : throughRelay
+                ? AppLangResources.Get(AppLangResourceKind.SettingsRemoteHostsViaRelay)
+                : peer?.Addresses.FirstOrDefault() ?? hostId;
 
         var (status, statusText) = state switch
         {
             RemoteHostState.Connected => (
                 DeviceConnectionStatus.Online,
-                AppLangResources.Get(throughRelay ? AppLangResourceKind.DeviceStatusRelay : AppLangResourceKind.DeviceStatusLan)),
+                AppLangResources.Get(isCloud ? AppLangResourceKind.AccountCloudStateRunning : throughRelay ? AppLangResourceKind.DeviceStatusRelay : AppLangResourceKind.DeviceStatusLan)),
             RemoteHostState.Connecting => (
                 DeviceConnectionStatus.Connecting,
-                AppLangResources.Get(AppLangResourceKind.DeviceStatusConnecting)),
+                isCloud
+                    ? (_cloud?.ActiveWakeProgress?.Stage is { Length: > 0 } wakeStage
+                        ? FormatCloudStage(wakeStage)
+                        : AppLangResources.Get(AppLangResourceKind.DeviceCloudStarting))
+                    : AppLangResources.Get(AppLangResourceKind.DeviceStatusConnecting)),
+            _ when isCloud && cloudMachine!.State is "starting" or "provisioning" => (
+                DeviceConnectionStatus.Connecting,
+                AppLangResources.Get(cloudMachine.State == "provisioning" ? AppLangResourceKind.DeviceCloudProvisioning : AppLangResourceKind.DeviceCloudStarting)),
+            _ when isCloud && cloudMachine!.State == "stopping" => (
+                DeviceConnectionStatus.Connecting,
+                AppLangResources.Get(AppLangResourceKind.DeviceCloudStopping)),
+            _ when isCloud && cloudMachine!.State == "hibernated" => (
+                DeviceConnectionStatus.Offline,
+                AppLangResources.Get(AppLangResourceKind.AccountCloudStateHibernated)),
             _ => (
                 DeviceConnectionStatus.Offline,
                 AppLangResources.Get(AppLangResourceKind.DeviceStatusOffline)),
         };
 
+        if (isCloud && status == DeviceConnectionStatus.Offline && cloudMachine!.State == "hibernated")
+        {
+            address = AppLangResources.Get(AppLangResourceKind.DeviceCloudHibernated);
+        }
+
         var custom = _projects.GetDeviceAppearance(key);
         var (waiting, working, done) = ActivityOf(key);
         var count = _projects.Projects.Count(p => DeviceKeys.Matches(p, key));
-        var colorIndex = Math.Abs(StringComparer.Ordinal.GetHashCode(hostId)) % (ProjectService.Palette.Length - 1) + 1;
+        var colorIndex = isCloud ? 2 : Math.Abs(StringComparer.Ordinal.GetHashCode(hostId)) % (ProjectService.Palette.Length - 1) + 1;
         return new DeviceEntryViewModel(
             key: key,
             kind: ProjectLocationKind.Remote,
@@ -317,7 +422,7 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
             isCurrent: string.Equals(activeKey, key, StringComparison.Ordinal),
             customAppearance: custom,
             defaultColor: ProjectService.Palette[colorIndex],
-            defaultIcon: LucideIconKind.Monitor,
+            defaultIcon: isCloud ? LucideIconKind.Cloud : LucideIconKind.Monitor,
             image: _icons?.Load(custom?.Image),
             projectCount: count,
             waitingCount: waiting,
@@ -325,8 +430,19 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
             isDone: done,
             select: SelectDevice,
             changeIcon: ChangeDeviceIconAsync,
-            reconnect: ReconnectDeviceAsync);
+            reconnect: ReconnectDeviceAsync,
+            isCloud: isCloud,
+            cloudMachineId: cloudMachine?.Id);
     }
+
+    internal static string FormatCloudStage(string? stage) => stage switch
+    {
+        "scheduling" => AppLangResources.Get(AppLangResourceKind.AccountCloudStageScheduling),
+        "starting_container" => AppLangResources.Get(AppLangResourceKind.AccountCloudStageStartingContainer),
+        "waiting_host" => AppLangResources.Get(AppLangResourceKind.AccountCloudStageWaitingHost),
+        "stopping_container" => AppLangResources.Get(AppLangResourceKind.AccountCloudStageStoppingContainer),
+        _ => AppLangResources.Get(AppLangResourceKind.AccountCloudStateStarting),
+    };
 
     private DeviceEntryViewModel BuildSshDevice(string alias, string subtitle, string activeKey)
     {
@@ -389,6 +505,18 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
     {
         CloseRequested?.Invoke(this, EventArgs.Empty);
         _projects.SetActiveDevice(device.Key);
+        if (device is { IsCloud: true, TargetId: { } cloudHostId })
+        {
+            if (device.IsOffline && _cloud is not null)
+            {
+                _ = _cloud.ConnectCloudHostAsync(cloudHostId);
+            }
+            else if (_remoteProjects is not null && device.ProjectCount == 0)
+            {
+                _ = _remoteProjects.ImportHostProjectsAsync(cloudHostId);
+            }
+            return;
+        }
         if (device is { IsRemote: true, IsOffline: true, TargetId: { } hostId } && _remoteProjects is not null)
         {
             _ = _remoteProjects.ConnectQuietlyAsync(hostId);
@@ -421,6 +549,10 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
     public Task ReconnectDeviceAsync(DeviceEntryViewModel device)
     {
         if (device is not { IsRemote: true, TargetId: { } hostId }) return Task.CompletedTask;
+        if (device.IsCloud && _cloud is not null)
+        {
+            return _cloud.ConnectCloudHostAsync(hostId);
+        }
         if (_remoteProjects is not null)
         {
             return _remoteProjects.ConnectQuietlyAsync(hostId);

@@ -1,8 +1,11 @@
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using System.Runtime.ExceptionServices;
 using Avalonia.Threading;
 using Octopus.Agents;
+using Octopus.Agents.Accounts;
+using Octopus.Agents.Providers;
 using Octopus.App.Activity;
 using Octopus.App.Bots;
 using Octopus.App.Bots.Groups;
@@ -16,8 +19,12 @@ using Octopus.Core.Projects;
 using Octopus.Core.SystemMetrics;
 using Octopus.Platform;
 using Octopus.Platform.SystemMetrics;
+using Octopus.Plugins.Catalog;
+using Octopus.Plugins.Runtime;
+using Octopus.Plugins.Usage;
 using Octopus.Remote.Host;
 using Octopus.Remote.Protocol;
+using Octopus.Ssh;
 using Octopus.Storage;
 using Octopus.Terminal;
 using Octopus.Terminal.Avalonia;
@@ -55,6 +62,17 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
     private readonly IBotGroupService? _botGroups;
     private readonly RemoteClientRuntime? _groupPeers;
     private readonly IBotGroupRemoteRuntime? _groupMemberRuntime;
+    private readonly UsageRegistry? _usage;
+    private readonly IAgentAccountService? _accounts;
+    private readonly ISshHostCatalog? _sshHosts;
+    private readonly ISshHostTester? _sshTester;
+    private readonly ITunnelService? _tunnels;
+    private readonly IModelProviderService? _providers;
+    private readonly IModelDiscovery? _modelDiscovery;
+    private readonly IWorkspaceCleanupService? _cleanup;
+    private readonly IPluginCatalog? _pluginCatalog;
+    private readonly PluginManager? _pluginManager;
+    private readonly IAutoStartService? _autoStart;
     private readonly HostConversations _conversations;
     private readonly HostAgentModels _agentModels;
 
@@ -64,7 +82,12 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         IWorkspaceManager? workspaces = null, IGitHubTaskProvider? taskProvider = null,
         ILocalSystemMetricsCollector? metrics = null, IExecutableLocator? locator = null, ILoginEnvironment? login = null,
         IProjectIconStore? icons = null, IBotService? bots = null, IBotGroupService? botGroups = null,
-        RemoteClientRuntime? groupPeers = null, IBotGroupRemoteRuntime? groupMemberRuntime = null, IModelDiscovery? modelDiscovery = null)
+        UsageRegistry? usage = null, IAgentAccountService? accounts = null,
+        ISshHostCatalog? sshHosts = null, ISshHostTester? sshTester = null, ITunnelService? tunnels = null,
+        IModelProviderService? providers = null, IWorkspaceCleanupService? cleanup = null,
+        IPluginCatalog? pluginCatalog = null, PluginManager? pluginManager = null, IAutoStartService? autoStart = null,
+        IModelDiscovery? modelDiscovery = null,
+        RemoteClientRuntime? groupPeers = null, IBotGroupRemoteRuntime? groupMemberRuntime = null)
     {
         _files = files;
         _git = git;
@@ -79,6 +102,17 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         _botGroups = botGroups;
         _groupPeers = groupPeers;
         _groupMemberRuntime = groupMemberRuntime;
+        _usage = usage;
+        _accounts = accounts;
+        _sshHosts = sshHosts;
+        _sshTester = sshTester;
+        _tunnels = tunnels;
+        _providers = providers;
+        _modelDiscovery = modelDiscovery;
+        _cleanup = cleanup;
+        _pluginCatalog = pluginCatalog;
+        _pluginManager = pluginManager;
+        _autoStart = autoStart;
         _projects = projects;
         _launcher = launcher;
         _factory = factory;
@@ -101,6 +135,9 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
     public event Action? Changed;
     public event Action? AgentCatalogChanged;
     public event Action<ItemMessage>? ItemChanged;
+
+    /// <summary>True when any hosted agent conversation currently has an active turn (used by cloud host idle reporting).</summary>
+    public bool HasActiveAgentTurns => _conversations.HasActiveAgentTurns;
 
     /// <summary>Whether the window shows the dark terminal colors: a session started for a device gets the same ones.</summary>
     public Func<bool> IsDark { get; set; } = static () => true;
@@ -242,6 +279,7 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
                     Protocol = ParseTunnelProtocol(tp.Protocol),
                     AuthEnvPreference = tp.AuthEnvPreference,
                     IsolateConfigDir = tp.IsolateConfigDir,
+                    EnableAutoModeServer = tp.EnableAutoModeServer,
                     Models =
                     [
                         .. tp.Models.Select(m => new ManagedModelSpec
@@ -273,6 +311,7 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
                     Surface = requestedSurface,
                     TunnelProvider = tunnelSpec,
                     TunnelLoopbackBaseUrl = tunnelLoopback,
+                    CollabDeliveryId = Blank(request.CollabDeliveryId),
                 },
             };
         }
@@ -493,15 +532,13 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
 
     public Task<ISessionAttachment> AttachAsync(string itemId, int columns, int rows, bool nativeSnapshot, bool claimSize, ISessionSink sink, ulong? resumeFrom) => OnUi<ISessionAttachment>(() =>
     {
-        var (project, item) = FindItem(itemId);
-        // Planning it as a terminal would start a second copy of the agent beside the GUI tab's own.
-        if (IsGui(item)) throw NoTerminal();
+        var (project, item) = FindItem(itemId, reopenClosedBotChat: true, requireGui: false);
         var size = new TerminalSize(columns, rows, 0, 0);
         TerminalSession session;
         try
         {
             var dark = IsDark();
-            session = _sessions.GetOrStart(item.Id, _launcher.Plan(project, item), _factory, size, TerminalPalettes.For(dark),
+            session = _sessions.GetOrStart(item.Id, leaseId => _launcher.PlanLaunch(project, item, leaseId: leaseId), _factory, size, TerminalPalettes.For(dark),
                 TerminalPalettes.SchemeFor(dark), Math.Max(100, _settings.Current.Terminal.ScrollbackLines), out var created);
             if (created)
             {
@@ -522,7 +559,7 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
     {
         var session = await OnUi(() =>
         {
-            if (IsGui(FindItem(itemId).Item)) throw NoTerminal();
+            FindItem(itemId, reopenClosedBotChat: false, requireGui: false);
             return _sessions.Find(itemId) ?? throw new RemoteException(RemoteMethods.NotFound, "The item has no terminal yet.");
         }).ConfigureAwait(false);
         await OnUiAsync(session.RestartAsync).ConfigureAwait(false);
@@ -532,7 +569,7 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
 
     public Task<IAcpAttachment> AttachConversationAsync(string itemId, Action<AcpUpdateMessage> updated) => OnUi(() =>
     {
-        var (project, item) = FindConversation(itemId);
+        var (project, item) = FindConversation(itemId, reopenClosedBotChat: true);
         return _conversations.Attach(project, item, updated);
     });
 
@@ -544,11 +581,9 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
 
     public async Task PromptAsync(AcpPromptMessage prompt)
     {
-        var (project, item, roots) = await OnUi(() =>
-        {
-            var (project, item) = FindConversation(prompt.ItemId);
-            return (project, item, project.Workspaces.Select(w => w.Path).Prepend(project.Path).ToList());
-        }).ConfigureAwait(false);
+        // Validate surface and capture allowed attachment roots BEFORE any reopen, so invalid surface or attachment
+        // requests never reopen a closed bot chat.
+        var (roots, wasClosed) = await OnUi(() => PeekConversationRoots(prompt.ItemId)).ConfigureAwait(false);
         // What is attached must be inside the conversation's project or the host's session upload folder.
         var uploadFolder = Path.GetFullPath(ClipboardImages.DefaultFolder);
         var paths = new List<string>();
@@ -562,7 +597,11 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
             if (!File.Exists(full)) throw new RemoteException(RemoteMethods.NotFound, $"The file '{full}' does not exist on the host.");
             paths.Add(full);
         }
-        await OnUiAsync(() => _conversations.PromptAsync(project, item, prompt.Text, paths, prompt.Mentions, prompt.Immediate)).ConfigureAwait(false);
+        await OnUiAsync(() =>
+        {
+            var (currentProject, currentItem) = FindConversation(prompt.ItemId, reopenClosedBotChat: wasClosed);
+            return _conversations.PromptAsync(currentProject, currentItem, prompt.Text, paths, prompt.Mentions, prompt.Immediate, prompt.CollabDeliveryId);
+        }).ConfigureAwait(false);
     }
 
     public Task<AcpMentionTargetsMessage> ListMentionTargetsAsync(AcpMentionTargetsRequestMessage request) => OnUi(() =>
@@ -575,6 +614,17 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
     {
         var (project, item) = await OnUi(() => FindConversation(itemId)).ConfigureAwait(false);
         await OnUiAsync(() => _conversations.CancelAsync(project, item)).ConfigureAwait(false);
+    }
+
+    public async Task CancelTurnAsync(AcpCancelMessage request)
+    {
+        var (project, item) = await OnUi(() => FindConversation(request.ItemId)).ConfigureAwait(false);
+        await OnUiAsync(() => _conversations.CancelAsync(
+            project,
+            item,
+            request.CollabThreadId,
+            request.CollabTaskId,
+            request.CollabDeliveryId)).ConfigureAwait(false);
     }
 
     public Task RespondAsync(AcpRespondMessage answer) => OnUi(() =>
@@ -591,11 +641,14 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         return true;
     });
 
-    private (Project Project, ProjectItem Item) FindConversation(string itemId)
+    public async Task ManageQueueAsync(AcpQueueActionMessage action)
     {
-        var found = FindItem(itemId);
-        return IsGui(found.Item) ? found : throw new RemoteException(RemoteMethods.NotAllowed, "This item runs in a terminal on the host; it has no GUI conversation to show.");
+        var (project, item) = await OnUi(() => FindConversation(action.ItemId)).ConfigureAwait(false);
+        await OnUiAsync(() => _conversations.ManageQueueAsync(project, item, action)).ConfigureAwait(false);
     }
+
+    private (Project Project, ProjectItem Item) FindConversation(string itemId, bool reopenClosedBotChat = false) =>
+        FindItem(itemId, reopenClosedBotChat, requireGui: true);
 
     // ---- files and git of the projects' folders ----
 
@@ -910,14 +963,112 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
     private static RemoteException NoTerminal() =>
         new(RemoteMethods.NotAllowed, "This agent runs as a GUI conversation on the host; it has no terminal to show.");
 
+    private static RemoteException NoConversation() =>
+        new(RemoteMethods.NotAllowed, "This item runs in a terminal on the host; it has no GUI conversation to show.");
+
+    private static void ValidateSurface(bool isGui, bool? requireGui)
+    {
+        if (requireGui is { } expectedGui && isGui != expectedGui)
+        {
+            throw expectedGui ? NoConversation() : NoTerminal();
+        }
+    }
+
+    private bool IsBotChatGui(BotDefinition bot, BotChat chat, ProjectItem? backingItem)
+    {
+        if (backingItem is not null)
+        {
+            return IsGui(backingItem);
+        }
+        if (chat.Surface is { } surface)
+        {
+            return surface == AgentSurface.Gui;
+        }
+        var agentId = ResolveBotAgentId(chat.AgentId ?? bot.AgentId);
+        var definition = _catalog.Find(agentId);
+        return definition is not null
+            && AgentSurfaceResolver.Resolve(definition, _settings.Current.Agents, null, acpAvailable: true) == AgentSurface.Gui;
+    }
+
+    private string ResolveBotAgentId(string? requested)
+    {
+        if (!string.IsNullOrWhiteSpace(requested) && _catalog.Find(requested) is not null)
+        {
+            return requested;
+        }
+        var def = _settings.Current.Agents.DefaultAgentId;
+        if (!string.IsNullOrWhiteSpace(def) && _catalog.Find(def) is not null)
+        {
+            return def;
+        }
+        var installed = _scanner.Current.Installations
+            .Select(i => i.AgentId)
+            .FirstOrDefault(id => _catalog.Find(id) is not null);
+        return installed ?? _catalog.Definitions.FirstOrDefault()?.Id ?? "claude";
+    }
+
+    private bool TryFindProjectSessionItem(string itemId, out Project project, out ProjectItem item)
+    {
+        if (_projects.FindProjectOf(itemId) is { } foundProject
+            && ProjectLocation.IsOnThisComputer(foundProject)
+            && _projects.FindItem(itemId) is { } foundItem
+            && IsSession(foundItem))
+        {
+            project = foundProject;
+            item = foundItem;
+            return true;
+        }
+        project = null!;
+        item = null!;
+        return false;
+    }
+
+    private (BotDefinition? Bot, BotChat? Chat) FindOpenBotChat(string itemId)
+    {
+        if (_bots is null) return (null, null);
+        foreach (var bot in _bots.Bots)
+        {
+            if (bot.Chats.FirstOrDefault(c => c.Id == itemId) is { IsOpen: true } chat
+                && chat.Status != BotChatStatus.Closed)
+            {
+                return (bot, chat);
+            }
+        }
+        return (null, null);
+    }
+
+    private (List<string> Roots, bool WasClosed) PeekConversationRoots(string itemId)
+    {
+        if (TryFindProjectSessionItem(itemId, out var project, out var item))
+        {
+            ValidateSurface(IsGui(item), requireGui: true);
+            return (project.Workspaces.Select(w => w.Path).Prepend(project.Path).ToList(), false);
+        }
+        if (_bots is not null)
+        {
+            foreach (var bot in _bots.Bots)
+            {
+                var chat = bot.Chats.FirstOrDefault(c => c.Id == itemId);
+                if (chat is null) continue;
+                var backing = _bots.GetBackingProject(bot);
+                var backingItem = backing.Items.FirstOrDefault(i => i.Id == itemId);
+                ValidateSurface(IsBotChatGui(bot, chat, backingItem), requireGui: true);
+                var isClosed = !chat.IsOpen || chat.Status == BotChatStatus.Closed || backingItem is null;
+                return (backing.Workspaces.Select(w => w.Path).Prepend(backing.Path).ToList(), isClosed);
+            }
+        }
+        throw new RemoteException(RemoteMethods.NotFound, "The item does not exist on the host.");
+    }
+
     private Project FindProject(string projectId) =>
         _projects.Projects.FirstOrDefault(p => p.Id == projectId && ProjectLocation.IsOnThisComputer(p))
         ?? throw new RemoteException(RemoteMethods.NotFound, "The project does not exist on the host.");
 
-    private (Project Project, ProjectItem Item) FindItem(string itemId)
+    private (Project Project, ProjectItem Item) FindItem(string itemId, bool reopenClosedBotChat = false, bool? requireGui = null)
     {
-        if (_projects.FindProjectOf(itemId) is { } project && ProjectLocation.IsOnThisComputer(project) && _projects.FindItem(itemId) is { } item && IsSession(item))
+        if (TryFindProjectSessionItem(itemId, out var project, out var item))
         {
+            ValidateSurface(IsGui(item), requireGui);
             return (project, item);
         }
         if (_bots is not null)
@@ -928,16 +1079,38 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
                 if (chat is null) continue;
                 var backing = _bots.GetBackingProject(bot);
                 var backingItem = backing.Items.FirstOrDefault(i => i.Id == itemId);
-                if (backingItem is null)
-                {
-                    _bots.OpenChat(bot.Id, chat.Id);
-                    backing = _bots.GetBackingProject(bot);
-                    backingItem = backing.Items.FirstOrDefault(i => i.Id == itemId);
-                }
-                if (backingItem is not null)
+                var isClosed = !chat.IsOpen || chat.Status == BotChatStatus.Closed;
+                // Validate the requested surface BEFORE any reopen so wrong-surface requests never reopen a closed chat.
+                ValidateSurface(IsBotChatGui(bot, chat, backingItem), requireGui);
+                if (!isClosed && backingItem is not null)
                 {
                     return (backing, backingItem);
                 }
+                if (!reopenClosedBotChat)
+                {
+                    // Passive lookup with closed state or missing backing must preserve closed state.
+                    break;
+                }
+                _bots.OpenChat(bot.Id, chat.Id);
+                // Re-resolve authoritative owner, open state, and backing item after OpenChat callbacks.
+                if (TryFindProjectSessionItem(itemId, out var currentProject, out var currentItem))
+                {
+                    ValidateSurface(IsGui(currentItem), requireGui);
+                    return (currentProject, currentItem);
+                }
+                var (updatedBot, updatedChat) = FindOpenBotChat(itemId);
+                if (updatedBot is null || updatedChat is null)
+                {
+                    break;
+                }
+                backing = _bots.GetBackingProject(updatedBot);
+                backingItem = backing.Items.FirstOrDefault(i => i.Id == itemId);
+                if (backingItem is null)
+                {
+                    break;
+                }
+                ValidateSurface(IsGui(backingItem), requireGui);
+                return (backing, backingItem);
             }
         }
         throw new RemoteException(RemoteMethods.NotFound, "The item does not exist on the host.");
@@ -983,7 +1156,76 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         return ToBotMessage(imported);
     });
 
-    public Task<BotMessage> UpdateBotAsync(UpdateBotMessage request) => OnUi(() =>
+    public async Task<BotDefaultModelsMessage> ListBotDefaultModelsAsync(BotDefaultModelsRequest request, CancellationToken cancellationToken)
+    {
+        var snapshot = await OnUi(() =>
+        {
+            var bot = FindBot(RequireBots(), request.BotId);
+            var agentId = request.AgentId.Trim();
+            var definition = _catalog.Find(agentId);
+            if (!NewBotDialogViewModel.IsLocalHostKey(bot.HostDeviceKey) || definition is null)
+                throw new RemoteException(RemoteProtocol.InvalidParams, "The selected harness is not available on this host.");
+
+            var profile = _settings.Current.Agents.ProfileOf(definition.Id);
+            if (!profile.Enabled || (_scanner.Find(definition.Id) is null
+                && !string.Equals(bot.AgentId, definition.Id, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new RemoteException(RemoteProtocol.InvalidParams, "The selected harness is not available on this host.");
+            }
+
+            var canDiscover = NewBotDialogViewModel.CanDiscoverModels(definition, _scanner, bot.HostDeviceKey, out var executable, profile);
+            var environment = NewBotDialogViewModel.BuildDiscoveryEnvironmentOverrides(definition, profile);
+            var providers = _providers?.ListCompatibleProviders(definition);
+            var currentModel = string.Equals(bot.AgentId, definition.Id, StringComparison.OrdinalIgnoreCase) ? bot.Model : null;
+            return (definition, profile, canDiscover, executable, environment, providers, currentModel);
+        }).ConfigureAwait(false);
+
+        IReadOnlyList<Octopus.Core.Agents.AgentOption>? found = null;
+        if (snapshot.canDiscover && _modelDiscovery is not null)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(TimeSpan.FromSeconds(8));
+            try
+            {
+                found = await _modelDiscovery.DiscoverAsync(snapshot.definition, snapshot.executable, false, deadline.Token, snapshot.environment)
+                    .WaitAsync(deadline.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                // A slow harness must not prevent using the same configured options the desktop already has.
+            }
+        }
+
+        var options = NewBotDialogViewModel.BuildModelSelectOptions(
+            snapshot.definition, snapshot.profile, found, snapshot.currentModel, snapshot.providers);
+        return new BotDefaultModelsMessage
+        {
+            Models = [.. options.Where(o => o.Value is string { Length: > 0 })
+                .Select(o => new AgentChoiceMessage { Id = (string)o.Value!, Label = o.Label })],
+        };
+    }
+
+    public async Task<BotMessage> UpdateBotAsync(UpdateBotMessage request)
+    {
+        var agent = request.AgentId?.Trim();
+        var model = (request.DefaultModelId ?? request.Model)?.Trim();
+        if (request.Model is not null && string.IsNullOrEmpty(agent))
+            agent = await OnUi(() => FindBot(RequireBots(), request.BotId).AgentId).ConfigureAwait(false);
+        if (request.DefaultModelId is not null && model is not null)
+        {
+            if (string.IsNullOrEmpty(agent))
+                throw new RemoteException(RemoteProtocol.InvalidParams, "Choose a harness before updating its default model.");
+            var choices = await ListBotDefaultModelsAsync(new BotDefaultModelsRequest { BotId = request.BotId, AgentId = agent },
+                CancellationToken.None).ConfigureAwait(false);
+            if (model.Length > 0 && !choices.Models.Any(m => string.Equals(m.Id, model, StringComparison.Ordinal)))
+                throw new RemoteException(RemoteProtocol.InvalidParams, "The selected model is not available for this harness.");
+        }
+        if (model is { Length: > 256 } || model?.Any(char.IsControl) == true)
+            throw new RemoteException(RemoteProtocol.InvalidParams, "Invalid model identifier.");
+        return await OnUi(() => ApplyBotUpdate(request, agent, model)).ConfigureAwait(false);
+    }
+
+    private BotMessage ApplyBotUpdate(UpdateBotMessage request, string? agent, string? model)
     {
         var bots = RequireBots();
         var bot = FindBot(bots, request.BotId);
@@ -993,6 +1235,8 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
             throw new RemoteException(RemoteProtocol.InvalidParams, "Unknown bot access scope.");
         if (request.LookAroundIntervalHours is < 1 or > 168 || request.StaleAfterDays is < 1 or > 365)
             throw new RemoteException(RemoteProtocol.InvalidParams, "Bot intervals are outside the supported range.");
+        if (model is not null && !NewBotDialogViewModel.IsLocalHostKey(bot.HostDeviceKey))
+            throw new RemoteException(RemoteProtocol.InvalidParams, "The default model can only be edited on the Bot's running host.");
         if (!string.IsNullOrWhiteSpace(request.Name))
         {
             bots.RenameBot(bot.Id, request.Name);
@@ -1001,8 +1245,8 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         {
             bots.SetBotPaused(bot.Id, request.IsPaused.Value);
         }
-        if (request.LookAroundEnabled.HasValue || request.TidyUpMemoryEnabled.HasValue || !string.IsNullOrWhiteSpace(request.AgentId)
-            || request.Model is not null || request.PermissionMode is not null || request.WhoCanAsk is not null
+        if (request.LookAroundEnabled.HasValue || request.TidyUpMemoryEnabled.HasValue || !string.IsNullOrWhiteSpace(agent)
+            || model is not null || request.PermissionMode is not null || request.WhoCanAsk is not null
             || request.LookAroundIntervalHours.HasValue || request.StaleAfterDays.HasValue
             || request.NotifyNeedsPermission.HasValue || request.NotifyTaskCompleted.HasValue || request.NotifyUnableToComplete.HasValue)
         {
@@ -1010,8 +1254,8 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
             {
                 if (request.LookAroundEnabled.HasValue) target.LookAroundEnabled = request.LookAroundEnabled.Value;
                 if (request.TidyUpMemoryEnabled.HasValue) target.TidyUpMemoryEnabled = request.TidyUpMemoryEnabled.Value;
-                if (!string.IsNullOrWhiteSpace(request.AgentId)) target.AgentId = request.AgentId.Trim();
-                if (request.Model is not null) target.Model = string.IsNullOrWhiteSpace(request.Model) ? null : request.Model.Trim();
+                if (!string.IsNullOrWhiteSpace(agent)) target.AgentId = agent;
+                if (model is not null) target.Model = model.Length == 0 ? null : model;
                 if (request.PermissionMode is not null) target.PermissionMode = request.PermissionMode;
                 if (request.WhoCanAsk is not null) target.WhoCanAsk = request.WhoCanAsk;
                 if (request.LookAroundIntervalHours is { } hours) target.LookAroundIntervalHours = hours;
@@ -1019,18 +1263,27 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
                 if (request.NotifyNeedsPermission is { } needs) target.NotifyNeedsPermission = needs;
                 if (request.NotifyTaskCompleted is { } completed) target.NotifyTaskCompleted = completed;
                 if (request.NotifyUnableToComplete is { } unable) target.NotifyUnableToComplete = unable;
-            });
+            }, modelExplicit: model is not null);
         }
         return ToBotMessage(FindBot(bots, bot.Id));
-    });
+    }
 
-    public Task DeleteBotAsync(string botId) => OnUi(() =>
+    public Task DeleteBotAsync(string botId)
     {
-        var bots = RequireBots();
-        FindBot(bots, botId);
-        bots.DeleteBot(botId);
-        return true;
-    });
+        IBotService? bots = null;
+        return RetireBotItemsAsync(
+            prepareIds: () =>
+            {
+                bots = RequireBots();
+                var bot = FindBot(bots, botId);
+                var ids = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var chat in bot.Chats) ids.Add(chat.Id);
+                foreach (var item in bots.GetBackingProject(bot).Items) ids.Add(item.Id);
+                return [.. ids];
+            },
+            mutate: () => bots!.DeleteBot(botId),
+            isPermanentlyDeleted: _ => bots!.Bots.All(b => b.Id != botId));
+    }
 
     public Task WriteBotFileAsync(WriteBotFileMessage request) => OnUi(() =>
     {
@@ -1121,22 +1374,8 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         return ToBotChatMessage(updated, updated.Chats.First(c => c.Id == chatId));
     });
 
-    public async Task CloseBotChatAsync(string botId, string chatId)
-    {
-        await OnUi(() =>
-        {
-            var bots = RequireBots();
-            var bot = FindBot(bots, botId);
-            if (bot.Chats.All(c => c.Id != chatId))
-            {
-                throw new RemoteException(RemoteMethods.NotFound, "The bot chat does not exist on the host.");
-            }
-            bots.CloseChat(bot.Id, chatId);
-            return true;
-        }).ConfigureAwait(false);
-        await _tabs.ReleaseAsync(chatId).ConfigureAwait(false);
-        await _sessions.CloseAsync(chatId).ConfigureAwait(false);
-    }
+    public Task CloseBotChatAsync(string botId, string chatId) =>
+        CloseOrDeleteBotChatAsync(botId, chatId, delete: false);
 
     public Task RenameBotChatAsync(string botId, string chatId, string? title) => OnUi(() =>
     {
@@ -1150,23 +1389,142 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         return true;
     });
 
-    public async Task DeleteBotChatAsync(string botId, string chatId)
+    public Task DeleteBotChatAsync(string botId, string chatId) =>
+        CloseOrDeleteBotChatAsync(botId, chatId, delete: true);
+
+    private Task CloseOrDeleteBotChatAsync(string botId, string chatId, bool delete)
     {
-        await OnUi(() =>
-        {
-            var bots = RequireBots();
-            var bot = FindBot(bots, botId);
-            var chat = bot.Chats.FirstOrDefault(c => c.Id == chatId)
-                ?? throw new RemoteException(RemoteMethods.NotFound, "The bot chat does not exist on the host.");
-            if (chat.Kind == BotChatKind.Home)
+        IBotService? bots = null;
+        return RetireBotItemsAsync(
+            prepareIds: () =>
             {
-                throw new RemoteException(RemoteMethods.NotAllowed, "Home Chat cannot be deleted.");
+                bots = RequireBots();
+                var bot = FindBot(bots, botId);
+                var chat = bot.Chats.FirstOrDefault(c => c.Id == chatId)
+                    ?? throw new RemoteException(RemoteMethods.NotFound, "The bot chat does not exist on the host.");
+                if (delete && chat.Kind == BotChatKind.Home)
+                {
+                    throw new RemoteException(RemoteMethods.NotAllowed, "Home Chat cannot be deleted.");
+                }
+                return [chatId];
+            },
+            mutate: () =>
+            {
+                if (delete) bots!.DeleteChat(botId, chatId);
+                else bots!.CloseChat(botId, chatId);
+            },
+            isPermanentlyDeleted: delete
+                ? id => bots!.Bots.FirstOrDefault(b => b.Id == botId)?.Chats.All(c => c.Id != id) ?? true
+                : null);
+    }
+
+    private async Task RetireBotItemsAsync(
+        Func<IReadOnlyList<string>> prepareIds,
+        Action mutate,
+        Func<string, bool>? isPermanentlyDeleted = null)
+    {
+        var (cleanupTask, error) = await OnUi(() =>
+        {
+            var itemIds = prepareIds();
+            var originalSessions = new Dictionary<string, TerminalSession>(StringComparer.Ordinal);
+            foreach (var itemId in itemIds)
+            {
+                if (_sessions.Find(itemId) is { } existing)
+                {
+                    originalSessions[itemId] = existing;
+                }
             }
-            bots.DeleteChat(bot.Id, chatId);
-            return true;
+
+            var capturedTabs = new List<Func<Task>>(itemIds.Count);
+            var fallbackSessions = new List<TerminalSession>(itemIds.Count);
+            ExceptionDispatchInfo? capturedError = null;
+            try
+            {
+                foreach (var itemId in itemIds)
+                {
+                    if (_tabs.CaptureForRelease(itemId) is { } capturedTab)
+                    {
+                        capturedTabs.Add(capturedTab);
+                    }
+                    else if (originalSessions.TryGetValue(itemId, out var original)
+                        && _sessions.TakeDetached(itemId, only: original) is { } detached)
+                    {
+                        // Reached only when ITabContentRegistry does not share _sessions (e.g., custom test registry).
+                        fallbackSessions.Add(detached);
+                        _sessions.NotifyChanged(itemId);
+                    }
+                }
+                mutate();
+            }
+            catch (Exception ex)
+            {
+                capturedError = ExceptionDispatchInfo.Capture(ex);
+            }
+
+            if (isPermanentlyDeleted is not null)
+            {
+                foreach (var itemId in itemIds)
+                {
+                    if (!isPermanentlyDeleted(itemId)) continue;
+                    try
+                    {
+                        if (_tabs.CaptureForRelease(itemId) is { } residualTab)
+                        {
+                            capturedTabs.Add(residualTab);
+                        }
+                        else if (_sessions.TakeDetached(itemId) is { } residualSession)
+                        {
+                            fallbackSessions.Add(residualSession);
+                            _sessions.NotifyChanged(itemId);
+                        }
+                    }
+                    catch when (capturedError is not null)
+                    {
+                    }
+                }
+            }
+
+            var cleanupTasks = new List<Task>(capturedTabs.Count + itemIds.Count + fallbackSessions.Count);
+            var swallowSync = capturedError is not null;
+            foreach (var handle in capturedTabs) AddCleanupTask(cleanupTasks, handle, swallowSync);
+            foreach (var itemId in itemIds)
+            {
+                var id = itemId;
+                AddCleanupTask(cleanupTasks, () => _tabs.WaitForReleaseAsync(id), swallowSync);
+            }
+            foreach (var session in fallbackSessions)
+            {
+                var detached = session;
+                AddCleanupTask(cleanupTasks, () => detached.DisposeAsync().AsTask(), swallowSync);
+            }
+
+            var cleanup = cleanupTasks.Count switch
+            {
+                0 => Task.CompletedTask,
+                1 => cleanupTasks[0],
+                _ => Task.WhenAll(cleanupTasks),
+            };
+            return (cleanup, capturedError);
         }).ConfigureAwait(false);
-        await _tabs.ReleaseAsync(chatId).ConfigureAwait(false);
-        await _sessions.CloseAsync(chatId).ConfigureAwait(false);
+
+        if (error is not null)
+        {
+            try { await cleanupTask.ConfigureAwait(false); }
+            catch { }
+            error.Throw();
+        }
+        await cleanupTask.ConfigureAwait(false);
+    }
+
+    private static void AddCleanupTask(List<Task> tasks, Func<Task> start, bool swallowSyncError)
+    {
+        Task task;
+        try { task = start(); }
+        catch when (swallowSyncError) { return; }
+        if (!task.IsCompletedSuccessfully && !tasks.Contains(task))
+        {
+            tasks.Add(task);
+        }
     }
 
     public Task ResolveBotItemAsync(ResolveBotItemMessage request) => OnUi(() =>
@@ -1220,7 +1578,7 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
             var updated = await OnUiAsync(() => groups.UpdateGroupAsync(new UpdateBotGroupRequest(
                 request.GroupId, request.Revision, request.Name, request.BotIds,
                 ParseReplyMode(request.ReplyModeKind, request.ReplyModeBotId),
-                request.MaxHops, references))).ConfigureAwait(false);
+                request.MaxHops, Members: references))).ConfigureAwait(false);
             return await OnUi(() => ToBotGroupDto(updated)).ConfigureAwait(false);
         }
         catch (InvalidOperationException e)
@@ -1502,6 +1860,8 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
             NotifyNeedsPermission = bot.NotifyNeedsPermission,
             NotifyTaskCompleted = bot.NotifyTaskCompleted,
             NotifyUnableToComplete = bot.NotifyUnableToComplete,
+            DefaultModelId = bot.Model,
+            CanEditDefaultModel = NewBotDialogViewModel.IsLocalHostKey(bot.HostDeviceKey),
             Color = bot.Color,
             Icon = bot.Icon,
             Image = bot.Image,

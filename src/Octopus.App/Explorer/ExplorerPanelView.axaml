@@ -49,7 +49,7 @@
         </Style>
     </UserControl.Styles>
 
-    <Grid Background="{arc:ArcDesignTokenResource SurfaceMuted}" RowDefinitions="Auto,Auto,Auto,*">
+    <Grid Background="{DynamicResource OctopusThemePanelBackground}" RowDefinitions="Auto,Auto,Auto,*">
         <!-- The top row lines up with the window's top row and is where the window is dragged from. Its right end belongs
              to what the window floats there (the account capsule, the panel switch, the caption buttons), see TrailingInset. -->
         <Border x:Name="TopBar" Height="{DynamicResource OctopusTopRowHeight}" Background="Transparent"

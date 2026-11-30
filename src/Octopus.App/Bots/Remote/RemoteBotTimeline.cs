@@ -203,13 +203,7 @@ internal sealed class RemoteBotTurnPresentation(Action<string> reuse, Action<Too
                 Locations = string.IsNullOrEmpty(tool.Path) ? [] : [new AcpToolLocation { Path = tool.Path }],
             });
             var display = assistant.ToolCalls[^1];
-            foreach (var line in tool.Diff ?? [])
-            {
-                var prefix = line.Length > 0 ? line[..1] : " ";
-                display.DiffLines.Add(new DiffLineViewModel(prefix, line.Length > 0 ? line[1..] : "", prefix == "+", prefix == "-"));
-            }
-            display.AddedLines = tool.Added;
-            display.RemovedLines = tool.Removed;
+            display.SyncFromRemote(tool);
             assistant.UpsertToolCall(new AcpToolCallUpdate { ToolCallId = id });
         }
         if (message.Plan is { Count: > 0 })

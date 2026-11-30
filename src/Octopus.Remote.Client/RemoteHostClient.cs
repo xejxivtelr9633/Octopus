@@ -163,6 +163,22 @@ public sealed class RemoteHostClient : IAsyncDisposable
     public bool SupportsAcpGui =>
         RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityAcpGui);
 
+    /// <summary>Both sides support host-checked collaboration turn cancellation (<see cref="RemoteMethods.CapabilityAcpCollabCancel"/>).</summary>
+    public bool SupportsAcpCollabCancel =>
+        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityAcpCollabCancel);
+
+    /// <summary>The host attributes GUI turns to collaboration deliveries (<see cref="RemoteMethods.CapabilityCollabRemote"/>).</summary>
+    public bool SupportsCollabRemote =>
+        SupportsAcpGui && RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityCollabRemote);
+
+    /// <summary>The host sends a typed stop kind on assistant turns (<see cref="RemoteMethods.CapabilityCollabStopReasons"/>).</summary>
+    public bool SupportsCollabStopReasons =>
+        SupportsCollabRemote && RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityCollabStopReasons);
+
+    /// <summary>Both sides support ACP 2.0 chronological block streams and incremental block deltas (<see cref="RemoteMethods.CapabilityAcpV2"/>).</summary>
+    public bool SupportsAcpV2 =>
+        SupportsAcpGui && RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityAcpV2);
+
     /// <summary>The host supports branch workspaces (<see cref="RemoteMethods.WorkspaceOptions"/> and <see cref="RemoteMethods.WorkspaceCreate"/>).</summary>
     public bool SupportsWorkspaces =>
         RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityWorkspaces);
@@ -223,6 +239,22 @@ public sealed class RemoteHostClient : IAsyncDisposable
     /// <summary>Both sides support encrypted reverse LLM API tunneling (<c>llm/proxy/*</c>).</summary>
     public bool SupportsLlmTunnel =>
         RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityLlmTunnel);
+
+    /// <summary>The host exposes global ACP inbox pending approvals (<see cref="RemoteMethods.AcpPendingApprovals"/>).</summary>
+    public bool SupportsAcpInbox =>
+        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityAcpInbox);
+
+    /// <summary>The host exposes multi-agent usage &amp; quota snapshots (<see cref="RemoteMethods.UsageSummary"/>).</summary>
+    public bool SupportsUsageSummary =>
+        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityUsageSummary);
+
+    /// <summary>The host exposes SSH hosts &amp; port-forwarding tunnels (<c>ssh/*</c>, <c>tunnel/*</c>).</summary>
+    public bool SupportsSshTunnels =>
+        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilitySshTunnels);
+
+    /// <summary>The host exposes remote Desktop settings &amp; cleanup controls (<c>host/settings/*</c>).</summary>
+    public bool SupportsHostSettings =>
+        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityHostSettings);
 
     /// <summary>Internal hook for <see cref="RemoteLlmProxyHandler"/> to receive high-bit LLM tunnel stream frames.</summary>
     internal Action<FrameHeader, ReadOnlyMemory<byte>>? LlmTunnelFrameReceived { get; set; }
@@ -302,6 +334,9 @@ public sealed class RemoteHostClient : IAsyncDisposable
 
     public Task<BotMessage> ImportBotAsync(string shareLink, CancellationToken cancellationToken = default) =>
         CallAsync(RemoteMethods.BotImport, new ImportBotMessage { ShareLink = shareLink }, RemoteJsonContext.Default.ImportBotMessage, RemoteJsonContext.Default.BotMessage, cancellationToken);
+
+    public Task<BotDefaultModelsMessage> ListBotDefaultModelsAsync(BotDefaultModelsRequest request, CancellationToken cancellationToken = default) =>
+        CallAsync(RemoteMethods.BotDefaultModels, request, RemoteJsonContext.Default.BotDefaultModelsRequest, RemoteJsonContext.Default.BotDefaultModelsMessage, cancellationToken);
 
     public Task<BotMessage> UpdateBotAsync(UpdateBotMessage request, CancellationToken cancellationToken = default) =>
         CallAsync(RemoteMethods.BotUpdate, request, RemoteJsonContext.Default.UpdateBotMessage, RemoteJsonContext.Default.BotMessage, cancellationToken);
@@ -417,6 +452,11 @@ public sealed class RemoteHostClient : IAsyncDisposable
     /// <summary>Sends a prompt with optional inline @mentions and immediate-interrupt delivery.</summary>
     public Task SendPromptAsync(string itemId, string text, IReadOnlyList<string>? attachments, IReadOnlyList<AcpMentionMessage>? mentions,
         bool immediate, CancellationToken cancellationToken = default) =>
+        SendPromptAsync(itemId, text, attachments, mentions, immediate, collabDeliveryId: null, cancellationToken);
+
+    /// <summary>Sends a prompt with optional inline @mentions, immediate-interrupt delivery, and collaboration delivery identity.</summary>
+    public Task SendPromptAsync(string itemId, string text, IReadOnlyList<string>? attachments, IReadOnlyList<AcpMentionMessage>? mentions,
+        bool immediate, string? collabDeliveryId, CancellationToken cancellationToken = default) =>
         CallAsync(RemoteMethods.AcpPrompt, new AcpPromptMessage
         {
             ItemId = itemId,
@@ -424,6 +464,7 @@ public sealed class RemoteHostClient : IAsyncDisposable
             Attachments = attachments is { Count: > 0 } ? [.. attachments] : null,
             Mentions = mentions is { Count: > 0 } ? [.. mentions] : null,
             Immediate = immediate,
+            CollabDeliveryId = string.IsNullOrWhiteSpace(collabDeliveryId) ? null : collabDeliveryId,
         }, RemoteJsonContext.Default.AcpPromptMessage, RemoteJsonContext.Default.Nothing, cancellationToken);
 
     /// <summary>Sessions and agents a prompt of the conversation may @-mention (<see cref="RemoteMethods.CapabilityAcpMentions"/>).</summary>
@@ -432,7 +473,30 @@ public sealed class RemoteHostClient : IAsyncDisposable
             RemoteJsonContext.Default.AcpMentionTargetsRequestMessage, RemoteJsonContext.Default.AcpMentionTargetsMessage, cancellationToken);
 
     public Task CancelTurnAsync(string itemId, CancellationToken cancellationToken = default) =>
-        CallAsync(RemoteMethods.AcpCancel, new AcpRefMessage { ItemId = itemId }, RemoteJsonContext.Default.AcpRefMessage, RemoteJsonContext.Default.Nothing, cancellationToken);
+        CallAsync(RemoteMethods.AcpCancel, new AcpCancelMessage { ItemId = itemId }, RemoteJsonContext.Default.AcpCancelMessage, RemoteJsonContext.Default.Nothing, cancellationToken);
+
+    /// <summary>
+    /// Cancels a matching queued prompt or active turn on <paramref name="itemId"/> on hosts supporting
+    /// <see cref="RemoteMethods.CapabilityAcpCollabCancel"/>.
+    /// </summary>
+    public Task CancelTurnAsync(
+        string itemId,
+        string? collabThreadId,
+        string? collabTaskId,
+        string? collabDeliveryId,
+        CancellationToken cancellationToken = default) =>
+        CallAsync(
+            RemoteMethods.AcpCancel,
+            new AcpCancelMessage
+            {
+                ItemId = itemId,
+                CollabThreadId = string.IsNullOrWhiteSpace(collabThreadId) ? null : collabThreadId,
+                CollabTaskId = string.IsNullOrWhiteSpace(collabTaskId) ? null : collabTaskId,
+                CollabDeliveryId = string.IsNullOrWhiteSpace(collabDeliveryId) ? null : collabDeliveryId,
+            },
+            RemoteJsonContext.Default.AcpCancelMessage,
+            RemoteJsonContext.Default.Nothing,
+            cancellationToken);
 
     public Task RespondAsync(AcpRespondMessage answer, CancellationToken cancellationToken = default) =>
         CallAsync(RemoteMethods.AcpRespond, answer, RemoteJsonContext.Default.AcpRespondMessage, RemoteJsonContext.Default.Nothing, cancellationToken);
@@ -440,6 +504,11 @@ public sealed class RemoteHostClient : IAsyncDisposable
     public Task SetConversationOptionAsync(string itemId, string kind, string value, CancellationToken cancellationToken = default) =>
         CallAsync(RemoteMethods.AcpSetOption, new AcpSetOptionMessage { ItemId = itemId, Kind = kind, Value = value },
             RemoteJsonContext.Default.AcpSetOptionMessage, RemoteJsonContext.Default.Nothing, cancellationToken);
+
+    /// <summary>Manages queued follow-up prompts on the host (send now, move up/down, remove, or clear).</summary>
+    public Task ManageQueueAsync(string itemId, string action, string? promptId = null, CancellationToken cancellationToken = default) =>
+        CallAsync(RemoteMethods.AcpQueueAction, new AcpQueueActionMessage { ItemId = itemId, Action = action, PromptId = promptId },
+            RemoteJsonContext.Default.AcpQueueActionMessage, RemoteJsonContext.Default.Nothing, cancellationToken);
 
     // ---- files of the host's projects ----
 
@@ -455,23 +524,42 @@ public sealed class RemoteHostClient : IAsyncDisposable
     /// <summary>The whole file, read piece by piece (or as a binary stream when <see cref="SupportsFileStream"/>). Throws <see cref="InvalidDataException"/> when it has more than <paramref name="maxBytes"/> (nothing more is read then).</summary>
     public async Task<byte[]> ReadFileAsync(string path, long maxBytes, CancellationToken cancellationToken = default)
     {
+        using var content = new MemoryStream();
+        await DownloadFileAsync(path, content, maxBytes, progress: null, cancellationToken).ConfigureAwait(false);
+        return content.ToArray();
+    }
+
+    /// <summary>
+    /// Streams a remote file directly into <paramref name="destination"/> piece by piece (or as a pipelined binary stream
+    /// when <see cref="SupportsFileStream"/>), reporting transfer progress from 0 to 1. Throws <see cref="InvalidDataException"/>
+    /// (with <c>Data["size"]</c> set) when the file is larger than <paramref name="maxBytes"/>.
+    /// </summary>
+    public async Task<long> DownloadFileAsync(string path, Stream destination, long maxBytes, IProgress<double>? progress = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
         if (SupportsFileStream)
         {
-            return await ReadFileStreamAsync(path, maxBytes, cancellationToken).ConfigureAwait(false);
+            return await DownloadFileStreamAsync(path, destination, maxBytes, progress, cancellationToken).ConfigureAwait(false);
         }
-        using var content = new MemoryStream();
+        long written = 0;
         while (true)
         {
-            var piece = await CallAsync(RemoteMethods.FsRead, new ReadFileMessage { Path = path, Offset = content.Length, Length = RemoteMethods.FilePieceBytes },
+            var piece = await CallAsync(RemoteMethods.FsRead, new ReadFileMessage { Path = path, Offset = written, Length = RemoteMethods.FilePieceBytes },
                 RemoteJsonContext.Default.ReadFileMessage, RemoteJsonContext.Default.FilePieceMessage, cancellationToken).ConfigureAwait(false);
             if (piece.Size > maxBytes) throw new InvalidDataException($"{piece.Size} bytes is more than the {maxBytes} bytes that are copied.") { Data = { ["size"] = piece.Size } };
             var bytes = Convert.FromBase64String(piece.Data);
-            content.Write(bytes);
-            if (bytes.Length == 0 || content.Length >= piece.Size) return content.ToArray();
+            if (bytes.Length > 0)
+            {
+                if (written + bytes.Length > maxBytes) throw new InvalidDataException($"{written + bytes.Length} bytes is more than the {maxBytes} bytes that are copied.") { Data = { ["size"] = written + bytes.Length } };
+                await destination.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+                written += bytes.Length;
+            }
+            progress?.Report(piece.Size <= 0 ? 1 : Math.Clamp((double)written / piece.Size, 0, 1));
+            if (bytes.Length == 0 || written >= piece.Size) return written;
         }
     }
 
-    private async Task<byte[]> ReadFileStreamAsync(string path, long maxBytes, CancellationToken cancellationToken)
+    private async Task<long> DownloadFileStreamAsync(string path, Stream destination, long maxBytes, IProgress<double>? progress, CancellationToken cancellationToken)
     {
         var reader = new ClientStreamReader(this);
         var channel = AllocateStreamChannel();
@@ -484,7 +572,7 @@ public sealed class RemoteHostClient : IAsyncDisposable
             {
                 throw new InvalidDataException($"{ready.Size} bytes is more than the {maxBytes} bytes that are copied.") { Data = { ["size"] = ready.Size } };
             }
-            return await reader.ReadAllAsync(channel, (int)ready.Size, cancellationToken).ConfigureAwait(false);
+            return await reader.CopyToAsync(channel, destination, ready.Size, maxBytes, progress, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -625,17 +713,29 @@ public sealed class RemoteHostClient : IAsyncDisposable
 
         public void OnConnectionLost() => _frames.Writer.TryComplete(new IOException("The connection to the host was lost."));
 
-        public async Task<byte[]> ReadAllAsync(uint channel, int expectedSize, CancellationToken cancellationToken)
+        public async Task<long> CopyToAsync(uint channel, Stream destination, long expectedSize, long maxBytes, IProgress<double>? progress, CancellationToken cancellationToken)
         {
-            using var buffer = new MemoryStream(Math.Max(0, expectedSize));
             ulong consumed = 0;
             ulong acknowledged = 0;
+            var nextReportAt = Math.Min(RemoteMethods.FilePieceBytes, Math.Max(1, expectedSize));
             await foreach (var (type, payload) in _frames.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
                 if (type == FrameType.StreamData)
                 {
-                    buffer.Write(payload, 0, payload.Length);
+                    if ((long)consumed + payload.Length > maxBytes)
+                    {
+                        throw new InvalidDataException($"{(long)consumed + payload.Length} bytes is more than the {maxBytes} bytes that are copied.")
+                        {
+                            Data = { ["size"] = (long)consumed + payload.Length },
+                        };
+                    }
+                    await destination.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
                     consumed += (ulong)payload.Length;
+                    if (progress is not null && expectedSize > 0 && ((long)consumed >= nextReportAt || (long)consumed >= expectedSize))
+                    {
+                        progress.Report(Math.Clamp((double)consumed / expectedSize, 0, 1));
+                        nextReportAt = (long)consumed + RemoteMethods.FilePieceBytes;
+                    }
                     if (consumed - acknowledged >= RemoteMethods.StreamAckEveryBytes)
                     {
                         acknowledged = consumed;
@@ -647,7 +747,8 @@ public sealed class RemoteHostClient : IAsyncDisposable
                 else if (type == FrameType.StreamEnd)
                 {
                     if (payload.Length > 0 && payload[0] != 0) throw new IOException("The host aborted the file stream.");
-                    return buffer.ToArray();
+                    progress?.Report(1);
+                    return (long)consumed;
                 }
             }
             throw new IOException("The connection ended before the file stream completed.");
@@ -749,6 +850,44 @@ public sealed class RemoteHostClient : IAsyncDisposable
     /// <summary>Runs an allowlisted executable on this remote host without a shell.</summary>
     public Task<RemoteProcessRunResultMessage> RunProcessAsync(RemoteProcessRunMessage request, CancellationToken cancellationToken = default) =>
         CallAsync(RemoteMethods.ProcessRun, request, RemoteJsonContext.Default.RemoteProcessRunMessage, RemoteJsonContext.Default.RemoteProcessRunResultMessage, cancellationToken);
+
+    // ---- Global ACP Inbox Approvals, Usage, SSH Tunnels & Remote Host Settings ----
+
+    public async Task<IReadOnlyList<PendingApprovalMessage>> ListPendingApprovalsAsync(CancellationToken cancellationToken = default) =>
+        (await CallAsync(RemoteMethods.AcpPendingApprovals, new Nothing(), RemoteJsonContext.Default.Nothing, RemoteJsonContext.Default.PendingApprovalListMessage, cancellationToken).ConfigureAwait(false)).Approvals;
+
+    public Task<HostUsageSummaryMessage> GetUsageSummaryAsync(bool forceRefresh = false, CancellationToken cancellationToken = default) =>
+        CallAsync(RemoteMethods.UsageSummary, new UsageSummaryRequestMessage { ForceRefresh = forceRefresh }, RemoteJsonContext.Default.UsageSummaryRequestMessage, RemoteJsonContext.Default.HostUsageSummaryMessage, cancellationToken);
+
+    public async Task<IReadOnlyList<SshHostMessage>> ListSshHostsAsync(CancellationToken cancellationToken = default) =>
+        (await CallAsync(RemoteMethods.SshHostList, new Nothing(), RemoteJsonContext.Default.Nothing, RemoteJsonContext.Default.SshHostListMessage, cancellationToken).ConfigureAwait(false)).Hosts;
+
+    public Task<SshHostTestResultMessage> TestSshHostAsync(string alias, CancellationToken cancellationToken = default) =>
+        CallAsync(RemoteMethods.SshHostTest, new SshHostTestRequestMessage { Alias = alias }, RemoteJsonContext.Default.SshHostTestRequestMessage, RemoteJsonContext.Default.SshHostTestResultMessage, cancellationToken);
+
+    public async Task<IReadOnlyList<TunnelItemMessage>> ListTunnelsAsync(CancellationToken cancellationToken = default) =>
+        (await CallAsync(RemoteMethods.TunnelList, new Nothing(), RemoteJsonContext.Default.Nothing, RemoteJsonContext.Default.TunnelListMessage, cancellationToken).ConfigureAwait(false)).Tunnels;
+
+    public Task<TunnelItemMessage> CreateTunnelAsync(CreateTunnelMessage request, CancellationToken cancellationToken = default) =>
+        CallAsync(RemoteMethods.TunnelCreate, request, RemoteJsonContext.Default.CreateTunnelMessage, RemoteJsonContext.Default.TunnelItemMessage, cancellationToken);
+
+    public Task<TunnelItemMessage> StartTunnelAsync(string projectId, string tunnelId, CancellationToken cancellationToken = default) =>
+        CallAsync(RemoteMethods.TunnelStart, new TunnelRefMessage { ProjectId = projectId, TunnelId = tunnelId }, RemoteJsonContext.Default.TunnelRefMessage, RemoteJsonContext.Default.TunnelItemMessage, cancellationToken);
+
+    public Task<TunnelItemMessage> StopTunnelAsync(string projectId, string tunnelId, CancellationToken cancellationToken = default) =>
+        CallAsync(RemoteMethods.TunnelStop, new TunnelRefMessage { ProjectId = projectId, TunnelId = tunnelId }, RemoteJsonContext.Default.TunnelRefMessage, RemoteJsonContext.Default.TunnelItemMessage, cancellationToken);
+
+    public async Task DeleteTunnelAsync(string projectId, string tunnelId, CancellationToken cancellationToken = default) =>
+        await CallAsync(RemoteMethods.TunnelDelete, new TunnelRefMessage { ProjectId = projectId, TunnelId = tunnelId }, RemoteJsonContext.Default.TunnelRefMessage, RemoteJsonContext.Default.Nothing, cancellationToken).ConfigureAwait(false);
+
+    public Task<HostSettingsSnapshotMessage> GetHostSettingsAsync(CancellationToken cancellationToken = default) =>
+        CallAsync(RemoteMethods.HostSettingsGet, new Nothing(), RemoteJsonContext.Default.Nothing, RemoteJsonContext.Default.HostSettingsSnapshotMessage, cancellationToken);
+
+    public Task<HostSettingsSnapshotMessage> UpdateHostSettingsAsync(UpdateHostSettingsMessage request, CancellationToken cancellationToken = default) =>
+        CallAsync(RemoteMethods.HostSettingsUpdate, request, RemoteJsonContext.Default.UpdateHostSettingsMessage, RemoteJsonContext.Default.HostSettingsSnapshotMessage, cancellationToken);
+
+    public Task<CleanupRunResultMessage> RunWorkspaceCleanupAsync(CancellationToken cancellationToken = default) =>
+        CallAsync(RemoteMethods.HostCleanupRun, new Nothing(), RemoteJsonContext.Default.Nothing, RemoteJsonContext.Default.CleanupRunResultMessage, cancellationToken);
 
     /// <summary>
     /// The terminal of an item on the host, as what a terminal control starts with. Each start attaches to the session

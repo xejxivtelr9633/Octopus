@@ -12,13 +12,15 @@ namespace Octopus.Terminal.Avalonia;
 /// </summary>
 public sealed class SelectionOverlay : Control
 {
-    private static readonly IBrush SelectionFill = new SolidColorBrush(Color.FromArgb(0x70, 0x4C, 0x8D, 0xF6)).ToImmutable();
+    private static readonly IBrush DefaultSelectionFill = new SolidColorBrush(TerminalPalettes.DefaultSelectionColor).ToImmutable();
     private static readonly IBrush MatchFill = new SolidColorBrush(Color.FromArgb(0x5A, 0xF2, 0xC0, 0x2E)).ToImmutable();
     private static readonly IBrush CurrentFill = new SolidColorBrush(Color.FromArgb(0xB0, 0xFF, 0x8A, 0x1F)).ToImmutable();
     private static readonly IPen CurrentPen = new Pen(new SolidColorBrush(Color.FromRgb(0xFF, 0xB3, 0x47)), 1).ToImmutable();
     private static readonly IBrush LinkBrush = new SolidColorBrush(Color.FromRgb(0x5B, 0x9D, 0xFF)).ToImmutable();
 
     private readonly TerminalView _view;
+    private IBrush _selectionFill = DefaultSelectionFill;
+    private Color? _selectionColor;
     private CellSpan[] _spans = [];
     private CellSpan[] _matches = [];
     private CellSpan[] _current = [];
@@ -28,6 +30,17 @@ public sealed class SelectionOverlay : Control
     {
         _view = view;
         IsHitTestVisible = false;
+    }
+
+    /// <summary>Updates the selection highlight brush (from <see cref="TerminalPalettes.SelectionColorFor"/>).</summary>
+    public void SetSelectionColor(Color? color)
+    {
+        if (_selectionColor == color) return;
+        _selectionColor = color;
+        _selectionFill = color is { } c
+            ? new SolidColorBrush(c).ToImmutable()
+            : DefaultSelectionFill;
+        if (_spans.Length > 0) InvalidateVisual();
     }
 
     /// <summary>Shows the selection and search matches of <paramref name="frame"/>.</summary>
@@ -75,7 +88,7 @@ public sealed class SelectionOverlay : Control
             var rect = RectOf(span);
             context.DrawRectangle(CurrentFill, CurrentPen, rect, 2, 2);
         }
-        foreach (var span in _spans) context.FillRectangle(SelectionFill, RectOf(span));
+        foreach (var span in _spans) context.FillRectangle(_selectionFill, RectOf(span));
         foreach (var span in _link)
         {
             var rect = RectOf(span);

@@ -1,11 +1,14 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Media;
 using Avalonia.Platform;
 using Octopus.App.Appearance;
 using Octopus.App.Composition;
+using Octopus.App.Plugins;
 using Octopus.App.Services;
 using Octopus.App.Shell.Keymap;
+using Octopus.Core.Plugins;
 using Octopus.Platform;
 using Octopus.Storage;
 using SkiaSharp;
@@ -21,12 +24,20 @@ namespace Octopus.App.Shell;
 /// </summary>
 public class MainWindow : ArcWindow
 {
+    private static readonly WindowTransparencyLevel[] OpaqueHint = [WindowTransparencyLevel.None];
+    private static readonly WindowTransparencyLevel[] VibrancyHint = [WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur, WindowTransparencyLevel.None];
+    private static readonly WindowTransparencyLevel[] MicaHint = [WindowTransparencyLevel.Mica, WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur, WindowTransparencyLevel.None];
+    private static readonly SolidColorBrush FallbackDarkBackground = new(Color.FromRgb(0x0E, 0x14, 0x24));
+    private static readonly SolidColorBrush FallbackLightBackground = new(Color.FromRgb(0xDD, 0xE6, 0xF2));
+
     private readonly ThemeService _theme;
+    private readonly IWindowGlass _windowGlass;
     private readonly ShellViewModel _shell;
     private readonly IAppKeymap _keymap;
     private bool _closing;
     private bool _shutDown;
     private bool _userCloseRequested;
+    private bool _updatingGlass;
 
     public MainWindow()
     {
@@ -47,11 +58,17 @@ public class MainWindow : ArcWindow
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
 
         _theme = AppHost.Get<ThemeService>();
+        _windowGlass = AppHost.Get<IWindowGlass>();
         // No Arc title bar: the content reaches the window's top edge. The system buttons are centered in the top row band.
         IsTitleBarVisible = false;
         ExtendClientAreaTitleBarHeightHint = _theme.Metrics.TopRowHeight;
         _theme.DensityChanged += OnDensityChanged;
-        Closed += (_, _) => _theme.DensityChanged -= OnDensityChanged;
+        PluginThemes.ActiveEffectsChanged += OnThemeEffectsChanged;
+        Closed += (_, _) =>
+        {
+            _theme.DensityChanged -= OnDensityChanged;
+            PluginThemes.ActiveEffectsChanged -= OnThemeEffectsChanged;
+        };
 
         AppHost.Get<IWindowAccessor>().Window = this;
         _shell = AppHost.Get<ShellViewModel>();
@@ -63,19 +80,114 @@ public class MainWindow : ArcWindow
         AddHandler(PointerPressedEvent, OnAnyPointerPressed, Avalonia.Interactivity.RoutingStrategies.Tunnel);
         // A press in the top row that no tab, button or field took moves the window.
         AddHandler(PointerPressedEvent, OnTopRowPressed, Avalonia.Interactivity.RoutingStrategies.Bubble);
-        Activated += (_, _) => _shell.StarPrompt.SetWindowState(true, Bounds.Width);
-        Deactivated += (_, _) => _shell.StarPrompt.SetWindowState(false, Bounds.Width);
-        SizeChanged += (_, e) => _shell.StarPrompt.SetWindowState(IsActive, e.NewSize.Width);
+        Opened += (_, _) => ApplyWindowGlass();
+        Activated += (_, _) =>
+        {
+            _shell.StarPrompt.SetWindowState(true, Bounds.Width);
+            _shell.CoWorkPrompt.SetWindowState(true, Bounds.Width);
+            ApplyWindowGlass();
+        };
+        Deactivated += (_, _) =>
+        {
+            _shell.StarPrompt.SetWindowState(false, Bounds.Width);
+            _shell.CoWorkPrompt.SetWindowState(false, Bounds.Width);
+            ApplyWindowGlass();
+        };
+        SizeChanged += (_, e) =>
+        {
+            _shell.StarPrompt.SetWindowState(IsActive, e.NewSize.Width);
+            _shell.CoWorkPrompt.SetWindowState(IsActive, e.NewSize.Width);
+        };
         PropertyChanged += OnWindowPropertyChanged;
         WindowPlacementTracker.Track(this, AppHost.Get<ISettingsStore>());
+        _shell.SetFullScreen(WindowState == WindowState.FullScreen);
         WindowsImeGuard.Attach(this);
+        ApplyWindowGlass();
     }
+
+    private void OnThemeEffectsChanged(object? sender, EventArgs e) => ApplyWindowGlass();
+
+    private void ApplyWindowGlass()
+    {
+        if (_updatingGlass) return;
+        _updatingGlass = true;
+        try
+        {
+            var glass = PluginThemes.CurrentGlass;
+            var isDark = ArcTheme.Manager.IsDark;
+            var a11y = _windowGlass.GetAccessibilityState();
+            var wantsNativeBackdrop = glass is not null
+                && !a11y.ReduceTransparency
+                && glass.Backdrop is not (GlassBackdropKind.None or GlassBackdropKind.Simulated);
+
+            if (wantsNativeBackdrop)
+            {
+                TransparencyLevelHint = glass!.Backdrop == GlassBackdropKind.Mica ? MicaHint : VibrancyHint;
+            }
+            else
+            {
+                TransparencyLevelHint = OpaqueHint;
+            }
+
+            var actualNative = wantsNativeBackdrop && ActualTransparencyLevel != WindowTransparencyLevel.None;
+            if (glass is not null)
+            {
+                // Cross-platform safety invariant: only make the window surface transparent when the OS compositor
+                // actually granted native blur; otherwise paint an opaque theme-matched base so Linux/X11 never halos.
+                Background = actualNative
+                    ? Brushes.Transparent
+                    : (isDark ? FallbackDarkBackground : FallbackLightBackground);
+            }
+            else
+            {
+                ClearValue(BackgroundProperty);
+            }
+
+            var chrome = PluginThemes.CurrentChrome;
+            Classes.Set("glass-theme", glass is not null);
+            Classes.Set("glass-dark", glass is not null && isDark);
+            Classes.Set("glass-light", glass is not null && !isDark);
+            Classes.Set("glass-inactive", glass is not null && !IsActive);
+            Classes.Set("chrome-floating-islands", chrome?.Layout == ThemeChromeLayout.FloatingIslands);
+            Classes.Set("chrome-tab-pill", chrome?.TabStyle == ThemeTabStyle.Pill);
+            Classes.Set("chrome-input-pill", chrome?.InputStyle == ThemeInputStyle.Pill);
+            Classes.Set("chrome-status-floating", chrome?.StatusBarStyle == ThemeStatusBarStyle.Floating);
+
+            var handle = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+            var nativeMaterial = actualNative ? ToWindowGlassMaterial(glass!.Material) : WindowGlassMaterial.None;
+            _windowGlass.Apply(handle, nativeMaterial, isDark);
+
+            PluginThemes.UpdateWindowGlassRuntime(actualNative, IsActive, a11y.ReduceTransparency, a11y.ReduceMotion);
+        }
+        finally
+        {
+            _updatingGlass = false;
+        }
+    }
+
+    private static WindowGlassMaterial ToWindowGlassMaterial(GlassMaterialKind material) => material switch
+    {
+        GlassMaterialKind.Sidebar => WindowGlassMaterial.Sidebar,
+        GlassMaterialKind.UnderWindow => WindowGlassMaterial.UnderWindow,
+        GlassMaterialKind.Hud => WindowGlassMaterial.Hud,
+        GlassMaterialKind.Liquid => WindowGlassMaterial.Liquid,
+        _ => WindowGlassMaterial.Liquid,
+    };
 
     private void OnWindowPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
     {
-        if (e.Property == WindowStateProperty && WindowState == WindowState.Minimized)
+        if (e.Property == ActualTransparencyLevelProperty)
         {
-            TrimGraphicsCaches();
+            ApplyWindowGlass();
+            return;
+        }
+        if (e.Property == WindowStateProperty)
+        {
+            _shell.SetFullScreen(WindowState == WindowState.FullScreen);
+            if (WindowState == WindowState.Minimized)
+            {
+                TrimGraphicsCaches();
+            }
         }
     }
 
@@ -83,8 +195,9 @@ public class MainWindow : ArcWindow
     {
         try
         {
+            // Release GPU/bitmap resource cache while hidden/minimized, but preserve the Skia font cache
+            // so restoring the window never hitches re-rasterizing every UI/terminal glyph.
             SKGraphics.PurgeResourceCache();
-            SKGraphics.PurgeFontCache();
         }
         catch (Exception)
         {
@@ -234,7 +347,14 @@ public class MainWindow : ArcWindow
         var quit = true;
         try
         {
-            quit = await _shell.ShutDownAsync();
+            // Once the user confirms quitting on desktop, hide the window immediately so closing feels instant (<16 ms)
+            // while project flush, child process teardown, and plugin host shutdown finish cleanly in the background.
+            Action? onConfirmed = null;
+            if (Application.Current?.ApplicationLifetime is Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime)
+            {
+                onConfirmed = HideOnConfirmedQuit;
+            }
+            quit = await _shell.ShutDownAsync(onConfirmed);
         }
         catch (Exception)
         {
@@ -251,5 +371,10 @@ public class MainWindow : ArcWindow
             _shutDown = true;
             Close();
         }
+    }
+
+    private void HideOnConfirmedQuit()
+    {
+        if (IsVisible) Hide();
     }
 }

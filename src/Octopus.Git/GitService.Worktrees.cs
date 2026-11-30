@@ -118,7 +118,8 @@ public sealed partial class GitService
         string repositoryRoot,
         string worktreePath,
         string? baseRef = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool allowObjectWrites = true)
     {
         var unavailable = new GitWorkspaceCleanupProbe(
             DefaultBranch: null,
@@ -192,7 +193,7 @@ public sealed partial class GitService
                 }
 
                 // Branch has commits not reachable by SHA from candidateRef: check rebase-merge (git cherry) and squash-merge.
-                if (ahead is > 0 && await IsMergedByPatchOrSquashAsync(worktreePath, headHash, candidateRef, ahead.Value, cancellationToken).ConfigureAwait(false))
+                if (ahead is > 0 && await IsMergedByPatchOrSquashAsync(worktreePath, headHash, candidateRef, ahead.Value, allowObjectWrites, cancellationToken).ConfigureAwait(false))
                 {
                     isMergedByCommitOrPatch = true;
                     if (isRemote) isMergedIntoRemoteDefault = true;
@@ -345,6 +346,7 @@ public sealed partial class GitService
         string headHash,
         string targetRef,
         int commitsAhead,
+        bool allowObjectWrites,
         CancellationToken cancellationToken)
     {
         var cherry = await RunAsync(["-C", workingDirectory, "cherry", targetRef, headHash], null, cancellationToken).ConfigureAwait(false);
@@ -357,7 +359,7 @@ public sealed partial class GitService
             }
         }
 
-        if (commitsAhead <= 1) return false;
+        if (!allowObjectWrites || commitsAhead <= 1) return false;
 
         // Multi-commit squash merge: synthesize a single tree commit on top of merge-base and compare patch-id with targetRef.
         var mergeBaseResult = await RunAsync(["-C", workingDirectory, "merge-base", targetRef, headHash], null, cancellationToken).ConfigureAwait(false);

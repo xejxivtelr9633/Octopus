@@ -74,6 +74,12 @@ public sealed class AgentProviderCapability
     /// <summary>Host/shell env vars unset when launching with a managed provider so stale credentials do not override.</summary>
     public List<string> UnsetEnv { get; set; } = [];
 
+    /// <summary>Optional CLI arguments appended when launching with a managed provider (e.g. OpenHands <c>--override-with-envs</c>).</summary>
+    public List<string> ExtraArgs { get; set; } = [];
+
+    /// <summary>When true, <see cref="ModelEnv"/> also receives the resolved <see cref="ProtocolModelPrefixes"/> / <see cref="ModelPrefix"/> (e.g. LiteLLM <c>openai/model</c>).</summary>
+    public bool ApplyModelPrefixToModelEnv { get; set; }
+
     public bool SupportsProtocol(ProviderProtocol protocol)
     {
         var token = ProviderProtocolNames.ToConfigName(protocol);
@@ -86,6 +92,14 @@ public static class ProviderMaterializeStrategies
     public const string Env = "env";
     public const string CodexHomeOverlay = "codexHomeOverlay";
     public const string OpenCodeConfigOverlay = "opencodeConfigOverlay";
+    public const string KimiHomeOverlay = "kimiHomeOverlay";
+    public const string PiAgentDirOverlay = "piAgentDirOverlay";
+    public const string VibeHomeOverlay = "vibeHomeOverlay";
+    public const string CrushConfigOverlay = "crushConfigOverlay";
+    public const string GrokHomeOverlay = "grokHomeOverlay";
+    public const string NanocoderEnvOverlay = "nanocoderEnvOverlay";
+    public const string ContinueConfigOverlay = "continueConfigOverlay";
+    public const string VtCodeConfigOverlay = "vtcodeConfigOverlay";
 }
 
 public static class ProviderProtocolNames
@@ -133,6 +147,8 @@ public sealed class ModelProviderRecord
     public bool IsolateConfigDir { get; set; } = true;
     /// <summary>Allows sharing this provider over Octopus's end-to-end encrypted tunnel to remote hosts controlled from this machine.</summary>
     public bool AllowRemoteTunnel { get; set; } = true;
+    /// <summary>When false (default), injects <c>CLAUDE_CODE_AUTO_MODE_SERVER=0</c> for Claude Code to suppress incompatible gateway warnings in Auto Mode; enable only if the provider supports Anthropic server-side safeguards pass-through.</summary>
+    public bool EnableAutoModeServer { get; set; }
     public List<ManagedModelSpec> Models { get; set; } = [];
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? ModelsSyncedAt { get; set; }
@@ -184,6 +200,7 @@ public sealed class RemoteTunnelProviderSpec
     public ProviderProtocol Protocol { get; set; } = ProviderProtocol.Anthropic;
     public string? AuthEnvPreference { get; set; }
     public bool IsolateConfigDir { get; set; } = true;
+    public bool EnableAutoModeServer { get; set; }
     public List<ManagedModelSpec> Models { get; set; } = [];
 }
 

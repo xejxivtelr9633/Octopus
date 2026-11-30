@@ -13,8 +13,10 @@ internal sealed class ContributionReader(string pluginId, string? packageDirecto
     private static readonly string[] KnownKinds =
     [
         "themes", "iconThemes", "agents", "agentFeatures", "prompts", "agentPresets", "terminalProfiles", "terminalLinks",
-        "keybindings", "menus", "configuration", "languages",
-        "commands", "views", "editors", "panels", "sidebarSections", "indicators", "usageProviders", "taskProviders", "statusProviders",
+        "keybindings", "menus", "configuration", "languages", "layoutPresets", "skills",
+        "commands", "views", "editors", "panels", "sidebarSections", "sidebarLayouts", "statusBar", "indicators",
+        "usageProviders", "taskProviders", "statusProviders",
+        "mcpTools", "mcpServers", "contextProviders", "launchContributors", "approvalHooks",
     ];
 
     /// <summary>Menu locations (design/plugins/08-扩展点总览.md §2).</summary>
@@ -63,15 +65,25 @@ internal sealed class ContributionReader(string pluginId, string? packageDirecto
             Menus = ReadMenus(c),
             Configuration = ReadConfiguration(c),
             Languages = Each(c, "languages", item => new LanguageContribution(item.String("language", true)!, File(item, "path")!), "language", "path"),
+            LayoutPresets = Each(c, "layoutPresets", ReadLayoutPreset,
+                "id", "title", "description", "showActivityBar", "sidebarMode", "showRightPanel", "showStatusBar", "sidebarSections", "localized"),
+            Skills = Each(c, "skills", ReadSkill, "id", "name", "description", "path", "localized"),
             Commands = commands,
             Views = views,
             Editors = Each(c, "editors", ReadEditor, "id", "title", "icon", "selector", "priority", "access", "maxSize", "binary", "localized"),
             Panels = Each(c, "panels", ReadPanel, "id", "title", "icon", "scope", "when", "order", "localized"),
             SidebarSections = Named(c, "sidebarSections"),
+            SidebarLayouts = Each(c, "sidebarLayouts", ReadSidebarLayout, "id", "title", "description", "icon", "hideActivityBar", "localized"),
+            StatusBar = Each(c, "statusBar", ReadStatusBar, "id", "title", "icon", "alignment", "order", "localized"),
             Indicators = Named(c, "indicators"),
             UsageProviders = Each(c, "usageProviders", item => new UsageProviderContribution(item.String("id", true)!, item.String("agent", true)!), "id", "agent"),
             TaskProviders = Named(c, "taskProviders"),
             StatusProviders = Named(c, "statusProviders"),
+            McpTools = Each(c, "mcpTools", ReadMcpTool, "id", "name", "description", "inputSchema", "agents", "when", "localized"),
+            McpServers = Each(c, "mcpServers", ReadMcpServer, "id", "name", "transport", "command", "args", "env", "url", "headers", "agents", "when", "dynamic", "localized"),
+            ContextProviders = Each(c, "contextProviders", ReadContextProvider, "id", "trigger", "title", "description", "icon", "localized"),
+            LaunchContributors = Named(c, "launchContributors"),
+            ApprovalHooks = Named(c, "approvalHooks"),
         };
         return result;
     }
@@ -128,6 +140,117 @@ internal sealed class ContributionReader(string pluginId, string? packageDirecto
             ("project", PanelScope.Project), ("device", PanelScope.Device), ("global", PanelScope.Global));
         var order = (int)(item.Integer("order") ?? 100);
         return new PanelContribution(id, title, item.String("icon"), scope, item.String("when"), order, item.Localized());
+    }
+
+    private static SidebarLayoutContribution ReadSidebarLayout(ManifestObject item)
+    {
+        var id = item.String("id", true)!;
+        var title = item.String("title") ?? id;
+        return new SidebarLayoutContribution(
+            id, title, item.String("description"), item.String("icon"),
+            item.Bool("hideActivityBar", fallback: true), item.Localized());
+    }
+
+    private static StatusBarContribution ReadStatusBar(ManifestObject item)
+    {
+        var id = item.String("id", true)!;
+        var title = item.String("title") ?? id;
+        var alignment = Choice(item, "alignment", StatusBarAlignment.Left,
+            ("left", StatusBarAlignment.Left), ("right", StatusBarAlignment.Right));
+        var order = (int)(item.Integer("order") ?? 100);
+        return new StatusBarContribution(id, title, item.String("icon"), alignment, order, item.Localized());
+    }
+
+    private static LayoutPresetContribution ReadLayoutPreset(ManifestObject item)
+    {
+        var id = item.String("id", true)!;
+        var title = item.String("title") ?? id;
+        return new LayoutPresetContribution(
+            id,
+            title,
+            item.String("description"),
+            item.Bool("showActivityBar", fallback: true),
+            item.String("sidebarMode") ?? Octopus.Core.Settings.SidebarLayoutModes.Classic,
+            item.Bool("showRightPanel", fallback: false),
+            item.Bool("showStatusBar", fallback: true),
+            item.Strings("sidebarSections"),
+            item.Localized());
+    }
+
+    private SkillContribution ReadSkill(ManifestObject item)
+    {
+        var id = item.String("id", true)!;
+        var name = item.String("name") ?? id;
+        var path = item.String("path", required: true);
+        if (path is not null && packageDirectory is not null)
+        {
+            var full = Path.GetFullPath(Path.Combine(packageDirectory, path));
+            var root = Path.GetFullPath(packageDirectory);
+            if (!full.StartsWith(root, StringComparison.Ordinal))
+            {
+                item.Log.Error(item.At("path"), $"\"{path}\" escapes the plugin directory");
+            }
+            else if (!Directory.Exists(full) && !System.IO.File.Exists(full))
+            {
+                item.Log.Error(item.At("path"), $"skill path \"{path}\" was not found in the plugin package");
+            }
+        }
+        return new SkillContribution(id, name, item.String("description"), path ?? "", item.Localized());
+    }
+
+    private static McpToolContribution ReadMcpTool(ManifestObject item)
+    {
+        var id = item.String("id", true)!;
+        var name = item.String("name") ?? id.Replace('.', '_');
+        var description = item.String("description") ?? "";
+        var schemaJson = item.Raw("inputSchema") is { ValueKind: JsonValueKind.Object } schema ? schema.GetRawText() : null;
+        return new McpToolContribution(id, name, description, schemaJson, item.Strings("agents"), item.String("when"), item.Localized());
+    }
+
+    private static McpServerContribution ReadMcpServer(ManifestObject item)
+    {
+        var id = item.String("id", true)!;
+        var name = item.String("name", true)!;
+        var transport = (item.String("transport") ?? "stdio").Trim().ToLowerInvariant();
+        if (transport is not ("stdio" or "http" or "sse"))
+        {
+            item.Log.Error(item.At("transport"), $"\"{transport}\" must be \"stdio\", \"http\", or \"sse\"");
+        }
+        var dynamic = item.Bool("dynamic", fallback: false);
+        var command = item.String("command");
+        var url = item.String("url");
+        if (!dynamic)
+        {
+            if (transport == "stdio" && string.IsNullOrWhiteSpace(command))
+            {
+                item.Log.Error(item.At("command"), "stdio MCP server requires \"command\" (or set \"dynamic\": true)");
+            }
+            else if (transport is "http" or "sse" && string.IsNullOrWhiteSpace(url))
+            {
+                item.Log.Error(item.At("url"), $"{transport} MCP server requires \"url\" (or set \"dynamic\": true)");
+            }
+        }
+        return new McpServerContribution(
+            id,
+            name,
+            transport,
+            command,
+            item.Strings("args"),
+            item.StringMap("env"),
+            url,
+            item.StringMap("headers"),
+            item.Strings("agents"),
+            item.String("when"),
+            dynamic,
+            item.Localized());
+    }
+
+    private static ContextProviderContribution ReadContextProvider(ManifestObject item)
+    {
+        var id = item.String("id", true)!;
+        var trigger = (item.String("trigger", true) ?? "").Trim().TrimStart('@');
+        var title = item.String("title") ?? trigger;
+        return new ContextProviderContribution(id, trigger, title, item.String("description"), item.String("icon"), item.Localized());
     }
 
     private bool CheckId(ManifestObject item, string id)

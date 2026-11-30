@@ -26,6 +26,21 @@ public interface ICollabRemoteHost
     /// <summary>The host shows its GUI conversations (<c>acp.gui</c>); without it a delegate cannot be followed.</summary>
     bool SupportsAcpGui { get; }
 
+    /// <summary>True when the host verifies collaboration identity before cancelling an active turn (<c>acp.collabCancel</c>).</summary>
+    bool SupportsScopedCancel => false;
+
+    /// <summary>
+    /// True when the host attributes GUI turns to collaboration deliveries (<c>collab.remote</c>): the mirror can trust
+    /// the structured correlation instead of parsing the envelope. Older hosts leave it false and keep the text fallback.
+    /// </summary>
+    bool SupportsCollabRemote => false;
+
+    /// <summary>
+    /// True when the host sends typed stop kinds on assistant turns (<c>collab.stopReasons</c>). Older hosts leave it
+    /// false and the mirror falls back to the raw stop reason, inventing no exit reason it cannot prove.
+    /// </summary>
+    bool SupportsCollabStopReasons => false;
+
     /// <summary>Completes when the connection ends.</summary>
     Task Completion { get; }
 
@@ -35,7 +50,11 @@ public interface ICollabRemoteHost
     Task<AcpSnapshotMessage> AttachConversationAsync(string itemId, CancellationToken ct);
     Task DetachConversationAsync(string itemId, CancellationToken ct);
     Task SendPromptAsync(string itemId, string text, CancellationToken ct);
+    Task SendPromptAsync(string itemId, string text, string? collabDeliveryId, CancellationToken ct) =>
+        SendPromptAsync(itemId, text, ct);
     Task CancelTurnAsync(string itemId, CancellationToken ct);
+    Task CancelTurnAsync(string itemId, string? collabThreadId, string? collabTaskId, string? collabDeliveryId, CancellationToken ct) =>
+        CancelTurnAsync(itemId, ct);
     Task RespondAsync(AcpRespondMessage answer, CancellationToken ct);
 }
 
@@ -74,6 +93,9 @@ public sealed class RuntimeCollabRemoteHosts(RemoteClientRuntime runtime, Remote
         }
 
         public bool SupportsAcpGui => _client.SupportsAcpGui;
+        public bool SupportsScopedCancel => _client.SupportsAcpCollabCancel;
+        public bool SupportsCollabRemote => _client.SupportsCollabRemote;
+        public bool SupportsCollabStopReasons => _client.SupportsCollabStopReasons;
         public Task Completion => _client.Completion;
         public event Action<AcpUpdateMessage>? AcpUpdated;
 
@@ -81,7 +103,11 @@ public sealed class RuntimeCollabRemoteHosts(RemoteClientRuntime runtime, Remote
         public Task<AcpSnapshotMessage> AttachConversationAsync(string itemId, CancellationToken ct) => _client.AttachConversationAsync(itemId, ct);
         public Task DetachConversationAsync(string itemId, CancellationToken ct) => _client.DetachConversationAsync(itemId, ct);
         public Task SendPromptAsync(string itemId, string text, CancellationToken ct) => _client.SendPromptAsync(itemId, text, null, ct);
+        public Task SendPromptAsync(string itemId, string text, string? collabDeliveryId, CancellationToken ct) =>
+            _client.SendPromptAsync(itemId, text, attachments: null, mentions: null, immediate: false, collabDeliveryId, ct);
         public Task CancelTurnAsync(string itemId, CancellationToken ct) => _client.CancelTurnAsync(itemId, ct);
+        public Task CancelTurnAsync(string itemId, string? collabThreadId, string? collabTaskId, string? collabDeliveryId, CancellationToken ct) =>
+            _client.CancelTurnAsync(itemId, collabThreadId, collabTaskId, collabDeliveryId, ct);
         public Task RespondAsync(AcpRespondMessage answer, CancellationToken ct) => _client.RespondAsync(answer, ct);
     }
 }

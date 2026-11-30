@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using Octopus.Agents;
 using Octopus.Core.Plugins;
+using Octopus.Core.Usage;
 using Octopus.FileSystem;
 using Octopus.Platform;
 using Octopus.Plugins.Catalog;
@@ -33,11 +34,12 @@ public sealed class AgentUsagePluginTests
         Assert.True(result.IsValid, string.Join("\n", result.Issues));
         Assert.Empty(result.Issues);
         var manifest = result.Manifest!;
-        Assert.Equal(7, manifest.Contributes.UsageProviders.Count);
+        Assert.Equal(8, manifest.Contributes.UsageProviders.Count);
         Assert.Contains(manifest.Contributes.UsageProviders, p => p.Agent == "agy");
         Assert.Contains(manifest.Contributes.UsageProviders, p => p.Agent == "copilot");
         Assert.Contains(manifest.Permissions.Requests, r => r.Key == "agents.probes.agy.usage");
         Assert.Contains(manifest.Permissions.Requests, r => r.Key == "agents.probes.copilot.quota");
+        Assert.Contains(manifest.Permissions.Requests, r => r.Key == "agents.probes.devin.account");
         Assert.Contains(manifest.Permissions.FsAgentData, d => d.Agent == "agy" && d.Include.Contains("brain/*/.system_generated/logs/transcript.jsonl"));
         Assert.Contains(manifest.Permissions.FsAgentData, d => d.Agent == "copilot" && d.Include.Contains("session-state/**/events.jsonl"));
         Assert.Contains(manifest.Permissions.FsAgentData, d => d.Agent == "grok" && d.Include.Contains("sessions/**/usage.json"));
@@ -312,6 +314,7 @@ public sealed class AgentUsagePluginTests
             h.Usage.Update("agy", Id, Cached(null, 24));
             h.Usage.Update("copilot", Id, Cached("c0p110700001", 20));
             h.Usage.Update("cursor", Id, new JsonObject { ["plan"] = "pro", ["windows"] = new JsonArray(), ["source"] = "official" });
+            h.Usage.Update("devin", Id, new JsonObject { ["plan"] = "Devin Pro", ["windows"] = new JsonArray(), ["source"] = "official" });
         });
         await using var _ = harness;
 
@@ -330,6 +333,7 @@ public sealed class AgentUsagePluginTests
             && agents.Probes.Contains("agy:")
             && agents.Probes.Contains("copilot:c0p110700001")
             && agents.Probes.Contains("cursor:")
+            && agents.Probes.Contains("devin:")
             && agents.Probes.Contains("claude:a1b2c3d4e5f6"));
     }
 
@@ -381,6 +385,22 @@ public sealed class AgentUsagePluginTests
         Assert.Contains("55232/config", tree);
         Assert.Contains("47196/config", tree);
         Assert.True(tree.Contains("No data yet: 47196/config") || tree.Contains("还没有数据：47196/config"), tree);
+    }
+
+    [Fact]
+    public async Task Devin_AccountProbe_BecomesAPlanSnapshot_WithTheOfficialUsageHint()
+    {
+        var (harness, manager, agents) = await StartAsync();
+        await using var _ = harness;
+
+        await manager.ExecuteCommandAsync("octopus.agent-usage.refresh", cancellationToken: TestContext.Current.CancellationToken);
+
+        await Harness.WaitUntil(() => harness.Usage.Get("devin") is not null, 10_000);
+        var snapshot = harness.Usage.Get("devin")!.Snapshot;
+        Assert.Equal("Pro", snapshot["plan"]!.GetValue<string>());
+        Assert.Empty(snapshot["windows"]!.AsArray());
+        Assert.Equal("noOfficialSource", snapshot["unavailable"]!["reason"]!.GetValue<string>());
+        Assert.Contains("devin:", agents.Probes);
     }
 
     [Fact]
@@ -632,6 +652,102 @@ public sealed class AgentUsagePluginTests
         }
     }
 
+    [Fact]
+    public async Task History_SpendReport_CarriesPerProjectTotals_AndFeedsTheBudgetGuard()
+    {
+        var home = Directory.CreateTempSubdirectory("octopus-usage-home-").FullName;
+        try
+        {
+            var today = DateTimeOffset.UtcNow;
+            var iso = today.ToString("O");
+
+            // Claude writes the working directory on every assistant row.
+            var claudeLog = Path.Combine(home, ".claude", "projects", "repo-app", "sess-1.jsonl");
+            Directory.CreateDirectory(Path.GetDirectoryName(claudeLog)!);
+            File.WriteAllLines(claudeLog, [
+                $$$$"""{"type":"assistant","timestamp":"{{{{iso}}}}","requestId":"r1","cwd":"/repo/app-ws","message":{"model":"claude-sonnet-9","usage":{"input_tokens":10000,"output_tokens":500,"cache_creation_input_tokens":0,"cache_read_input_tokens":5000}}}""",
+            ]);
+
+            // Antigravity CLI transcripts carry no working directory: that spend lands in the "?" bucket.
+            var agyLog = Path.Combine(home, ".gemini", "antigravity-cli", "brain", "conv-1", ".system_generated", "logs", "transcript.jsonl");
+            Directory.CreateDirectory(Path.GetDirectoryName(agyLog)!);
+            File.WriteAllLines(agyLog, [
+                $$"""{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"{{iso}}","model":"gemini-4-neon-xhigh","status":"DONE","input_tokens":10000,"output_tokens":500,"cache_read_tokens":20000}""",
+            ]);
+
+            // Grok keeps no cwd inside usage.json either, but encodes it in sessions/<encoded cwd>/<id>/usage.json.
+            var grokUsage = Path.Combine(home, ".grok", "sessions", "%2Frepo%2Fother", "sess-g1", "usage.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(grokUsage)!);
+            File.WriteAllText(grokUsage, $$"""
+                {
+                  "sessionId": "sess-g1",
+                  "updatedAt": "{{iso}}",
+                  "session": { "inputTokens": 20000, "outputTokens": 1000, "cachedReadTokens": 5000, "cacheCreationTokens": 0, "totalTokens": 21000, "modelCalls": 2, "costUsdTicks": 5000000000, "primaryModelId": "grok-4.7-build" },
+                  "turns": []
+                }
+                """);
+
+            const string priceJson = """
+                {
+                  "anthropic": { "models": { "claude-sonnet-9": { "cost": { "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75 } } } },
+                  "google": { "models": { "gemini-4-neon": { "cost": { "input": 3, "output": 15, "cache_read": 0.15 } } } },
+                  "xai": { "models": { "grok-4-7": { "cost": { "input": 2, "output": 6, "cache_read": 0.5 } } } }
+                }
+                """;
+
+            // No project-key resolver here: the plugin itself must attribute the workspace cwd to the project root.
+            var guard = new UsageBudgetGuard(new UsageBudgetSettings
+            {
+                Enabled = true,
+                Action = UsageBudgetActions.PauseAllAgents,
+                PerProjectDailyLimits = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase) { ["/repo/app"] = 0.01 },
+            });
+            await using var harness = new Harness
+            {
+                BudgetGuard = guard,
+                PriceCatalog = _ => Task.FromResult<Stream>(new MemoryStream(Encoding.UTF8.GetBytes(priceJson))),
+            };
+            CopyDirectory(PackageSource(), Path.Combine(harness.BuiltinRoot, Id));
+            var pluginCatalog = new PluginCatalog(harness.Paths, harness.State, PluginHostInfo.Current(new SemanticVersion(1, 0, 0)),
+                new PluginCatalogOptions { BuiltinRoots = [harness.BuiltinRoot] });
+            var agentCatalog = new AgentCatalog(harness);
+            harness.ExtraModules.Add(new FakeAgents(includeFsScopes: false));
+            harness.ExtraModules.Add(new ProjectsModule(new EmptyProjectContext(
+                [new PluginProjectInfo("project-app", "App", "/repo/app", null, WorkspacePaths: ["/repo/app-ws"])])));
+            harness.ExtraModules.Add(new FsModule(
+                new FileAccessService(), new PluginAccessPolicy(), new NoTrashService(), harness.Paths, harness,
+                new EmptyProjectContext(), agentCatalog, pluginCatalog, home: new UserHome(home)));
+
+            var manager = await harness.StartAsync();
+            await manager.FireAsync("onAgentInstalled:claude");
+            await Harness.WaitUntil(() => manager.Find(Id)?.State is PluginHostState.Running or PluginHostState.Failed);
+            var plugin = manager.Find(Id)!;
+            Assert.True(plugin.State == PluginHostState.Running, plugin.LastError);
+
+            // The plugin scans ~2 s after activation and reports the spend again when the scan lands.
+            await Harness.WaitUntil(() => guard.CurrentSpend.PerProjectTodayUsd is { Count: >= 3 }, 15_000,
+                () => $"perProjectToday = {System.Text.Json.JsonSerializer.Serialize(guard.CurrentSpend.PerProjectTodayUsd)}");
+            var perProject = guard.CurrentSpend.PerProjectTodayUsd!;
+
+            // claude|claude-sonnet-9 in /repo/app: (10000*3 + 500*15 + 5000*0.3)/1e6 = $0.039 -> over the $0.01 limit.
+            Assert.Equal(0.039, perProject["/repo/app"], 3);
+            // grok in /repo/other: costUsdTicks is exact ($0.50).
+            Assert.Equal(0.5, perProject["/repo/other"], 3);
+            // agy with no recorded directory: (10000*3 + 500*15 + 20000*0.15)/1e6 = $0.0405 under "?".
+            Assert.Equal(0.0405, perProject["?"], 3);
+
+            // And the project limit actually trips through the whole chain.
+            var status = guard.CurrentStatus;
+            Assert.True(status.IsTripped);
+            Assert.Equal("project", status.Scope);
+            Assert.Equal("/repo/app", status.ScopeKey);
+        }
+        finally
+        {
+            try { Directory.Delete(home, true); } catch (IOException) { }
+        }
+    }
+
     private static JsonNode? FindButtonByIcon(JsonNode? node, string icon)
     {
         if (node is not JsonObject obj) return null;
@@ -643,10 +759,10 @@ public sealed class AgentUsagePluginTests
         return null;
     }
 
-    private sealed class EmptyProjectContext : IPluginProjectContext
+    private sealed class EmptyProjectContext(IReadOnlyList<PluginProjectInfo>? all = null) : IPluginProjectContext
     {
         public PluginProjectInfo? Current => null;
-        public IReadOnlyList<PluginProjectInfo> All => [];
+        public IReadOnlyList<PluginProjectInfo> All { get; } = all ?? [];
         public event EventHandler? CurrentChanged { add { } remove { } }
     }
 
@@ -707,6 +823,7 @@ public sealed class AgentUsagePluginTests
                 {
                     ("claude", "Claude Code"), ("codex", "Codex CLI"), ("agy", "Antigravity CLI"),
                     ("copilot", "GitHub Copilot CLI"), ("grok", "Grok CLI"), ("cursor", "Cursor"), ("opencode", "OpenCode"),
+                    ("devin", "Devin CLI"),
                 })
                 {
                     list.Add((JsonNode)new JsonObject { ["id"] = id, ["name"] = name, ["installed"] = true });
@@ -762,6 +879,8 @@ public sealed class AgentUsagePluginTests
                             : JsonNode.Parse($$"""{ "quotaSnapshots": { "premium_interactions": { "entitlementRequests": 300, "usedRequests": 60, "remainingPercentage": 80, "resetDate": "{{futureWeekIso}}" } } }"""),
                     },
                     "cursor" => new JsonObject { ["ok"] = true, ["account"] = "", ["data"] = new JsonObject { ["subscriptionTier"] = "pro" } },
+                    // `devin auth status` after key-value parsing and selection; the email and team id never leave the host.
+                    "devin" => new JsonObject { ["ok"] = true, ["account"] = "", ["completedAt"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ["data"] = JsonNode.Parse("""{ "account": { "tier": "Devin Pro", "plan": "Pro" } }""") },
                     // claude auth status --json, as this machine answered (the e-mail is not selected by the probe).
                     "claude" => new JsonObject { ["ok"] = true, ["account"] = call.String("account") ?? "", ["data"] = JsonNode.Parse("""{ "loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max", "planTier": "max_20x" }""") },
                     _ => new JsonObject { ["ok"] = false, ["error"] = "NotDeclared" },

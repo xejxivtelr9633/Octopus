@@ -132,7 +132,7 @@
     <unit id="SettingsDefaultPermission"><segment><source>Default permission</source><target state="translated">默认权限</target></segment></unit>
     <unit id="SettingsDefaultPermissionHint"><segment><source>Used by every agent that has no permission of its own</source><target state="translated">未单独设置权限的智能体都使用它</target></segment></unit>
     <unit id="SettingsUseSystemProxy"><segment><source>Use the system proxy</source><target state="translated">使用系统代理</target></segment></unit>
-    <unit id="SettingsUseSystemProxyHint"><segment><source>Agents started here go through the system proxy. A proxy already set in the agent's environment (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY) is kept. Takes effect on the next start.</source><target state="translated">在这里启动的智能体会走系统代理。智能体环境里已经设置的代理（HTTP_PROXY、HTTPS_PROXY、ALL_PROXY）会保留，不会被覆盖。下次启动时生效。</target></segment></unit>
+    <unit id="SettingsUseSystemProxyHint"><segment><source>Agents and terminals started here go through the system proxy. A proxy already set in the environment (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY) is kept. Takes effect on the next start.</source><target state="translated">在这里启动的智能体和终端会走系统代理。环境里已经设置的代理（HTTP_PROXY、HTTPS_PROXY、ALL_PROXY）会保留，不会被覆盖。下次启动时生效。</target></segment></unit>
     <unit id="SettingsFullAccessWarningTitle"><segment><source>Full access skips every approval</source><target state="translated">完全访问会跳过所有审批</target></segment></unit>
     <unit id="SettingsFullAccessWarning"><segment><source>Agents on this level run commands and change files without asking and without a sandbox. Use it only in projects you trust.</source><target state="translated">使用该档位的智能体会不经询问、不受沙箱限制地执行命令和修改文件，请只在可信的项目中使用。</target></segment></unit>
     <unit id="SettingsRescan"><segment><source>Scan again</source><target state="translated">重新扫描</target></segment></unit>
@@ -1799,6 +1799,8 @@
     <unit id="ProvidersApiKeySavedHint"><segment><source>Stored securely in OS Keychain</source><target state="translated">已加密存入系统密钥库</target></segment></unit>
     <unit id="ProvidersIsolateDirLabel"><segment><source>Isolate agent config dir (avoid OAuth conflict)</source><target state="translated">隔离智能体配置目录（避免与官方 OAuth 冲突）</target></segment></unit>
     <unit id="ProvidersAllowRemoteTunnelLabel"><segment><source>Allow encrypted tunnel sharing to remote hosts</source><target state="translated">允许经加密隧道共享给远程控制的主机（远程零密钥）</target></segment></unit>
+    <unit id="ProvidersAutoModeServerLabel"><segment><source>Enable Claude Code server-side Auto Mode classifier</source><target state="translated">启用 Claude Code 服务端 Auto 模式分类器</target></segment></unit>
+    <unit id="ProvidersAutoModeServerHint"><segment><source>Disabled by default (sets CLAUDE_CODE_AUTO_MODE_SERVER=0) to avoid incompatible gateway warnings. Enable only if this provider supports Anthropic safeguards pass-through.</source><target state="translated">默认禁用（注入 CLAUDE_CODE_AUTO_MODE_SERVER=0），避免自定义网关触发兼容性警告；仅当该提供商支持 Anthropic safeguards 透传时开启。</target></segment></unit>
     <unit id="ProvidersModelsHeading"><segment><source>Managed Models</source><target state="translated">托管模型目录</target></segment></unit>
     <unit id="ProvidersFetchModels"><segment><source>Fetch /models</source><target state="translated">拉取 /models</target></segment></unit>
     <unit id="ProvidersAddModel"><segment><source>Add Model</source><target state="translated">添加模型</target></segment></unit>
@@ -1815,5 +1817,118 @@
     <unit id="BackendOtherProvidersGroup"><segment><source>From other providers</source><target state="translated">来自其他兼容提供商</target></segment></unit>
     <unit id="BotSettingsDefaultModel"><segment><source>Default model</source><target state="translated">默认模型</target></segment></unit>
     <unit id="BotSettingsModelFollowAgent"><segment><source>Agent default</source><target state="translated">跟随智能体默认</target></segment></unit>
+    <unit id="AccountCloudSectionTitle"><segment><source>Octopus Cloud</source><target state="translated">Octopus Cloud 云主机</target></segment></unit>
+    <unit id="AccountCloudSectionHint"><segment><source>Your managed remote cloud computer running headless Octopus.</source><target state="translated">由平台托管的无界面远程云主机，默认信任同账号设备。</target></segment></unit>
+    <unit id="AccountCloudFreeTitle"><segment><source>Free Cloud Computer</source><target state="translated">免费云主机</target></segment></unit>
+    <unit id="AccountCloudFreeSpec"><segment><source>2 vCPU · 4 GB RAM · 20 GB disk · 100 GB/mo · auto-hibernates after 30 min idle</source><target state="translated">2 核 · 4G 内存 · 20G 磁盘 · 100G/月流量 · 空闲 30 分钟自动休眠</target></segment></unit>
+    <unit id="AccountCloudProvision"><segment><source>Provision Free Cloud</source><target state="translated">免费开通云主机</target></segment></unit>
+    <unit id="AccountCloudStart"><segment><source>Start</source><target state="translated">启动</target></segment></unit>
+    <unit id="AccountCloudStop"><segment><source>Hibernate</source><target state="translated">休眠</target></segment></unit>
+    <unit id="AccountCloudReset"><segment><source>Reset OS</source><target state="translated">重置系统</target></segment></unit>
+    <unit id="AccountCloudDelete"><segment><source>Delete</source><target state="translated">删除</target></segment></unit>
+    <unit id="AccountCloudConfirmReset"><segment><source>Resetting reinstalls the system layer while preserving /home/octo. Continue?</source><target state="translated">重置将用最新镜像重建系统层，/home/octo 数据会保留，确认继续？</target></segment></unit>
+    <unit id="AccountCloudConfirmDelete"><segment><source>Deleting permanently removes this cloud computer and all its files. Continue?</source><target state="translated">删除将永久清除该云主机及全部文件，无法恢复，确认继续？</target></segment></unit>
+    <unit id="AccountCloudConfirmAction"><segment><source>Confirm</source><target state="translated">确认</target></segment></unit>
+    <unit id="AccountCloudStateRunning"><segment><source>Running</source><target state="translated">运行中</target></segment></unit>
+    <unit id="AccountCloudStateHibernated"><segment><source>Hibernated</source><target state="translated">已休眠</target></segment></unit>
+    <unit id="AccountCloudStateStarting"><segment><source>Starting…</source><target state="translated">正在唤醒…</target></segment></unit>
+    <unit id="AccountCloudStateProvisioning"><segment><source>Provisioning…</source><target state="translated">正在开通…</target></segment></unit>
+    <unit id="AccountCloudStateStopping"><segment><source>Hibernating…</source><target state="translated">正在休眠…</target></segment></unit>
+    <unit id="AccountCloudStateFailed"><segment><source>Failed</source><target state="translated">异常</target></segment></unit>
+    <unit id="AccountCloudStateSuspended"><segment><source>Suspended</source><target state="translated">已暂停</target></segment></unit>
+    <unit id="AccountCloudThrottled"><segment><source>Throttled</source><target state="translated">已限速</target></segment></unit>
+    <unit id="AccountCloudUsageSummary"><segment><source>Traffic {0} / {1} · Disk {2} / {3}</source><target state="translated">本月流量 {0} / {1} · 磁盘 {2} / {3}</target></segment></unit>
+    <unit id="AccountCloudWakeDevice"><segment><source>Wake</source><target state="translated">唤醒</target></segment></unit>
+    <unit id="AccountCloudDeviceBadge"><segment><source>Cloud</source><target state="translated">云主机</target></segment></unit>
+    <unit id="AccountCloudActionFailed"><segment><source>Cloud request failed: {0}</source><target state="translated">云主机操作失败：{0}</target></segment></unit>
+    <unit id="AccountCloudAutoStart"><segment><source>Auto-start Cloud when signed in</source><target state="translated">登录账号时默认启动云主机</target></segment></unit>
+    <unit id="AccountCloudAutoStartHint"><segment><source>Automatically start your Octopus Cloud computer on launch or sign-in.</source><target state="translated">打开客户端或登录账号后自动预热/唤醒你的 Octopus Cloud 云主机。</target></segment></unit>
+    <unit id="AccountCloudConnectDevice"><segment><source>Connect</source><target state="translated">直接连接</target></segment></unit>
+    <unit id="AccountCloudOpenWorkspace"><segment><source>Open workspace</source><target state="translated">打开工作区</target></segment></unit>
+    <unit id="AccountCloudStageScheduling"><segment><source>Scheduling sandbox node…</source><target state="translated">正在调度云节点…</target></segment></unit>
+    <unit id="AccountCloudStageStartingContainer"><segment><source>Starting cloud container…</source><target state="translated">正在启动云容器…</target></segment></unit>
+    <unit id="AccountCloudStageWaitingHost"><segment><source>Waiting for Octopus Host to come online…</source><target state="translated">正在等待云主机上线…</target></segment></unit>
+    <unit id="AccountCloudStageStoppingContainer"><segment><source>Saving workspace &amp; hibernating…</source><target state="translated">正在保存数据并休眠…</target></segment></unit>
+    <unit id="DeviceCloudHibernated"><segment><source>Hibernated · Click to wake</source><target state="translated">已休眠 · 点击唤醒</target></segment></unit>
+    <unit id="DeviceCloudStarting"><segment><source>Waking cloud computer…</source><target state="translated">正在唤醒云主机…</target></segment></unit>
+    <unit id="DeviceCloudProvisioning"><segment><source>Provisioning cloud computer…</source><target state="translated">正在开通云主机…</target></segment></unit>
+    <unit id="DeviceCloudStopping"><segment><source>Hibernating…</source><target state="translated">正在休眠…</target></segment></unit>
+    <unit id="DeviceCloudTapToWake"><segment><source>Wake &amp; Connect</source><target state="translated">唤醒并连接</target></segment></unit>
+    <unit id="DeviceCloudWakingBanner"><segment><source>Waking Octopus Cloud ({0})…</source><target state="translated">正在唤醒云主机（{0}）…</target></segment></unit>
+    <unit id="DeviceCloudIdleWarning"><segment><source>Cloud computer will hibernate in {0} min due to inactivity.</source><target state="translated">云主机因空闲将在 {0} 分钟后休眠。</target></segment></unit>
+    <unit id="DeviceCloudKeepRunning"><segment><source>Keep running</source><target state="translated">保持运行</target></segment></unit>
+    <unit id="CoWorkPromptTitle"><segment><source>Link CoWork to unlock model quota</source><target state="translated">绑定 CoWork，直接使用模型额度</target></segment></unit>
+    <unit id="CoWorkPromptSubtitle"><segment><source>Share your CoWork balance across all agents automatically</source><target state="translated">无需手动配 Key，所有智能体自动共享余额</target></segment></unit>
+    <unit id="CoWorkPromptLink"><segment><source>Link Now</source><target state="translated">立即绑定</target></segment></unit>
+    <unit id="CoWorkPromptClose"><segment><source>Close</source><target state="translated">关闭</target></segment></unit>
+    <unit id="CoWorkPromptSnoozeDays"><segment><source>Remind in {0}d</source><target state="translated">{0} 天后再提醒</target></segment></unit>
+    <unit id="CoWorkPromptDismissForever"><segment><source>Don't show again</source><target state="translated">不再提示</target></segment></unit>
+    <unit id="CoWorkPromptOpenedTitle"><segment><source>Opening CoWork linking page…</source><target state="translated">已打开 CoWork 绑定页面</target></segment></unit>
+    <unit id="CoWorkPromptOpenedDetail"><segment><source>Model quota activates automatically once linked</source><target state="translated">完成授权后，模型额度将自动同步生效</target></segment></unit>
+    <unit id="ProvidersWizardPickTemplateTitle"><segment><source>Choose a Provider Template</source><target state="translated">选择模版提供商</target></segment></unit>
+    <unit id="ProvidersWizardPickTemplateSubtitle"><segment><source>Pick a pre-configured template to auto-fill protocol, endpoint, and models, or start from a blank custom provider.</source><target state="translated">选择预置模版自动填充协议、端点与推荐模型，或从空白自定义网关开始。</target></segment></unit>
+    <unit id="ProvidersWizardStep1"><segment><source>1. Pick Template</source><target state="translated">1. 选择模版</target></segment></unit>
+    <unit id="ProvidersWizardStep2"><segment><source>2. Key &amp; Models</source><target state="translated">2. 填写密钥与模型</target></segment></unit>
+    <unit id="ProvidersWizardBackToList"><segment><source>Back to Providers</source><target state="translated">返回列表</target></segment></unit>
+    <unit id="ProvidersWizardChangeTemplate"><segment><source>Change Template</source><target state="translated">更换模版</target></segment></unit>
+    <unit id="ProvidersWizardUseTemplate"><segment><source>Use Template →</source><target state="translated">使用模版 →</target></segment></unit>
+    <unit id="ProvidersWizardSearchPlaceholder"><segment><source>Search templates, models, or endpoints…</source><target state="translated">搜索模版名称、模型 ID 或地址…</target></segment></unit>
+    <unit id="ProvidersWizardFilterByAgent"><segment><source>Agent:</source><target state="translated">兼容智能体：</target></segment></unit>
+    <unit id="ProvidersWizardResetFilters"><segment><source>Reset Filters</source><target state="translated">重置筛选</target></segment></unit>
+    <unit id="ProvidersWizardNoMatchTitle"><segment><source>No matching provider templates</source><target state="translated">未找到匹配的模版提供商</target></segment></unit>
+    <unit id="ProvidersWizardNoMatchHint"><segment><source>Try another keyword or reset filters, or start with a custom gateway below.</source><target state="translated">试试更换关键词或重置筛选，也可以直接使用下方自定义网关创建。</target></segment></unit>
+    <unit id="ProvidersWizardBlankTitle"><segment><source>Blank Custom Provider</source><target state="translated">从空白自定义创建</target></segment></unit>
+    <unit id="ProvidersWizardBlankSubtitle"><segment><source>For corporate gateways, NewAPI / OneAPI, LiteLLM, or any private API endpoint.</source><target state="translated">适用于企业内网网关、NewAPI / OneAPI、LiteLLM 或其他私有协议端点。</target></segment></unit>
+    <unit id="ProvidersWizardBlankAction"><segment><source>Create Custom →</source><target state="translated">立即创建 →</target></segment></unit>
+    <unit id="ProvidersWizardFeaturedBadge"><segment><source>Popular</source><target state="translated">推荐</target></segment></unit>
+    <unit id="ProvidersWizardNoKeyBadge"><segment><source>No Key</source><target state="translated">免 Key</target></segment></unit>
+    <unit id="ProvidersWizardGetApiKey"><segment><source>Get API Key ↗</source><target state="translated">获取 API Key ↗</target></segment></unit>
+    <unit id="ProvidersWizardConnectionHeading"><segment><source>Connection &amp; Credentials</source><target state="translated">连接与凭证</target></segment></unit>
+    <unit id="ProvidersWizardAdvancedHeading"><segment><source>Advanced, Isolation &amp; Tunnel</source><target state="translated">高级配置、安全隔离与远程隧道</target></segment></unit>
+    <unit id="ProvidersWizardAppliesToHeading"><segment><source>Compatible Agents</source><target state="translated">保存后将生效于</target></segment></unit>
+    <unit id="ProvidersWizardAppliesToHint"><segment><source>Once saved, this provider appears in the source picker when launching any of these agents.</source><target state="translated">保存后，在工作区点击「+」启动上述智能体时将立即可选此提供商。</target></segment></unit>
+    <unit id="ProvidersWizardPinHeading"><segment><source>Quick Launch Pin</source><target state="translated">快捷启动置顶</target></segment></unit>
+    <unit id="ProvidersWizardPinLabel"><segment><source>Pin to "+" quick launch menu</source><target state="translated">加入「+」菜单置顶区</target></segment></unit>
+    <unit id="ProvidersWizardPinHint"><segment><source>One-click launch with the first compatible agent and default model.</source><target state="translated">自动以首个兼容智能体与默认模型生成一键秒开入口。</target></segment></unit>
+    <unit id="ProvidersWizardPreviewHeading"><segment><source>Live Materialization Preview</source><target state="translated">物化环境实时预览</target></segment></unit>
+    <unit id="ProvidersWizardSaveAndEnable"><segment><source>Save &amp; Enable</source><target state="translated">完成并保存</target></segment></unit>
+    <unit id="ProvidersWizardPreviousStep"><segment><source>Previous</source><target state="translated">上一步</target></segment></unit>
+    <unit id="SettingsCacheGroup"><segment><source>Storage &amp; Cache</source><target state="translated">存储与缓存</target></segment></unit>
+    <unit id="SettingsCacheUsage"><segment><source>Cache usage</source><target state="translated">缓存用量</target></segment></unit>
+    <unit id="SettingsCacheUsageHint"><segment><source>Local disk and memory cache for Markdown images and cross-machine remote files to avoid repeated transfers.</source><target state="translated">用于缓存 Markdown 图片和跨机器访问的远程文件，减少重复拉取并支持离线回退。</target></segment></unit>
+    <unit id="SettingsCacheUsageSummary"><segment><source>{0} used / {1} limit</source><target state="translated">已用 {0} / 上限 {1}</target></segment></unit>
+    <unit id="SettingsCacheUsageDetail"><segment><source>Images {0} · Remote files {1} · Memory {2}</source><target state="translated">图片 {0} · 远程文件 {1} · 内存 {2}</target></segment></unit>
+    <unit id="SettingsCacheUsageLoading"><segment><source>Calculating…</source><target state="translated">正在统计…</target></segment></unit>
+    <unit id="SettingsCacheLimit"><segment><source>Image cache limit</source><target state="translated">图片缓存上限</target></segment></unit>
+    <unit id="SettingsCacheLimitHint"><segment><source>Maximum disk space for cached Markdown and cross-machine images. Older entries are evicted automatically (LRU).</source><target state="translated">Markdown 与跨机器图片的磁盘缓存上限，超出后按最近使用时间自动清理。</target></segment></unit>
+    <unit id="SettingsCacheRefresh"><segment><source>Refresh cache usage</source><target state="translated">刷新缓存用量</target></segment></unit>
+    <unit id="SettingsCacheClear"><segment><source>Clear cache</source><target state="translated">清空缓存</target></segment></unit>
+    <unit id="SettingsCacheClearing"><segment><source>Clearing…</source><target state="translated">清空中…</target></segment></unit>
+    <unit id="SettingsCacheCleared"><segment><source>Cache cleared</source><target state="translated">已清空缓存</target></segment></unit>
+    <unit id="TerminalCollabPasteCancelled"><segment><source>Collaboration paste was cancelled before submit. Clear the terminal prompt or restart, then confirm when input is clean.</source><target state="translated">协作粘贴在提交前被取消。请先清空终端输入或重启终端，再确认输入已清空。</target></segment></unit>
+    <unit id="TerminalCollabMarkInputClean"><segment><source>Input is clean</source><target state="translated">输入已清空</target></segment></unit>
+    <unit id="TerminalCollabRecoveryFocusHint"><segment><source>Press {0} to focus actions.</source><target state="translated">按 {0} 聚焦操作。</target></segment></unit>
+    <unit id="SettingsNavSandboxes"><segment><source>Sandboxes</source><target state="translated">沙盒</target></segment></unit>
+    <unit id="SandboxProviderAppleContainer"><segment><source>Apple Container (macOS)</source><target state="translated">Apple Container (macOS)</target></segment></unit>
+    <unit id="SandboxProviderRemoteDocker"><segment><source>Remote Docker</source><target state="translated">远程 Docker (Remote Docker)</target></segment></unit>
+    <unit id="SandboxProviderOpenSandbox"><segment><source>OpenSandbox (Self-hosted Cloud)</source><target state="translated">自建 OpenSandbox 云端</target></segment></unit>
+    <unit id="SandboxProviderOctopusCloud"><segment><source>Octopus Cloud (Managed Host)</source><target state="translated">Octopus Cloud (官方免费云主机)</target></segment></unit>
+    <unit id="SandboxNetworkAllow"><segment><source>Allow network (default)</source><target state="translated">允许联网（默认，可安装依赖）</target></segment></unit>
+    <unit id="SandboxNetworkEgressOnly"><segment><source>Egress only (block LAN &amp; metadata)</source><target state="translated">仅出站访问（隔离内网与元数据）</target></segment></unit>
+    <unit id="SandboxNetworkDeny"><segment><source>Deny network (offline)</source><target state="translated">完全断网（高安全隔离）</target></segment></unit>
+    <unit id="SandboxGitWorktreeEnabled"><segment><source>Enable Git in container (scoped .git mount)</source><target state="translated">允许容器内 Git 操作（受控挂载 .git）</target></segment></unit>
+    <unit id="SandboxGitHostOnly"><segment><source>Host Git only (do not mount .git)</source><target state="translated">仅宿主机 Git（容器内禁止访问 .git）</target></segment></unit>
+    <unit id="SandboxLifecycleEphemeral"><segment><source>Ephemeral (destroy on worktree removal)</source><target state="translated">一次性（删除 Worktree / 空闲后销毁）</target></segment></unit>
+    <unit id="SandboxLifecycleReusable"><segment><source>Reusable (stop and keep until reset)</source><target state="translated">可复用（停止后保留，手动重置）</target></segment></unit>
+    <unit id="SandboxWorktreeModePerWorktree"><segment><source>One sandbox per Git worktree (recommended)</source><target state="translated">每个 Worktree 独立一个沙盒（推荐）</target></segment></unit>
+    <unit id="SandboxWorktreeModeShared"><segment><source>Shared sandbox across project</source><target state="translated">整个项目共享一个沙盒</target></segment></unit>
+    <unit id="SandboxCloudNoPerWorktreeNotice"><segment><source>Official Octopus Cloud currently provides a single managed cloud host and does not support per-worktree sandboxes. Use a local container provider (Docker, Podman, Apple Container) or self-hosted OpenSandbox for 1-worktree-1-sandbox isolation.</source><target state="translated">官方免费 Octopus Cloud 当前为单实例云主机工作区，暂不支持「每个 Worktree 对应一个独立沙盒」。如需多 Worktree 并发容器隔离，请使用本机 Docker / Podman / Apple Container 或自建 OpenSandbox 后端。</target></segment></unit>
+    <unit id="HideProject"><segment><source>Hide</source><target state="translated">隐藏</target></segment></unit>
+    <unit id="UnhideProject"><segment><source>Show in sidebar</source><target state="translated">取消隐藏</target></segment></unit>
+    <unit id="PluginMarketplace"><segment><source>Plugin Marketplace</source><target state="translated">插件市场</target></segment></unit>
+    <unit id="PinPluginMarketplace"><segment><source>Pin to sidebar</source><target state="translated">钉选到左下角常驻</target></segment></unit>
+    <unit id="UnpinPluginMarketplace"><segment><source>Unpin from sidebar</source><target state="translated">取消钉选（收起到三点）</target></segment></unit>
+    <unit id="RailOverflowMore"><segment><source>More (Hidden projects &amp; Marketplace)</source><target state="translated">更多（隐藏项目与插件市场）</target></segment></unit>
+    <unit id="SettingsKeyTogglePluginMarketplace"><segment><source>Toggle Plugin Marketplace</source><target state="translated">切换插件市场</target></segment></unit>
   </file>
 </xliff>

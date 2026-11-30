@@ -29,6 +29,8 @@ public sealed class Project
     /// </summary>
     public string? Image { get; set; }
     public bool IsExpanded { get; set; } = true;
+    /// <summary>When true, the project is tucked into the rail's bottom-left overflow drawer instead of the main project rail.</summary>
+    public bool IsHidden { get; set; }
     /// <summary>The <see cref="ProjectGroup"/> the project's square sits in on the rail; null: no group.</summary>
     public string? GroupId { get; set; }
     /// <summary>The item that last had focus.</summary>
@@ -44,6 +46,8 @@ public sealed class Project
     public Dictionary<string, string> AgentAccounts { get; set; } = [];
     /// <summary>Project-level default backend ref (<c>account:*</c>, <c>provider:*</c>, or <c>tunnel:*</c>) per agent id (design/20-模型提供商与模型托管.md §3.2).</summary>
     public Dictionary<string, string> AgentBackends { get; set; } = [];
+    /// <summary>Project-level sandbox execution configuration and per-worktree isolation mode (design/22-沙盒与Worktree隔离执行环境.md §3.1).</summary>
+    public Sandboxes.ProjectSandboxConfig? Sandbox { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 }
 

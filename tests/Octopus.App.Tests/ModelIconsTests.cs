@@ -82,6 +82,9 @@ public class ModelIconsTests
     [InlineData("phi-4", null, null, null, "microsoft")]
     [InlineData("amazon/nova-pro-v1", null, null, null, "nova")]
     [InlineData("composer-2.5", null, null, "cursor", "cursor")]
+    [InlineData("swe-2-1-medium", null, null, "devin", "devin")]
+    [InlineData("swe-2-1-xhigh", "SWE-2.1 XHigh", null, "devin", "devin")]
+    [InlineData("default", "Default (recommended)", "SWE-2.1 Medium", "devin", "devin")]
     [InlineData("step-2-16k", null, null, null, "stepfun")]
     // Neutral / unknown models fall back cleanly without false positives on prose descriptions
     [InlineData(null, "Agent default", null, "claude", null)]

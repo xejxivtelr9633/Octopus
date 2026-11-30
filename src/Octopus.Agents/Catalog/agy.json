@@ -124,6 +124,12 @@
     "strategy": "env",
     "apiKeyEnv": "GEMINI_API_KEY"
   },
+  // --settings accepts settings.json keys for one session, not mcpServers. agy mcp writes one global config and
+  // agy plugin install writes the shared ~/.gemini/config/plugins, so there is no private per-session route.
+  "cliMcp": {
+    "mode": "unsupported",
+    "note": "agy --settings does not take mcpServers; agy mcp writes one global config and agy plugin install writes ~/.gemini/config/plugins. No private per-session route (agy 1.5.19 --help)."
+  },
   "acp": {
     "mode": "native",
     "args": [

@@ -41,6 +41,24 @@
                            IsLabelVisible="False"
                            Placeholder="{l:AppLangResource SettingsFontPlaceholder}" />
             </arc:SettingsRow>
+            <arc:SettingsRow Header="{Binding TerminalLightThemeHeader}"
+                             settings:SettingHelp.Tip="{Binding TerminalThemeHint}"
+                             IsVisible="{Binding HasPluginThemes}">
+                <arc:Select AutoScrollToSelectedItem="False" Size="Small"
+                            HorizontalAlignment="Stretch"
+                            AutomationProperties.Name="{Binding TerminalLightThemeHeader}"
+                            ItemsSource="{Binding TerminalLightThemes}"
+                            SelectedValue="{Binding TerminalLightTheme, Mode=TwoWay}" />
+            </arc:SettingsRow>
+            <arc:SettingsRow Header="{Binding TerminalDarkThemeHeader}"
+                             settings:SettingHelp.Tip="{Binding TerminalThemeHint}"
+                             IsVisible="{Binding HasPluginThemes}">
+                <arc:Select AutoScrollToSelectedItem="False" Size="Small"
+                            HorizontalAlignment="Stretch"
+                            AutomationProperties.Name="{Binding TerminalDarkThemeHeader}"
+                            ItemsSource="{Binding TerminalDarkThemes}"
+                            SelectedValue="{Binding TerminalDarkTheme, Mode=TwoWay}" />
+            </arc:SettingsRow>
             <arc:SettingsRow Header="{l:AppLangResource SettingsFontSize}"
                              settings:SettingHelp.Tip="{l:AppLangResource SettingsFontSizeHint}">
                 <arc:NumberField Value="{Binding FontSize, Mode=TwoWay}"
@@ -71,6 +89,38 @@
                 <arc:Switch IsChecked="{Binding ConfirmMultilinePaste, Mode=TwoWay}"
                             HorizontalAlignment="Right"
                             AutomationProperties.Name="{l:AppLangResource SettingsPasteConfirm}" />
+            </arc:SettingsRow>
+            <arc:SettingsRow Header="{Binding InlineImagesHeader}"
+                             settings:SettingHelp.Tip="{Binding InlineImagesHint}">
+                <arc:Switch IsChecked="{Binding EnableInlineImages, Mode=TwoWay}"
+                            HorizontalAlignment="Right"
+                            AutomationProperties.Name="{Binding InlineImagesHeader}" />
+            </arc:SettingsRow>
+            <arc:SettingsRow Header="{Binding InlineImageMemoryHeader}"
+                             settings:SettingHelp.Tip="{Binding InlineImageMemoryHint}"
+                             IsVisible="{Binding EnableInlineImages}">
+                <arc:NumberField Value="{Binding InlineImageMaxMemoryMb, Mode=TwoWay}"
+                                 Minimum="4"
+                                 Maximum="256"
+                                 Step="4"
+                                 UseGrouping="False"
+                                 Size="Small"
+                                 HorizontalAlignment="Left"
+                                 Width="140"
+                                 Label="{Binding InlineImageMemoryHeader}"
+                                 IsLabelVisible="False" />
+            </arc:SettingsRow>
+            <arc:SettingsRow Header="{Binding ShellIntegrationHeader}"
+                             settings:SettingHelp.Tip="{Binding ShellIntegrationHint}">
+                <arc:Switch IsChecked="{Binding EnableShellIntegration, Mode=TwoWay}"
+                            HorizontalAlignment="Right"
+                            AutomationProperties.Name="{Binding ShellIntegrationHeader}" />
+            </arc:SettingsRow>
+            <arc:SettingsRow Header="{Binding ShellIntegrationSnippetHeader}"
+                             IsVisible="{Binding EnableShellIntegration}">
+                <SelectableTextBlock Classes="mono"
+                                     Text="{Binding ShellIntegrationSnippet}"
+                                     TextWrapping="Wrap" />
             </arc:SettingsRow>
         </arc:SettingsGroup>
     </StackPanel>

@@ -231,6 +231,20 @@ internal sealed class RemoteNativeBotGroupSession : IBotGroupService, IBotGroupC
         return RequestAsync((client, ct) => client.StopBotGroupAsync(new BotGroupStopMessage { GroupId = groupId, ThreadId = threadId, BotId = botId }, ct), cancellationToken);
     }
 
+    public async Task StopAllRoomsAsync(string groupId, CancellationToken cancellationToken = default)
+    {
+        CheckGroup(groupId);
+        string?[] rooms = [null, .. (CurrentGroup?.Threads.Select(t => t.Id) ?? [])];
+        await RequestAsync((client, ct) => Task.WhenAll(rooms.Select(thread =>
+            client.StopBotGroupAsync(new BotGroupStopMessage { GroupId = groupId, ThreadId = thread }, ct))), cancellationToken);
+    }
+
+    public Task<BotGroupDefinition> SetPermissionModeAsync(string groupId, string? permissionMode, CancellationToken cancellationToken = default) =>
+        Task.FromException<BotGroupDefinition>(new NotSupportedException("Change group permissions on its owning host."));
+
+    public IReadOnlyList<BotGroupImpactedFile> GetImpactedFiles(string groupId, string? threadId = null) => [];
+    public string? ResolveHandoffContent(string groupId, BotGroupMessage message) => null;
+
     public async Task<bool> ContinueHandoffAsync(string groupId, string pausedMessageId, int extraHops = 3, CancellationToken cancellationToken = default)
     {
         CheckGroup(groupId);

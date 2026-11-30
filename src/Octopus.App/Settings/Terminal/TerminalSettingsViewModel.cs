@@ -1,7 +1,11 @@
+using System.Collections.ObjectModel;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using Octopus.App.Common;
 using Octopus.App.Localization;
+using Octopus.App.Plugins;
+using Octopus.App.Plugins.Settings;
+using Octopus.Core.Plugins;
 using Octopus.Platform;
 using Octopus.Storage;
 using TKCode.Arc;
@@ -9,13 +13,14 @@ using TKCode.Arc.Localization;
 
 namespace Octopus.App.Settings.Terminal;
 
-/// <summary>The terminal page: shell, font, font size and scrollback. Text is saved once typing pauses.</summary>
+/// <summary>The terminal page: shell, font, font size, scrollback, and independent plugin terminal theme.</summary>
 public sealed partial class TerminalSettingsViewModel : ObservableObject, IDisposable
 {
     public const string AutoShell = "auto";
     public const string CustomShell = "custom";
 
     private readonly ISettingsStore _settings;
+    private readonly PluginThemes? _themes;
     private readonly Debouncer _shellDebounce = new();
     private readonly Debouncer _fontDebounce = new();
 
@@ -33,14 +38,22 @@ public sealed partial class TerminalSettingsViewModel : ObservableObject, IDispo
     [ObservableProperty]
     private IReadOnlyList<SelectOption> _shellModes = [];
 
+    [ObservableProperty]
+    private string _terminalLightTheme = "";
+
+    [ObservableProperty]
+    private string _terminalDarkTheme = "";
+
     private string? _detectedShellPath;
     private IReadOnlyList<ShellInfo> _availableShells = [];
     private bool _syncingShellMode;
+    private bool _loadingThemes;
     private bool _disposed;
 
-    public TerminalSettingsViewModel(ISettingsStore settings, IShellResolver shells)
+    public TerminalSettingsViewModel(ISettingsStore settings, IShellResolver shells, PluginThemes? themes = null)
     {
         _settings = settings;
+        _themes = themes;
         var terminal = settings.Current.Terminal;
         // A saved path shows as "custom" until the scan below finds it among the installed shells.
         _shellMode = string.IsNullOrWhiteSpace(terminal.Shell) ? AutoShell : CustomShell;
@@ -48,6 +61,8 @@ public sealed partial class TerminalSettingsViewModel : ObservableObject, IDispo
         _fontFamily = terminal.FontFamily ?? "";
         _detectedShellText = AppLangResources.Get(AppLangResourceKind.SettingsShellDetecting);
         BuildShellModes();
+        RefreshTerminalThemes();
+        _themes?.Changed += OnPluginThemesChanged;
         ArcLanguage.Changed += OnLanguageChanged;
         // The first call may block for a few dozen milliseconds (it can ask the login shell) and listing the installed
         // shells reads files, so both run off the UI thread.
@@ -125,15 +140,75 @@ public sealed partial class TerminalSettingsViewModel : ObservableObject, IDispo
     private void OnLanguageChanged(object? sender, LanguageChangedEventArgs e) => UiContext.Run(() =>
     {
         BuildShellModes();
+        RefreshTerminalThemes();
         OnPropertyChanged(nameof(ShellMode));
+        OnPropertyChanged(nameof(TerminalLightThemeHeader));
+        OnPropertyChanged(nameof(TerminalDarkThemeHeader));
+        OnPropertyChanged(nameof(TerminalThemeHint));
         DetectedShellText = AppLangResources.Format(
             _detectedShellPath is null ? AppLangResourceKind.SettingsShellDetecting : AppLangResourceKind.SettingsShellDetected,
             _detectedShellPath ?? "");
     });
 
+    public ObservableCollection<SelectOption> TerminalLightThemes { get; } = [];
+    public ObservableCollection<SelectOption> TerminalDarkThemes { get; } = [];
+    public bool HasPluginThemes => _themes is not null && _themes.Available.Count > 0;
+    public string TerminalLightThemeHeader => PluginStrings.TerminalLightTheme;
+    public string TerminalDarkThemeHeader => PluginStrings.TerminalDarkTheme;
+    public string TerminalThemeHint => PluginStrings.TerminalThemeHint;
+
+    private void OnPluginThemesChanged(object? sender, EventArgs e) => UiContext.Run(RefreshTerminalThemes);
+
+    private void RefreshTerminalThemes()
+    {
+        if (_themes is null) return;
+        _loadingThemes = true;
+        try
+        {
+            var available = _themes.Available;
+            void Fill(ObservableCollection<SelectOption> target, ThemeAppearance preferred)
+            {
+                target.Clear();
+                target.Add(new SelectOption("", PluginStrings.FollowUiTheme));
+                target.Add(new SelectOption(PluginThemes.BuiltinDefaultTerminalKey, PluginStrings.BuiltinTerminalDefault));
+                foreach (var option in available.Where(o => o.Appearance == preferred))
+                {
+                    target.Add(new SelectOption(option.Key, option.Label));
+                }
+                var oppositeSuffix = preferred == ThemeAppearance.Light
+                    ? PluginText.Get("（深色）", " (Dark)")
+                    : PluginText.Get("（浅色）", " (Light)");
+                foreach (var option in available.Where(o => o.Appearance != preferred))
+                {
+                    target.Add(new SelectOption(option.Key, option.Label + oppositeSuffix));
+                }
+            }
+            Fill(TerminalLightThemes, ThemeAppearance.Light);
+            Fill(TerminalDarkThemes, ThemeAppearance.Dark);
+            TerminalLightTheme = _themes.Choice.TerminalLight ?? "";
+            TerminalDarkTheme = _themes.Choice.TerminalDark ?? "";
+            OnPropertyChanged(nameof(HasPluginThemes));
+        }
+        finally
+        {
+            _loadingThemes = false;
+        }
+    }
+
+    partial void OnTerminalLightThemeChanged(string value)
+    {
+        if (!_loadingThemes) _themes?.ChooseTerminal(ThemeAppearance.Light, value.Length == 0 ? null : value);
+    }
+
+    partial void OnTerminalDarkThemeChanged(string value)
+    {
+        if (!_loadingThemes) _themes?.ChooseTerminal(ThemeAppearance.Dark, value.Length == 0 ? null : value);
+    }
+
     public void Dispose()
     {
         _disposed = true;
+        _themes?.Changed -= OnPluginThemesChanged;
         ArcLanguage.Changed -= OnLanguageChanged;
         FlushPending();
     }
@@ -193,6 +268,65 @@ public sealed partial class TerminalSettingsViewModel : ObservableObject, IDispo
                 return;
             }
             _settings.Update(s => s.Terminal.ConfirmMultilinePaste = value);
+            OnPropertyChanged();
+        }
+    }
+
+    public string InlineImagesHeader => PluginText.Get("终端内联图片", "Terminal inline images");
+    public string InlineImagesHint => PluginText.Get(
+        "支持 Kitty graphics 与 iTerm2 (OSC 1337) 协议，在终端内直接显示图片；关闭时零开销。",
+        "Render images directly in the terminal via Kitty graphics and iTerm2 (OSC 1337). Zero overhead when off.");
+    public string InlineImageMemoryHeader => PluginText.Get("内联图片缓存上限 (MB)", "Inline image cache limit (MB)");
+    public string InlineImageMemoryHint => PluginText.Get(
+        "单个终端可占用的最大图片内存（超出后按 LRU 自动淘汰，防止大图撑爆内存）。",
+        "Maximum memory per terminal for inline images (oldest images are evicted via LRU).");
+
+    public bool EnableInlineImages
+    {
+        get => _settings.Current.Terminal.EnableInlineImages;
+        set
+        {
+            if (value == _settings.Current.Terminal.EnableInlineImages)
+            {
+                return;
+            }
+            _settings.Update(s => s.Terminal.EnableInlineImages = value);
+            OnPropertyChanged();
+        }
+    }
+
+    public decimal InlineImageMaxMemoryMb
+    {
+        get => _settings.Current.Terminal.InlineImageMaxMemoryMb;
+        set
+        {
+            var clamped = (int)Math.Clamp(value, 4, 256);
+            if (clamped == _settings.Current.Terminal.InlineImageMaxMemoryMb)
+            {
+                return;
+            }
+            _settings.Update(s => s.Terminal.InlineImageMaxMemoryMb = clamped);
+            OnPropertyChanged();
+        }
+    }
+
+    public string ShellIntegrationHeader => PluginText.Get("Shell 集成（命令块）", "Shell integration (command blocks)");
+    public string ShellIntegrationHint => PluginText.Get(
+        "自动注入 zsh / bash / fish / PowerShell 的 OSC 133/633 钩子，将终端输出组织为可折叠、可重跑、可按退出码跳转的命令块。",
+        "Injects OSC 133/633 hooks for zsh, bash, fish, and PowerShell to organize output into foldable, runnable command blocks.");
+    public string ShellIntegrationSnippetHeader => PluginText.Get("远程 / SSH 手动集成脚本", "Remote / SSH manual snippet");
+    public string ShellIntegrationSnippet => Octopus.Terminal.ShellIntegration.ShellIntegrationScripts.GetManualSetupSnippet(
+        !string.IsNullOrWhiteSpace(_detectedShellPath)
+            ? Path.GetFileNameWithoutExtension(_detectedShellPath)
+            : (OperatingSystem.IsWindows() ? "pwsh" : "zsh"));
+
+    public bool EnableShellIntegration
+    {
+        get => _settings.Current.Terminal.EnableShellIntegration;
+        set
+        {
+            if (value == _settings.Current.Terminal.EnableShellIntegration) return;
+            _settings.Update(s => s.Terminal.EnableShellIntegration = value);
             OnPropertyChanged();
         }
     }

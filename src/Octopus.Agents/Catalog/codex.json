@@ -122,6 +122,12 @@
     "strategy": "codexHomeOverlay",
     "unsetEnv": ["OPENAI_API_KEY", "OPENAI_BASE_URL"]
   },
+  // -c overrides the config for this process; env_vars names the variables the MCP child inherits, so the bearer
+  // token stays in the child process environment and never appears in argv.
+  "cliMcp": {
+    "mode": "codexConfig",
+    "note": "codex -c mcp_servers.* with env_vars; checked against codex-cli 0.172.0 --help and covered by CollabCredentialsTests. Offline tests only."
+  },
   "acp": {
     "mode": "adapter",
     "dialect": "codex-acp",

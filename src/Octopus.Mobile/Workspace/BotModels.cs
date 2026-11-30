@@ -3,6 +3,8 @@ using CommunityToolkit.Mvvm.ComponentModel;
 
 namespace Octopus.Mobile.Workspace;
 
+public sealed record BotModelChoice(string Id, string Label);
+
 /// <summary>A Bot hosted on a paired <see cref="RemoteHost"/>, with its multi-chat sessions, connectors, and work items.</summary>
 public sealed partial class RemoteBot : ObservableObject
 {
@@ -23,6 +25,8 @@ public sealed partial class RemoteBot : ObservableObject
     [ObservableProperty] public partial string Name { get; set; }
     [ObservableProperty] public partial string Slug { get; set; } = "bot";
     [ObservableProperty] public partial string AgentId { get; set; } = "claude";
+    [ObservableProperty] public partial string? DefaultModelId { get; set; }
+    [ObservableProperty] public partial bool CanEditDefaultModel { get; set; }
     [ObservableProperty] public partial string Color { get; set; } = "#5b5bd6";
     [ObservableProperty] public partial string? Icon { get; set; }
     [ObservableProperty] public partial string? SoulSummary { get; set; }
@@ -64,7 +68,9 @@ public sealed partial class RemoteBotChat : ObservableObject
     public RemoteBot Bot { get; }
     public string Id { get; }
     /// <summary><c>home</c>, <c>chat</c>, <c>automation</c>, or <c>connector</c>.</summary>
-    public string Kind { get; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsHome))]
+    public partial string Kind { get; set; }
     public bool IsHome => string.Equals(Kind, "home", StringComparison.OrdinalIgnoreCase);
 
     [ObservableProperty] public partial string Title { get; set; }

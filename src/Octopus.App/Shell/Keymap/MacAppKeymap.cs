@@ -12,12 +12,18 @@ public sealed class MacAppKeymap : AppKeymapBase
         Add(AppCommand.ToggleRightPanel, Key.B, cmd | KeyModifiers.Alt);
         Add(AppCommand.NewBot, Key.B, cmd | KeyModifiers.Shift);
         AddHint(AppCommand.FindInTerminal, Key.F, cmd);
+        AddHint(AppCommand.EditorFind, Key.F, cmd);
+        AddHint(AppCommand.EditorReplace, Key.F, cmd | KeyModifiers.Alt);
+        AddHint(AppCommand.EditorGoToLine, Key.G, cmd);
+        AddHint(AppCommand.EditorAddNextOccurrence, Key.D, cmd);
+        AddHint(AppCommand.EditorSelectAllOccurrences, Key.L, cmd | KeyModifiers.Shift);
         Add(AppCommand.NewTerminal, Key.T, cmd);
         Add(AppCommand.NewDefaultAgent, Key.T, cmd | KeyModifiers.Alt);
         Add(AppCommand.CloseTab, Key.W, cmd);
         Add(AppCommand.SplitRight, Key.OemBackslash, cmd);
         Add(AppCommand.SplitRight, Key.OemPipe, cmd);
         Add(AppCommand.OpenSettings, Key.OemComma, cmd);
+        Add(AppCommand.TogglePluginMarketplace, Key.X, cmd | KeyModifiers.Shift);
         Add(AppCommand.PreviousTab, Key.OemOpenBrackets, cmd | KeyModifiers.Shift);
         Add(AppCommand.NextTab, Key.OemCloseBrackets, cmd | KeyModifiers.Shift);
         for (var i = 1; i <= 9; i++)

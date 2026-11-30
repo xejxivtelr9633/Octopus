@@ -2,6 +2,7 @@ using Octopus.Core.Agents;
 using Octopus.Core.Bots;
 using Octopus.Core.Plugins;
 using Octopus.Core.Projects;
+using Octopus.Core.Sandboxes;
 using Octopus.Core.Settings;
 
 namespace Octopus.Storage;
@@ -26,6 +27,12 @@ public interface ISettingsStore
 
     /// <summary>Changes <see cref="Current"/> and raises <see cref="Changed"/> at once; the file is written shortly after.</summary>
     void Update(Action<AppSettingsModel> mutate);
+
+    /// <summary>
+    /// Changes <see cref="Current"/> and schedules writing the file without raising <see cref="Changed"/>.
+    /// Use for pure UI persistence (such as active tab or panel sizes) that no other subsystem subscribes to.
+    /// </summary>
+    void UpdateQuiet(Action<AppSettingsModel> mutate) => Update(mutate);
 
     /// <summary>Writes a change that is still waiting to be written, before returning (the end of the app).</summary>
     void Flush();
@@ -114,4 +121,22 @@ public interface IBotGroupStore
 
     /// <summary>Removes a group's persisted transcript file when the group is deleted.</summary>
     void DeleteRoom(string groupId);
+
+    /// <summary>Writes any pending debounced index or room changes to disk immediately (e.g. on shutdown).</summary>
+    void Flush() { }
+}
+
+/// <summary>
+/// Reads and writes <c>sandboxes.json</c>: non-secret metadata for user-configured sandbox profiles
+/// (design/22-沙盒与Worktree隔离执行环境.md §2.2). API keys live in <c>ISecretStore</c>.
+/// </summary>
+public interface ISandboxStore
+{
+    SandboxesDocument Current { get; }
+    event EventHandler? Changed;
+
+    void Load();
+
+    /// <summary>Changes <see cref="Current"/>, normalizes it, and writes the file.</summary>
+    void Update(Action<SandboxesDocument> mutate);
 }

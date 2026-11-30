@@ -30,7 +30,10 @@ public sealed record ComposedTheme(
     string? UiFont,
     string? MonoFont,
     IReadOnlyList<ContrastProblem> Problems,
-    ThemeEffects? Effects = null)
+    ThemeEffects? Effects = null,
+    double? ExplicitCorners = null,
+    IReadOnlyDictionary<string, string>? Workbench = null,
+    ThemeChrome? Chrome = null)
 {
     /// <summary>False when the text would be unreadable: the app keeps the previous theme and shows <see cref="Problems"/>.</summary>
     public bool IsAcceptable => Problems.All(p => !p.Blocking);
@@ -62,10 +65,12 @@ public static class ThemeComposer
         double? corners = null, fontScale = null;
         ThemeDensity? density = null;
         var colors = new Dictionary<string, string>(StringComparer.Ordinal);
+        var workbench = new Dictionary<string, string>(StringComparer.Ordinal);
         var controls = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
         var syntax = new Dictionary<string, string>(StringComparer.Ordinal);
         var app = new Dictionary<string, string>(StringComparer.Ordinal);
         TerminalColors? terminal = null;
+        ThemeChrome? chrome = null;
         ThemeEffects? effects = null;
 
         foreach (var layer in layers)
@@ -77,6 +82,7 @@ public static class ThemeComposer
             uiFont = layer.UiFont ?? uiFont;
             monoFont = layer.MonoFont ?? monoFont;
             Merge(colors, layer.Colors);
+            Merge(workbench, layer.Workbench);
             Merge(syntax, layer.Syntax);
             Merge(app, layer.App);
             foreach (var (control, tokens) in layer.Controls)
@@ -91,6 +97,20 @@ public static class ThemeComposer
                     : new TerminalColors(t.Foreground ?? terminal.Foreground, t.Background ?? terminal.Background,
                         t.Cursor ?? terminal.Cursor, t.Selection ?? terminal.Selection, t.Ansi ?? terminal.Ansi);
             }
+            if (layer.Chrome is { } c)
+            {
+                chrome = chrome is null
+                    ? c
+                    : new ThemeChrome(
+                        c.Layout != ThemeChromeLayout.Docked ? c.Layout : chrome.Layout,
+                        c.IslandMargin ?? chrome.IslandMargin,
+                        c.IslandRadius ?? chrome.IslandRadius,
+                        c.TabStyle != ThemeTabStyle.Default ? c.TabStyle : chrome.TabStyle,
+                        c.ComposerRadius ?? chrome.ComposerRadius,
+                        c.RowRadius ?? chrome.RowRadius,
+                        c.InputStyle != ThemeInputStyle.Default ? c.InputStyle : chrome.InputStyle,
+                        c.StatusBarStyle != ThemeStatusBarStyle.Docked ? c.StatusBarStyle : chrome.StatusBarStyle);
+            }
             if (layer.Effects is { } e)
             {
                 effects = effects is null
@@ -99,16 +119,17 @@ public static class ThemeComposer
                         e.InputGlow ?? effects.InputGlow,
                         e.ChromeGlow ?? effects.ChromeGlow,
                         e.AmbientGrid ?? effects.AmbientGrid,
-                        e.HudCorners || effects.HudCorners);
+                        e.HudCorners || effects.HudCorners,
+                        e.Glass ?? effects.Glass);
             }
         }
 
-        var problems = CheckContrast(colors, terminal, baseColors);
+        var problems = CheckContrast(appearance, colors, terminal, baseColors);
         return new ComposedTheme(
             appearance, accent, corners ?? DefaultCorners, density ?? ThemeDensity.Standard,
             Math.Clamp(fontScale ?? 1.0, ThemeReader.MinFontScale, ThemeReader.MaxFontScale),
             colors, controls.ToDictionary(kv => kv.Key, kv => (IReadOnlyDictionary<string, string>)kv.Value, StringComparer.Ordinal),
-            terminal, syntax, app, uiFont, monoFont, problems, effects);
+            terminal, syntax, app, uiFont, monoFont, problems, effects, corners, workbench, chrome);
     }
 
     private static void Merge(Dictionary<string, string> target, IReadOnlyDictionary<string, string> source)
@@ -120,14 +141,18 @@ public static class ThemeComposer
     /// The pairs of design 07 §7: body text on the window and on surfaces, and terminal text on the terminal must reach
     /// 3:1 or the theme is refused; secondary text and text on the accent should reach 4.5:1.
     /// </summary>
-    private static List<ContrastProblem> CheckContrast(Dictionary<string, string> colors, TerminalColors? terminal, IReadOnlyDictionary<string, string>? baseColors)
+    private static List<ContrastProblem> CheckContrast(ThemeAppearance appearance, Dictionary<string, string> colors, TerminalColors? terminal, IReadOnlyDictionary<string, string>? baseColors)
     {
         string? Token(string name) => colors.GetValueOrDefault(name) ?? baseColors?.GetValueOrDefault(name);
+        // Translucent glass surfaces are composited over a realistic light or dark reference backdrop matching the theme's appearance.
+        var backdrop = appearance == ThemeAppearance.Light
+            ? new ThemeColor(0xE8, 0xEE, 0xF5)
+            : new ThemeColor(0x12, 0x16, 0x20);
         var problems = new List<ContrastProblem>();
         void Check(string fgName, string? fg, string bgName, string? bg, double required, bool blocking)
         {
             if (!ThemeColor.TryParse(fg, out var f) || !ThemeColor.TryParse(bg, out var b)) return;
-            var ratio = ThemeColor.Contrast(f, b);
+            var ratio = ThemeColor.Contrast(f, b, backdrop);
             if (ratio < required) problems.Add(new ContrastProblem(fgName, bgName, Math.Round(ratio, 2), required, blocking));
         }
 

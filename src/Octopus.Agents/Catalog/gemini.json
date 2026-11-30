@@ -23,7 +23,8 @@
         { "id": "pro", "label": "Pro" },
         { "id": "flash", "label": "Flash" },
         { "id": "flash-lite", "label": "Flash Lite" }
-      ]
+      ],
+      "discover": { "args": ["models", "-o", "json"], "parser": "json" }
     },
     "permission": {
       "default": "default",
@@ -51,6 +52,12 @@
     "baseUrlEnv": "GOOGLE_GEMINI_BASE_URL",
     "apiKeyEnv": "GEMINI_API_KEY",
     "unsetEnv": ["GOOGLE_API_KEY"]
+  },
+  // No per-session MCP flag: mcpServers are read from ~/.gemini/settings.json or <project>/.gemini/settings.json.
+  // GEMINI_CLI_HOME relocates credentials too, and project settings still apply, so Octopus leaves both untouched.
+  "cliMcp": {
+    "mode": "unsupported",
+    "note": "No per-session MCP flag: mcpServers live in ~/.gemini/settings.json or <project>/.gemini/settings.json. GEMINI_CLI_HOME also relocates credentials, and project settings still apply."
   },
   "acp": {
     "mode": "native",

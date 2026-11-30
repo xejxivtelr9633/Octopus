@@ -25,6 +25,10 @@ public sealed class PluginContributions
     public IReadOnlyDictionary<string, IReadOnlyList<MenuEntryContribution>> Menus { get; init; } = new Dictionary<string, IReadOnlyList<MenuEntryContribution>>();
     public IReadOnlyList<ConfigurationProperty> Configuration { get; init; } = [];
     public IReadOnlyList<LanguageContribution> Languages { get; init; } = [];
+    /// <summary>Declarative workbench layout presets bundled by a plugin (zero code required).</summary>
+    public IReadOnlyList<LayoutPresetContribution> LayoutPresets { get; init; } = [];
+    /// <summary>Agent skill directories or <c>SKILL.md</c> files bundled by a plugin (zero code required).</summary>
+    public IReadOnlyList<SkillContribution> Skills { get; init; } = [];
 
     // ---- need code
 
@@ -33,15 +37,32 @@ public sealed class PluginContributions
     public IReadOnlyList<EditorContribution> Editors { get; init; } = [];
     public IReadOnlyList<PanelContribution> Panels { get; init; } = [];
     public IReadOnlyList<NamedContribution> SidebarSections { get; init; } = [];
+    /// <summary>Full primary-sidebar layout providers contributed by plugins (e.g. Codex-style or custom navigation).</summary>
+    public IReadOnlyList<SidebarLayoutContribution> SidebarLayouts { get; init; } = [];
+    /// <summary>Bottom status bar items contributed by plugins (e.g. live TPS / cache hit rate telemetry).</summary>
+    public IReadOnlyList<StatusBarContribution> StatusBar { get; init; } = [];
     public IReadOnlyList<NamedContribution> Indicators { get; init; } = [];
     public IReadOnlyList<UsageProviderContribution> UsageProviders { get; init; } = [];
     public IReadOnlyList<NamedContribution> TaskProviders { get; init; } = [];
     public IReadOnlyList<NamedContribution> StatusProviders { get; init; } = [];
+    /// <summary>In-process JS MCP tools hosted by Octopus's unified <c>octopus-plugins</c> loopback MCP gateway.</summary>
+    public IReadOnlyList<McpToolContribution> McpTools { get; init; } = [];
+    /// <summary>External stdio/HTTP/SSE MCP servers injected when launching matching agents (static or dynamically resolved).</summary>
+    public IReadOnlyList<McpServerContribution> McpServers { get; init; } = [];
+    /// <summary>Custom <c>@mention</c> context providers wired into the Agent GUI composer.</summary>
+    public IReadOnlyList<ContextProviderContribution> ContextProviders { get; init; } = [];
+    /// <summary>Pre-launch hooks that augment agent sessions with dynamic MCP servers, instructions, or env vars.</summary>
+    public IReadOnlyList<NamedContribution> LaunchContributors { get; init; } = [];
+    /// <summary>Tool-approval guardrail/audit hooks evaluated before an agent executes a privileged tool.</summary>
+    public IReadOnlyList<NamedContribution> ApprovalHooks { get; init; } = [];
 
     /// <summary>True when the plugin has nothing that needs its code to run.</summary>
     public bool IsDeclarativeOnly =>
         Commands.Count == 0 && Views.Count == 0 && Editors.Count == 0 && Panels.Count == 0 && SidebarSections.Count == 0
-        && Indicators.Count == 0 && UsageProviders.Count == 0 && TaskProviders.Count == 0 && StatusProviders.Count == 0;
+        && SidebarLayouts.Count == 0 && StatusBar.Count == 0
+        && Indicators.Count == 0 && UsageProviders.Count == 0 && TaskProviders.Count == 0 && StatusProviders.Count == 0
+        && McpTools.Count == 0 && ContextProviders.Count == 0 && LaunchContributors.Count == 0 && ApprovalHooks.Count == 0
+        && !McpServers.Any(s => s.Dynamic);
 }
 
 public enum ThemeAppearance
@@ -184,3 +205,81 @@ public sealed record PanelContribution(
 public sealed record NamedContribution(string Id, string? Title, string? Icon, PluginLocalized Localized);
 
 public sealed record UsageProviderContribution(string Id, string Agent);
+
+/// <summary>A full primary-sidebar layout provider contributed by a plugin (<c>contributes.sidebarLayouts</c>).</summary>
+public sealed record SidebarLayoutContribution(
+    string Id,
+    string Title,
+    string? Description,
+    string? Icon,
+    bool HideActivityBar,
+    PluginLocalized Localized);
+
+public enum StatusBarAlignment
+{
+    Left,
+    Right,
+}
+
+/// <summary>A bottom status bar item contributed by a plugin (<c>contributes.statusBar</c>).</summary>
+public sealed record StatusBarContribution(
+    string Id,
+    string Title,
+    string? Icon,
+    StatusBarAlignment Alignment,
+    int Order,
+    PluginLocalized Localized);
+
+/// <summary>A declarative workbench layout preset bundled by a plugin (<c>contributes.layoutPresets</c>).</summary>
+public sealed record LayoutPresetContribution(
+    string Id,
+    string Title,
+    string? Description,
+    bool ShowActivityBar,
+    string SidebarMode,
+    bool ShowRightPanel,
+    bool ShowStatusBar,
+    IReadOnlyList<string> SidebarSections,
+    PluginLocalized Localized);
+
+/// <summary>An Agent Skill folder (containing <c>SKILL.md</c>) bundled inside a plugin (<c>contributes.skills</c>).</summary>
+public sealed record SkillContribution(
+    string Id,
+    string Name,
+    string? Description,
+    string Path,
+    PluginLocalized Localized);
+
+/// <summary>A JS-implemented MCP tool hosted by Octopus's unified <c>octopus-plugins</c> MCP gateway (<c>contributes.mcpTools</c>).</summary>
+public sealed record McpToolContribution(
+    string Id,
+    string Name,
+    string Description,
+    string? InputSchemaJson,
+    IReadOnlyList<string> Agents,
+    string? When,
+    PluginLocalized Localized);
+
+/// <summary>An external or dynamically-resolved MCP server injected when launching agents (<c>contributes.mcpServers</c>).</summary>
+public sealed record McpServerContribution(
+    string Id,
+    string Name,
+    string Transport,
+    string? Command,
+    IReadOnlyList<string> Args,
+    IReadOnlyDictionary<string, string> Env,
+    string? Url,
+    IReadOnlyDictionary<string, string> Headers,
+    IReadOnlyList<string> Agents,
+    string? When,
+    bool Dynamic,
+    PluginLocalized Localized);
+
+/// <summary>A custom <c>@mention</c> context provider wired into the Agent composer (<c>contributes.contextProviders</c>).</summary>
+public sealed record ContextProviderContribution(
+    string Id,
+    string Trigger,
+    string Title,
+    string? Description,
+    string? Icon,
+    PluginLocalized Localized);

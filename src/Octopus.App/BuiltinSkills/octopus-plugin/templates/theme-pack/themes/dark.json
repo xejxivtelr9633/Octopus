@@ -1,0 +1,29 @@
+{
+  "name": "Ocean Pixel Dark",
+  "appearance": "dark",
+  "colors": {
+    "Background": "#0B1120",
+    "Surface": "#111827",
+    "SurfaceMuted": "#1E293B",
+    "Foreground": "#E2E8F0",
+    "TextSecondary": "#94A3B8",
+    "TextMuted": "#64748B",
+    "Border": "#334155",
+    "BorderSubtle": "#1E293B",
+    "Accent": "#38BDF8",
+    "AccentStrong": "#7DD3FC",
+    "AccentForeground": "#082F49"
+  },
+  "terminal": {
+    "foreground": "#E2E8F0",
+    "background": "#0B1120",
+    "cursor": "#38BDF8",
+    "selection": "#38BDF866",
+    "ansi": [
+      "#1E293B", "#F87171", "#4ADE80", "#FACC15",
+      "#60A5FA", "#C084FC", "#22D3EE", "#E2E8F0",
+      "#475569", "#FCA5A5", "#86EFAC", "#FDE047",
+      "#93C5FD", "#D8B4FE", "#67E8F9", "#F8FAFC"
+    ]
+  }
+}

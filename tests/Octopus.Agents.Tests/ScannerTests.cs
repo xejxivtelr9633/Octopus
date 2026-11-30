@@ -62,6 +62,18 @@ public class ScannerTests
     }
 
     [Fact]
+    public async Task Malformed_detection_is_not_probed()
+    {
+        using var dir = new TempDir();
+        var definition = new AgentDefinition { Id = "broken", Name = "broken", Detect = null! };
+        var runner = new FakeRunner((_, _, _) => new ProcessResult(0, "1.2.3", "", false));
+        var scanner = Make(dir, new FixedCatalog(definition), new FakeLocator([]), runner);
+
+        Assert.Empty((await scanner.ScanAsync()).Installations);
+        Assert.Empty(runner.Calls);
+    }
+
+    [Fact]
     public async Task Not_found_and_timeouts_give_no_installation()
     {
         using var dir = new TempDir();

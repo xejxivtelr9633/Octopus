@@ -19,6 +19,7 @@ public sealed class AppDeviceContext : IPluginDeviceContext
     private readonly RemoteClientRuntime? _remote;
     private readonly ISshHostCatalog? _ssh;
     private readonly ISettingsStore? _settings;
+    private string _lastLocalDeviceName;
     private volatile Snapshot _snapshot;
 
     private sealed record Snapshot(PluginDeviceInfo Current, IReadOnlyList<PluginDeviceInfo> All);
@@ -33,11 +34,20 @@ public sealed class AppDeviceContext : IPluginDeviceContext
         _remote = remote;
         _ssh = ssh;
         _settings = settings;
+        _lastLocalDeviceName = _settings?.Current.Remote.DeviceName?.Trim() ?? "";
         _snapshot = BuildSnapshot();
 
         projects.Changed += (_, e) =>
         {
-            if (e.Kind is ProjectChangeKind.Projects or ProjectChangeKind.CurrentProject or ProjectChangeKind.Device) Refresh();
+            if (e.Kind is ProjectChangeKind.Projects or ProjectChangeKind.Device)
+            {
+                Refresh();
+            }
+            else if (e.Kind == ProjectChangeKind.CurrentProject
+                && !string.Equals(DeviceKeys.Normalize(_projects.ActiveDeviceKey), _snapshot.Current.Key, StringComparison.Ordinal))
+            {
+                Refresh();
+            }
         };
         if (remote is not null)
         {
@@ -45,7 +55,15 @@ public sealed class AppDeviceContext : IPluginDeviceContext
             remote.Hosts.Changed += Refresh;
         }
         ssh?.Changed += (_, _) => Refresh();
-        settings?.Changed += (_, _) => Refresh();
+        settings?.Changed += (_, _) =>
+        {
+            var nextName = _settings?.Current.Remote.DeviceName?.Trim() ?? "";
+            var previousName = Interlocked.Exchange(ref _lastLocalDeviceName, nextName);
+            if (!string.Equals(previousName, nextName, StringComparison.Ordinal))
+            {
+                Refresh();
+            }
+        };
     }
 
     public PluginDeviceInfo Current => _snapshot.Current;

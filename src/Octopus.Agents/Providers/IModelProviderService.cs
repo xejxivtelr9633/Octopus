@@ -6,7 +6,17 @@ namespace Octopus.Agents.Providers;
 /// <summary>Result of testing connectivity against a managed provider endpoint.</summary>
 public sealed record ProviderTestResult(bool Succeeded, int LatencyMs, string? ErrorMessage = null, int? DiscoveredModelCount = null);
 
-/// <summary>One built-in quick preset template shown in the "Model Providers" settings page (Scheme B).</summary>
+/// <summary>Logical grouping for built-in provider templates in the Add Provider gallery.</summary>
+public enum ProviderPresetCategory
+{
+    Domestic,
+    Official,
+    Gateway,
+    Local,
+    Custom,
+}
+
+/// <summary>One built-in provider template shown in the "Add Provider" template gallery (Settings Scheme B).</summary>
 public sealed record ProviderPreset(
     string Id,
     string Name,
@@ -14,14 +24,24 @@ public sealed record ProviderPreset(
     ProviderProtocol Protocol,
     string BaseUrl,
     string? AuthEnvPreference,
-    IReadOnlyList<ManagedModelSpec> DefaultModels);
+    IReadOnlyList<ManagedModelSpec> DefaultModels,
+    ProviderPresetCategory Category = ProviderPresetCategory.Custom,
+    string Badge = "AI",
+    string AccentHex = "#5b5bd6",
+    string Description = "",
+    string DescriptionZh = "",
+    bool IsFeatured = false,
+    bool RequiresApiKey = true,
+    string KeyPlaceholder = "sk-...",
+    string? DocsUrl = null);
 
 /// <summary>Output of materializing a managed provider (or remote tunnel descriptor) for a specific agent CLI.</summary>
 public sealed record ProviderMaterialization(
     IReadOnlyDictionary<string, string> Environment,
     IReadOnlyList<string> UnsetEnvironment,
     string? ModelPrefix = null,
-    string? IsolatedConfigDir = null);
+    string? IsolatedConfigDir = null,
+    IReadOnlyList<string>? ExtraArgs = null);
 
 /// <summary>Unified resolution result for an agent launch: either a subscription account or a managed/tunneled provider.</summary>
 public sealed record ResolvedAgentBackend(
@@ -32,7 +52,8 @@ public sealed record ResolvedAgentBackend(
     ModelProviderRecord? Provider,
     IReadOnlyDictionary<string, string>? Environment,
     IReadOnlyList<string>? UnsetEnvironment,
-    string? ModelPrefix = null);
+    string? ModelPrefix = null,
+    IReadOnlyList<string>? ExtraArgs = null);
 
 /// <summary>
 /// Manages cross-agent model providers (<c>providers.json</c> + <c>ISecretStore</c>), connectivity testing,
@@ -83,6 +104,16 @@ public interface IAgentBackendResolver
 
     /// <summary>Returns the human-readable display name of <paramref name="backendRef"/> for badges and sidebar subtitles.</summary>
     string? DescribeBackend(AgentDefinition definition, string? backendRef);
+
+    /// <summary>
+    /// The subscription account id the effective backend would launch with, without materializing provider secrets.
+    /// Null when a provider or tunnel backend wins, so an explicit subscription-account claim cannot be guaranteed.
+    /// </summary>
+    string? ResolveEffectiveAccountId(
+        AgentDefinition definition,
+        AgentProfile profile,
+        Project? project = null,
+        AgentLaunchOptions? launch = null);
 
     /// <summary>Resolves and materializes the effective backend for launching an agent process (Terminal or ACP).</summary>
     Task<ResolvedAgentBackend> ResolveAsync(

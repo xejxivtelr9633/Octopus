@@ -343,6 +343,63 @@ public sealed class PluginViewTests
     }
 
     [AvaloniaFact]
+    public async Task Themes_ApplyLiquidGlass_ConvertsAlphaHex_AndSyncsTerminalOpacity()
+    {
+        var (_, _) = await InstallAsync("test.glass", "export function activate() {}", """
+            { "themes": [
+                { "id": "test.glass.light", "label": "Glass Light", "appearance": "light", "path": "glass-light.json" } ] }
+            """);
+        var directory = AppHost.Get<PluginPaths>().PackageDirectoryOf("test.glass");
+        File.WriteAllText(Path.Combine(directory, "glass-light.json"), """
+            {
+              "schema": 1,
+              "appearance": "light",
+              "corners": 0.95,
+              "colors": { "Background": "#F8FAFED9", "Surface": "#FFFFFFCC", "Foreground": "#1D1D1F" },
+              "workbench": {
+                "window.background": "#00000000",
+                "sideBar.background": "#FFFFFF54"
+              },
+              "chrome": {
+                "layout": "floating-islands",
+                "islandMargin": 8,
+                "islandRadius": 16,
+                "composerRadius": 20
+              },
+              "effects": {
+                "glass": {
+                  "backdrop": "vibrancy",
+                  "material": "liquid",
+                  "terminalOpacity": 0.90,
+                  "specularRim": { "enabled": true, "intensity": 0.78, "pointerFollow": true }
+                }
+              }
+            }
+            """);
+        AppHost.Get<Octopus.Plugins.Catalog.IPluginCatalog>().Refresh();
+        var themes = AppHost.Get<PluginThemes>();
+        ArcTheme.Apply(b => b.Appearance(ArcAppearance.Light));
+
+        themes.Choose(ThemeAppearance.Light, "test.glass/test.glass.light");
+        themes.Apply();
+        Assert.Null(themes.Problem);
+        Assert.Equal(Avalonia.Media.Color.FromArgb(0xD9, 0xF8, 0xFA, 0xFE), Token(ArcDesignTokenKind.Background));
+        Assert.NotNull(PluginThemes.CurrentGlass);
+        Assert.Equal(0.90, Octopus.Terminal.Avalonia.TerminalPalettes.BackgroundOpacityFor(dark: false), 3);
+        Assert.Equal(Avalonia.Media.Color.FromArgb(0, 0, 0, 0), ((Avalonia.Media.ISolidColorBrush)Avalonia.Application.Current!.Resources["OctopusThemeWindowBackground"]!).Color);
+        Assert.Equal(Avalonia.Media.Color.FromArgb(0x54, 0xFF, 0xFF, 0xFF), ((Avalonia.Media.ISolidColorBrush)Avalonia.Application.Current!.Resources["OctopusThemeSideBarBackground"]!).Color);
+        Assert.Equal(new Avalonia.CornerRadius(16), Avalonia.Application.Current!.Resources["OctopusThemeIslandCornerRadius"]);
+        Assert.Equal(new Avalonia.CornerRadius(20), Avalonia.Application.Current!.Resources["OctopusThemeComposerCornerRadius"]);
+
+        themes.Choose(ThemeAppearance.Light, null);
+        themes.Apply();
+        Assert.Null(PluginThemes.CurrentGlass);
+        Assert.Equal(1.0, Octopus.Terminal.Avalonia.TerminalPalettes.BackgroundOpacityFor(dark: false), 3);
+        Assert.Equal(new Avalonia.CornerRadius(0), Avalonia.Application.Current!.Resources["OctopusThemeIslandCornerRadius"]);
+        Assert.Equal(new Avalonia.CornerRadius(10), Avalonia.Application.Current!.Resources["OctopusThemeComposerCornerRadius"]);
+    }
+
+    [AvaloniaFact]
     public async Task PluginsPage_RendersProposalBCards_AndSkillDialogView()
     {
         var json = """

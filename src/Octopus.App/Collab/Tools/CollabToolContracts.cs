@@ -36,9 +36,11 @@ public interface ICollabOperations
     Task<JsonObject> ReadSessionAsync(string callerItemId, string targetSessionId, int maxTurns, CancellationToken ct);
     Task<JsonObject> DelegateTaskAsync(string callerItemId, CollabDelegateRequest request, CancellationToken ct);
     Task<JsonObject> SendMessageAsync(string callerItemId, CollabSendRequest request, CancellationToken ct);
-    Task<JsonObject> ReplyThreadAsync(string callerItemId, string threadId, string message, string status, CancellationToken ct);
+    Task<JsonObject> ReplyThreadAsync(string callerItemId, CollabReplyRequest request, CancellationToken ct);
     Task<JsonObject> AwaitEventsAsync(string callerItemId, IReadOnlyCollection<string> ids, int timeoutSeconds, CancellationToken ct);
     Task<JsonObject> CancelDelegatedTaskAsync(string callerItemId, string taskId, string? reason, CancellationToken ct);
+    /// <summary>Read-only report of the orchestration guarantees this bus provides (one boolean, pinned by tests).</summary>
+    JsonObject DescribeCapabilities();
 }
 
 /// <summary>What <c>delegate_task</c> asks for. Empty <see cref="Target"/> / <see cref="Goal"/> are rejected by the operation.</summary>
@@ -47,6 +49,11 @@ public sealed record CollabDelegateRequest(string Target, string Goal)
     public string? Title { get; init; }
     /// <summary><c>shared</c>, <c>worktree</c>, <c>read_only</c>; null follows the user's default.</summary>
     public string? Isolation { get; init; }
+    /// <summary>
+    /// Opt in to a host-guaranteed isolation boundary. The host refuses the delegation with
+    /// <c>isolation_unavailable</c> when it cannot substantiate one; it never falls back to worktree, read_only or shared.
+    /// </summary>
+    public bool StrictIsolation { get; init; }
     /// <summary><c>gui</c> or <c>terminal</c>; null follows the settings.</summary>
     public string? Surface { get; init; }
     public string? Model { get; init; }
@@ -54,6 +61,13 @@ public sealed record CollabDelegateRequest(string Target, string Goal)
     public IReadOnlyList<string> ContextFiles { get; init; } = [];
     /// <summary>A remote project to start the agent in (another computer); null for the caller's own project.</summary>
     public string? ProjectId { get; init; }
+    /// <summary>
+    /// Guarantees a remote delegate must have, checked against the host's hello before any work starts there
+    /// (<c>reply_correlation</c>). Empty means best effort: an older host still runs the task with the text fallback.
+    /// </summary>
+    public IReadOnlyList<string> RemoteGuarantees { get; init; } = [];
+    /// <summary>An account id from the agent's configured accounts; null keeps the user's default selection.</summary>
+    public string? Account { get; init; }
 }
 
 /// <summary>What <c>send_message</c> asks for.</summary>
@@ -65,14 +79,101 @@ public sealed record CollabSendRequest(string TargetSessionId, string Message)
     public int? MaxTurns { get; init; }
 }
 
+/// <summary>
+/// What <c>reply_thread</c> asks for. <see cref="Status"/> is the legacy field; <see cref="Outcome"/> is the typed
+/// result. Artifact and file references are stored as sent and never read by the host.
+/// </summary>
+public sealed record CollabReplyRequest(string ThreadId, string Message)
+{
+    /// <summary><c>continue</c>, <c>agreed</c> or <c>blocked</c>; null derives it from <see cref="Outcome"/>.</summary>
+    public string? Status { get; init; }
+    /// <summary><c>agreed</c>, <c>continue</c>, <c>blocked</c> or <c>needs_input</c>; null derives it from <see cref="Status"/>.</summary>
+    public string? Outcome { get; init; }
+    /// <summary>A concise result summary; defaults to the reply text.</summary>
+    public string? Summary { get; init; }
+    public IReadOnlyList<string> Artifacts { get; init; } = [];
+    public IReadOnlyList<string> ModifiedFiles { get; init; } = [];
+    /// <summary>The pending delivery this reply answers, when the caller knows it.</summary>
+    public string? DeliveryId { get; init; }
+    /// <summary>Optional caller-scoped key that makes this report durable before acknowledgement and idempotent on retry.</summary>
+    public string? IdempotencyKey { get; init; }
+}
+
 /// <summary>A project of a paired computer, as <c>list_peers</c> reports it.</summary>
 public sealed record CollabRemoteProjectInfo(string ProjectId, string Name, string Host, string Path);
 
 /// <summary>Typed access to a tool call's JSON arguments.</summary>
 public readonly struct CollabToolArgs(JsonObject? args)
 {
+    /// <summary>True when the caller supplied the key, even with a null value; used to reject a wrong JSON type.</summary>
+    public bool Has(string key) => args is not null && args.ContainsKey(key);
+
     public string? Str(string key) =>
         args is not null && args.TryGetPropertyValue(key, out var node) && node is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+
+    /// <summary>True when the argument object explicitly carries <paramref name="key"/>, including a JSON null.</summary>
+    public bool HasKey(string key) => args is not null && args.ContainsKey(key);
+
+    /// <summary>
+    /// Reads a string argument while keeping omission distinct from a present value of another JSON type.
+    /// <paramref name="present"/> is true for any explicit value; <paramref name="malformed"/> is true when that value
+    /// is not a JSON string (null, number, boolean, array or object).
+    /// </summary>
+    public string? PresentString(string key, out bool present, out bool malformed)
+    {
+        present = HasKey(key);
+        malformed = false;
+        if (!present) return null;
+        if (args![key] is JsonValue value && value.TryGetValue<string>(out var text)) return text;
+        malformed = true;
+        return null;
+    }
+
+    /// <summary>An explicit array of non-blank strings, kept exactly as sent; omitted means empty.</summary>
+    public bool TryExactStringList(string key, out IReadOnlyList<string> values, out string? error)
+    {
+        values = [];
+        error = null;
+        if (!HasKey(key)) return true;
+        if (args![key] is not JsonArray array)
+        {
+            error = $"'{key}' must be an array of non-blank strings; nothing was recorded.";
+            return false;
+        }
+        var list = new List<string>(array.Count);
+        foreach (var item in array)
+        {
+            if (item is not JsonValue value || !value.TryGetValue<string>(out var text) || string.IsNullOrWhiteSpace(text))
+            {
+                error = $"'{key}' must contain only non-blank strings; nothing was recorded.";
+                return false;
+            }
+            list.Add(text);
+        }
+        values = list;
+        return true;
+    }
+
+    /// <summary>
+    /// A present optional string argument must be a nonblank string. Absent is fine; a JSON null, number, object or
+    /// blank string is a malformed selector, not an omission.
+    /// </summary>
+    public bool TryNonBlankStringIfPresent(string key, out string? value, out string? error)
+    {
+        value = null;
+        error = null;
+        if (args is null || !args.TryGetPropertyValue(key, out var node))
+        {
+            return true;
+        }
+        if (node is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s))
+        {
+            value = s.Trim();
+            return true;
+        }
+        error = $"'{key}' must be a nonblank string when present.";
+        return false;
+    }
 
     public int? Int(string key) =>
         args is not null && args.TryGetPropertyValue(key, out var node) && node is JsonValue v && v.TryGetValue<int>(out var n) ? n : null;
@@ -92,6 +193,34 @@ public readonly struct CollabToolArgs(JsonObject? args)
             }
         }
         return list;
+    }
+
+    /// <summary>
+    /// Reads an optional string array strictly: absent means no value, a present non-array, null entry or blank entry is
+    /// an error. Used where silently dropping a malformed value would weaken a guarantee.
+    /// </summary>
+    public bool TryStringList(string key, out IReadOnlyList<string> list, out string? error)
+    {
+        list = [];
+        error = null;
+        if (args is null || !args.TryGetPropertyValue(key, out var node)) return true;
+        if (node is not JsonArray arr)
+        {
+            error = "must be an array of strings";
+            return false;
+        }
+        var values = new List<string>(arr.Count);
+        for (var i = 0; i < arr.Count; i++)
+        {
+            if (arr[i] is not JsonValue v || !v.TryGetValue<string>(out var value) || string.IsNullOrWhiteSpace(value))
+            {
+                error = $"entry {i} must be a non-empty string";
+                return false;
+            }
+            values.Add(value.Trim());
+        }
+        list = values;
+        return true;
     }
 }
 
@@ -150,6 +279,7 @@ public sealed class CollabToolRegistry
         new ReplyThreadTool(),
         new AwaitEventsTool(),
         new CancelTaskTool(),
+        new OrchestratorCapabilitiesTool(),
     ];
 
     public IReadOnlyList<ICollabTool> Tools => _ordered;

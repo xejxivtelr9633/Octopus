@@ -1,15 +1,43 @@
 # Octopus Plugin Permissions & Marketplace Risk Grades
 
-Marketplace automated scanning grades every uploaded `.octoplugin` into **Low**, **Medium**, or **High** risk based on declared permissions and JS analysis:
+Every capability must be declared in `plugin.json` under `"permissions"` and granted by the user. Marketplace automated scanning grades every `.octoplugin` into **Low**, **Medium**, or **High** risk based on the highest declared permission.
 
-| Permission | Risk | Notes |
-|---|---|---|
-| Pure declarative (`themes`, `prompts`, `agents`) | **Low** | No JS engine started; fastest approval path. |
-| `projects`, `settings`, `notifications`, `theme` | **Low** | Read-only UI metadata or notifications. |
-| `fs.project` (`read`), `git` (`read`), `workspace` | **Medium** | Scoped to active project; sensitive files (`.env`, `*.pem`) blocked by default. |
-| `net.hosts` (explicit domains) | **Medium** | HTTPS only; undeclared domains referenced in JS trigger scanner warning. |
-| `agents.signals` / `agents.probes` | **Medium** | Structured read-only agent telemetry. |
-| `fs.project` (`readwrite`), `fs.external`, `fs.agentData` | **High** | Requires explicit justification and manual reviewer diff check. |
-| `secrets`, `terminal.read/write`, `process.run`, `clipboard.read` | **High** | Mandatory manual code review. |
-| `net.hosts` with wildcard (`*.example.com`) | **High** | Prefer exact hostnames whenever possible. |
-| `unsafeEval: true` | **High** | Strongly discouraged; `eval()`/`new Function()` without `unsafeEval: true` is rejected immediately. |
+## Permission Reference
+
+| Manifest Declaration | Internal Key | Risk | Description |
+|---|---|---|---|
+| Pure declarative (`themes`, `prompts`, `skills`, `layoutPresets`, `agents`) | *(none)* | **Low** | No JS runtime started; fastest approval path. |
+| `"projects": "read"` | `projects` | **Low** | Read projects/tabs and drive project selection/hide/activation. |
+| `"devices": "read"` | `devices` | **Low** | List local, remote, and SSH devices. |
+| `"settings": "read"` | `settings` | **Low** | Read appearance & language settings. |
+| `"notifications": true` | `notifications` | **Low** | Show desktop toast notifications. |
+| `"theme": true` | `theme` | **Low** | Register runtime themes or theme overrides. |
+| `"clipboard": ["write"]` | `clipboard.write` | **Low** | Write text to system clipboard. |
+| `"mcp": { "tools": true }` | `mcp.tools` | **Medium** | Host JS MCP tools in Octopus's `octopus-plugins` gateway (tools remain bound by the plugin's own permissions). |
+| `"agents": { "sessions": ["read"] }` | `agents.sessions.read` | **Medium** | List open agent sessions and subscribe to session/turn/tool lifecycle events. |
+| `"agents": { "context": true }` | `agents.context` | **Medium** | Provide custom `@mention` context items in the agent composer. |
+| `"agents": { "signals": { ... }, "probes": { ... } }` | `agents.signals.*` / `agents.probes.*` | **Medium** (High for sensitive channels) | Structured agent telemetry (`prompt-submit`, `permission-request`, `pre-tool-use`, `post-tool-use` are **High** risk). |
+| `"fs": { "project": { "access": "read" } }` | `fs.project` | **Medium** | Read files inside the active project (sensitive files like `.env`, `*.pem` blocked by default). |
+| `"git": "read"` | `git` | **Medium** | Read-only Git status, branch, log, and diff. |
+| `"workspace": "write"` | `workspace` | **Medium** | Open, activate, and close workspace tabs. |
+| `"net": { "hosts": ["api.example.com"] }` | `net` | **Medium** | HTTPS requests to explicit hostnames (wildcards like `*.example.com` escalate to **High**). |
+| `"shell": { "open": ["example.com"] }` | `shell.open` | **Medium** | Open allowlisted URLs in the default browser. |
+| `"system": ["metrics"]` | `system.metrics` | **Medium** | Read CPU, memory, disk, network, and process stats. |
+| `"mcp": { "servers": true }` | `mcp.servers` | **High** | Inject external `stdio` / `http` / `sse` MCP servers when launching agents. |
+| `"agents": { "launch": true }` | `agents.launch` | **High** | Launch coding agents programmatically. |
+| `"agents": { "launchHooks": true }` | `agents.launchHooks` | **High** | Augment agent launches with dynamic env vars, instructions, or MCP servers (dangerous env vars like `PATH`, `LD_PRELOAD`, `DYLD_*`, `OCTOPUS_*` tokens are always blocked by the host). |
+| `"agents": { "sessions": ["control"] }` | `agents.sessions.control` | **High** | Send prompts to or cancel running agent sessions. |
+| `"agents": { "approval": true }` | `agents.approval` | **High** | Inspect or block agent tool approval requests via guardrail hooks. |
+| `"fs": { "project": { "access": "readwrite" } }` / `external` / `agentData` | `fs.*` | **High** | Write project files or access paths outside the project. |
+| `"secrets": true` | `secrets` | **High** | Store and read plugin-scoped secrets in the OS keychain. |
+| `"process": { "run": [...] }` | `process.run` | **High** | Run allowlisted external executables. |
+| `"terminal": ["read", "write", "create"]` | `terminal.*` | **High** | Read terminal screen text, send input, or spawn terminals. |
+| `"clipboard": ["read"]` | `clipboard.read` | **High** | Read system clipboard contents. |
+| `"unsafeEval": true` | `unsafeEval` | **High** | Dynamic JS evaluation; avoid unless strictly required. |
+
+## Best Practices
+
+1. **Prefer `mcp.tools` over `mcp.servers`**: Hosting JS tools in Octopus's built-in `octopus-plugins` gateway needs no external binaries, carries **Medium** instead of **High** risk, and automatically works across ACP GUI and CLI launches.
+2. **Use `"optional": true`** for non-core capabilities and call `permissions.has(key)` / `await permissions.request(key, reason)` at point-of-use.
+3. **Never ask for wildcard `net.hosts`** when you only talk to known API endpoints.
+4. **Always provide localized `reason`** strings (`"localized": { "zh-CN": { "reason": "..." } }`) for external/agentData paths.

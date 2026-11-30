@@ -44,10 +44,35 @@ public static class ThemeReader
         "search.match", "link",
     };
 
+    /// <summary>
+    /// Fine-grained VS Code-style workbench surface and chrome color tokens. Unset keys automatically inherit from the
+    /// corresponding coarse Arc design token so existing themes need zero changes.
+    /// </summary>
+    public static readonly IReadOnlySet<string> WorkbenchColorKeys = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "window.background",
+        "activityBar.background", "activityBar.border",
+        "sideBar.background", "sideBar.border", "sideBar.foreground",
+        "panel.background", "panel.border",
+        "workspace.background", "workspace.border",
+        "titleBar.background",
+        "tab.activeBackground", "tab.activeBorder", "tab.hoverBackground", "tab.inactiveForeground",
+        "list.hoverBackground", "list.activeSelectionBackground", "list.activeSelectionForeground",
+        "statusBar.background", "statusBar.foreground", "statusBar.border",
+        "splitter.background",
+        "composer.background", "composer.border", "composer.focusBorder",
+        "capsule.background", "capsule.border",
+        "input.background", "input.border",
+        "tooltip.background", "tooltip.border",
+        "overlay.background",
+        "settings.background", "settings.sideBarBackground",
+        "button.primaryBackground", "button.primaryForeground",
+    };
+
     private static readonly string[] KnownTopLevel =
     [
         "$schema", "schema", "name", "appearance", "accent", "corners", "density", "fontScale",
-        "colors", "controls", "terminal", "syntax", "app", "fonts", "effects",
+        "colors", "workbench", "controls", "terminal", "syntax", "app", "fonts", "chrome", "effects",
     ];
 
     public sealed record Result(ThemeDefinition? Theme, IReadOnlyList<ManifestIssue> Issues)
@@ -132,6 +157,7 @@ public static class ThemeReader
             Density = density,
             FontScale = Number(root, "fontScale", MinFontScale, MaxFontScale),
             Colors = ColorMap(root.Object("colors"), name => ColorTokens.Contains(name), "is not a design token a theme can change"),
+            Workbench = ColorMap(root.Object("workbench"), name => WorkbenchColorKeys.Contains(name), "is not a workbench color token"),
             Controls = ReadControls(root.Object("controls")),
             Terminal = ReadTerminal(root.Object("terminal")),
             Syntax = ColorMap(root.Object("syntax"), name => SyntaxRoles.Contains(name), "is not a syntax role"),
@@ -139,8 +165,51 @@ public static class ThemeReader
                 "is not an Octopus color"),
             UiFont = fonts?.String("ui"),
             MonoFont = fonts?.String("mono"),
+            Chrome = ReadChrome(root.Object("chrome")),
             Effects = ReadEffects(root.Object("effects")),
         };
+    }
+
+    private static ThemeChrome? ReadChrome(ManifestObject? obj)
+    {
+        if (obj is not { } chrome) return null;
+        chrome.WarnUnknown("layout", "islandMargin", "islandRadius", "tabStyle", "composerRadius", "rowRadius", "inputStyle", "statusBarStyle");
+
+        var layout = chrome.String("layout") switch
+        {
+            null or "docked" => ThemeChromeLayout.Docked,
+            "floating-islands" => ThemeChromeLayout.FloatingIslands,
+            var other => Ignore(chrome, "layout", $"\"{other}\" must be docked or floating-islands", ThemeChromeLayout.Docked),
+        };
+        var tabStyle = chrome.String("tabStyle") switch
+        {
+            null or "default" => ThemeTabStyle.Default,
+            "pill" => ThemeTabStyle.Pill,
+            "underline" => ThemeTabStyle.Underline,
+            var other => Ignore(chrome, "tabStyle", $"\"{other}\" must be default, pill or underline", ThemeTabStyle.Default),
+        };
+        var inputStyle = chrome.String("inputStyle") switch
+        {
+            null or "default" => ThemeInputStyle.Default,
+            "pill" => ThemeInputStyle.Pill,
+            var other => Ignore(chrome, "inputStyle", $"\"{other}\" must be default or pill", ThemeInputStyle.Default),
+        };
+        var statusBarStyle = chrome.String("statusBarStyle") switch
+        {
+            null or "docked" => ThemeStatusBarStyle.Docked,
+            "floating" => ThemeStatusBarStyle.Floating,
+            var other => Ignore(chrome, "statusBarStyle", $"\"{other}\" must be docked or floating", ThemeStatusBarStyle.Docked),
+        };
+
+        return new ThemeChrome(
+            layout,
+            Number(chrome, "islandMargin", 0, 16),
+            Number(chrome, "islandRadius", 0, 24),
+            tabStyle,
+            Number(chrome, "composerRadius", 4, 28),
+            Number(chrome, "rowRadius", 0, 16),
+            inputStyle,
+            statusBarStyle);
     }
 
     private static T Ignore<T>(ManifestObject obj, string name, string message, T value)
@@ -232,7 +301,7 @@ public static class ThemeReader
     private static ThemeEffects? ReadEffects(ManifestObject? obj)
     {
         if (obj is not { } effects) return null;
-        effects.WarnUnknown("inputGlow", "chromeGlow", "ambientGrid", "hudCorners");
+        effects.WarnUnknown("inputGlow", "chromeGlow", "ambientGrid", "hudCorners", "glass");
 
         InputGlowEffect? inputGlow = null;
         if (effects.Object("inputGlow") is { } glow)
@@ -284,8 +353,66 @@ public static class ThemeReader
         }
 
         var hudCorners = effects.Bool("hudCorners");
-        if (inputGlow is null && chromeGlow is null && ambientGrid is null && !hudCorners) return null;
-        return new ThemeEffects(inputGlow, chromeGlow, ambientGrid, hudCorners);
+        var glass = ReadGlass(effects.Object("glass"));
+        if (inputGlow is null && chromeGlow is null && ambientGrid is null && !hudCorners && glass is null) return null;
+        return new ThemeEffects(inputGlow, chromeGlow, ambientGrid, hudCorners, glass);
+    }
+
+    private static GlassEffect? ReadGlass(ManifestObject? obj)
+    {
+        if (obj is not { } glass) return null;
+        glass.WarnUnknown("backdrop", "material", "tintOpacity", "workspaceOpacity", "terminalOpacity",
+            "specularRim", "frostNoiseOpacity", "fallbackMesh", "agentIridescentShimmer");
+
+        var backdrop = glass.String("backdrop") switch
+        {
+            null or "vibrancy" => GlassBackdropKind.Vibrancy,
+            "acrylic" => GlassBackdropKind.Acrylic,
+            "mica" => GlassBackdropKind.Mica,
+            "simulated" => GlassBackdropKind.Simulated,
+            "none" => GlassBackdropKind.None,
+            var other => Ignore(glass, "backdrop", $"\"{other}\" must be vibrancy, acrylic, mica, simulated or none", GlassBackdropKind.Vibrancy),
+        };
+        var material = glass.String("material") switch
+        {
+            null or "liquid" => GlassMaterialKind.Liquid,
+            "sidebar" => GlassMaterialKind.Sidebar,
+            "underWindow" => GlassMaterialKind.UnderWindow,
+            "hud" => GlassMaterialKind.Hud,
+            var other => Ignore(glass, "material", $"\"{other}\" must be liquid, sidebar, underWindow or hud", GlassMaterialKind.Liquid),
+        };
+
+        var tintOpacity = Number(glass, "tintOpacity", 0.30, 0.96) ?? 0.56;
+        var workspaceOpacity = Number(glass, "workspaceOpacity", 0.55, 1.0) ?? 0.78;
+        var terminalOpacity = Number(glass, "terminalOpacity", 0.70, 1.0) ?? 0.88;
+        var frostNoiseOpacity = Number(glass, "frostNoiseOpacity", 0.0, 0.12) ?? 0.028;
+        var fallbackMesh = glass.Bool("fallbackMesh", fallback: true);
+        var agentShimmer = glass.Bool("agentIridescentShimmer", fallback: true);
+
+        GlassSpecularRimEffect? specularRim = null;
+        if (glass.Object("specularRim") is { } rim)
+        {
+            rim.WarnUnknown("enabled", "intensity", "pointerFollow");
+            var enabled = rim.Bool("enabled", fallback: true);
+            var intensity = Number(rim, "intensity", 0.0, 1.0) ?? 0.72;
+            var pointerFollow = rim.Bool("pointerFollow", fallback: true);
+            specularRim = new GlassSpecularRimEffect(enabled, intensity, pointerFollow);
+        }
+        else if (!glass.Has("specularRim"))
+        {
+            specularRim = new GlassSpecularRimEffect();
+        }
+
+        return new GlassEffect(
+            backdrop,
+            material,
+            tintOpacity,
+            workspaceOpacity,
+            terminalOpacity,
+            specularRim,
+            frostNoiseOpacity,
+            fallbackMesh,
+            agentShimmer);
     }
 
     /// <summary>A "dark" theme whose background is lighter than its text is almost certainly mislabeled.</summary>

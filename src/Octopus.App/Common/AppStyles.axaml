@@ -16,7 +16,7 @@
             <ControlTemplate>
                 <Border Name="PART_Row"
                         Background="{TemplateBinding Background}"
-                        CornerRadius="{arc:ArcDesignTokenResource RadiusControl}"
+                        CornerRadius="{DynamicResource OctopusThemeRowCornerRadius}"
                         Padding="{TemplateBinding Padding}">
                     <ContentPresenter Content="{TemplateBinding Content}"
                                       ContentTemplate="{TemplateBinding ContentTemplate}"
@@ -26,10 +26,13 @@
             </ControlTemplate>
         </Setter>
         <Style Selector="^:pointerover /template/ Border#PART_Row">
-            <Setter Property="Background" Value="{arc:ArcDesignTokenResource BorderSubtle}" />
+            <Setter Property="Background" Value="{DynamicResource OctopusThemeListHoverBackground}" />
+        </Style>
+        <Style Selector="^.selected">
+            <Setter Property="Foreground" Value="{DynamicResource OctopusThemeListActiveForeground}" />
         </Style>
         <Style Selector="^.selected /template/ Border#PART_Row">
-            <Setter Property="Background" Value="{arc:ArcDesignTokenResource Border}" />
+            <Setter Property="Background" Value="{DynamicResource OctopusThemeListActiveBackground}" />
         </Style>
     </Style>
 
@@ -99,13 +102,187 @@
         </Style>
     </Style>
 
+    <!-- Bottom-left rail utility buttons (Plugin Marketplace, overflow "..." handle) and Scheme D corner pin badge. -->
+    <Style Selector="Button.rail-util-btn">
+        <Setter Property="Width" Value="34" />
+        <Setter Property="Height" Value="34" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextSecondary}" />
+        <Setter Property="RenderTransform" Value="none" />
+        <Setter Property="RenderTransformOrigin" Value="0.5,0.5" />
+        <Setter Property="Transitions">
+            <Transitions>
+                <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.16" Easing="CubicEaseOut" />
+                <arc:ArcBrushTransition Property="Foreground" Duration="0:0:0.15" />
+            </Transitions>
+        </Setter>
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Border Name="PART_Bg"
+                        Background="{TemplateBinding Background}"
+                        CornerRadius="8">
+                    <Border.Transitions>
+                        <Transitions>
+                            <arc:ArcBrushTransition Property="Background" Duration="0:0:0.15" />
+                        </Transitions>
+                    </Border.Transitions>
+                    <ContentPresenter Content="{TemplateBinding Content}"
+                                      HorizontalContentAlignment="Center"
+                                      VerticalContentAlignment="Center" />
+                </Border>
+            </ControlTemplate>
+        </Setter>
+        <Style Selector="^:pointerover /template/ Border#PART_Bg">
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource BorderSubtle}" />
+        </Style>
+        <Style Selector="^:pointerover">
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
+            <Setter Property="RenderTransform" Value="translateY(-1px) scale(1.05)" />
+        </Style>
+        <Style Selector="^:pressed">
+            <Setter Property="RenderTransform" Value="scale(0.94)" />
+        </Style>
+        <Style Selector="^.active /template/ Border#PART_Bg">
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource AccentSubtle}" />
+        </Style>
+        <Style Selector="^.active">
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource AccentStrong}" />
+        </Style>
+    </Style>
+
+    <Style Selector="Button.rail-overflow-handle">
+        <Setter Property="Width" Value="34" />
+        <Setter Property="Height" Value="26" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextMuted}" />
+        <Setter Property="RenderTransform" Value="none" />
+        <Setter Property="Transitions">
+            <Transitions>
+                <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.16" Easing="CubicEaseOut" />
+                <arc:ArcBrushTransition Property="Foreground" Duration="0:0:0.15" />
+            </Transitions>
+        </Setter>
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Border Name="PART_Handle"
+                        Background="{TemplateBinding Background}"
+                        CornerRadius="7">
+                    <Border.Transitions>
+                        <Transitions>
+                            <arc:ArcBrushTransition Property="Background" Duration="0:0:0.15" />
+                        </Transitions>
+                    </Border.Transitions>
+                    <ContentPresenter Content="{TemplateBinding Content}"
+                                      HorizontalContentAlignment="Center"
+                                      VerticalContentAlignment="Center" />
+                </Border>
+            </ControlTemplate>
+        </Setter>
+        <Style Selector="^:pointerover /template/ Border#PART_Handle">
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource BorderSubtle}" />
+        </Style>
+        <Style Selector="^:pointerover">
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
+            <Setter Property="RenderTransform" Value="translateY(-1px)" />
+        </Style>
+    </Style>
+
+    <Style Selector="Button.rail-pin-mini">
+        <Setter Property="Width" Value="15" />
+        <Setter Property="Height" Value="15" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Background" Value="{arc:ArcDesignTokenResource Surface}" />
+        <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Border}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextMuted}" />
+        <Setter Property="RenderTransform" Value="none" />
+        <Setter Property="RenderTransformOrigin" Value="0.5,0.5" />
+        <Setter Property="Transitions">
+            <Transitions>
+                <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.16" Easing="BackEaseOut" />
+                <arc:ArcBrushTransition Property="Background" Duration="0:0:0.15" />
+                <arc:ArcBrushTransition Property="BorderBrush" Duration="0:0:0.15" />
+                <arc:ArcBrushTransition Property="Foreground" Duration="0:0:0.15" />
+            </Transitions>
+        </Setter>
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Border Name="PART_Pin"
+                        Background="{TemplateBinding Background}"
+                        BorderBrush="{TemplateBinding BorderBrush}"
+                        BorderThickness="{TemplateBinding BorderThickness}"
+                        CornerRadius="999">
+                    <ContentPresenter Content="{TemplateBinding Content}"
+                                      HorizontalContentAlignment="Center"
+                                      VerticalContentAlignment="Center" />
+                </Border>
+            </ControlTemplate>
+        </Setter>
+        <Style Selector="^:pointerover">
+            <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Accent}" />
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource AccentStrong}" />
+            <Setter Property="RenderTransform" Value="scale(1.16)" />
+        </Style>
+        <Style Selector="^:pressed">
+            <Setter Property="RenderTransform" Value="scale(0.9)" />
+        </Style>
+        <Style Selector="^.pinned">
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource Accent}" />
+            <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Accent}" />
+            <Setter Property="Foreground" Value="White" />
+        </Style>
+    </Style>
+
+    <Style Selector="Border.rail-overflow-capsule">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="11" />
+        <Setter Property="Padding" Value="1,0" />
+        <Setter Property="BoxShadow" Value="0 0 0 0 #00000000" />
+        <Setter Property="Transitions">
+            <Transitions>
+                <arc:ArcBrushTransition Property="Background" Duration="0:0:0.22" />
+                <arc:ArcBrushTransition Property="BorderBrush" Duration="0:0:0.22" />
+                <BoxShadowsTransition Property="BoxShadow" Duration="0:0:0.24" />
+                <ThicknessTransition Property="Padding" Duration="0:0:0.2" Easing="CubicEaseOut" />
+            </Transitions>
+        </Setter>
+        <Style Selector="^.open">
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource Surface}" />
+            <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Border}" />
+            <Setter Property="Padding" Value="2,3,2,5" />
+            <Setter Property="BoxShadow" Value="0 6 18 0 #1F000000" />
+        </Style>
+    </Style>
+
+    <Style Selector="Grid#PinnedMarketplaceSlot Button.rail-pin-mini">
+        <Setter Property="Opacity" Value="0" />
+        <Setter Property="RenderTransform" Value="scale(0.72)" />
+        <Setter Property="Transitions">
+            <Transitions>
+                <DoubleTransition Property="Opacity" Duration="0:0:0.16" />
+                <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.18" Easing="BackEaseOut" />
+            </Transitions>
+        </Setter>
+    </Style>
+    <Style Selector="Grid#PinnedMarketplaceSlot:pointerover Button.rail-pin-mini">
+        <Setter Property="Opacity" Value="1" />
+        <Setter Property="RenderTransform" Value="scale(1)" />
+    </Style>
+
     <!-- Top-bar account capsule (Scheme B): compact pill showing Sign in, waiting device code, or signed-in avatar + relay dot. -->
     <Style Selector="Button.account-capsule">
         <Setter Property="Height" Value="26" />
         <Setter Property="MinHeight" Value="0" />
         <Setter Property="Padding" Value="7,0,9,0" />
-        <Setter Property="Background" Value="{arc:ArcDesignTokenResource Surface}" />
-        <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Border}" />
+        <Setter Property="Background" Value="{DynamicResource OctopusThemeCapsuleBackground}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource OctopusThemeCapsuleBorder}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
         <Setter Property="Cursor" Value="Hand" />
@@ -346,5 +523,145 @@
         <Style Selector="^.primary:disabled /template/ Border#PART_Bg">
             <Setter Property="Background" Value="Transparent" />
         </Style>
+    </Style>
+
+    <!-- Defensive tooltip surface styling (#50): Arc has no ControlTheme for Avalonia's built-in ToolTip,
+         and both ToolTip and arc:Tooltip must always render an opaque solid surface with crisp border and shadow. -->
+    <Style Selector="ToolTip">
+        <Setter Property="Background" Value="{arc:ArcDesignTokenResource Surface}" />
+        <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
+        <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Border}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="{arc:ArcDesignTokenResource RadiusControl}" />
+        <Setter Property="Padding" Value="8,4" />
+        <Setter Property="FontSize" Value="{arc:ArcDesignTokenResource TypeXS}" />
+        <Setter Property="FontWeight" Value="Medium" />
+        <Setter Property="MaxWidth" Value="320" />
+        <Setter Property="Opacity" Value="1" />
+        <Setter Property="Template">
+            <ControlTemplate TargetType="ToolTip">
+                <Border Name="PART_LayoutRoot"
+                        Background="{TemplateBinding Background}"
+                        BorderBrush="{TemplateBinding BorderBrush}"
+                        BorderThickness="{TemplateBinding BorderThickness}"
+                        CornerRadius="{TemplateBinding CornerRadius}"
+                        Padding="{TemplateBinding Padding}"
+                        BoxShadow="0 4 12 0 #28000000">
+                    <ContentPresenter Name="PART_ContentPresenter"
+                                      Content="{TemplateBinding Content}"
+                                      ContentTemplate="{TemplateBinding ContentTemplate}"
+                                      Foreground="{TemplateBinding Foreground}"
+                                      TextWrapping="Wrap" />
+                </Border>
+            </ControlTemplate>
+        </Setter>
+    </Style>
+
+    <Style Selector="arc|Tooltip">
+        <Setter Property="Background" Value="{DynamicResource OctopusThemeTooltipBackground}" />
+        <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource OctopusThemeTooltipBorder}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Padding" Value="8,4" />
+        <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="arc|Tooltip /template/ Border#PART_Frame">
+        <Setter Property="Opacity" Value="1" />
+        <Setter Property="BoxShadow" Value="0 4 12 0 #28000000" />
+    </Style>
+
+    <!-- Quiet compact controls inside the 24px bottom status bar. -->
+    <Style Selector="Button.status-bar-btn">
+        <Setter Property="Height" Value="18" />
+        <Setter Property="MinHeight" Value="0" />
+        <Setter Property="MinWidth" Value="0" />
+        <Setter Property="Padding" Value="5,0" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="CornerRadius" Value="4" />
+        <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextMuted}" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Focusable" Value="False" />
+        <Setter Property="FocusAdorner" Value="{x:Null}" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Border Name="PART_Bg"
+                        Background="{TemplateBinding Background}"
+                        CornerRadius="{TemplateBinding CornerRadius}"
+                        Padding="{TemplateBinding Padding}">
+                    <ContentPresenter Content="{TemplateBinding Content}"
+                                      ContentTemplate="{TemplateBinding ContentTemplate}"
+                                      HorizontalContentAlignment="Center"
+                                      VerticalContentAlignment="Center" />
+                </Border>
+            </ControlTemplate>
+        </Setter>
+        <Style Selector="^:pointerover">
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
+        </Style>
+        <Style Selector="^:pointerover /template/ Border#PART_Bg">
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource BorderSubtle}" />
+        </Style>
+        <Style Selector="^.active">
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextSecondary}" />
+        </Style>
+    </Style>
+
+    <!-- ========================================================================= -->
+    <!-- Chrome Geometry & Apple Liquid Glass Overrides (zero cost when inactive)  -->
+    <!-- ========================================================================= -->
+    <!-- Floating islands elevation shadows (macOS 26/27 Finder / Notes style) -->
+    <Style Selector="Window.chrome-floating-islands.glass-dark Border.chrome-island">
+        <Setter Property="BoxShadow" Value="0 12 36 0 #42000000, 0 2 8 0 #26000000" />
+    </Style>
+    <Style Selector="Window.chrome-floating-islands.glass-light Border.chrome-island">
+        <Setter Property="BoxShadow" Value="0 8 28 0 #180F172A, 0 1 4 0 #120F172A" />
+    </Style>
+
+    <!-- Capsule pill tabs (Apple Safari / macOS 26 Liquid Glass tab bar) -->
+    <Style Selector="Window.chrome-tab-pill arc|DockTab">
+        <Setter Property="CornerRadius" Value="999" />
+    </Style>
+
+    <!-- Recessed capsule search fields (macOS native pill search input) -->
+    <Style Selector="Window.chrome-input-pill arc|SearchField">
+        <Setter Property="CornerRadius" Value="999" />
+    </Style>
+
+    <!-- Elevated Liquid Glass primary buttons (Apple System Blue instead of solid neutral black) -->
+    <Style Selector="Window.glass-theme arc|Button[Variant=Primary]">
+        <Setter Property="Background" Value="{DynamicResource OctopusThemeButtonPrimaryBackground}" />
+        <Setter Property="Foreground" Value="{DynamicResource OctopusThemeButtonPrimaryForeground}" />
+    </Style>
+
+    <!-- Elevated Liquid Glass account capsule -->
+    <Style Selector="Window.glass-theme.glass-dark Button.account-capsule /template/ Border#PART_Pill">
+        <Setter Property="BoxShadow" Value="0 6 18 0 #48000000, inset 0 1 0 0 #38FFFFFF" />
+    </Style>
+    <Style Selector="Window.glass-theme.glass-light Button.account-capsule /template/ Border#PART_Pill">
+        <Setter Property="BoxShadow" Value="0 4 14 0 #1C0F172A, inset 0 1 0 0 #CCFFFFFF" />
+    </Style>
+
+    <!-- Elevated Liquid Glass selected sidebar rows -->
+    <Style Selector="Window.glass-theme.glass-dark Button.row.selected /template/ Border#PART_Row">
+        <Setter Property="BoxShadow" Value="0 2 10 0 #2A000000, inset 0 1 0 0 #2EFFFFFF" />
+    </Style>
+    <Style Selector="Window.glass-theme.glass-light Button.row.selected /template/ Border#PART_Row">
+        <Setter Property="BoxShadow" Value="0 2 8 0 #140F172A, inset 0 1 0 0 #D9FFFFFF" />
+    </Style>
+
+    <!-- Elevated Liquid Glass composer card & tooltips -->
+    <Style Selector="Window.glass-theme.glass-dark Border#ComposerCard">
+        <Setter Property="BoxShadow" Value="0 16 42 0 #58000000" />
+    </Style>
+    <Style Selector="Window.glass-theme.glass-light Border#ComposerCard">
+        <Setter Property="BoxShadow" Value="0 12 32 0 #200F172A" />
+    </Style>
+    <Style Selector="Window.glass-theme.glass-dark arc|Tooltip /template/ Border#PART_Frame">
+        <Setter Property="BoxShadow" Value="0 10 28 0 #58000000, inset 0 1 0 0 #34FFFFFF" />
+    </Style>
+    <Style Selector="Window.glass-theme.glass-light arc|Tooltip /template/ Border#PART_Frame">
+        <Setter Property="BoxShadow" Value="0 8 24 0 #1E0F172A, inset 0 1 0 0 #CCFFFFFF" />
     </Style>
 </Styles>

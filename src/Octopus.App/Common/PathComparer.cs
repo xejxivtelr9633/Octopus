@@ -14,5 +14,16 @@ public sealed class PathComparer(bool ignoreCase) : IEqualityComparer<string>
     public int GetHashCode(string path) =>
         ignoreCase ? StringComparer.OrdinalIgnoreCase.GetHashCode(Trim(path)) : Trim(path).GetHashCode(StringComparison.Ordinal);
 
+    /// <summary>True when <paramref name="path"/> is <paramref name="root"/> itself or a path inside it.</summary>
+    public bool IsUnderOrEqual(string root, string path)
+    {
+        var r = Trim(root);
+        var p = Trim(path);
+        if (string.Equals(p, r, _comparison)) return true;
+        return p.Length > r.Length
+            && p.StartsWith(r, _comparison)
+            && (r is "/" or "\\" || p[r.Length] is '/' or '\\');
+    }
+
     private static string Trim(string path) => path.Length > 1 ? path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) : path;
 }

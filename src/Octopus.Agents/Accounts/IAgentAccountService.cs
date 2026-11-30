@@ -43,6 +43,16 @@ public interface IAgentAccountService
         AgentLaunchOptions? launch = null);
 
     /// <summary>
+    /// The account and environment a launch would use, without preparing directories or registering signals. Kept
+    /// side-effect free so account-selection preflight and the real launch share one resolution.
+    /// </summary>
+    ResolvedAgentAccount Describe(
+        AgentDefinition definition,
+        AgentProfile profile,
+        Project? project = null,
+        AgentLaunchOptions? launch = null);
+
+    /// <summary>
     /// Resolves which account id is pre-selected in UI for <paramref name="definition"/> given <paramref name="profile"/>
     /// and <paramref name="project"/> (Project → Profile → ActiveGlobal / Default).
     /// </summary>

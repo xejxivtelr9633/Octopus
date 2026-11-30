@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Octopus.App.Services;
 using Octopus.Core.Plugins;
 using Octopus.Core.Projects;
+using Octopus.Core.Usage;
 using Octopus.Platform;
 using Octopus.Platform.SystemMetrics;
 using Octopus.Plugins;
@@ -54,6 +55,14 @@ internal static class PluginsAppModule
         });
         services.AddSingleton<IPluginRuntimeFactory, JauntPluginRuntimeFactory>();
         services.AddSingleton<UsageRegistry>();
+        services.AddSingleton<IUsageBudgetGuard>(sp =>
+        {
+            var settings = sp.GetRequiredService<ISettingsStore>();
+            var projects = sp.GetService<IProjectService>();
+            var guard = new UsageBudgetGuard(settings.Current.UsageBudget, projectKeyResolver: projects is null ? null : projects.ProjectKeyOf);
+            settings.Changed += (_, _) => guard.UpdateSettings(settings.Current.UsageBudget);
+            return guard;
+        });
         services.AddSingleton<ModelPriceCatalog>(sp => new ModelPriceCatalog(sp.GetRequiredService<PluginPaths>()));
         services.AddSingleton<PluginConfigStore>();
         services.AddSingleton<Octopus.Agents.IAgentDefinitionSource, PluginAgentSource>();
@@ -97,11 +106,18 @@ internal static class PluginsAppModule
             consent: p.GetRequiredService<IPluginConsent>()));
         services.AddSingleton<PluginWorkbench>();
         services.AddSingleton<PluginIndicators>();
+        services.AddSingleton<PluginStatusBar>();
+        services.AddSingleton<PluginMenus>();
+        services.AddSingleton<PluginSidebarService>();
+        services.AddSingleton<PluginMcpServer>();
+        services.AddSingleton<PluginAgentBridge>();
         services.AddSingleton<PluginPanels>();
         services.AddSingleton<PluginThemes>();
         services.AddSingleton<PluginMarketplaceClient>();
         services.AddSingleton<PluginDeepLinkInstaller>();
         services.AddSingleton(_ => new PluginSkillInstaller(BuiltinSkillDirectory()));
+        services.AddSingleton<ISkillLibraryService>(p => new SkillLibraryService(
+            Path.Combine(p.GetRequiredService<Octopus.Platform.IAppPaths>().DataDirectory, "skills")));
     }
 
     private static SemanticVersion AppVersion()
@@ -122,9 +138,13 @@ public sealed class AppProjectContext : IPluginProjectContext
         _projects = projects;
         projects.Changed += (_, e) =>
         {
-            if (e.Kind is ProjectChangeKind.Projects or ProjectChangeKind.CurrentProject) Refresh();
+            // Workspaces are part of the snapshot now: plugins attribute spend in a branch workspace to its project.
+            if (e.Kind is ProjectChangeKind.Projects or ProjectChangeKind.CurrentProject or ProjectChangeKind.Items or ProjectChangeKind.Active or ProjectChangeKind.Workspaces)
+            {
+                Refresh(e.Kind);
+            }
         };
-        Refresh();
+        Refresh(ProjectChangeKind.Projects);
     }
 
     private sealed record Snapshot(PluginProjectInfo? Current, IReadOnlyList<PluginProjectInfo> All);
@@ -132,14 +152,37 @@ public sealed class AppProjectContext : IPluginProjectContext
     public PluginProjectInfo? Current => _snapshot.Current;
     public IReadOnlyList<PluginProjectInfo> All => _snapshot.All;
     public event EventHandler? CurrentChanged;
+    public event EventHandler? ProjectsChanged;
 
-    private void Refresh()
+    public void SelectProject(string projectId)
+    {
+        if (string.IsNullOrWhiteSpace(projectId)) return;
+        Dispatcher.UIThread.Post(() => _projects.SetCurrent(projectId));
+    }
+
+    public void SetProjectHidden(string projectId, bool hidden)
+    {
+        if (string.IsNullOrWhiteSpace(projectId)) return;
+        Dispatcher.UIThread.Post(() => _projects.SetProjectHidden(projectId, hidden));
+    }
+
+    public void ActivateItem(string itemId)
+    {
+        if (string.IsNullOrWhiteSpace(itemId)) return;
+        Dispatcher.UIThread.Post(() => _projects.ActivateItem(itemId));
+    }
+
+    private void Refresh(ProjectChangeKind kind)
     {
         var all = _projects.Projects.Select(Info).ToList();
         var current = _projects.Current is { } p ? Info(p) : null;
-        var changed = current?.Id != _snapshot.Current?.Id;
+        var currentChanged = current?.Id != _snapshot.Current?.Id;
         _snapshot = new Snapshot(current, all);
-        if (changed) CurrentChanged?.Invoke(this, EventArgs.Empty);
+        if (currentChanged) CurrentChanged?.Invoke(this, EventArgs.Empty);
+        if (kind is ProjectChangeKind.Projects or ProjectChangeKind.Items or ProjectChangeKind.Active or ProjectChangeKind.Workspaces || currentChanged)
+        {
+            ProjectsChanged?.Invoke(this, EventArgs.Empty);
+        }
     }
 
     private static PluginProjectInfo Info(Project project)
@@ -148,7 +191,25 @@ public sealed class AppProjectContext : IPluginProjectContext
         var kind = project.RemoteHost is { Length: > 0 } ? "remote"
             : project.SshHost is { Length: > 0 } ? "ssh"
             : "local";
-        return new PluginProjectInfo(project.Id, project.Name, project.Path, project.Color, key, kind, project.SshHost, project.RemoteHost);
+        var items = project.Items.Select(i => new PluginProjectItemInfo(
+            i.Id,
+            i.Kind.ToString().ToLowerInvariant(),
+            i.DisplayTitle,
+            string.Equals(project.ActiveItemId, i.Id, StringComparison.Ordinal),
+            i.TabClosed,
+            i.AgentId)).ToList();
+        return new PluginProjectInfo(
+            project.Id,
+            project.Name,
+            project.Path,
+            project.Color,
+            key,
+            kind,
+            project.SshHost,
+            project.RemoteHost,
+            project.IsHidden,
+            items,
+            WorkspacePaths: [.. project.Workspaces.Select(w => w.Path)]);
     }
 }
 
@@ -181,6 +242,64 @@ public sealed class AppPluginConsent(IWindowAccessor window) : IPluginConsent
 /// <summary>Plain-language names of permissions for consent dialogs and the plugin settings page.</summary>
 internal static class PermissionText
 {
+    public static Task<bool> ConfirmInstallAsync(
+        Avalonia.Controls.TopLevel owner,
+        PluginManifest manifest,
+        bool isUpgrade,
+        PluginRecord? existingRecord = null,
+        PluginManifest? previousManifest = null) =>
+        ConfirmInstallAsync(
+            owner,
+            PluginGrants.PlanInstall(manifest, existingRecord, isUpgrade, previousManifest),
+            isUpgrade);
+
+    public static Task<bool> ConfirmInstallAsync(
+        Avalonia.Controls.TopLevel owner,
+        PluginInstallConsent consent,
+        bool isUpgrade)
+    {
+        var manifest = consent.Manifest;
+        var required = consent.Required;
+        var preservedOptional = consent.PreservedOptional;
+        var ungrantedOptional = consent.UngrantedOptional;
+
+        static string FormatLines(IEnumerable<PermissionRequest> items) =>
+            string.Join("\n", items.Select(r => $"• {Describe(r)}{(r.Risk == PermissionRisk.High ? PluginText.Get("（高风险）", " (high risk)") : "")}"));
+
+        var sections = new List<string>();
+        if (required.Count > 0)
+        {
+            sections.Add(PluginText.Get("它需要：\n", "It needs:\n") + FormatLines(required));
+        }
+        else if (preservedOptional.Count == 0 && ungrantedOptional.Count == 0)
+        {
+            sections.Add(PluginText.Get("它不需要任何权限。", "It needs no permissions."));
+        }
+        else
+        {
+            sections.Add(PluginText.Get("它不需要必选权限。", "It needs no required permissions."));
+        }
+
+        if (preservedOptional.Count > 0)
+        {
+            sections.Add(PluginText.Get("将保留之前授予的可选权限：\n", "Previously granted optional permissions kept:\n") + FormatLines(preservedOptional));
+        }
+        if (ungrantedOptional.Count > 0)
+        {
+            sections.Add(PluginText.Get("可选权限（暂不授予，仅在使用时请求）：\n", "Optional permissions (not granted yet; asked only when used):\n") + FormatLines(ungrantedOptional));
+        }
+
+        var lines = string.Join("\n\n", sections);
+        var verb = isUpgrade ? PluginText.Get("升级", "Upgrade") : PluginText.Get("安装", "Install");
+        return Dialog.ConfirmAsync(
+            owner,
+            $"{verb} {manifest.Name} {manifest.Version}？",
+            $"{manifest.Description}\n\n{lines}\n\n{PluginText.Get("只安装你信任的来源的插件。", "Only install plugins from sources you trust.")}",
+            verb,
+            PluginText.Get("取消", "Cancel"),
+            required.Any(r => r.Risk == PermissionRisk.High) || preservedOptional.Any(r => r.Risk == PermissionRisk.High));
+    }
+
     public static string Describe(PermissionRequest request)
     {
         var key = request.Key;
@@ -189,7 +308,40 @@ internal static class PermissionText
         if (key.StartsWith("fs.agentData.", StringComparison.Ordinal))
         {
             var agent = AgentName(key["fs.agentData.".Length..]);
-            return PluginText.Get($"读取 {agent} 的本地记录", $"Local records of {agent}");
+            var baseText = details.FirstOrDefault() == "readwrite"
+                ? PluginText.Get($"读写 {agent} 的本地记录", $"Read and change local records of {agent}")
+                : PluginText.Get($"读取 {agent} 的本地记录", $"Read local records of {agent}");
+            var includes = details.Skip(1).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
+            return includes.Count > 0
+                ? PluginText.Get($"{baseText}（{List(includes)}）", $"{baseText} ({List(includes)})")
+                : baseText;
+        }
+        if (key == "fs.project")
+        {
+            var baseText = details.FirstOrDefault() == "readwrite"
+                ? PluginText.Get("读写当前项目的文件", "Read and change files of the open project")
+                : PluginText.Get("读取当前项目的文件", "Read files of the open project");
+            var includes = details.Skip(1).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
+            var excludes = (request.Exclude ?? []).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
+            if (includes.Count > 0 && excludes.Count > 0)
+            {
+                return PluginText.Get(
+                    $"{baseText}（仅限：{List(includes)}；排除：{List(excludes)}）",
+                    $"{baseText} (only: {List(includes)}; excluding: {List(excludes)})");
+            }
+            if (includes.Count > 0)
+            {
+                return PluginText.Get(
+                    $"{baseText}（仅限：{List(includes)}）",
+                    $"{baseText} (only: {List(includes)})");
+            }
+            if (excludes.Count > 0)
+            {
+                return PluginText.Get(
+                    $"{baseText}（排除：{List(excludes)}）",
+                    $"{baseText} (excluding: {List(excludes)})");
+            }
+            return baseText;
         }
         if (key.StartsWith("agents.signals.", StringComparison.Ordinal) && details.Count == 2)
         {
@@ -201,9 +353,8 @@ internal static class PermissionText
         }
         return key switch
         {
-            "fs.project" when details.FirstOrDefault() == "readwrite" => PluginText.Get("读写当前项目的文件", "Read and change files of the open project"),
-            "fs.project" => PluginText.Get("读取当前项目的文件", "Read files of the open project"),
-            "fs.external" => PluginText.Get($"访问 {details.FirstOrDefault()}", $"Access {details.FirstOrDefault()}"),
+            "fs.external" when details.ElementAtOrDefault(1) == "readwrite" => PluginText.Get($"读写 {details.FirstOrDefault()}", $"Read and change {details.FirstOrDefault()}"),
+            "fs.external" => PluginText.Get($"读取 {details.FirstOrDefault()}", $"Read {details.FirstOrDefault()}"),
             "git" => PluginText.Get("读取 Git 状态与历史", "Read Git status and history"),
             "projects" => PluginText.Get("查看项目和标签列表", "See projects and tabs"),
             "devices" => PluginText.Get("查看本机、远程与 SSH 设备列表", "See local, remote and SSH devices"),
@@ -224,6 +375,13 @@ internal static class PermissionText
             "process.run" => PluginText.Get($"运行程序：{List(details)}", $"Run programs: {List(details)}"),
             "process.run.devices" => PluginText.Get($"在以下设备上运行已允许的程序：{List(details)}", $"Run allowed programs on devices: {List(details)}"),
             "agents.launch" => PluginText.Get("启动智能体", "Launch agents"),
+            "agents.launchHooks" => PluginText.Get("在智能体启动前注入 MCP、环境变量或附加指令", "Augment agent launches with MCP servers, env vars, or instructions"),
+            "agents.sessions.read" => PluginText.Get("读取智能体会话状态、轮次事件与工具调用摘要", "Read agent session status, turn lifecycle events, and tool summaries"),
+            "agents.sessions.control" => PluginText.Get("向运行中的智能体会话发送提示词或取消执行", "Send prompts to or cancel running agent sessions"),
+            "agents.context" => PluginText.Get("向对话输入框提供自定义 @上下文引用", "Provide custom @mention context items to the agent composer"),
+            "agents.approval" => PluginText.Get("在智能体执行高风险工具前进行安全审核或拦截", "Audit or guard agent tool approval requests"),
+            "mcp.tools" => PluginText.Get("向智能体暴露插件内置的 MCP 工具", "Expose plugin-hosted JS MCP tools to agents"),
+            "mcp.servers" => PluginText.Get("在启动智能体时注入外部 stdio/HTTP MCP 服务器", "Inject external stdio/HTTP MCP servers when launching agents"),
             "unsafeEval" => PluginText.Get("运行动态生成的代码", "Run generated code"),
             _ => key,
         };

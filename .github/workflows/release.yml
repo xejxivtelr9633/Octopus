@@ -182,17 +182,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-dotnet@v4
-        with:
-          global-json-file: global.json
-
-      - name: Publish and pack
+      - name: Publish (glibc 2.28 / AlmaLinux 8) and pack
         run: |
           V="${VERSION#v}"
-          # NativeAOT (Octopus.App.csproj); the stripped symbols (.dbg) are not shipped.
-          dotnet publish src/Octopus.App -c Release -r linux-x64 \
-            -p:Version="$V" -p:DebugType=None -p:DebugSymbols=false -o build/linux-x64
-          rm -f build/linux-x64/*.dbg build/linux-x64/*.pdb build/linux-x64/*.xml
+          # NativeAOT (Octopus.App.csproj) built in AlmaLinux 8 (glibc 2.28) for broad Linux compatibility
+          # (UOS V20, Kylin V10, Debian 10, RHEL/AlmaLinux 8, Ubuntu 20.04+); stripped symbols (.dbg) are omitted.
+          tools/publish-linux.sh "$V" build/linux-x64
+          tools/check-linux-glibc.sh build/linux-x64 2.28 3.4.25
           mkdir -p dist
           # Portable archive (keep .tar.gz filename for release server / website compatibility; use max gzip level)
           cp -R build/linux-x64 "build/Octopus-$V-linux-x64"
@@ -233,12 +229,15 @@ jobs:
     name: Android (apk)
     needs: version
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src/Octopus.Mobile.Android
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-dotnet@v4
         with:
-          global-json-file: global.json
+          global-json-file: src/Octopus.Mobile.Android/global.json
 
       - uses: actions/setup-java@v4
         with:
@@ -252,7 +251,7 @@ jobs:
       # $(Version) and fail the restore. Every dotnet call here passes Version explicitly.
       - name: Android SDK packages
         run: >
-          dotnet build src/Octopus.Mobile.Android -t:InstallAndroidDependencies -p:Version="${VERSION#v}"
+          dotnet build -t:InstallAndroidDependencies -p:Version="${VERSION#v}"
           -p:AndroidSdkDirectory="$ANDROID_HOME" -p:JavaSdkDirectory="$JAVA_HOME" -p:AcceptAndroidSDKLicenses=True
 
       - name: Publish
@@ -277,12 +276,12 @@ jobs:
           else
             echo "::warning::ANDROID_KEYSTORE is not set: the APK is debug-signed ($NAME), not in update.json, and cannot install over an earlier one."
           fi
-          dotnet publish src/Octopus.Mobile.Android -c Release -p:Version="$V" \
+          dotnet publish -c Release -p:Version="$V" \
             -p:AndroidSdkDirectory="$ANDROID_HOME" -p:JavaSdkDirectory="$JAVA_HOME" \
-            -p:ApplicationDisplayVersion="$V" -p:ApplicationVersion="$CODE" "${SIGNING[@]}" -o build/android
+            -p:ApplicationDisplayVersion="$V" -p:ApplicationVersion="$CODE" "${SIGNING[@]}" -o "$GITHUB_WORKSPACE/build/android"
           rm -f "$RUNNER_TEMP/octopus-release.keystore"
-          mkdir -p dist
-          cp build/android/*-Signed.apk "dist/$NAME"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$GITHUB_WORKSPACE/build/android"/*-Signed.apk "$GITHUB_WORKSPACE/dist/$NAME"
 
       - uses: actions/upload-artifact@v4
         with:

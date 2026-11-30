@@ -82,6 +82,7 @@ public static class RemoteMethods
     public const string BotImport = "bot/import";
     public const string BotUpdate = "bot/update";
     public const string BotFileWrite = "bot/file/write";
+    public const string BotDefaultModels = "bot/default-models";
     public const string BotDelete = "bot/delete";
     public const string BotChatCreate = "bot/chat/create";
     public const string BotChatOpen = "bot/chat/open";
@@ -114,9 +115,29 @@ public static class RemoteMethods
     public const string AcpCancel = "acp/cancel";
     public const string AcpRespond = "acp/respond";
     public const string AcpSetOption = "acp/setOption";
+    public const string AcpQueueAction = "acp/queueAction";
     public const string AcpMentionTargets = "acp/mentionTargets";
+    /// <summary>Enumerates all unresolved permission/plan approval cards across open GUI conversations on this host.</summary>
+    public const string AcpPendingApprovals = "acp/pendingApprovals";
     /// <summary>Event: an attached GUI conversation changed.</summary>
     public const string AcpUpdate = "acp/update";
+
+    // Usage & multi-account quota summary.
+    public const string UsageSummary = "usage/summary";
+
+    // SSH hosts & port-forwarding tunnels.
+    public const string SshHostList = "ssh/hosts";
+    public const string SshHostTest = "ssh/host/test";
+    public const string TunnelList = "tunnel/list";
+    public const string TunnelCreate = "tunnel/create";
+    public const string TunnelStart = "tunnel/start";
+    public const string TunnelStop = "tunnel/stop";
+    public const string TunnelDelete = "tunnel/delete";
+
+    // Remote Desktop settings & workspace cleanup.
+    public const string HostSettingsGet = "host/settings/get";
+    public const string HostSettingsUpdate = "host/settings/update";
+    public const string HostCleanupRun = "host/cleanup/run";
 
     /// <summary>Event: projects or their items changed; the device reads the lists again.</summary>
     public const string WorkspaceChanged = "workspace/changed";
@@ -139,8 +160,23 @@ public static class RemoteMethods
     /// <summary>The host shows its GUI conversations (<see cref="AcpAttach"/> and the rest of <c>acp/*</c>).</summary>
     public const string CapabilityAcpGui = "acp.gui";
     public const string CapabilityAcpHistory = "acp.history";
+    /// <summary>Both sides speak ACP 2.0 chronological block streams (<c>AcpEntryMessage.Blocks</c>) and incremental <c>AcpUpdateMessage.BlockDeltas</c>.</summary>
+    public const string CapabilityAcpV2 = "acp.v2";
     /// <summary>The host answers <see cref="AcpMentionTargets"/> and reads <c>AcpPromptMessage.Mentions</c>.</summary>
     public const string CapabilityAcpMentions = "acp.mentions";
+    /// <summary>The host honors optional collaboration identity fields on <see cref="AcpCancel"/> and skips cancellation when another turn runs.</summary>
+    public const string CapabilityAcpCollabCancel = "acp.collabCancel";
+    /// <summary>
+    /// The host attributes GUI turns to collaboration deliveries: it accepts <see cref="AcpPromptMessage.CollabDeliveryId"/>
+    /// and echoes <see cref="AcpEntryMessage.Collab"/> on the user and assistant entries, so replies stay correlated past
+    /// text limits and snapshot truncation. Requires <see cref="CapabilityAcpGui"/>; older hosts leave it out.
+    /// </summary>
+    public const string CapabilityCollabRemote = "collab.remote";
+    /// <summary>
+    /// The host sets <see cref="AcpEntryMessage.StopKind"/> on assistant turns, so a mirror can distinguish an ordinary
+    /// end, a manual stop and a lost agent without guessing from display text. Implies <see cref="CapabilityCollabRemote"/>.
+    /// </summary>
+    public const string CapabilityCollabStopReasons = "collab.stopReasons";
     /// <summary>The host exposes branch workspaces (<see cref="WorkspaceOptions"/>, <see cref="WorkspaceCreate"/>, and workspace ids on items).</summary>
     public const string CapabilityWorkspaces = "workspaces";
     /// <summary>The host takes pictures for its sessions (<see cref="FsUpload"/>).</summary>
@@ -180,6 +216,14 @@ public static class RemoteMethods
     public const string CapabilityBotGroups = "bot.groups";
     /// <summary>Both sides support encrypted reverse LLM API proxy tunneling (<c>llm/proxy/*</c>).</summary>
     public const string CapabilityLlmTunnel = "llm.tunnel";
+    /// <summary>The host exposes cross-session unresolved ACP approval cards (<see cref="AcpPendingApprovals"/>).</summary>
+    public const string CapabilityAcpInbox = "acp.inbox";
+    /// <summary>The host exposes multi-agent usage &amp; quota snapshots (<see cref="UsageSummary"/>).</summary>
+    public const string CapabilityUsageSummary = "usage.summary";
+    /// <summary>The host exposes SSH hosts and port-forwarding tunnel management (<c>ssh/*</c>, <c>tunnel/*</c>).</summary>
+    public const string CapabilitySshTunnels = "ssh.tunnels";
+    /// <summary>The host exposes remote Desktop settings &amp; workspace cleanup controls (<c>host/settings/*</c>).</summary>
+    public const string CapabilityHostSettings = "host.settings";
 
     // Encrypted reverse LLM API tunnel (remote host -> controller -> upstream provider, design/20 §6).
     public const string LlmProxyOpen = "llm/proxy/open";
@@ -473,6 +517,8 @@ public sealed class CreateItemMessage
     public string? OriginSession { get; set; }
     /// <summary>Optional non-secret tunnel provider descriptor when forwarding local controller API keys into this remote session.</summary>
     public LlmTunnelProviderMessage? TunnelProvider { get; set; }
+    /// <summary>Optional per-delivery collaboration identifier for the initial delegated prompt; ignored by older hosts.</summary>
+    public string? CollabDeliveryId { get; set; }
 }
 
 public sealed class ItemRefMessage

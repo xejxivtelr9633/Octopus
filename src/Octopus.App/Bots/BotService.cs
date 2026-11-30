@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Text;
 using Octopus.Agents;
 using Octopus.App.Activity;
@@ -21,6 +22,7 @@ public sealed class BotService : IBotService
     private readonly ISettingsStore _settings;
     private readonly PathComparer _paths;
     private readonly IItemActivityService? _activity;
+    private readonly Func<Workspace.ITabContentRegistry?>? _tabs;
     private readonly Dictionary<string, Project> _backingProjects = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ProjectItem> _groupMemberItems = new(StringComparer.Ordinal);
     private bool _loaded;
@@ -33,7 +35,8 @@ public sealed class BotService : IBotService
         PathComparer paths,
         BotHomeManager home,
         IItemActivityService? activity = null,
-        BotConnectorRuntime? connectorRuntime = null)
+        BotConnectorRuntime? connectorRuntime = null,
+        Func<Workspace.ITabContentRegistry?>? tabs = null)
     {
         _store = store;
         _catalog = catalog;
@@ -43,6 +46,7 @@ public sealed class BotService : IBotService
         Home = home;
         _activity = activity;
         ConnectorRuntime = connectorRuntime ?? new BotConnectorRuntime();
+        _tabs = tabs;
     }
 
     public BotHomeManager Home { get; }
@@ -358,19 +362,70 @@ public sealed class BotService : IBotService
         Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Bots, updated));
     }
 
-    public void UpdateBotSettings(string botId, Action<BotDefinition> mutate)
+    public void UpdateBotSettings(string botId, Action<BotDefinition> mutate, bool modelExplicit = false)
     {
         EnsureLoaded();
         if (FindBot(botId) is null) return;
+        BotChat? newHome = null;
+        var activateNewHome = false;
         _store.Update(d =>
         {
-            if (d.Bots.FirstOrDefault(b => b.Id == botId) is { } target)
+            if (d.Bots.FirstOrDefault(b => b.Id == botId) is not { } target) return;
+            var previousAgent = target.AgentId;
+            var previousModel = target.Model;
+            mutate(target);
+            var agentChanged = !string.Equals(previousAgent, target.AgentId, StringComparison.OrdinalIgnoreCase);
+            if (agentChanged && !modelExplicit && string.Equals(previousModel, target.Model, StringComparison.Ordinal))
+                target.Model = null;
+            target.Model = string.IsNullOrWhiteSpace(target.Model) ? null : target.Model.Trim();
+
+            var oldHome = target.Chats.FirstOrDefault(c => c.Id == target.HomeChatId);
+            if (!agentChanged || oldHome is null
+                || string.Equals(oldHome.AgentId, target.AgentId, StringComparison.OrdinalIgnoreCase))
             {
-                mutate(target);
-                target.Model = string.IsNullOrWhiteSpace(target.Model) ? null : target.Model.Trim();
+                return;
             }
+
+            // A provider-native/ACP session belongs to its original harness. Keep the old
+            // Home visible as normal history and start a clean Home for the new harness.
+            foreach (var chat in target.Chats.Where(c => string.IsNullOrWhiteSpace(c.AgentId)))
+                chat.AgentId = previousAgent;
+            if (string.IsNullOrWhiteSpace(oldHome.Model)
+                && string.Equals(oldHome.AgentId, previousAgent, StringComparison.OrdinalIgnoreCase))
+            {
+                oldHome.Model = previousModel;
+            }
+            oldHome.Kind = BotChatKind.Chat;
+            var now = DateTimeOffset.UtcNow;
+            newHome = new BotChat
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                Kind = BotChatKind.Home,
+                Title = "Home Chat",
+                Subtitle = AppLangResources.Format(AppLangResourceKind.BotHomeChatSubtitle, target.Name),
+                AgentId = target.AgentId,
+                Surface = ResolveSurface(target.AgentId),
+                Status = BotChatStatus.Idle,
+                IsOpen = true,
+                CreatedAt = now,
+                LastActivityAt = now,
+            };
+            target.Chats.Insert(0, newHome);
+            target.HomeChatId = newHome.Id;
+            if (target.ActiveChatId == oldHome.Id)
+            {
+                target.ActiveChatId = newHome.Id;
+                activateNewHome = true;
+            }
+            if (d.ActiveBotId == target.Id && d.ActiveChatId == oldHome.Id)
+                d.ActiveChatId = newHome.Id;
         });
         var updated = FindBot(botId)!;
+        if (newHome is not null)
+        {
+            var backing = EnsureBackingProject(updated);
+            if (activateNewHome) backing.ActiveItemId = newHome.Id;
+        }
         SyncBackingItemModels(updated);
         Home.SyncManagedFiles(updated);
         Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Bots, updated));
@@ -381,22 +436,43 @@ public sealed class BotService : IBotService
         EnsureLoaded();
         var removed = FindBot(botId);
         if (removed is null) return;
-        _backingProjects.Remove(botId);
-        foreach (var conn in removed.Connectors)
-        {
-            _ = ConnectorRuntime.DeleteTokenAsync(removed.Id, conn.Id);
-        }
-        _store.Update(d =>
-        {
-            d.Bots.RemoveAll(b => b.Id == botId);
-            if (d.ActiveBotId == botId)
+
+        var itemIds = CollectBotItemIds(removed);
+        RetireAndMutate(
+            itemIds,
+            () =>
             {
-                d.ActiveBotId = d.Bots.FirstOrDefault()?.Id;
-                d.ActiveChatId = d.Bots.FirstOrDefault()?.ActiveChatId;
-            }
-        });
-        Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Bots, removed));
-        Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.CurrentBot, CurrentBot, CurrentChat));
+                try
+                {
+                    _store.Update(d =>
+                    {
+                        d.Bots.RemoveAll(b => b.Id == botId);
+                        if (d.ActiveBotId == botId)
+                        {
+                            d.ActiveBotId = d.Bots.FirstOrDefault()?.Id;
+                            d.ActiveChatId = d.Bots.FirstOrDefault()?.ActiveChatId;
+                        }
+                    });
+                }
+                finally
+                {
+                    if (FindBot(botId) is null)
+                    {
+                        _backingProjects.Remove(botId);
+                        foreach (var chat in removed.Chats)
+                        {
+                            _groupMemberItems.Remove(chat.Id);
+                        }
+                        foreach (var conn in removed.Connectors)
+                        {
+                            _ = ConnectorRuntime.DeleteTokenAsync(removed.Id, conn.Id);
+                        }
+                    }
+                }
+                Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Bots, removed));
+                Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.CurrentBot, CurrentBot, CurrentChat));
+            },
+            isPermanentlyDeleted: _ => FindBot(botId) is null);
     }
 
     public BotChat? CreateChat(string botId, string? agentId = null, string? title = null, bool activate = true)
@@ -442,9 +518,10 @@ public sealed class BotService : IBotService
 
         var updated = FindBot(botId)!;
         var backing = EnsureBackingProject(updated);
-        var backingItem = ToProjectItem(updated, chat);
-        if (backing.Items.All(i => i.Id != backingItem.Id))
+        var backingItem = backing.Items.FirstOrDefault(i => i.Id == chat.Id);
+        if (backingItem is null)
         {
+            backingItem = ToProjectItem(updated, chat);
             backing.Items.Add(backingItem);
         }
         if (activate)
@@ -536,8 +613,10 @@ public sealed class BotService : IBotService
             d.IsBotMode = true;
         });
 
-        var updated = FindBot(botId)!;
-        var updatedChat = updated.Chats.First(c => c.Id == chatId);
+        if (!TryGetOpenChat(botId, chatId, out var updated, out var updatedChat))
+        {
+            return;
+        }
         var backing = EnsureBackingProject(updated);
         var backingItem = backing.Items.FirstOrDefault(i => i.Id == chatId);
         if (backingItem is null)
@@ -547,11 +626,60 @@ public sealed class BotService : IBotService
         }
         backing.ActiveItemId = backingItem.Id;
 
-        if (modeChanged) Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Mode, updated, updatedChat, backingItem));
-        if (botChanged) Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.CurrentBot, updated, updatedChat, backingItem));
-        if (wasUnread) Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Bots, updated, updatedChat, backingItem));
-        if (wasClosed) Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Chats, updated, updatedChat, backingItem));
+        if (modeChanged)
+        {
+            Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Mode, updated, updatedChat, backingItem));
+            if (!TryGetOpenChatWithBackingItem(botId, chatId, out updated, out updatedChat, out backingItem)) return;
+        }
+        if (botChanged)
+        {
+            Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.CurrentBot, updated, updatedChat, backingItem));
+            if (!TryGetOpenChatWithBackingItem(botId, chatId, out updated, out updatedChat, out backingItem)) return;
+        }
+        if (wasUnread)
+        {
+            Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Bots, updated, updatedChat, backingItem));
+            if (!TryGetOpenChatWithBackingItem(botId, chatId, out updated, out updatedChat, out backingItem)) return;
+        }
+        if (wasClosed)
+        {
+            Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Chats, updated, updatedChat, backingItem));
+            if (!TryGetOpenChatWithBackingItem(botId, chatId, out updated, out updatedChat, out backingItem)) return;
+        }
         Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.ActiveChat, updated, updatedChat, backingItem));
+    }
+
+    private bool TryGetOpenChat(string botId, string chatId, out BotDefinition bot, out BotChat chat)
+    {
+        if (FindBot(botId) is { } currentBot
+            && currentBot.Chats.FirstOrDefault(c => c.Id == chatId) is { IsOpen: true } currentChat
+            && currentChat.Status != BotChatStatus.Closed)
+        {
+            bot = currentBot;
+            chat = currentChat;
+            return true;
+        }
+        bot = null!;
+        chat = null!;
+        return false;
+    }
+
+    private bool TryGetOpenChatWithBackingItem(
+        string botId,
+        string chatId,
+        out BotDefinition bot,
+        out BotChat chat,
+        out ProjectItem item)
+    {
+        if (TryGetOpenChat(botId, chatId, out bot, out chat)
+            && _backingProjects.TryGetValue(botId, out var currentBacking)
+            && currentBacking.Items.FirstOrDefault(i => i.Id == chatId) is { } currentItem)
+        {
+            item = currentItem;
+            return true;
+        }
+        item = null!;
+        return false;
     }
 
     public void CloseChat(string botId, string chatId)
@@ -561,33 +689,48 @@ public sealed class BotService : IBotService
         var chat = bot?.Chats.FirstOrDefault(c => c.Id == chatId);
         if (bot is null || chat is null) return;
 
-        ProjectItem? removedItem = null;
-        if (_backingProjects.TryGetValue(botId, out var backing))
+        RetireAndMutate([chatId], () =>
         {
-            removedItem = backing.Items.FirstOrDefault(i => i.Id == chatId);
-            if (removedItem is not null) backing.Items.Remove(removedItem);
-        }
-
-        _store.Update(d =>
-        {
-            if (d.Bots.FirstOrDefault(b => b.Id == botId) is not { } target) return;
-            if (target.Chats.FirstOrDefault(c => c.Id == chatId) is not { } targetChat) return;
-            targetChat.IsOpen = false;
-            targetChat.Status = BotChatStatus.Closed;
-            targetChat.ClosedAt = DateTimeOffset.UtcNow;
-            if (target.ActiveChatId == chatId)
+            ProjectItem? removedItem = null;
+            try
             {
-                target.ActiveChatId = target.Chats.FirstOrDefault(c => c.IsOpen)?.Id;
-                if (d.ActiveBotId == botId) d.ActiveChatId = target.ActiveChatId;
+                _store.Update(d =>
+                {
+                    if (d.Bots.FirstOrDefault(b => b.Id == botId) is not { } target) return;
+                    if (target.Chats.FirstOrDefault(c => c.Id == chatId) is not { } targetChat) return;
+                    targetChat.IsOpen = false;
+                    targetChat.Status = BotChatStatus.Closed;
+                    targetChat.ClosedAt = DateTimeOffset.UtcNow;
+                    if (target.ActiveChatId == chatId)
+                    {
+                        target.ActiveChatId = target.Chats.FirstOrDefault(c => c.IsOpen)?.Id;
+                        if (d.ActiveBotId == botId) d.ActiveChatId = target.ActiveChatId;
+                    }
+                });
             }
-        });
+            finally
+            {
+                var currentBot = FindBot(botId);
+                var currentChat = currentBot?.Chats.FirstOrDefault(c => c.Id == chatId);
+                if ((currentChat is null || !currentChat.IsOpen)
+                    && _backingProjects.TryGetValue(botId, out var backing))
+                {
+                    removedItem = backing.Items.FirstOrDefault(i => i.Id == chatId);
+                    if (removedItem is not null)
+                    {
+                        backing.Items.Remove(removedItem);
+                    }
+                    if (removedItem is not null || backing.ActiveItemId == chatId)
+                    {
+                        backing.ActiveItemId = currentBot?.ActiveChatId ?? backing.Items.FirstOrDefault()?.Id;
+                    }
+                }
+            }
 
-        var updated = FindBot(botId)!;
-        if (_backingProjects.TryGetValue(botId, out backing))
-        {
-            backing.ActiveItemId = updated.ActiveChatId ?? backing.Items.FirstOrDefault()?.Id;
-        }
-        Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Chats, updated, updated.Chats.FirstOrDefault(c => c.Id == chatId), removedItem));
+            var updated = FindBot(botId);
+            var updatedChat = updated?.Chats.FirstOrDefault(c => c.Id == chatId);
+            Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Chats, updated, updatedChat ?? chat, removedItem));
+        });
     }
 
     public void RenameChat(string botId, string chatId, string? customTitle)
@@ -617,26 +760,46 @@ public sealed class BotService : IBotService
         var chat = bot?.Chats.FirstOrDefault(c => c.Id == chatId);
         if (bot is null || chat is null || chat.Kind == BotChatKind.Home) return;
 
-        ProjectItem? removedItem = null;
-        if (_backingProjects.TryGetValue(botId, out var backing))
-        {
-            removedItem = backing.Items.FirstOrDefault(i => i.Id == chatId);
-            if (removedItem is not null) backing.Items.Remove(removedItem);
-        }
-
-        _store.Update(d =>
-        {
-            if (d.Bots.FirstOrDefault(b => b.Id == botId) is not { } target) return;
-            target.Chats.RemoveAll(c => c.Id == chatId);
-            if (target.ActiveChatId == chatId)
+        RetireAndMutate(
+            [chatId],
+            () =>
             {
-                target.ActiveChatId = target.HomeChatId ?? target.Chats.FirstOrDefault()?.Id;
-                if (d.ActiveBotId == botId) d.ActiveChatId = target.ActiveChatId;
-            }
-        });
+                ProjectItem? removedItem = null;
+                try
+                {
+                    _store.Update(d =>
+                    {
+                        if (d.Bots.FirstOrDefault(b => b.Id == botId) is not { } target) return;
+                        target.Chats.RemoveAll(c => c.Id == chatId);
+                        if (target.ActiveChatId == chatId)
+                        {
+                            target.ActiveChatId = target.HomeChatId ?? target.Chats.FirstOrDefault()?.Id;
+                            if (d.ActiveBotId == botId) d.ActiveChatId = target.ActiveChatId;
+                        }
+                    });
+                }
+                finally
+                {
+                    var currentBot = FindBot(botId);
+                    if ((currentBot is null || currentBot.Chats.All(c => c.Id != chatId))
+                        && _backingProjects.TryGetValue(botId, out var backing))
+                    {
+                        removedItem = backing.Items.FirstOrDefault(i => i.Id == chatId);
+                        if (removedItem is not null)
+                        {
+                            backing.Items.Remove(removedItem);
+                        }
+                        if (removedItem is not null || backing.ActiveItemId == chatId)
+                        {
+                            backing.ActiveItemId = currentBot?.ActiveChatId ?? backing.Items.FirstOrDefault()?.Id;
+                        }
+                    }
+                }
 
-        var updated = FindBot(botId)!;
-        Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Chats, updated, chat, removedItem));
+                var updated = FindBot(botId);
+                Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Chats, updated, chat, removedItem));
+            },
+            isPermanentlyDeleted: id => FindBot(botId)?.Chats.All(c => c.Id != id) ?? true);
     }
 
     public BotConnectorBinding? AddConnector(string botId, string appId)
@@ -1218,6 +1381,19 @@ public sealed class BotService : IBotService
         return null;
     }
 
+    public BotDefinition? FindItemOwner(string itemId)
+    {
+        EnsureLoaded();
+        foreach (var (botId, project) in _backingProjects)
+        {
+            if (project.Items.Any(i => i.Id == itemId))
+            {
+                return FindBot(botId);
+            }
+        }
+        return _store.Current.Bots.FirstOrDefault(b => b.Chats.Any(c => c.Id == itemId && c.IsOpen));
+    }
+
     public void ActivateBackingItem(string botId, string itemId)
     {
         EnsureLoaded();
@@ -1255,18 +1431,30 @@ public sealed class BotService : IBotService
         if (_backingProjects.TryGetValue(botId, out var backing)
             && backing.Items.FirstOrDefault(i => i.Id == itemId) is { } fileItem)
         {
-            backing.Items.Remove(fileItem);
-            if (backing.ActiveItemId == itemId)
+            RetireAndMutate([itemId], () =>
             {
-                backing.ActiveItemId = backing.Items.FirstOrDefault()?.Id;
-            }
-            Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Files, bot, Item: fileItem));
+                backing.Items.Remove(fileItem);
+                if (backing.ActiveItemId == itemId)
+                {
+                    backing.ActiveItemId = backing.Items.FirstOrDefault()?.Id;
+                }
+                Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Files, bot, Item: fileItem));
+            });
         }
     }
 
     public void SetDockLayout(string botId, string? layout)
     {
         EnsureLoaded();
+        var current = _store.Current.Bots.FirstOrDefault(b => b.Id == botId)?.DockLayout;
+        if (string.Equals(current, layout, StringComparison.Ordinal))
+        {
+            if (_backingProjects.TryGetValue(botId, out var existing))
+            {
+                existing.DockLayout = layout;
+            }
+            return;
+        }
         if (_backingProjects.TryGetValue(botId, out var backing))
         {
             backing.DockLayout = layout;
@@ -1368,8 +1556,10 @@ public sealed class BotService : IBotService
             });
         }
 
-        var updated = FindBot(botId)!;
-        var updatedChat = updated.Chats.First(c => c.Id == chatId);
+        if (!TryGetOpenChat(botId, chatId, out var updated, out var updatedChat))
+        {
+            return null;
+        }
         var backing = EnsureBackingProject(updated);
         var item = backing.Items.FirstOrDefault(i => i.Id == chatId);
         if (item is null)
@@ -1382,6 +1572,115 @@ public sealed class BotService : IBotService
             Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Chats, updated, updatedChat, item));
         }
         return item;
+    }
+
+    private List<string> CollectBotItemIds(BotDefinition bot)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var chat in bot.Chats)
+        {
+            ids.Add(chat.Id);
+        }
+        if (_backingProjects.TryGetValue(bot.Id, out var backing))
+        {
+            foreach (var item in backing.Items)
+            {
+                ids.Add(item.Id);
+            }
+        }
+        return [.. ids];
+    }
+
+    /// <summary>
+    /// Single owner-specific retirement path: captures active tab/session owners before mutating bot state, always
+    /// starts release of the captured owners even when an observer throws, and never touches a reopened successor.
+    /// </summary>
+    private void RetireAndMutate(
+        IReadOnlyList<string> itemIds,
+        Action mutate,
+        Func<string, bool>? isPermanentlyDeleted = null)
+    {
+        var tabs = _tabs?.Invoke();
+        if (tabs is null)
+        {
+            mutate();
+            return;
+        }
+
+        var captured = new List<(string ItemId, Func<Task>? Handle)>(itemIds.Count);
+        ExceptionDispatchInfo? primaryError = null;
+        try
+        {
+            foreach (var itemId in itemIds)
+            {
+                captured.Add((itemId, tabs.CaptureForRelease(itemId)));
+            }
+            mutate();
+        }
+        catch (Exception ex)
+        {
+            primaryError = ExceptionDispatchInfo.Capture(ex);
+        }
+
+        // Single post-delete check (never for close) if an observer attached while a permanent delete was committing.
+        if (isPermanentlyDeleted is not null)
+        {
+            foreach (var itemId in itemIds)
+            {
+                if (!isPermanentlyDeleted(itemId)) continue;
+                try
+                {
+                    if (tabs.CaptureForRelease(itemId) is { } residual)
+                    {
+                        captured.Add((itemId, residual));
+                    }
+                }
+                catch when (primaryError is not null)
+                {
+                }
+            }
+        }
+
+        var swallowSync = primaryError is not null;
+        var handled = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (itemId, handle) in captured)
+        {
+            handled.Add(itemId);
+            if (handle is not null)
+            {
+                StartRelease(handle, swallowSync);
+            }
+        }
+        if (primaryError is not null)
+        {
+            foreach (var itemId in itemIds)
+            {
+                if (!handled.Contains(itemId))
+                {
+                    var id = itemId;
+                    StartRelease(() => tabs.WaitForReleaseAsync(id), swallowSyncError: true);
+                }
+            }
+        }
+
+        primaryError?.Throw();
+    }
+
+    private static void StartRelease(Func<Task> release, bool swallowSyncError)
+    {
+        try
+        {
+            var task = release();
+            if (swallowSyncError)
+            {
+                _ = task.ContinueWith(
+                    static t => _ = t.Exception,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+            }
+        }
+        catch when (swallowSyncError)
+        {
+        }
     }
 
     private BotDefinition? FindBot(string botId) => _store.Current.Bots.FirstOrDefault(b => b.Id == botId);

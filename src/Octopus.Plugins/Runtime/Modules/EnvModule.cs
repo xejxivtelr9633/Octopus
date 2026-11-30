@@ -41,6 +41,7 @@ public sealed class EnvModule : IPluginApiModule
         {
             ["appVersion"] = _host.AppVersion.ToString(),
             ["apiVersion"] = _host.ApiVersion,
+            ["engineVersion"] = _host.EngineVersion.ToString(),
             ["platform"] = Platform,
             ["language"] = Language,
             ["isDev"] = call.Plugin.Package.Source == PluginSource.Dev,

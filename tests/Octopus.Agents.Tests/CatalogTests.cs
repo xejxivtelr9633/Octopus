@@ -80,6 +80,42 @@ public class CatalogTests
     }
 
     [Fact]
+    public void Cli_mcp_routes_are_declared_only_where_a_private_mechanism_exists()
+    {
+        Assert.Equal(AgentCliMcpModes.ClaudeConfig, Builtins.Get("claude").CliMcp?.Mode);
+        Assert.Equal(AgentCliMcpModes.CodexConfig, Builtins.Get("codex").CliMcp?.Mode);
+        // Cursor's --plugin-dir MCP route is deferred until its dual-plugin/prompt/approval behavior is live-verified.
+        Assert.Null(Builtins.Get("cursor").CliMcp);
+
+        var gemini = Builtins.Get("gemini").CliMcp;
+        var agy = Builtins.Get("agy").CliMcp;
+        Assert.NotNull(gemini);
+        Assert.NotNull(agy);
+        Assert.False(AgentCliMcpModes.IsSupported(gemini!.Mode));
+        Assert.False(AgentCliMcpModes.IsSupported(agy!.Mode));
+        Assert.False(string.IsNullOrWhiteSpace(gemini.Note));
+        Assert.False(string.IsNullOrWhiteSpace(agy.Note));
+
+        var json = JsonSerializer.Serialize(Builtins.Get("claude"), AgentJsonContext.Default.AgentDefinition);
+        var back = JsonSerializer.Deserialize(json, AgentJsonContext.Default.AgentDefinition)!;
+        Assert.Equal(AgentCliMcpModes.ClaudeConfig, back.CliMcp?.Mode);
+        Assert.False(string.IsNullOrWhiteSpace(back.CliMcp?.Note));
+    }
+
+    [Fact]
+    public void Every_declared_cli_mcp_route_is_known_or_explained()
+    {
+        foreach (var definition in Builtins.All.Definitions.Where(d => d.CliMcp is not null))
+        {
+            if (AgentCliMcpModes.IsSupported(definition.CliMcp!.Mode))
+            {
+                continue;
+            }
+            Assert.False(string.IsNullOrWhiteSpace(definition.CliMcp.Note), definition.Id);
+        }
+    }
+
+    [Fact]
     public void Round_trip_through_the_json_context()
     {
         var claude = Builtins.Get("claude");
@@ -110,6 +146,88 @@ public class CatalogTests
         Assert.Equal("mine", catalog.Definitions[^1].Id);
         Assert.Equal(ExpectedIds.Length + 1, catalog.Definitions.Count);
         Assert.NotNull(catalog.Find("codex"));
+    }
+
+    [Fact]
+    public void Malformed_detection_loads_as_an_empty_detect_block()
+    {
+        using var dir = new TempDir();
+        var agents = Path.Combine(dir.Path, "data", "agents");
+        Directory.CreateDirectory(agents);
+        File.WriteAllText(Path.Combine(agents, "null-detect.json"),
+            """{ "id": "null-detect", "name": "Null detect", "detect": null }""");
+        File.WriteAllText(Path.Combine(agents, "null-executables.json"),
+            """{ "id": "null-executables", "name": "Null executables", "detect": { "executables": null } }""");
+        File.WriteAllText(Path.Combine(agents, "valid.json"),
+            """{ "id": "valid", "name": "Valid", "detect": { "executables": ["valid"] } }""");
+
+        var catalog = new AgentCatalog(new TestPaths(dir.Path));
+
+        Assert.Empty(catalog.LoadErrors);
+        foreach (var id in new[] { "null-detect", "null-executables" })
+        {
+            var definition = catalog.Find(id)!;
+            Assert.True(definition.IsCustom);
+            Assert.True(definition.HasMalformedDetection);
+            Assert.NotNull(definition.Detect);
+            Assert.Empty(definition.Detect.Executables);
+            Assert.Equal(["--version"], definition.Detect.VersionArgs);
+        }
+        Assert.False(catalog.Find("valid")!.HasMalformedDetection);
+        Assert.Equal(["valid"], catalog.Find("valid")!.Detect.Executables);
+    }
+
+    [Fact]
+    public void Built_in_definition_stays_available_after_a_user_override()
+    {
+        using var dir = new TempDir();
+        var agents = Path.Combine(dir.Path, "data", "agents");
+        Directory.CreateDirectory(agents);
+        File.WriteAllText(Path.Combine(agents, "claude.json"),
+            """{ "id": "claude", "name": "Personal Claude", "detect": { "executables": ["claude"] } }""");
+
+        var catalog = new AgentCatalog(new TestPaths(dir.Path));
+
+        Assert.True(catalog.Find("claude")!.IsCustom);
+        Assert.Null(catalog.Find("claude")!.CliMcp);
+        Assert.Equal(AgentCliMcpModes.ClaudeConfig, catalog.FindBuiltIn("claude")?.CliMcp?.Mode);
+        Assert.Null(catalog.FindBuiltIn("my-custom"));
+    }
+
+    [Fact]
+    public void User_replacement_inherits_unmentioned_host_integration_blocks()
+    {
+        using var dir = new TempDir();
+        var agents = Path.Combine(dir.Path, "data", "agents");
+        Directory.CreateDirectory(agents);
+        File.WriteAllText(Path.Combine(agents, "devin.json"),
+            "{ \"id\": \"devin\", \"name\": \"My Devin\", \"capabilities\": { \"prompt\": { \"mode\": \"positional\" } } }");
+
+        var catalog = new AgentCatalog(new TestPaths(dir.Path));
+        var devin = catalog.Find("devin")!;
+        var builtIn = Builtins.Get("devin");
+
+        Assert.Equal("My Devin", devin.Name);
+        Assert.Null(devin.Capabilities.Model);
+        Assert.Equal(builtIn.Probes?.Keys, devin.Probes?.Keys);
+        Assert.Equal(builtIn.Signals is not null, devin.Signals is not null);
+        Assert.Equal(builtIn.Accounts is not null, devin.Accounts is not null);
+        Assert.NotNull(devin.Probes);
+        Assert.Contains("account", devin.Probes);
+    }
+
+    [Fact]
+    public void User_replacement_can_opt_out_of_inherited_probes_with_an_empty_block()
+    {
+        using var dir = new TempDir();
+        var agents = Path.Combine(dir.Path, "data", "agents");
+        Directory.CreateDirectory(agents);
+        File.WriteAllText(Path.Combine(agents, "devin.json"),
+            "{ \"id\": \"devin\", \"name\": \"My Devin\", \"probes\": {} }");
+
+        var catalog = new AgentCatalog(new TestPaths(dir.Path));
+
+        Assert.Empty(catalog.Find("devin")!.Probes!);
     }
 
     private sealed class FakeSource : IAgentDefinitionSource
@@ -165,6 +283,27 @@ public class CatalogTests
         var effort = Builtins.Get("claude").Capabilities.Effort!;
         Assert.Equal(["low", "medium", "high"], effort.PerModel!["haiku"]);
         Assert.True(Builtins.Get("claude").Verified);
+    }
+
+    [Fact]
+    public void Devin_discovers_models_through_native_acp()
+    {
+        var model = Builtins.Get("devin").Capabilities.Model!;
+        Assert.Equal(["--model", "{value}"], model.Args);
+        Assert.False(model.AllowCustom);
+        Assert.Equal("acp", model.Discover?.Kind);
+    }
+
+    [Fact]
+    public void Gemini_and_grok_discover_current_cli_models()
+    {
+        var gemini = Builtins.Get("gemini").Capabilities.Model!;
+        Assert.Equal(["models", "-o", "json"], gemini.Discover!.Args);
+        Assert.Equal("json", gemini.Discover.Parser);
+
+        var grok = Builtins.Get("grok").Capabilities.Model!;
+        Assert.Equal(["models"], grok.Discover!.Args);
+        Assert.Equal("bulletId", grok.Discover.Parser);
     }
 
     [Fact]

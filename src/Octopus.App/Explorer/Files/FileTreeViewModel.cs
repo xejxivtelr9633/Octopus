@@ -33,7 +33,7 @@ public sealed partial class FileTreeViewModel : ObservableObject
     private Dictionary<string, GitChangeKind> _changedFiles = new(StringComparer.Ordinal);
     private HashSet<string> _changedFolders = new(StringComparer.Ordinal);
     private IReadOnlyList<GitChange>? _appliedChanges;
-    /// <summary>Bumped by <see cref="Load"/>: read-ahead and async refreshes from an earlier folder are dropped.</summary>
+    /// <summary>Bumped by <see cref="Load"/> and <see cref="LoadAsync"/>: read-ahead and async refreshes from an earlier folder are dropped.</summary>
     private int _generation;
     private Task _readAhead = Task.CompletedTask;
 
@@ -102,8 +102,32 @@ public sealed partial class FileTreeViewModel : ObservableObject
     /// <param name="service">Where its folders are read from; null reads this computer.</param>
     public void Load(string? root, IFileTreeService? service = null)
     {
+        ResetForLoad(root, service);
+        if (root is not null) Refresh(null, populateFolders: true);
+    }
+
+    /// <summary>
+    /// Async variant of <see cref="Load"/>: resets tree state immediately on the caller thread and lists the root
+    /// directory off the UI thread so project switches never block on large or slow directories.
+    /// </summary>
+    /// <param name="root">The folder to show (null: none).</param>
+    /// <param name="service">Where its folders are read from; null reads this computer.</param>
+    public async Task LoadAsync(string? root, IFileTreeService? service = null)
+    {
+        ResetForLoad(root, service);
+        if (root is null) return;
+        var generation = _generation;
+        var svc = _service;
+        var listing = await Task.Run(() => svc.List(root));
+        if (generation != _generation) return;
+        Apply(null, _roots, listing);
+        PopulateFolders(_roots);
+    }
+
+    private void ResetForLoad(string? root, IFileTreeService? service)
+    {
         _generation++;
-        _roots.Clear();
+        if (_roots.Count > 0) _roots.Clear();
         _nodes.Clear();
         _nodesByRelativePath.Clear();
         _decoratedNodes.Clear();
@@ -118,7 +142,6 @@ public sealed partial class FileTreeViewModel : ObservableObject
         IsRemote = service is not null;
         RevealProjectCommand.NotifyCanExecuteChanged();
         NotifyContextCommands();
-        if (root is not null) Refresh(null, populateFolders: true);
     }
 
     /// <summary>Completes when the folders being read ahead in the background have been read and shown.</summary>

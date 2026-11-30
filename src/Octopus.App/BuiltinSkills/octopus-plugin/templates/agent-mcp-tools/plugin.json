@@ -1,0 +1,73 @@
+{
+  "schema": 1,
+  "id": "acme.agent-toolkit",
+  "name": "ACME Agent Toolkit",
+  "version": "1.0.0",
+  "description": "Demonstrates hosted JS MCP tools, pre-launch agent hooks, @mention context providers, tool approval guardrails, and bottom status bar items.",
+  "publisher": "acme",
+  "category": "workflow",
+  "license": "MIT",
+  "icon": "lucide:sparkles",
+  "engines": { "api": 0, "engine": ">=2.0.0" },
+  "main": "main.js",
+  "activation": ["onStartup"],
+  "permissions": {
+    "mcp": { "tools": true },
+    "agents": {
+      "launchHooks": true,
+      "context": true,
+      "approval": true,
+      "sessions": ["read"]
+    }
+  },
+  "contributes": {
+    "mcpTools": [
+      {
+        "id": "acme.agent-toolkit.project_summary",
+        "name": "acme_project_summary",
+        "description": "Returns the active Octopus project metadata and guidelines.",
+        "agents": ["*"],
+        "when": "hasProject",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "topic": { "type": "string", "description": "Optional focus topic" }
+          }
+        },
+        "localized": {
+          "zh-CN": { "description": "返回当前 Octopus 项目元信息与团队规范摘要。" }
+        }
+      }
+    ],
+    "launchContributors": [
+      { "id": "acme.agent-toolkit.launch", "title": "ACME Launch Context" }
+    ],
+    "contextProviders": [
+      {
+        "id": "acme.agent-toolkit.guideline",
+        "trigger": "guide",
+        "title": "Team Guidelines",
+        "description": "Attach team engineering guidelines using @guide",
+        "icon": "lucide:book-open"
+      }
+    ],
+    "approvalHooks": [
+      { "id": "acme.agent-toolkit.guard", "title": "ACME Safety Guardrail" }
+    ],
+    "statusBar": [
+      {
+        "id": "acme.agent-toolkit.status",
+        "title": "ACME Toolkit Status",
+        "icon": "lucide:shield-check",
+        "alignment": "right",
+        "order": 30
+      }
+    ]
+  },
+  "localized": {
+    "zh-CN": {
+      "name": "ACME 智能体工具箱",
+      "description": "演示托管 JS MCP 工具、启动前注入钩子、@上下文引用、工具审批护栏与状态栏组件。"
+    }
+  }
+}

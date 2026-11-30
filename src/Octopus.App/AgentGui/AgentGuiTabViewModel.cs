@@ -1,5 +1,7 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Text;
+using System.Text.Json;
 using Avalonia;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -20,6 +22,7 @@ using Octopus.App.Common.Mentions;
 using Octopus.App.Explorer.Subagent;
 using Octopus.App.Files;
 using Octopus.App.Localization;
+using Octopus.App.Plugins;
 using Octopus.App.Services;
 using Octopus.App.Sidebar;
 using Octopus.App.Workspace;
@@ -27,6 +30,7 @@ using Octopus.Core.Agents;
 using Octopus.Core.Projects;
 using Octopus.FileSystem;
 using Octopus.Platform;
+using Octopus.Remote.Protocol;
 using Octopus.Storage;
 using TKCode.Arc.Icons.Lucide;
 
@@ -61,12 +65,18 @@ public sealed partial class QueuedPrompt : ObservableObject
         Action<QueuedPrompt>? onMoveDown = null,
         Action<QueuedPrompt>? onRemove = null,
         string? collabThreadId = null,
-        string? collabTaskId = null)
+        string? collabTaskId = null,
+        string? collabDeliveryId = null,
+        bool collabExpectReply = false,
+        bool isTransferredSteering = false)
     {
         Text = text;
         Attachments = attachments;
         CollabThreadId = collabThreadId;
         CollabTaskId = collabTaskId;
+        CollabDeliveryId = collabDeliveryId;
+        CollabExpectReply = collabExpectReply;
+        IsTransferredSteering = isTransferredSteering;
         _onSendNow = onSendNow;
         _onEdit = onEdit;
         _onMoveUp = onMoveUp;
@@ -78,6 +88,16 @@ public sealed partial class QueuedPrompt : ObservableObject
     public IReadOnlyList<AcpPromptAttachment> Attachments { get; }
     public string? CollabThreadId { get; }
     public string? CollabTaskId { get; }
+    public string? CollabDeliveryId { get; }
+    public bool CollabExpectReply { get; }
+    public bool IsTransferredSteering { get; }
+    public bool HasCollabIdentity =>
+        !string.IsNullOrWhiteSpace(CollabThreadId)
+        || !string.IsNullOrWhiteSpace(CollabTaskId)
+        || !string.IsNullOrWhiteSpace(CollabDeliveryId);
+    public CollabTurnRef? CollabTurn => HasCollabIdentity
+        ? new CollabTurnRef(CollabThreadId, CollabTaskId, CollabDeliveryId)
+        : null;
 
     [ObservableProperty] public partial int Position { get; set; } = 1;
     [ObservableProperty] public partial bool CanMoveUp { get; set; }
@@ -185,9 +205,106 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",
     };
 
+    private static readonly HashSet<string> FileWriteToolNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "write", "write_file", "create_file", "write_to_file", "create_text_file", "new_file",
+    };
+
+    private static readonly HashSet<string> FileEditToolNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "edit", "edit_file", "multiedit", "multi_edit", "notebookedit", "replace_file_content",
+        "multi_replace_file_content", "apply_patch", "str_replace_editor", "str_replace_based_edit_tool",
+        "patch_file", "update_file",
+    };
+
+    private static readonly HashSet<string> FileDeleteToolNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "delete", "delete_file", "remove_file", "rm_file",
+    };
+
+    private static readonly string[] FilePathInputPropertyNames =
+    [
+        "file_path", "path", "TargetFile", "AbsolutePath", "Path", "target_path", "destination",
+    ];
+
+    private static readonly string[] FileContentInputPropertyNames =
+    [
+        "content", "Content", "CodeContent", "text", "new_content",
+    ];
+
+    private static readonly ConcurrentDictionary<string, WeakReference<AgentGuiTabViewModel>> ActiveTabModels = new(StringComparer.Ordinal);
+
+    private sealed record RecordedFileImpact(
+        string NormalizedKey,
+        string FullPath,
+        string RelativePath,
+        string Status,
+        int AddedLines,
+        int RemovedLines,
+        string AgentLabel,
+        string? AgentId,
+        long Sequence,
+        string? OriginalText = null,
+        string? ModifiedText = null);
+
+    private sealed record OrchestrationSnapshot(
+        bool HasWorkflowTasks,
+        bool HasSubagents,
+        bool HasBackgroundShells,
+        bool HasActivityTray,
+        bool IsSingleBackgroundShell,
+        bool IsMultiActivityTray,
+        BackgroundBashViewModel? SingleBackgroundShell,
+        bool ShowCollapsedSingleShellActions,
+        bool ShowCollapsedSingleShellStop,
+        bool HasRunningSubagents,
+        bool HasRunningBackgroundShells,
+        bool HasRunningWorkflowTasks,
+        bool HasFailedWorkflowTasks,
+        bool ShowSpinnerInActivityHeader,
+        bool ShowRunningBashDotOnly,
+        bool HasFailedBackgroundShell,
+        bool HasRunningActivity,
+        bool HasFailedActivity,
+        bool HasCompletedActivity,
+        bool HasExpandedBackgroundShellLogs,
+        bool IsOnlyWorkflowTasks,
+        bool ShowWorkflowTasksSectionHeader,
+        bool IsWorkflowTasksListVisible,
+        double WorkflowProgressPercent,
+        bool IsAllWorkflowTasksCompleted,
+        string WorkflowProgressRatioText,
+        string? ActiveWorkflowTaskTitle,
+        bool ShowCollapsedActiveTaskPreview,
+        bool ShowMultiHeaderSummary,
+        string ActivityTrayTitle,
+        string ActivityTraySummary,
+        string WorkflowTasksSummaryText);
+
     private const int MaxMentionSuggestions = 20;
     private const int MinFileMentionSuggestions = 12;
-    private const int StreamFlushIntervalMs = 60;
+    private const int StreamFlushIntervalMs = 33;
+    private const int TurnStreamingThrottleMs = 200;
+    /// <summary>Maximum fallback diff text characters retained per impacted file (prevents LOH pinning on large edits).</summary>
+    private const int MaxRetainedImpactTextChars = 64 * 1024;
+
+    private enum QueuedUiEventKind
+    {
+        TextDelta,
+        RuntimeEvent,
+        BarrierAction,
+    }
+
+    private sealed class QueuedUiEvent
+    {
+        public QueuedUiEventKind Kind;
+        public long TurnEpoch;
+        public string? Channel;
+        public string? MessageId;
+        public StringBuilder? TextBuffer;
+        public AcpRuntimeEvent? RuntimeEvent;
+        public Action? BarrierAction;
+    }
 
     private readonly Project _project;
     private readonly ProjectItem _item;
@@ -204,6 +321,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     private readonly IItemActivityService? _activity;
     private readonly IAgentAccountService? _accounts;
     private readonly Octopus.Agents.Providers.IAgentBackendResolver? _backends;
+    private LaunchedSessionEvidence? _launchedEvidence;
     private readonly Func<IWorkspaceCommands?>? _workspaceCommands;
     private readonly ISubagentService? _subagents;
     private readonly IModelDiscovery? _modelDiscovery;
@@ -211,10 +329,34 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     private readonly IBotService? _bots;
     private readonly BotScheduleMcpServer? _botScheduleMcp;
     private readonly ICollabCoordinator? _collab;
+    private IDisposable? _collabSub;
+    private readonly object _collabRefreshGate = new();
+    private bool _collabRefreshScheduled;
+    private bool _collabTopologyDirty;
+    private readonly HashSet<string> _collabActivityDirtyIds = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _collabTitleDirtyIds = new(StringComparer.Ordinal);
+    private readonly object _ownedCollabGate = new();
+    private readonly HashSet<string> _ownedCollabDeliveryIds = new(StringComparer.Ordinal);
+    private CollabTurnRef? _activeCollabTurn;
+    private bool _activeCollabExpectReply;
+    private bool _activeCollabTransferred;
+    private CollabTurnRef? _draftCollabTurn;
+    private bool _draftCollabExpectReply;
+    private bool _populatingDraftCollab;
     private readonly IWorkspaceFileIndex _workspaceFileIndex;
     private readonly Action _onWorkspaceFilesRefreshed;
     private readonly Dictionary<string, UrlElicitationCardItem> _urlElicitations = new(StringComparer.Ordinal);
 
+    private readonly object _credentialLeaseGate = new();
+    private long _credentialSessionGeneration;
+    private IDisposable? _activeCollabLease;
+    private IDisposable? _activeBotScheduleLease;
+    private IDisposable? _activePluginMcpLease;
+    private IReadOnlyList<string> _pluginLaunchInstructions = [];
+    private IReadOnlyList<string> _pluginPromptSuffixes = [];
+    private bool _pluginInstructionsApplied;
+    private long _pluginContextQuerySeq;
+    private Action<AcpRuntimeEvent>? _sessionEventHandler;
     private IAcpSession? _session;
     private AssistantTurnItem? _activeTurn;
     private string? _desiredModelId;
@@ -244,7 +386,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     private TaskCompletionSource? _cancellingTurn;
     private QueuedPrompt? _urgentPrompt;
     private bool _isTurnActive;
-    private bool _manualStopRequested;
+    private volatile bool _manualStopRequested;
     private string _lastFileFilterQuery = "";
     private readonly List<MentionToken> _draftMentions = [];
     private IReadOnlyList<MentionSpan> _mentionSpans = [];
@@ -261,9 +403,31 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     private readonly object _replayGate = new();
     private readonly List<AcpRuntimeEvent> _replayBuffer = [];
     private readonly object _streamGate = new();
-    private readonly List<(string Channel, string? MessageId, StringBuilder Buffer)> _pendingDeltas = [];
-    private bool _deltaFlushScheduled;
+    private List<QueuedUiEvent> _eventQueue = [];
+    private List<QueuedUiEvent> _drainBuffer = [];
+    private long _lastTurnStreamingTimestamp;
+    private long _turnEpochSeq;
+    private long _currentTurnEpoch;
+    private long _cancelledTurnEpoch;
+    private long _uiActiveTurnEpoch;
+    private volatile bool _dropLateTurnEvents;
+    private readonly object _fileImpactGate = new();
+    private readonly Dictionary<string, List<RecordedFileImpact>> _localFileImpactsByToolId = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string? OriginalText, string? ModifiedText)> _impactedDiffByKey = new(StringComparer.Ordinal);
+    private long _fileImpactSequence;
+    private int _lastImpactedCount;
+    private int _lastImpactedAdded;
+    private int _lastImpactedRemoved;
+    private OrchestrationSnapshot? _lastOrchestrationSnapshot;
+    private bool _delayedFlushScheduled;
+    private bool _immediateFlushPosted;
     private bool _disposed;
+    private readonly Octopus.Core.Usage.IUsageBudgetGuard? _budgetGuard;
+    private readonly Octopus.Agents.Memory.IProjectMemoryService? _projectMemory;
+    private readonly Octopus.Platform.IAppPaths? _appPaths;
+    private readonly ISessionTelemetryService? _telemetry;
+    private readonly PluginMcpServer? _pluginMcp;
+    private readonly PluginAgentBridge? _pluginAgents;
 
     public AgentGuiTabViewModel(
         Project project,
@@ -288,7 +452,12 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         ICollabCoordinator? collab = null,
         BotScheduleMcpServer? botScheduleMcp = null,
         IWorkspaceFileIndex? workspaceFileIndex = null,
-        Octopus.Agents.Providers.IAgentBackendResolver? backends = null)
+        Octopus.Agents.Providers.IAgentBackendResolver? backends = null,
+        Octopus.Agents.Memory.IProjectMemoryService? projectMemory = null,
+        Octopus.Platform.IAppPaths? appPaths = null,
+        ISessionTelemetryService? telemetry = null,
+        PluginMcpServer? pluginMcp = null,
+        PluginAgentBridge? pluginAgents = null)
     {
         _project = project;
         _item = item;
@@ -305,6 +474,11 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         _activity = activity;
         _accounts = accounts;
         _backends = backends;
+        _projectMemory = projectMemory;
+        _appPaths = appPaths;
+        _telemetry = telemetry;
+        _pluginMcp = pluginMcp;
+        _pluginAgents = pluginAgents;
         _workspaceCommands = workspaceCommands;
         _subagents = subagents;
         _modelDiscovery = modelDiscovery;
@@ -338,8 +512,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             onConfigSelectChanged: ApplyConfigSelectAsync,
             onConfigBoolChanged: ApplyConfigBoolAsync);
 
-        var preferredCwd = !string.IsNullOrWhiteSpace(item.WorkingDirectory) ? item.WorkingDirectory! : project.Path;
-        WorkingDirectory = Directory.Exists(preferredCwd) || !Directory.Exists(project.Path) ? preferredCwd : project.Path;
+        WorkingDirectory = AgentLaunchPaths.EffectiveWorkingDirectory(project, item);
         WorkingDirectoryName = Path.GetFileName(WorkingDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         if (string.IsNullOrEmpty(WorkingDirectoryName)) WorkingDirectoryName = WorkingDirectory;
 
@@ -351,13 +524,35 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         ];
 
         WeakReferenceMessenger.Default.Register(this);
+        ActiveTabModels[_item.Id] = new WeakReference<AgentGuiTabViewModel>(this);
+        _telemetry?.RegisterSession(_item.Id, AgentId, AgentName, _desiredModelId);
         ScriptPreview.PropertyChanged += OnScriptPreviewPropertyChanged;
+        PlanPreview.PropertyChanged += OnPlanPreviewPropertyChanged;
         if (_collab is not null)
         {
             _collab.RegisterGuiSession(this);
-            _collab.Changed += OnCollabChanged;
+            _collabSub = _collab.SubscribeItemChanges(_item.Id, OnCollabChanged);
             RefreshCollabTopology();
         }
+        try { _budgetGuard = Octopus.App.Composition.AppHost.Services.GetService(typeof(Octopus.Core.Usage.IUsageBudgetGuard)) as Octopus.Core.Usage.IUsageBudgetGuard; } catch { }
+        _budgetGuard?.Tripped += OnBudgetTripped;
+    }
+
+    private void OnBudgetTripped(object? sender, Octopus.Core.Usage.UsageBudgetStatus status)
+    {
+        if (_disposed) return;
+        var shouldStop = status.Action == Octopus.Core.Usage.UsageBudgetActions.PauseAllAgents
+            || (status.Action == Octopus.Core.Usage.UsageBudgetActions.PauseBackgroundOnly && _activeCollabTurn is not null);
+        if (!shouldStop) return;
+        _ = RunOnUiAsync(() =>
+        {
+            ErrorBanner = status.SummaryReason;
+            IsQueuePaused = true;
+            if (_isTurnActive)
+            {
+                _ = RequestCancelActiveTurnAsync(isManualStop: false);
+            }
+        });
     }
 
     public ProjectItem Item => _item;
@@ -390,6 +585,38 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     public ObservableCollection<CollabBubbledApprovalViewModel> BubbledApprovals { get; } = [];
     /// <summary>Modal viewer for collapsed multi-line Bash scripts (Bash Style 2).</summary>
     public ScriptPreviewViewModel ScriptPreview { get; } = new();
+    /// <summary>Full-height Plan Document Reader modal overlay for Plan Mode / ExitPlanMode (#38).</summary>
+    public PlanPreviewViewModel PlanPreview { get; } = new();
+    /// <summary>Live deduplicated overview of files created, modified, or deleted in this session and its team (#51).</summary>
+    public ObservableCollection<ImpactedFileItemViewModel> ImpactedFiles { get; } = [];
+
+    [ObservableProperty] public partial bool IsImpactedFilesOpen { get; set; }
+
+    public PlanPreviewViewModel? ActivePlanPreview => PlanPreview.IsOpen ? PlanPreview : null;
+    public bool HasImpactedFiles => ImpactedFiles.Count > 0;
+    public int ImpactedAddedTotal { get; private set; }
+    public int ImpactedRemovedTotal { get; private set; }
+    public bool HasImpactedAdded => ImpactedAddedTotal > 0;
+    public bool HasImpactedRemoved => ImpactedRemovedTotal > 0;
+    public string ImpactedAddedText => $"+{ImpactedAddedTotal}";
+    public string ImpactedRemovedText => $"-{ImpactedRemovedTotal}";
+    public string ImpactedFilesCountText => PluginText.Get(
+        $"{ImpactedFiles.Count} 个文件",
+        $"{ImpactedFiles.Count} {(ImpactedFiles.Count == 1 ? "file" : "files")}");
+    public string ImpactedFilesSummaryText
+    {
+        get
+        {
+            if (ImpactedFiles.Count == 0) return "";
+            var head = PluginText.Get(
+                $"{ImpactedFiles.Count} 个文件变更",
+                $"{ImpactedFiles.Count} {(ImpactedFiles.Count == 1 ? "file" : "files")} changed");
+            return HasImpactedAdded || HasImpactedRemoved
+                ? $"{head} +{ImpactedAddedTotal} -{ImpactedRemovedTotal}"
+                : head;
+        }
+    }
+    public string ImpactedFilesTooltip => ImpactedFilesSummaryText;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasActiveCollabThread))]
@@ -424,6 +651,36 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     string ICollabSessionBridge.DisplayTitle => _item.DisplayTitle;
     bool ICollabSessionBridge.IsConnected => _session?.IsConnected == true;
     string? ICollabSessionBridge.CurrentStatusDetail => StatusDetail;
+    string? ICollabSessionBridge.LaunchedAccountDirectory => ReadLaunchedEvidence()?.AccountDirectory;
+    string? ICollabSessionBridge.LaunchedWorkingDirectory => ReadLaunchedEvidence()?.WorkingDirectory;
+    string? ICollabSessionBridge.LaunchedAccountId => ReadLaunchedEvidence()?.AccountId;
+    string? ICollabSessionBridge.LaunchedBackendRef => ReadLaunchedEvidence()?.BackendRef;
+    CollabLaunchEvidence? ICollabSessionBridge.LaunchedEvidence => ReadLaunchedEvidence();
+    bool ICollabSessionBridge.TracksActiveTurn => true;
+    bool ICollabSessionBridge.HasActiveTurn => Volatile.Read(ref _isTurnActive);
+    CollabTurnRef? ICollabSessionBridge.ActiveCollabTurn => Volatile.Read(ref _isTurnActive) ? Volatile.Read(ref _activeCollabTurn) : null;
+    bool ICollabSessionBridge.TracksActiveDelivery => true;
+    string? ICollabSessionBridge.ActiveTurnDeliveryId =>
+        Volatile.Read(ref _isTurnActive) && Volatile.Read(ref _activeCollabTurn) is { } active
+            ? active.DeliveryId
+            : null;
+    bool ICollabSessionBridge.SupportsExactDeliveryWithdrawal => true;
+
+    void ICollabSessionBridge.NotifyDeferredTurnReady(CollabTurnRef turn) => SetUi(() =>
+    {
+        foreach (var item in Timeline.OfType<AssistantTurnItem>())
+        {
+            var correlation = item.CollabCorrelation;
+            if (correlation is not { Deferred: true }) continue;
+            if (!CollabDeliveryTracker.MatchesIdentity(
+                    correlation.ThreadId, correlation.TaskId, correlation.DeliveryId,
+                    turn.ThreadId, turn.TaskId, turn.DeliveryId))
+            {
+                continue;
+            }
+            item.SetCollabDeferred(false);
+        }
+    });
 
     private string? _activeOperationId;
     private readonly List<AgentGuiPendingApproval> _pendingApprovals = [];
@@ -450,9 +707,12 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         }
     }
 
-    public async Task<bool> DeliverCollabPromptAsync(string promptText, string? threadId = null, string? taskId = null, CancellationToken cancellationToken = default)
+    public Task<bool> DeliverCollabPromptAsync(string promptText, string? threadId = null, string? taskId = null, CancellationToken cancellationToken = default) =>
+        DeliverCollabPromptAsync(new CollabDeliveryRequest(promptText, threadId, taskId), cancellationToken);
+
+    public async Task<bool> DeliverCollabPromptAsync(CollabDeliveryRequest request, CancellationToken cancellationToken = default)
     {
-        if (_disposed || string.IsNullOrWhiteSpace(promptText)) return false;
+        if (_disposed || string.IsNullOrWhiteSpace(request.PromptText)) return false;
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         SetUi(() =>
         {
@@ -461,42 +721,56 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                 tcs.TrySetResult(false);
                 return;
             }
+            var accepted = _collab is not null
+                ? _collab.TryAcceptCollabDelivery(_item.Id, request)
+                : (request.ShouldCommit?.Invoke() ?? true);
+            if (!accepted)
+            {
+                tcs.TrySetResult(false);
+                return;
+            }
+
+            TrackOwnedCollabDelivery(request.DeliveryId);
+            var trimmed = request.PromptText.Trim();
             if (!HasStarted)
             {
                 // State starts at Connecting even before the view is ever attached; kick off the first connection now.
-                EnqueuePrompt(promptText.Trim(), [], threadId, taskId);
+                EnqueuePrompt(trimmed, [], request.ThreadId, request.TaskId, request.DeliveryId, request.ExpectReply);
                 EnsureStarted();
                 tcs.TrySetResult(true);
                 return;
             }
             if (State == AgentGuiState.Connecting)
             {
-                EnqueuePrompt(promptText.Trim(), [], threadId, taskId);
+                EnqueuePrompt(trimmed, [], request.ThreadId, request.TaskId, request.DeliveryId, request.ExpectReply);
                 tcs.TrySetResult(true);
                 return;
             }
             if (_session is null || State is AgentGuiState.Disconnected or AgentGuiState.Error)
             {
-                EnqueuePrompt(promptText.Trim(), [], threadId, taskId);
+                EnqueuePrompt(trimmed, [], request.ThreadId, request.TaskId, request.DeliveryId, request.ExpectReply);
                 _ = ConnectAsync();
                 tcs.TrySetResult(true);
                 return;
             }
             if (_isTurnActive || IsTurnActive)
             {
-                EnqueuePrompt(promptText.Trim(), [], threadId, taskId);
+                EnqueuePrompt(trimmed, [], request.ThreadId, request.TaskId, request.DeliveryId, request.ExpectReply);
                 tcs.TrySetResult(true);
                 return;
             }
-            _ = StartPumpAsync(CreateQueuedPrompt(promptText.Trim(), [], threadId, taskId));
+            _ = StartPumpAsync(CreateQueuedPrompt(trimmed, [], request.ThreadId, request.TaskId, request.DeliveryId, request.ExpectReply));
             tcs.TrySetResult(true);
         });
         return await tcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    public int CancelQueuedCollabPrompts(string? threadId = null, string? taskId = null)
+    public int CancelQueuedCollabPrompts(string? threadId = null, string? taskId = null) =>
+        CancelQueuedCollabPrompts(new CollabTurnRef(threadId, taskId));
+
+    public int CancelQueuedCollabPrompts(CollabTurnRef target)
     {
-        if (_disposed || (string.IsNullOrWhiteSpace(threadId) && string.IsNullOrWhiteSpace(taskId))) return 0;
+        if (_disposed || !target.HasIdentity) return 0;
 
         int RemoveMatching()
         {
@@ -504,15 +778,31 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             for (var i = QueuedPrompts.Count - 1; i >= 0; i--)
             {
                 var q = QueuedPrompts[i];
-                var matchesThread = !string.IsNullOrWhiteSpace(threadId)
-                    && string.Equals(q.CollabThreadId, threadId, StringComparison.Ordinal);
-                var matchesTask = !string.IsNullOrWhiteSpace(taskId)
-                    && string.Equals(q.CollabTaskId, taskId, StringComparison.Ordinal);
-                if (matchesThread || matchesTask)
+                if (CollabDeliveryTracker.MatchesIdentity(
+                    q.CollabThreadId, q.CollabTaskId, q.CollabDeliveryId,
+                    target.ThreadId, target.TaskId, target.DeliveryId))
                 {
                     QueuedPrompts.RemoveAt(i);
+                    ReleaseOwnedCollabDelivery(q.CollabDeliveryId);
                     removed++;
                 }
+            }
+            if (_urgentPrompt is { } urgent
+                && CollabDeliveryTracker.MatchesIdentity(
+                    urgent.CollabThreadId, urgent.CollabTaskId, urgent.CollabDeliveryId,
+                    target.ThreadId, target.TaskId, target.DeliveryId))
+            {
+                _urgentPrompt = null;
+                ReleaseOwnedCollabDelivery(urgent.CollabDeliveryId);
+                removed++;
+            }
+            if (_draftCollabTurn is { } draft
+                && CollabDeliveryTracker.MatchesTurn(draft, target))
+            {
+                _draftCollabTurn = null;
+                _draftCollabExpectReply = false;
+                ReleaseOwnedCollabDelivery(draft.DeliveryId);
+                removed++;
             }
             if (removed > 0)
             {
@@ -526,6 +816,127 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             return RemoveMatching();
         }
         return Dispatcher.UIThread.Invoke(RemoveMatching);
+    }
+
+    private void TrackOwnedCollabDelivery(string? deliveryId)
+    {
+        if (string.IsNullOrWhiteSpace(deliveryId)) return;
+        lock (_ownedCollabGate)
+        {
+            _ownedCollabDeliveryIds.Add(deliveryId);
+        }
+    }
+
+    private void ReleaseOwnedCollabDelivery(string? deliveryId)
+    {
+        if (string.IsNullOrWhiteSpace(deliveryId)) return;
+        lock (_ownedCollabGate)
+        {
+            _ownedCollabDeliveryIds.Remove(deliveryId);
+        }
+    }
+
+    private HashSet<string> TakeAllOwnedCollabDeliveries()
+    {
+        lock (_ownedCollabGate)
+        {
+            var copy = new HashSet<string>(_ownedCollabDeliveryIds, StringComparer.Ordinal);
+            _ownedCollabDeliveryIds.Clear();
+            return copy;
+        }
+    }
+
+    private (HashSet<string> OwnedDeliveryIds, bool HadAnyCollabWork) DiscardQueuedCollabPromptsAndTakeOwnedOnUi()
+    {
+        var owned = new HashSet<string>(StringComparer.Ordinal);
+        var hadAny = false;
+        var queueChanged = false;
+
+        for (var i = QueuedPrompts.Count - 1; i >= 0; i--)
+        {
+            var q = QueuedPrompts[i];
+            if (!q.HasCollabIdentity) continue;
+            hadAny = true;
+            if (!string.IsNullOrWhiteSpace(q.CollabDeliveryId)) owned.Add(q.CollabDeliveryId);
+            QueuedPrompts.RemoveAt(i);
+            queueChanged = true;
+        }
+
+        if (_urgentPrompt is { HasCollabIdentity: true } urgent)
+        {
+            hadAny = true;
+            if (!string.IsNullOrWhiteSpace(urgent.CollabDeliveryId)) owned.Add(urgent.CollabDeliveryId);
+            _urgentPrompt = null;
+        }
+
+        if (_draftCollabTurn is { HasIdentity: true } draft)
+        {
+            hadAny = true;
+            if (!string.IsNullOrWhiteSpace(draft.DeliveryId)) owned.Add(draft.DeliveryId);
+            _draftCollabTurn = null;
+            _draftCollabExpectReply = false;
+        }
+
+        if (!_initialPromptSent && _item.Launch is { } launch && !string.IsNullOrWhiteSpace(launch.Prompt))
+        {
+            var hasLaunchCollab = !string.IsNullOrWhiteSpace(launch.CollabThreadId)
+                || !string.IsNullOrWhiteSpace(launch.CollabTaskId)
+                || !string.IsNullOrWhiteSpace(launch.CollabDeliveryId);
+            if (hasLaunchCollab)
+            {
+                hadAny = true;
+                if (!string.IsNullOrWhiteSpace(launch.CollabDeliveryId)) owned.Add(launch.CollabDeliveryId);
+                _initialPromptSent = true;
+                launch.Prompt = null;
+            }
+        }
+
+        lock (_ownedCollabGate)
+        {
+            if (_ownedCollabDeliveryIds.Count > 0)
+            {
+                hadAny = true;
+                owned.UnionWith(_ownedCollabDeliveryIds);
+                _ownedCollabDeliveryIds.Clear();
+            }
+        }
+
+        if (queueChanged)
+        {
+            RefreshQueueState();
+        }
+        return (owned, hadAny);
+    }
+
+    private void NotifyCollabSessionAbortedForDiscarded(string reason, HashSet<string> discardedOwnedIds, bool hadAnyCollabWork)
+    {
+        if (_collab is null || !hadAnyCollabWork) return;
+        _collab.NotifySessionAborted(
+            _item.Id,
+            reason,
+            failed: true,
+            onlyDeliveryIds: discardedOwnedIds.Count > 0 ? discardedOwnedIds : null,
+            exitReason: CollabExitReasons.ConnectFailed);
+    }
+
+    private void AbandonDraftCollabTurn(string reason)
+    {
+        var draft = _draftCollabTurn;
+        var expectReply = _draftCollabExpectReply;
+        _draftCollabTurn = null;
+        _draftCollabExpectReply = false;
+        if (draft is null || !draft.HasIdentity) return;
+
+        ReleaseOwnedCollabDelivery(draft.DeliveryId);
+        if (_collab is null) return;
+        if (expectReply)
+        {
+            _collab.NotifyTurnAborted(_item.Id, reason, failed: false, draft);
+        }
+        else if (!string.IsNullOrWhiteSpace(draft.DeliveryId))
+        {
+            _collab.ReleaseCollabDelivery(_item.Id, draft.DeliveryId);
+        }
     }
 
     public string ReadRecentSummary(int maxTurns = 5)
@@ -555,13 +966,128 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         return sb.Length > 0 ? sb.ToString().Trim() : "(No conversation turns recorded yet.)";
     }
 
-    private void OnCollabChanged(string? _) => SetUi(RefreshCollabTopology);
+    private void OnCollabChanged(string? changedItemId, CollabChangeKind kind)
+    {
+        if (_disposed) return;
+        var schedule = false;
+        lock (_collabRefreshGate)
+        {
+            if (kind == CollabChangeKind.Activity && !string.IsNullOrEmpty(changedItemId))
+            {
+                _collabActivityDirtyIds.Add(changedItemId);
+            }
+            else if (kind == CollabChangeKind.Title && !string.IsNullOrEmpty(changedItemId))
+            {
+                _collabTitleDirtyIds.Add(changedItemId);
+            }
+            else
+            {
+                _collabTopologyDirty = true;
+            }
+            if (!_collabRefreshScheduled)
+            {
+                _collabRefreshScheduled = true;
+                schedule = true;
+            }
+        }
+        if (schedule)
+        {
+            SetUi(FlushScheduledCollabRefresh);
+        }
+    }
+
+    private void FlushScheduledCollabRefresh()
+    {
+        if (_disposed) return;
+        bool rebuildTopology;
+        List<string>? activityIds = null;
+        List<string>? titleIds = null;
+        lock (_collabRefreshGate)
+        {
+            _collabRefreshScheduled = false;
+            rebuildTopology = _collabTopologyDirty;
+            _collabTopologyDirty = false;
+            if (!rebuildTopology)
+            {
+                if (_collabActivityDirtyIds.Count > 0) activityIds = [.. _collabActivityDirtyIds];
+                if (_collabTitleDirtyIds.Count > 0) titleIds = [.. _collabTitleDirtyIds];
+            }
+            _collabActivityDirtyIds.Clear();
+            _collabTitleDirtyIds.Clear();
+        }
+
+        if (rebuildTopology)
+        {
+            RefreshCollabTopology();
+            return;
+        }
+        if (activityIds is not null)
+        {
+            foreach (var id in activityIds) RefreshRibbonActivityBadge(id);
+        }
+        if (titleIds is not null)
+        {
+            foreach (var id in titleIds) RefreshRibbonNodeLabel(id);
+        }
+    }
+
+    private void RefreshRibbonActivityBadge(string itemId)
+    {
+        if (CollabRibbonNodes.Count == 0) return;
+        foreach (var node in CollabRibbonNodes)
+        {
+            if (!node.MatchesItem(itemId)) continue;
+            if (node.Kind == "self")
+            {
+                node.Status = IsBusy ? "working" : "idle";
+            }
+            else if (node.Kind == "peer" && _collab?.FindThread(node.Id) is { Status: CollabThreadStatus.PausedBudget })
+            {
+                node.Status = "waiting_approval";
+            }
+            else
+            {
+                node.Status = DescribeRibbonStatus(itemId);
+            }
+        }
+    }
+
+    private void RefreshRibbonNodeLabel(string itemId)
+    {
+        if (CollabRibbonNodes.Count == 0) return;
+        var item = _projects.FindItem(itemId);
+        if (item is null) return;
+        foreach (var node in CollabRibbonNodes)
+        {
+            if (node.MatchesItem(itemId))
+            {
+                node.Label = item.DisplayTitle;
+            }
+        }
+    }
+
+    private void SyncSelfRibbonNodeStatus()
+    {
+        if (CollabRibbonNodes.Count == 0) return;
+        var selfStatus = IsBusy ? "working" : "idle";
+        foreach (var node in CollabRibbonNodes)
+        {
+            if (node.Kind == "self")
+            {
+                node.Status = selfStatus;
+                break;
+            }
+        }
+    }
 
     private void RefreshCollabTopology()
     {
         if (_disposed || _collab is null) return;
 
-        CollabRibbonNodes.Clear();
+        var hadTopology = HasCollabTopology;
+        var hadApprovals = HasBubbledApprovals;
+
+        var nextNodes = new List<CollabRibbonNodeViewModel>();
         var children = _collab.GetSpawnedChildren(_item.Id);
         var threads = _collab.GetThreadsForItem(_item.Id);
         var parentItem = !string.IsNullOrEmpty(_item.ParentItemId) ? _projects.FindItem(_item.ParentItemId) : null;
@@ -571,7 +1097,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         {
             if (parentItem is not null)
             {
-                CollabRibbonNodes.Add(new CollabRibbonNodeViewModel(
+                nextNodes.Add(new CollabRibbonNodeViewModel(
                     parentItem.Id,
                     "parent",
                     parentItem.AgentId ?? "terminal",
@@ -582,7 +1108,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                     activate: () => _projects.ActivateItem(parentItem.Id)));
             }
 
-            CollabRibbonNodes.Add(new CollabRibbonNodeViewModel(
+            nextNodes.Add(new CollabRibbonNodeViewModel(
                 _item.Id,
                 "self",
                 AgentId,
@@ -604,7 +1130,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                         "read_only" => "ro",
                         _ => null,
                     };
-                CollabRibbonNodes.Add(new CollabRibbonNodeViewModel(
+                nextNodes.Add(new CollabRibbonNodeViewModel(
                     childId,
                     "child",
                     child.AgentId ?? "terminal",
@@ -624,7 +1150,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                 var other = _projects.FindItem(otherId);
                 if (other is null) continue;
                 var threadId = thread.ThreadId;
-                CollabRibbonNodes.Add(new CollabRibbonNodeViewModel(
+                nextNodes.Add(new CollabRibbonNodeViewModel(
                     threadId,
                     "peer",
                     other.AgentId ?? "terminal",
@@ -632,25 +1158,77 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                     thread.Status == CollabThreadStatus.PausedBudget ? "waiting_approval" : DescribeRibbonStatus(otherId),
                     _collab.HostNameOf(otherId) is { } peerHost ? $"@{peerHost} · {thread.Hops}/{thread.MaxHops}" : $"{thread.Hops}/{thread.MaxHops}",
                     isCurrent: ActiveCollabThread?.ThreadId == threadId,
-                    activate: () => ToggleCollabThread(threadId)));
+                    activate: () => ToggleCollabThread(threadId),
+                    peerItemId: otherId));
             }
         }
 
-        BubbledApprovals.Clear();
-        foreach (var apr in _collab.GetBubbledApprovalsForParent(_item.Id))
+        // Reconcile ribbon capsules in place so unchanged status ticks never blink or reset active spinners (#45).
+        var sharedNodes = Math.Min(CollabRibbonNodes.Count, nextNodes.Count);
+        for (var i = 0; i < sharedNodes; i++)
         {
-            BubbledApprovals.Add(new CollabBubbledApprovalViewModel(apr, childId => _projects.ActivateItem(childId)));
+            if (!RibbonNodeEquals(CollabRibbonNodes[i], nextNodes[i]))
+            {
+                CollabRibbonNodes[i] = nextNodes[i];
+            }
+        }
+        while (CollabRibbonNodes.Count > nextNodes.Count)
+        {
+            CollabRibbonNodes.RemoveAt(CollabRibbonNodes.Count - 1);
+        }
+        for (var i = sharedNodes; i < nextNodes.Count; i++)
+        {
+            CollabRibbonNodes.Add(nextNodes[i]);
+        }
+
+        var nextApprovals = _collab.GetBubbledApprovalsForParent(_item.Id);
+        var approvalsSame = BubbledApprovals.Count == nextApprovals.Count;
+        if (approvalsSame)
+        {
+            for (var i = 0; i < nextApprovals.Count; i++)
+            {
+                if (!string.Equals(BubbledApprovals[i].ApprovalId, nextApprovals[i].ApprovalId, StringComparison.Ordinal))
+                {
+                    approvalsSame = false;
+                    break;
+                }
+            }
+        }
+        if (!approvalsSame)
+        {
+            BubbledApprovals.Clear();
+            foreach (var apr in nextApprovals)
+            {
+                BubbledApprovals.Add(new CollabBubbledApprovalViewModel(apr, childId => _projects.ActivateItem(childId)));
+            }
         }
 
         if (ActiveCollabThread is { } openThread)
         {
             var refreshed = _collab.FindThread(openThread.ThreadId);
-            ActiveCollabThread = refreshed is null ? null : BuildThreadPanel(refreshed);
+            if (refreshed is null)
+            {
+                ActiveCollabThread = null;
+            }
+            else
+            {
+                openThread.UpdateFrom(refreshed);
+            }
         }
 
-        OnPropertyChanged(nameof(HasCollabTopology));
-        OnPropertyChanged(nameof(HasBubbledApprovals));
+        if (hadTopology != HasCollabTopology) OnPropertyChanged(nameof(HasCollabTopology));
+        if (hadApprovals != HasBubbledApprovals) OnPropertyChanged(nameof(HasBubbledApprovals));
+        RefreshImpactedFiles();
     }
+
+    private static bool RibbonNodeEquals(CollabRibbonNodeViewModel a, CollabRibbonNodeViewModel b) =>
+        string.Equals(a.Id, b.Id, StringComparison.Ordinal)
+        && string.Equals(a.Kind, b.Kind, StringComparison.Ordinal)
+        && string.Equals(a.AgentId, b.AgentId, StringComparison.Ordinal)
+        && string.Equals(a.Label, b.Label, StringComparison.Ordinal)
+        && string.Equals(a.Status, b.Status, StringComparison.Ordinal)
+        && string.Equals(a.Meta, b.Meta, StringComparison.Ordinal)
+        && a.IsCurrent == b.IsCurrent;
 
     private void ToggleCollabThread(string threadId)
     {
@@ -864,6 +1442,31 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         }
     }
 
+    private void OnPlanPreviewPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(PlanPreviewViewModel.IsOpen))
+        {
+            OnPropertyChanged(nameof(ActivePlanPreview));
+        }
+    }
+
+    /// <summary>Opens the spacious full-height Plan Document Reader modal overlay (#38).</summary>
+    public void OpenPlanPreview(string? title, string? markdown)
+    {
+        if (string.IsNullOrWhiteSpace(markdown)) return;
+        PlanPreview.Open(title, markdown);
+    }
+
+    [RelayCommand]
+    private void OpenPlanPreviewRequest(PlanPreviewRequest? request)
+    {
+        if (request is null) return;
+        OpenPlanPreview(request.Title, request.Markdown);
+    }
+
+    [RelayCommand]
+    public void ClosePlanPreview() => PlanPreview.Close();
+
     partial void OnSelectedSubagentChanged(SubagentRunViewModel? value) => OnPropertyChanged(nameof(HasSelectedSubagent));
 
     partial void OnSelectedBackgroundShellChanged(BackgroundBashViewModel? value)
@@ -1026,6 +1629,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         };
         _activity?.ReportStatus(_item.Id, mapped);
         _activeTurn?.SetWaitingForInput(value == AgentGuiState.Waiting);
+        SyncSelfRibbonNodeStatus();
     }
 
     partial void OnInputTextChanged(string value)
@@ -1033,6 +1637,14 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         if (!_applyingHistory)
         {
             _historyCursor = -1;
+        }
+        if (!_populatingDraftCollab
+            && !_applyingHistory
+            && _draftCollabTurn is not null
+            && string.IsNullOrWhiteSpace(value)
+            && Attachments.Count == 0)
+        {
+            AbandonDraftCollabTurn("The edited collaboration prompt was cleared.");
         }
         NotifyComposerActionStateChanged();
         // The TextBox moves its caret right after changing the text; until that arrives, assume the edit happened at
@@ -1068,6 +1680,28 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         _ = ConnectAsync();
     }
 
+    /// <summary>
+    /// The configuration directory the child actually uses. An absent variable for the default account means its
+    /// conventional directory; a variable that is present but blank is reported as blank evidence, never as the
+    /// default directory.
+    /// </summary>
+    private string? CaptureLaunchedAccountDirectory(
+        IReadOnlyDictionary<string, string> environment,
+        AgentAccountRecord? account)
+    {
+        if (_definition.Accounts is not { Mode: AccountModes.EnvDir, Env: { Length: > 0 } envName })
+        {
+            return null;
+        }
+        if (environment.TryGetValue(envName, out var directory))
+        {
+            return directory;
+        }
+        return account?.IsDefaultOrigin == true && !string.IsNullOrWhiteSpace(account.Directory)
+            ? account.Directory
+            : null;
+    }
+
     /// <summary>Starts or reconnects the underlying ACP child session.</summary>
     public async Task ConnectAsync()
     {
@@ -1083,11 +1717,19 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             OnPropertyChanged(nameof(ShowEmptyState));
         });
 
-        await DisconnectInternalAsync();
-        if (_disposed) return;
+        // Reserve this attempt's generation and cancellation source in the same step that detaches the previous
+        // owner, before awaiting its disposal, so a later reconnect cannot be overwritten after this one resumes.
+        var attempt = await DisconnectAndReserveConnectAsync().ConfigureAwait(false);
+        if (attempt is null) return;
 
-        _connectCts = new CancellationTokenSource();
-        var ct = _connectCts.Token;
+        var generation = attempt.Generation;
+        var ct = attempt.Cancellation.Token;
+        IDisposable? collabLease = null;
+        IDisposable? botScheduleLease = null;
+        IDisposable? pluginMcpLease = null;
+        var leasesCommitted = false;
+        IAcpSession? createdSession = null;
+        Action<AcpRuntimeEvent>? createdHandler = null;
 
         try
         {
@@ -1097,6 +1739,10 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             IReadOnlyList<string>? unsetEnv = null;
             ModelProviderRecord? resolvedProvider = null;
             string? resolvedModelPrefix = null;
+            string? resolvedAccountId = null;
+            string? resolvedBackendRef = null;
+            AgentAccountRecord? resolvedAccountRecord = null;
+            IReadOnlyList<string>? resolvedExtraArgs = null;
             if (_backends is not null)
             {
                 var resolvedBackend = await _backends.ResolveAsync(_definition, profile, _project, _item.Launch, ct).ConfigureAwait(false);
@@ -1104,13 +1750,32 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                 unsetEnv = resolvedBackend.UnsetEnvironment;
                 resolvedProvider = resolvedBackend.Provider;
                 resolvedModelPrefix = resolvedBackend.ModelPrefix;
+                resolvedAccountId = resolvedBackend.Account?.Id;
+                resolvedBackendRef = resolvedBackend.BackendRef;
+                resolvedAccountRecord = resolvedBackend.Account;
+                resolvedExtraArgs = resolvedBackend.ExtraArgs;
             }
             else if (_accounts is not null && _definition.Accounts is not null)
             {
                 var resolvedAcc = _accounts.Resolve(_definition, profile, _project, _item.Launch);
                 accountEnv = resolvedAcc.Environment;
                 unsetEnv = resolvedAcc.UnsetEnvironment;
+                resolvedAccountId = resolvedAcc.Account?.Id;
+                resolvedAccountRecord = resolvedAcc.Account;
+                if (resolvedAcc.Account is { } resolvedAccount)
+                {
+                    resolvedBackendRef = AgentBackendRefs.Account(resolvedAccount.Id);
+                }
             }
+
+            // An explicit default selection must keep Claude's default auth file in use; inherited or overridden
+            // CLAUDE_CONFIG_DIR is removed after every other environment layer. An ordinary tab or an omitted
+            // selector keeps the user's configured account directory.
+            var defaultAccountEnv = resolvedAccountRecord?.IsDefaultOrigin == true
+                && !string.IsNullOrWhiteSpace(_item.Launch?.AccountId)
+                && _definition.Accounts is { Mode: AccountModes.EnvDir, Env: { Length: > 0 } authEnv }
+                    ? authEnv
+                    : null;
 
             var effectiveInitialModel = !string.IsNullOrWhiteSpace(_desiredModelId)
                 && !string.IsNullOrWhiteSpace(resolvedModelPrefix)
@@ -1120,6 +1785,48 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
 
             var installation = _scanner.Find(_definition.Id);
             var perm = Composer.SelectedPermissionId ?? PermissionModes.Default;
+            IReadOnlyDictionary<string, string>? mergedLaunchEnv = _item.Launch?.Env;
+            var memoryEnv = _projectMemory is not null && _appPaths is not null
+                ? _projectMemory.BuildAcpLaunchEnv(_definition.Id, WorkingDirectory, _appPaths.CacheDirectory)
+                : null;
+            if (memoryEnv is { Count: > 0 })
+            {
+                var combined = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var (k, v) in memoryEnv) combined[k] = v;
+                if (mergedLaunchEnv is not null)
+                {
+                    foreach (var (k, v) in mergedLaunchEnv)
+                    {
+                        if (k == "OPENCODE_CONFIG_CONTENT" && combined.TryGetValue(k, out var existing))
+                        {
+                            combined[k] = Octopus.Agents.Providers.ProviderMaterializer.MergeOpenCodeConfigJson(existing, v);
+                        }
+                        else
+                        {
+                            combined[k] = v;
+                        }
+                    }
+                }
+                mergedLaunchEnv = combined;
+            }
+            var pluginLaunchAug = _pluginMcp is not null
+                ? await _pluginMcp.RunLaunchContributorsAsync(AgentId, WorkingDirectory, _item.Id, ct).ConfigureAwait(false)
+                : PluginLaunchAugmentation.Empty;
+            _pluginLaunchInstructions = pluginLaunchAug.Instructions;
+            _pluginPromptSuffixes = pluginLaunchAug.PromptSuffixes;
+            _pluginInstructionsApplied = false;
+
+            if (pluginLaunchAug.Environment.Count > 0)
+            {
+                var combined = mergedLaunchEnv is not null
+                    ? new Dictionary<string, string>(mergedLaunchEnv, StringComparer.Ordinal)
+                    : new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var (k, v) in pluginLaunchAug.Environment)
+                {
+                    if (!combined.ContainsKey(k)) combined[k] = v;
+                }
+                mergedLaunchEnv = combined;
+            }
             var plan = await _launchResolver.ResolveAsync(
                 _definition,
                 installation,
@@ -1130,27 +1837,63 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                 unsetEnv,
                 ct,
                 progress => SetUi(() => StatusDetail = progress),
-                launchEnv: _item.Launch?.Env,
+                launchEnv: mergedLaunchEnv,
                 initialModelId: effectiveInitialModel,
-                initialEffortId: _desiredEffortId).ConfigureAwait(false);
+                initialEffortId: _desiredEffortId,
+                extraArgs: resolvedExtraArgs,
+                forceUnsetEnvironment: defaultAccountEnv is null ? null : [defaultAccountEnv]).ConfigureAwait(false);
 
             SetUi(() => StatusDetail = null);
 
+            // Evidence is per connection generation: the plan is known before the session is published, so a retry
+            // concurrent with startup reads a coherent account identity instead of a connected session with null
+            // evidence. It is republished only by this successful connect, never by a stale one.
+            var launchedEvidence = new LaunchedSessionEvidence(
+                generation,
+                CaptureLaunchedAccountDirectory(plan.Environment, resolvedAccountRecord),
+                plan.WorkingDirectory,
+                resolvedAccountId,
+                resolvedBackendRef,
+                AgentLaunchEnvironment.EffectiveHome(plan.Environment),
+                defaultAccountEnv is not null && plan.Environment.ContainsKey(defaultAccountEnv));
+
             var additionalDirectories = ResolveAdditionalDirectories();
-            IReadOnlyList<AcpMcpServerConfig> mcpServers = agentSettings.AcpMcpServers;
+            var userMcpServers = new Octopus.Agents.Mcp.McpConfigInjector().ResolveForAgent(agentSettings.McpServers, AgentId, WorkingDirectory);
+            var mcpServers = BotConnectorRuntime.MergeMcpServers(agentSettings.AcpMcpServers, userMcpServers);
             if (_bots?.FindBotByBackingProjectId(_project.Id) is { } ownerBot)
             {
                 var botMcpServers = await _bots.BuildAcpMcpServersAsync(ownerBot.Id, ct).ConfigureAwait(false);
-                mcpServers = BotConnectorRuntime.MergeMcpServers(agentSettings.AcpMcpServers, botMcpServers);
+                mcpServers = BotConnectorRuntime.MergeMcpServers(mcpServers, botMcpServers);
                 // Bot chats only: the octopus-bot tools (schedules Octopus keeps and fires for any agent).
-                if (_botScheduleMcp?.BuildAcpServerConfig(_item.Id) is { } scheduleMcp)
+                if (_botScheduleMcp is not null
+                    && await _botScheduleMcp.TryBuildAcpServerConfigLeaseAsync(_item.Id, ct).ConfigureAwait(false) is { } scheduleLease)
                 {
-                    mcpServers = BotConnectorRuntime.MergeMcpServers(mcpServers, [scheduleMcp]);
+                    botScheduleLease = scheduleLease.Lease;
+                    mcpServers = BotConnectorRuntime.MergeMcpServers(mcpServers, [scheduleLease.Config]);
                 }
             }
-            if (_collab?.BuildAcpMcpServer(_item.Id) is { } collabMcp)
+            if (_collab?.TryBuildAcpMcpServerLease(_item.Id) is { } collabIssued)
             {
-                mcpServers = BotConnectorRuntime.MergeMcpServers(mcpServers, [collabMcp]);
+                collabLease = collabIssued.Lease;
+                mcpServers = BotConnectorRuntime.MergeMcpServers(mcpServers, [collabIssued.Config]);
+            }
+            if (_pluginMcp is not null)
+            {
+                var pluginExternalMcp = await _pluginMcp.ResolveExternalMcpServersAsync(AgentId, WorkingDirectory, _item.Id, ct).ConfigureAwait(false);
+                if (pluginExternalMcp.Count > 0)
+                {
+                    mcpServers = BotConnectorRuntime.MergeMcpServers(mcpServers, pluginExternalMcp);
+                }
+                if (pluginLaunchAug.McpServers.Count > 0)
+                {
+                    mcpServers = BotConnectorRuntime.MergeMcpServers(mcpServers, pluginLaunchAug.McpServers);
+                }
+                var forwarderPath = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "octopus-signal.exe" : "octopus-signal");
+                if (_pluginMcp.TryBuildAcpGatewayLease(_item.Id, AgentId, WorkingDirectory, forwarderPath) is { } pluginGateway)
+                {
+                    pluginMcpLease = pluginGateway.Lease;
+                    mcpServers = BotConnectorRuntime.MergeMcpServers(mcpServers, [pluginGateway.Config]);
+                }
             }
 
             var callbacks = new AcpSessionCallbacks
@@ -1169,8 +1912,32 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             };
 
             var session = _sessionFactory.Create(plan, callbacks);
-            session.EventReceived += OnSessionEvent;
-            _session = session;
+            createdSession = session;
+            createdHandler = evt => OnSessionEvent(evt, generation);
+            session.EventReceived += createdHandler;
+
+            // Validate and publish under the lease gate so a concurrent close or reconnect cannot replace this session.
+            var published = false;
+            lock (_credentialLeaseGate)
+            {
+                if (IsCurrentConnectLocked(generation, attempt.Cancellation))
+                {
+                    _activeCollabLease = collabLease;
+                    _activeBotScheduleLease = botScheduleLease;
+                    _activePluginMcpLease = pluginMcpLease;
+                    leasesCommitted = true;
+                    _sessionEventHandler = createdHandler;
+                    _session = session;
+                    _launchedEvidence = launchedEvidence;
+                    published = true;
+                }
+            }
+            if (!published)
+            {
+                await CleanupFailedSessionAsync(session, createdHandler).ConfigureAwait(false);
+                return;
+            }
+            AttachProcessExitCleanup(session, generation);
 
             // Set the replay flag before StartAsync: the session emits session/load history synchronously, and a
             // fire-and-forget UI post can run after those events and drop them (empty timeline on reopen).
@@ -1182,6 +1949,11 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                 _acceptReplay = Timeline.Count == 0;
                 ClearReplayBuffer();
             });
+            if (!IsCurrentConnect(generation, attempt.Cancellation))
+            {
+                await CleanupFailedSessionAsync(session, createdHandler).ConfigureAwait(false);
+                return;
+            }
 
             var skipRestoredResume = !_hasConnectedOnce
                 && _projects.WasRestored(_item.Id)
@@ -1194,11 +1966,19 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                 additionalDirectories: additionalDirectories,
                 resumeSessionId: requestedResumeId,
                 cancellationToken: ct).ConfigureAwait(false);
+            if (!IsCurrentConnect(generation, attempt.Cancellation))
+            {
+                await CleanupFailedSessionAsync(session, createdHandler).ConfigureAwait(false);
+                return;
+            }
 
             var desiredPermission = Composer.SelectedPermissionId ?? PermissionModes.Default;
 
+            var appliedStart = false;
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
+                if (!IsCurrentConnect(generation, attempt.Cancellation)) return;
+                appliedStart = true;
                 AuthMethods.Clear();
                 OnPropertyChanged(nameof(HasAuthMethods));
                 _projects.SetItemSessionId(_item.Id, started.SessionId, isAcp: true);
@@ -1210,6 +1990,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                     _acceptReplay = false;
                 }
                 FinishHistoryReplay();
+                _pluginAgents?.NotifySessionStarted(_item.Id, AgentId, AgentName, _item.DisplayTitle, WorkingDirectory);
                 Composer.UpdateFromSession(
                     session.Initialized,
                     session.Modes ?? started.Modes,
@@ -1226,6 +2007,13 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                 LogoutCommand.NotifyCanExecuteChanged();
                 RefreshDiagnostics();
             });
+            if (!appliedStart)
+            {
+                await CleanupFailedSessionAsync(session, createdHandler).ConfigureAwait(false);
+                return;
+            }
+            // Evidence is written once, atomically with the session it belongs to; a later profile edit does not
+            // rewrite what the live child process was actually started with.
 
             // Feed managed provider models immediately into the GUI model picker; otherwise fall back to third-party discovery.
             if (resolvedProvider is not null)
@@ -1253,6 +2041,12 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                 _ = DiscoverSupplementalModelsAsync(installation?.Path ?? "", plan.Environment, ct);
             }
 
+            if (!IsCurrentConnect(generation, attempt.Cancellation))
+            {
+                await CleanupFailedSessionAsync(session, createdHandler).ConfigureAwait(false);
+                return;
+            }
+
             // Apply configured AgentMode permission (unless fullAccessArgs already granted full access at process launch).
             var launchedWithFullArgs = desiredPermission == PermissionModes.Full
                 && _definition.Acp?.FullAccessArgs is { Count: > 0 };
@@ -1276,16 +2070,36 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
                     if (_disposed || _session is null) return;
-                    if (!_initialPromptSent && _item.Launch?.Prompt is { } rawInitialPrompt && !string.IsNullOrWhiteSpace(rawInitialPrompt))
+                    if (!_initialPromptSent && _item.Launch is { } launch && !string.IsNullOrWhiteSpace(launch.Prompt))
                     {
                         _initialPromptSent = true;
-                        var firstPrompt = rawInitialPrompt.Trim();
-                        if (_isTurnActive || IsTurnActive)
+                        var firstPrompt = launch.Prompt.Trim();
+                        var parsedInitialCollab = CollabEnvelope.TryExtractCorrelation(firstPrompt);
+                        var initialThreadId = launch.CollabThreadId ?? parsedInitialCollab?.ThreadId;
+                        var initialTaskId = launch.CollabTaskId ?? parsedInitialCollab?.TaskId;
+                        var initialDeliveryId = launch.CollabDeliveryId;
+                        var initialTurn = new CollabTurnRef(initialThreadId, initialTaskId, initialDeliveryId);
+                        var isInitialCollab = initialTurn.HasIdentity;
+                        var initialExpectReply = parsedInitialCollab?.ExpectsReply ?? isInitialCollab;
+                        if (isInitialCollab && _collab?.IsInitialLaunchDeliveryCancelled(_item.Id, initialTurn) == true)
                         {
-                            EnqueuePrompt(firstPrompt, []);
+                            launch.Prompt = null;
+                            if (QueuedPrompts.Count > 0 && !_isTurnActive && !IsTurnActive)
+                            {
+                                pump = StartPumpAsync();
+                            }
                             return;
                         }
-                        pump = StartPumpAsync(CreateQueuedPrompt(firstPrompt, []));
+                        if (isInitialCollab)
+                        {
+                            TrackOwnedCollabDelivery(initialDeliveryId);
+                        }
+                        if (_isTurnActive || IsTurnActive)
+                        {
+                            EnqueuePrompt(firstPrompt, [], initialThreadId, initialTaskId, initialDeliveryId, collabExpectReply: initialExpectReply);
+                            return;
+                        }
+                        pump = StartPumpAsync(CreateQueuedPrompt(firstPrompt, [], initialThreadId, initialTaskId, initialDeliveryId, collabExpectReply: initialExpectReply));
                     }
                     else if (QueuedPrompts.Count > 0 && !_isTurnActive && !IsTurnActive)
                     {
@@ -1316,36 +2130,113 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             // Cancelled due to close/reconnect.
+            ReleaseActiveCredentialLeases(onlyGeneration: generation);
+            await CleanupFailedSessionAsync(createdSession, createdHandler).ConfigureAwait(false);
         }
         catch (AcpAuthRequiredException authEx)
         {
-            SetUi(() =>
+            ReleaseActiveCredentialLeases(onlyGeneration: generation);
+            if (!IsCurrentConnect(generation, attempt.Cancellation))
             {
+                await CleanupFailedSessionAsync(createdSession, createdHandler).ConfigureAwait(false);
+                return;
+            }
+            // Keep _session alive for RunAuthMethodAsync when this attempt is still current,
+            // and atomically discard queued collab work on UI thread before notifying coordinator.
+            HashSet<string> discardedOwned = [];
+            var hadCollab = false;
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (!IsCurrentConnect(generation, attempt.Cancellation)) return;
                 PopulateAuthMethods(authEx.AuthMethods.Count > 0 ? authEx.AuthMethods : _session?.Initialized?.AuthMethods);
                 IsAuthRequired = true;
                 State = AgentGuiState.Disconnected;
+                (discardedOwned, hadCollab) = DiscardQueuedCollabPromptsAndTakeOwnedOnUi();
                 RefreshDiagnostics();
                 OnPropertyChanged(nameof(ShowEmptyState));
             });
+            NotifyCollabSessionAbortedForDiscarded(
+                $"{AgentName} needs to be signed in again before it can continue.",
+                discardedOwned,
+                hadCollab);
         }
         catch (Exception ex)
         {
-            SetUi(() =>
+            ReleaseActiveCredentialLeases(onlyGeneration: generation);
+            var stderrSnapshot = createdSession?.GetStderrSnapshot();
+            await CleanupFailedSessionAsync(createdSession, createdHandler).ConfigureAwait(false);
+            if (!IsCurrentConnect(generation, attempt.Cancellation)) return;
+            HashSet<string> discardedOwned = [];
+            var hadCollab = false;
+            await Dispatcher.UIThread.InvokeAsync(() =>
             {
+                if (!IsCurrentConnect(generation, attempt.Cancellation)) return;
                 ErrorBanner = ex.Message;
                 State = AgentGuiState.Error;
-                RefreshDiagnostics();
+                (discardedOwned, hadCollab) = DiscardQueuedCollabPromptsAndTakeOwnedOnUi();
+                if (!string.IsNullOrEmpty(stderrSnapshot))
+                {
+                    DiagnosticsText = stderrSnapshot;
+                    OnPropertyChanged(nameof(HasDiagnostics));
+                }
+                else
+                {
+                    RefreshDiagnostics();
+                }
                 OnPropertyChanged(nameof(HasErrorBanner));
                 OnPropertyChanged(nameof(ShowEmptyState));
             });
+            NotifyCollabSessionAbortedForDiscarded(
+                $"{AgentName} failed to connect: {ex.Message}",
+                discardedOwned,
+                hadCollab);
         }
+        finally
+        {
+            if (!leasesCommitted)
+            {
+                collabLease?.Dispose();
+                botScheduleLease?.Dispose();
+                pluginMcpLease?.Dispose();
+            }
+            lock (_credentialLeaseGate)
+            {
+                if (ReferenceEquals(_connectCts, attempt.Cancellation))
+                {
+                    _connectCts = null;
+                }
+            }
+            attempt.Cancellation.Dispose();
+        }
+    }
+
+    private async Task CleanupFailedSessionAsync(IAcpSession? session, Action<AcpRuntimeEvent>? handler)
+    {
+        if (session is null) return;
+        if (handler is not null)
+        {
+            session.EventReceived -= handler;
+        }
+        lock (_credentialLeaseGate)
+        {
+            if (ReferenceEquals(_session, session))
+            {
+                _session = null;
+                _sessionEventHandler = null;
+                _launchedEvidence = null;
+            }
+        }
+        try { await session.DisposeAsync().ConfigureAwait(false); } catch { }
     }
 
     private QueuedPrompt CreateQueuedPrompt(
         string text,
         IReadOnlyList<AcpPromptAttachment> attachments,
         string? collabThreadId = null,
-        string? collabTaskId = null) =>
+        string? collabTaskId = null,
+        string? collabDeliveryId = null,
+        bool collabExpectReply = false,
+        bool isTransferredSteering = false) =>
         new(
             text,
             attachments,
@@ -1355,25 +2246,42 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             onMoveDown: MoveQueuedPromptDown,
             onRemove: RemoveQueuedPrompt,
             collabThreadId: collabThreadId,
-            collabTaskId: collabTaskId);
+            collabTaskId: collabTaskId,
+            collabDeliveryId: collabDeliveryId,
+            collabExpectReply: collabExpectReply,
+            isTransferredSteering: isTransferredSteering);
 
     private void EnqueuePrompt(
         string text,
         IReadOnlyList<AcpPromptAttachment> attachments,
         string? collabThreadId = null,
-        string? collabTaskId = null)
+        string? collabTaskId = null,
+        string? collabDeliveryId = null,
+        bool collabExpectReply = false)
     {
-        QueuedPrompts.Add(CreateQueuedPrompt(text, attachments, collabThreadId, collabTaskId));
+        QueuedPrompts.Add(CreateQueuedPrompt(text, attachments, collabThreadId, collabTaskId, collabDeliveryId, collabExpectReply));
         RefreshQueueState();
     }
 
-    private (string Text, List<AcpPromptAttachment> Attachments)? CaptureComposerPrompt()
+    private (string Text, List<AcpPromptAttachment> Attachments, CollabTurnRef? CollabTurn, bool CollabExpectReply)? CaptureComposerPrompt()
     {
         var text = InputText.Trim();
         if (text.Length == 0 && Attachments.Count == 0) return null;
 
         var attached = CurrentDraftAttachments();
-        InputText = "";
+        var draftCollab = _draftCollabTurn;
+        var draftExpectReply = _draftCollabExpectReply;
+        _draftCollabTurn = null;
+        _draftCollabExpectReply = false;
+        _populatingDraftCollab = true;
+        try
+        {
+            InputText = "";
+        }
+        finally
+        {
+            _populatingDraftCollab = false;
+        }
         ClearDraftMentions();
         Attachments.Clear();
         IsCommandPopupOpen = false;
@@ -1386,7 +2294,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             _promptHistory.Add(text);
         }
         _historyCursor = -1;
-        return (text, attached);
+        return (text, attached, draftCollab, draftExpectReply);
     }
 
     [RelayCommand(CanExecute = nameof(CanExecuteComposerAction), AllowConcurrentExecutions = true)]
@@ -1413,6 +2321,18 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         var directTargets = captured.Attachments.Where(a => a.Kind == "session").Select(a => a.Path).Distinct(StringComparer.Ordinal).ToList();
         if (IsDirectRelayMode && _collab is not null && directTargets.Count > 0)
         {
+            if (captured.CollabTurn is { HasIdentity: true } relayedDraft)
+            {
+                ReleaseOwnedCollabDelivery(relayedDraft.DeliveryId);
+                if (captured.CollabExpectReply)
+                {
+                    _collab.NotifyTurnAborted(_item.Id, "The edited collaboration prompt was redirected.", failed: false, relayedDraft);
+                }
+                else
+                {
+                    _collab.ReleaseCollabDelivery(_item.Id, relayedDraft.DeliveryId);
+                }
+            }
             var body = string.IsNullOrWhiteSpace(captured.Text) ? "(ping)" : captured.Text;
             var thread = await _collab.SendUserBroadcastAsync(_item.Id, directTargets, body);
             SetUi(() =>
@@ -1427,20 +2347,30 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             return;
         }
 
+        var prompt = CreateQueuedPrompt(
+            captured.Text,
+            captured.Attachments,
+            captured.CollabTurn?.ThreadId,
+            captured.CollabTurn?.TaskId,
+            captured.CollabTurn?.DeliveryId,
+            captured.CollabExpectReply);
+
         if (_session is null)
         {
-            EnqueuePrompt(captured.Text, captured.Attachments);
+            QueuedPrompts.Add(prompt);
+            RefreshQueueState();
             return;
         }
 
         // If a turn is currently active (Working or Waiting for approval/question), queue this follow-up.
         if (_isTurnActive || IsTurnActive)
         {
-            EnqueuePrompt(captured.Text, captured.Attachments);
+            QueuedPrompts.Add(prompt);
+            RefreshQueueState();
             return;
         }
 
-        await StartPumpAsync(CreateQueuedPrompt(captured.Text, captured.Attachments));
+        await StartPumpAsync(prompt);
     }
 
     /// <summary>Interrupts any active turn gracefully and immediately sends the composer's message.</summary>
@@ -1450,7 +2380,13 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         if (_session is null) return;
         if (CaptureComposerPrompt() is not { } captured) return;
 
-        var prompt = CreateQueuedPrompt(captured.Text, captured.Attachments);
+        var prompt = CreateQueuedPrompt(
+            captured.Text,
+            captured.Attachments,
+            captured.CollabTurn?.ThreadId,
+            captured.CollabTurn?.TaskId,
+            captured.CollabTurn?.DeliveryId,
+            captured.CollabExpectReply);
         if (_isTurnActive || IsTurnActive)
         {
             await InterruptAndSendAsync(prompt);
@@ -1485,9 +2421,25 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
 
         var existingText = InputText.Trim();
         var existingAttachments = CurrentDraftAttachments();
+        var existingDraftCollab = _draftCollabTurn;
+        var existingDraftExpectReply = _draftCollabExpectReply;
+        _draftCollabTurn = null;
+        _draftCollabExpectReply = false;
         if (existingText.Length > 0 || existingAttachments.Count > 0)
         {
-            QueuedPrompts.Add(CreateQueuedPrompt(existingText, existingAttachments));
+            QueuedPrompts.Add(CreateQueuedPrompt(
+                existingText,
+                existingAttachments,
+                existingDraftCollab?.ThreadId,
+                existingDraftCollab?.TaskId,
+                existingDraftCollab?.DeliveryId,
+                existingDraftExpectReply));
+        }
+        else if (existingDraftCollab is { HasIdentity: true })
+        {
+            _draftCollabTurn = existingDraftCollab;
+            _draftCollabExpectReply = existingDraftExpectReply;
+            AbandonDraftCollabTurn("The edited collaboration prompt was replaced.");
         }
 
         Attachments.Clear();
@@ -1503,7 +2455,17 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             Attachments.Add(AttachmentChipViewModel.Removable(att, RemoveAttachment));
         }
         PublishMentionTokens();
-        InputText = item.Text;
+        _draftCollabTurn = item.CollabTurn;
+        _draftCollabExpectReply = item.CollabExpectReply;
+        _populatingDraftCollab = true;
+        try
+        {
+            InputText = item.Text;
+        }
+        finally
+        {
+            _populatingDraftCollab = false;
+        }
         ComposerCaretIndex = item.Text.Length;
         OnPropertyChanged(nameof(HasAttachments));
         NotifyComposerActionStateChanged();
@@ -1529,10 +2491,20 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
 
     public void RemoveQueuedPrompt(QueuedPrompt item)
     {
-        if (QueuedPrompts.Remove(item))
+        if (!QueuedPrompts.Remove(item)) return;
+        if (item.CollabTurn is { HasIdentity: true } removedTurn)
         {
-            RefreshQueueState();
+            ReleaseOwnedCollabDelivery(removedTurn.DeliveryId);
+            if (item.CollabExpectReply)
+            {
+                _collab?.NotifyTurnAborted(_item.Id, "The queued collaboration prompt was removed by the user.", failed: false, removedTurn);
+            }
+            else
+            {
+                _collab?.ReleaseCollabDelivery(_item.Id, removedTurn.DeliveryId);
+            }
         }
+        RefreshQueueState();
     }
 
     [RelayCommand]
@@ -1551,6 +2523,24 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     private async Task InterruptAndSendAsync(QueuedPrompt urgent)
     {
         if (_disposed || _session is null) return;
+
+        // Transfer active collaboration ownership at most once when steering an active collab turn
+        // with a manual message, keeping _ownedCollabDeliveryIds intact and marking the prompt as transferred steering.
+        if (!urgent.HasCollabIdentity
+            && (_isTurnActive || IsTurnActive)
+            && _activeCollabTurn is { HasIdentity: true } activeCollab
+            && !_activeCollabTransferred)
+        {
+            _activeCollabTransferred = true;
+            urgent = CreateQueuedPrompt(
+                urgent.Text,
+                urgent.Attachments,
+                activeCollab.ThreadId,
+                activeCollab.TaskId,
+                activeCollab.DeliveryId,
+                _activeCollabExpectReply,
+                isTransferredSteering: true);
+        }
 
         // If another urgent prompt was already waiting for cancellation, keep it at the head of the queue.
         if (_urgentPrompt is { } previousUrgent)
@@ -1618,8 +2608,54 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                 }
             }
 
+            // Claim collaboration delivery before starting the turn; transferred steering prompts downgrade cleanly
+            // to ordinary user turns if the original collaboration turn already settled.
+            var effectiveTurn = next.CollabTurn;
+            var effectiveExpectReply = next.CollabExpectReply;
+            if (effectiveTurn is { HasIdentity: true } candidateTurn && _collab is not null)
+            {
+                if (next.IsTransferredSteering)
+                {
+                    if (_collab.IsInitialLaunchDeliveryCancelled(_item.Id, candidateTurn))
+                    {
+                        ReleaseOwnedCollabDelivery(candidateTurn.DeliveryId);
+                        effectiveTurn = null;
+                        effectiveExpectReply = false;
+                    }
+                }
+                else if (!_collab.TryClaimCollabDelivery(_item.Id, candidateTurn))
+                {
+                    ReleaseOwnedCollabDelivery(candidateTurn.DeliveryId);
+                    next = null;
+                    continue;
+                }
+            }
+
+            if (_budgetGuard is not null)
+            {
+                var decision = _budgetGuard.CheckLaunch(
+                    AgentId,
+                    WorkingDirectory,
+                    isBackground: effectiveTurn is not null,
+                    consumeOneTimeBypass: effectiveTurn is null);
+                if (!decision.Allowed)
+                {
+                    await RunOnUiAsync(() =>
+                    {
+                        ErrorBanner = decision.BlockedReason ?? "Usage budget limit reached.";
+                        IsQueuePaused = true;
+                    });
+                    break;
+                }
+                if (!string.IsNullOrWhiteSpace(decision.OverrideModelId)
+                    && !string.Equals(_confirmedModelId, decision.OverrideModelId, StringComparison.OrdinalIgnoreCase))
+                {
+                    await ApplyModelAsync(decision.OverrideModelId);
+                }
+            }
+
             _manualStopRequested = false;
-            await ExecutePromptAsync(activeSession, next.Text, next.Attachments, next.CollabTaskId);
+            await ExecutePromptAsync(activeSession, next.Text, next.Attachments, effectiveTurn, effectiveExpectReply);
             next = null;
 
             // 1. An urgent "Send Now" prompt always dispatches immediately after the cancelled turn settles.
@@ -1651,18 +2687,42 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         }
     }
 
-    private async Task ExecutePromptAsync(IAcpSession session, string text, IReadOnlyList<AcpPromptAttachment> attached, string? operationId = null)
+    private async Task ExecutePromptAsync(
+        IAcpSession session,
+        string text,
+        IReadOnlyList<AcpPromptAttachment> attached,
+        CollabTurnRef? collabTurn = null,
+        bool collabExpectReply = false)
     {
+        var operationId = collabTurn?.TaskId;
         var turnStartedAt = DateTimeOffset.UtcNow;
         var turnSettled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var myEpoch = Interlocked.Increment(ref _turnEpochSeq);
+        _dropLateTurnEvents = false;
+        Volatile.Write(ref _cancelledTurnEpoch, 0);
+        Volatile.Write(ref _currentTurnEpoch, myEpoch);
         _activeTurnSettled = turnSettled;
+        _activeCollabTurn = collabTurn;
+        _activeCollabExpectReply = collabExpectReply;
+        _activeCollabTransferred = false;
         _isTurnActive = true;
         _activeOperationId = operationId;
         TurnStarted?.Invoke(_item.Id, operationId);
+        var telemetryStartTs = System.Diagnostics.Stopwatch.GetTimestamp();
+        _telemetry?.RecordTurnStart(_item.Id, AgentId, AgentName, Composer.SelectedModelId ?? _desiredModelId);
+        _pluginAgents?.NotifyTurnStarted(_item.Id, AgentId, Composer.SelectedModelId ?? _desiredModelId);
 
-        var userTurn = new UserTurnItem(text, attached, ReusePrompt);
-        var assistantTurn = new AssistantTurnItem(AgentId, AgentName, OpenToolFile, _workspaceCommands is null ? null : OpenToolDiff, OpenToolScript, workingDirectory: WorkingDirectory);
+        var correlation = BuildCollabCorrelation(text, collabTurn, collabExpectReply);
+        var userTurn = new UserTurnItem(text, attached, ReusePrompt)
+        {
+            CollabCorrelation = correlation,
+        };
+        var assistantTurn = new AssistantTurnItem(AgentId, AgentName, OpenToolFile, _workspaceCommands is null ? null : OpenToolDiff, OpenToolScript, workingDirectory: WorkingDirectory, openPlanPreview: OpenPlanPreview)
+        {
+            CollabCorrelation = correlation,
+        };
         _activeTurn = assistantTurn;
+        _uiActiveTurnEpoch = myEpoch;
         EnsureLiveTickTimer();
         PruneFinishedForegroundSubagents();
         Timeline.Add(userTurn);
@@ -1684,6 +2744,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         _turnCts?.Dispose();
         _turnCts = new CancellationTokenSource();
 
+        var keepOwnership = false;
         try
         {
             var promptToSend = text;
@@ -1695,24 +2756,74 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                 promptToSend = text + _collab.FormatMentionContextBlock(_item.Id, refs);
                 acpAttachments = attached.Where(a => a.Kind is not ("session" or "agent")).ToList();
             }
+            var pluginMentions = acpAttachments.Where(a => a.Kind == "plugin").ToList();
+            if (pluginMentions.Count > 0 && _pluginAgents is not null)
+            {
+                foreach (var pm in pluginMentions)
+                {
+                    var sep = pm.Path.IndexOf("::", StringComparison.Ordinal);
+                    if (sep <= 0) continue;
+                    var providerId = pm.Path[..sep];
+                    var ctxItemId = pm.Path[(sep + 2)..];
+                    var block = await _pluginAgents.ResolveContextAsync(providerId, ctxItemId, WorkingDirectory, AgentId, _turnCts.Token).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(block))
+                    {
+                        promptToSend += block;
+                    }
+                }
+                acpAttachments = acpAttachments.Where(a => a.Kind != "plugin").ToList();
+            }
+            if (!_pluginInstructionsApplied && _pluginLaunchInstructions.Count > 0)
+            {
+                _pluginInstructionsApplied = true;
+                promptToSend = string.Join("\n\n", _pluginLaunchInstructions) + "\n\n" + promptToSend;
+            }
+            if (_pluginPromptSuffixes.Count > 0)
+            {
+                promptToSend += "\n\n" + string.Join("\n\n", _pluginPromptSuffixes);
+            }
 
             var promptResult = await session.PromptAsync(promptToSend, acpAttachments, _turnCts.Token);
+            var turnElapsedSeconds = System.Diagnostics.Stopwatch.GetElapsedTime(telemetryStartTs).TotalSeconds;
             var stopNotice = FormatStopReasonNotice(promptResult.StopReason);
+            var stopKind = ClassifyStopKind(promptResult.StopReason, _manualStopRequested);
             string? finalMarkdown = null;
-            await Dispatcher.UIThread.InvokeAsync(() =>
+            await RunOnUiAsync(() =>
             {
-                FlushPendingTextDeltas();
-                if (promptResult.Usage is { TotalTokens: > 0 } turnUsage && ContextSize == 0)
+                DrainEventQueue();
+                if (promptResult.Usage is { TotalTokens: > 0 } turnUsage)
                 {
-                    ContextUsed = turnUsage.TotalTokens;
-                    OnPropertyChanged(nameof(HasContextUsage));
-                    OnPropertyChanged(nameof(ContextUsageText));
-                    OnPropertyChanged(nameof(ContextUsagePercent));
+                    _budgetGuard?.ReportTurnTokens(turnUsage.TotalTokens);
+                    if (ContextSize == 0)
+                    {
+                        ContextUsed = turnUsage.TotalTokens;
+                        OnPropertyChanged(nameof(HasContextUsage));
+                        OnPropertyChanged(nameof(ContextUsageText));
+                        OnPropertyChanged(nameof(ContextUsagePercent));
+                    }
                 }
-                assistantTurn.Complete(stopReasonNotice: stopNotice);
-                finalMarkdown = assistantTurn.MarkdownText;
+                _telemetry?.RecordTurnComplete(_item.Id, AgentId, AgentName, Composer.SelectedModelId ?? _desiredModelId, promptResult.Usage, turnElapsedSeconds);
+                _pluginAgents?.NotifyTurnFinished(_item.Id, AgentId, promptResult.StopReason, promptResult.StopReason == "cancelled", turnElapsedSeconds, promptResult.Usage?.TotalTokens ?? 0);
+                var closingTurn = _activeTurn ?? assistantTurn;
+                if (closingTurn.IsStreaming)
+                {
+                    closingTurn.Complete(stopReasonNotice: stopNotice, stopReason: promptResult.StopReason, stopKind: stopKind);
+                }
+                else if (!string.IsNullOrWhiteSpace(stopNotice) || stopKind is not null)
+                {
+                    closingTurn.Complete(showDuration: false, stopReasonNotice: stopNotice, stopReason: promptResult.StopReason, stopKind: stopKind);
+                }
+                finalMarkdown = !string.IsNullOrEmpty(closingTurn.MarkdownText)
+                    ? closingTurn.MarkdownText
+                    : assistantTurn.MarkdownText;
+                if (_uiActiveTurnEpoch == myEpoch)
+                {
+                    _activeTurn = null;
+                    _uiActiveTurnEpoch = 0;
+                }
                 if (State is AgentGuiState.Working or AgentGuiState.Waiting) State = AgentGuiState.Ready;
                 RefreshDiagnostics();
+                EnsureLiveTickTimer();
                 if (Subagents.Any(s => s.IsRunning && s.RunsAsynchronously))
                 {
                     PollAgySubagents(finalizeMissingTranscript: true);
@@ -1720,73 +2831,163 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             });
             if (promptResult.StopReason == "cancelled")
             {
-                NotifyCollabTurnStopped(turnStartedAt, finalMarkdown);
+                if (_activeCollabTransferred)
+                {
+                    keepOwnership = true;
+                }
+                else
+                {
+                    NotifyCollabTurnStopped(turnStartedAt, finalMarkdown, collabTurn);
+                }
                 TurnFinished?.Invoke(_item.Id, operationId, finalMarkdown, true, null);
             }
             else
             {
-                _collab?.NotifyTurnCompleted(_item.Id, finalMarkdown);
+                if (collabTurn is { HasIdentity: true })
+                {
+                    if (_collab?.HasUnfinishedDelegationsForTurn(_item.Id, collabTurn) == true)
+                    {
+                        keepOwnership = true;
+                        _collab.NotifyTurnDeferred(_item.Id, collabTurn);
+                        SetUi(() => assistantTurn.SetCollabDeferred(true));
+                    }
+                    else
+                    {
+                        _collab?.NotifyTurnCompleted(_item.Id, finalMarkdown, collabTurn);
+                    }
+                }
+                else
+                {
+                    // Explicitly signal a non-collab manual turn so it never consumes a pending collab task.
+                    _collab?.NotifyTurnCompleted(_item.Id, finalMarkdown, new CollabTurnRef());
+                }
                 TurnFinished?.Invoke(_item.Id, operationId, finalMarkdown, false, null);
             }
         }
         catch (OperationCanceledException)
         {
-            SetUi(() =>
+            _dropLateTurnEvents = true;
+            Volatile.Write(ref _cancelledTurnEpoch, myEpoch);
+            _telemetry?.RecordTurnCancelled(_item.Id);
+            await RunOnUiAsync(() =>
             {
-                FlushPendingTextDeltas();
-                assistantTurn.Complete();
+                DrainEventQueue();
+                var closingTurn = _activeTurn ?? assistantTurn;
+                if (closingTurn.IsStreaming) closingTurn.Complete(stopReason: "cancelled", stopKind: _manualStopRequested ? AcpStopKinds.ManualStop : AcpStopKinds.Cancelled);
+                if (_uiActiveTurnEpoch == myEpoch)
+                {
+                    _activeTurn = null;
+                    _uiActiveTurnEpoch = 0;
+                }
                 InterruptRunningAsyncSubagents();
                 if (State != AgentGuiState.Disconnected) State = AgentGuiState.Ready;
+                EnsureLiveTickTimer();
             });
-            NotifyCollabTurnStopped(turnStartedAt, partialText: null);
+            if (_activeCollabTransferred)
+            {
+                keepOwnership = true;
+            }
+            else if (_manualStopRequested)
+            {
+                NotifyCollabTurnStopped(turnStartedAt, partialText: null, collabTurn);
+            }
+            else
+            {
+                keepOwnership = true;
+            }
             TurnFinished?.Invoke(_item.Id, operationId, null, true, null);
         }
         catch (AcpRpcException ex) when (ex.Code == -32800)
         {
-            SetUi(() =>
+            _dropLateTurnEvents = true;
+            Volatile.Write(ref _cancelledTurnEpoch, myEpoch);
+            await RunOnUiAsync(() =>
             {
-                FlushPendingTextDeltas();
-                assistantTurn.Complete();
+                DrainEventQueue();
+                var closingTurn = _activeTurn ?? assistantTurn;
+                if (closingTurn.IsStreaming) closingTurn.Complete(stopReason: "cancelled", stopKind: _manualStopRequested ? AcpStopKinds.ManualStop : AcpStopKinds.Cancelled);
+                if (_uiActiveTurnEpoch == myEpoch)
+                {
+                    _activeTurn = null;
+                    _uiActiveTurnEpoch = 0;
+                }
                 InterruptRunningAsyncSubagents();
                 if (State != AgentGuiState.Disconnected) State = AgentGuiState.Ready;
+                EnsureLiveTickTimer();
             });
-            NotifyCollabTurnStopped(turnStartedAt, partialText: null);
+            if (_activeCollabTransferred)
+            {
+                keepOwnership = true;
+            }
+            else if (_manualStopRequested)
+            {
+                NotifyCollabTurnStopped(turnStartedAt, partialText: null, collabTurn);
+            }
+            else
+            {
+                keepOwnership = true;
+            }
             TurnFinished?.Invoke(_item.Id, operationId, null, true, null);
         }
         catch (AcpAuthRequiredException authEx)
         {
-            SetUi(() =>
+            await RunOnUiAsync(() =>
             {
-                FlushPendingTextDeltas();
+                DrainEventQueue();
                 PopulateAuthMethods(authEx.AuthMethods.Count > 0 ? authEx.AuthMethods : _session?.Initialized?.AuthMethods);
-                assistantTurn.Complete(AppLangResources.Get(AppLangResourceKind.AgentGuiAuthRequiredTitle));
+                var closingTurn = _activeTurn ?? assistantTurn;
+                closingTurn.Complete(AppLangResources.Get(AppLangResourceKind.AgentGuiAuthRequiredTitle), stopKind: AcpStopKinds.Error);
+                if (_uiActiveTurnEpoch == myEpoch)
+                {
+                    _activeTurn = null;
+                    _uiActiveTurnEpoch = 0;
+                }
                 IsAuthRequired = true;
                 State = AgentGuiState.Disconnected;
                 RefreshDiagnostics();
+                EnsureLiveTickTimer();
             });
             var authMsg = $"{AgentName} needs to be signed in again before it can continue.";
-            _collab?.NotifyTurnAborted(_item.Id, authMsg, failed: true);
+            _collab?.NotifyTurnAborted(_item.Id, authMsg, failed: true, collabTurn ?? new CollabTurnRef(), CollabExitReasons.ProcessExited);
             TurnFinished?.Invoke(_item.Id, operationId, null, false, authMsg);
         }
         catch (Exception ex)
         {
-            SetUi(() =>
+            await RunOnUiAsync(() =>
             {
-                FlushPendingTextDeltas();
-                assistantTurn.Complete(ex.Message);
+                DrainEventQueue();
+                var closingTurn = _activeTurn ?? assistantTurn;
+                // AcpClosedEvent may have marked this turn TransportLost just before the prompt task failed; keep that
+                // stronger fact instead of rewriting it as a generic error.
+                closingTurn.Complete(ex.Message, stopKind: closingTurn.StopKind ?? AcpStopKinds.Error);
+                if (_uiActiveTurnEpoch == myEpoch)
+                {
+                    _activeTurn = null;
+                    _uiActiveTurnEpoch = 0;
+                }
                 State = AgentGuiState.Ready;
                 RefreshDiagnostics();
+                EnsureLiveTickTimer();
             });
             var errMsg = $"{AgentName} stopped with an error: {ex.Message}";
-            _collab?.NotifyTurnAborted(_item.Id, errMsg, failed: true);
+            _collab?.NotifyTurnAborted(_item.Id, errMsg, failed: true, collabTurn ?? new CollabTurnRef(), CollabExitReasons.ProcessExited);
             TurnFinished?.Invoke(_item.Id, operationId, null, false, errMsg);
         }
         finally
         {
+            if (!keepOwnership && collabTurn is { DeliveryId: { Length: > 0 } delId })
+            {
+                ReleaseOwnedCollabDelivery(delId);
+            }
+            _activeCollabTurn = null;
+            _activeCollabExpectReply = false;
+            _activeCollabTransferred = false;
+            Interlocked.CompareExchange(ref _currentTurnEpoch, 0, myEpoch);
             _activeOperationId = null;
-            if (ReferenceEquals(_activeTurn, assistantTurn))
+            if (_uiActiveTurnEpoch == myEpoch)
             {
                 _activeTurn = null;
+                _uiActiveTurnEpoch = 0;
             }
             SetUi(EnsureLiveTickTimer);
             _isTurnActive = false;
@@ -1801,6 +3002,28 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             }
             turnSettled.TrySetResult();
         }
+    }
+
+    private static AcpCollabCorrelationMessage? BuildCollabCorrelation(string text, CollabTurnRef? turn, bool collabExpectReply)
+    {
+        var parsed = CollabEnvelope.TryExtractCorrelation(text);
+        var threadId = turn?.ThreadId ?? parsed?.ThreadId;
+        var taskId = turn?.TaskId ?? parsed?.TaskId;
+        var deliveryId = turn?.DeliveryId;
+        if (string.IsNullOrWhiteSpace(threadId) && string.IsNullOrWhiteSpace(taskId) && string.IsNullOrWhiteSpace(deliveryId))
+        {
+            return null;
+        }
+        var expectsReply = turn is { HasIdentity: true }
+            ? collabExpectReply
+            : (parsed?.ExpectsReply ?? false);
+        return new AcpCollabCorrelationMessage
+        {
+            ThreadId = threadId,
+            TaskId = taskId,
+            DeliveryId = deliveryId,
+            ExpectsReply = expectsReply,
+        };
     }
 
     private void RefreshQueueState()
@@ -1828,9 +3051,30 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     [RelayCommand]
     private void ClearQueuedPrompts()
     {
+        List<QueuedPrompt>? removedCollab = null;
+        foreach (var q in QueuedPrompts)
+        {
+            if (q.HasCollabIdentity) (removedCollab ??= []).Add(q);
+        }
         QueuedPrompts.Clear();
         IsQueuePaused = false;
         RefreshQueueState();
+        if (removedCollab is not null)
+        {
+            foreach (var q in removedCollab)
+            {
+                var turn = q.CollabTurn!;
+                ReleaseOwnedCollabDelivery(turn.DeliveryId);
+                if (q.CollabExpectReply)
+                {
+                    _collab?.NotifyTurnAborted(_item.Id, "The queued collaboration prompt was cleared by the user.", failed: false, turn);
+                }
+                else
+                {
+                    _collab?.ReleaseCollabDelivery(_item.Id, turn.DeliveryId);
+                }
+            }
+        }
     }
 
     [RelayCommand]
@@ -1838,6 +3082,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     {
         if (IsTurnActive) return;
         DisposeAndClearTimeline();
+        ClearLocalFileImpacts();
         IsPinnedToBottom = true;
         OnPropertyChanged(nameof(ShowEmptyState));
         OnPropertyChanged(nameof(HasTimeline));
@@ -1878,6 +3123,10 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     public void ReusePrompt(string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return;
+        if (_draftCollabTurn is not null)
+        {
+            AbandonDraftCollabTurn("The edited collaboration prompt was replaced.");
+        }
         InputText = text;
         FocusComposerRequested?.Invoke(this, EventArgs.Empty);
     }
@@ -1893,6 +3142,10 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     private async Task UseQuickPromptAsync(string? prompt)
     {
         if (string.IsNullOrWhiteSpace(prompt)) return;
+        if (_draftCollabTurn is not null)
+        {
+            AbandonDraftCollabTurn("The edited collaboration prompt was replaced.");
+        }
         InputText = prompt;
         if (State == AgentGuiState.Ready)
         {
@@ -1903,16 +3156,38 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     [RelayCommand(CanExecute = nameof(IsTurnActive), AllowConcurrentExecutions = true)]
     public Task CancelTurnAsync() => RequestCancelActiveTurnAsync(isManualStop: true);
 
-    Task ICollabSessionBridge.CancelActiveTurnAsync()
+    Task ICollabSessionBridge.CancelActiveTurnAsync() =>
+        ((ICollabSessionBridge)this).CancelActiveTurnAsync(new CollabTurnRef());
+
+    Task ICollabSessionBridge.CancelActiveTurnAsync(CollabTurnRef target)
     {
         if (_disposed) return Task.CompletedTask;
 
         Task CancelOnUi()
         {
-            if (!_initialPromptSent)
+            if (!_initialPromptSent && _item.Launch is { } launch && !string.IsNullOrWhiteSpace(launch.Prompt))
             {
-                _initialPromptSent = true;
-                _item.Launch?.Prompt = null;
+                var matchesInitial = !target.HasIdentity
+                    || CollabDeliveryTracker.MatchesIdentity(
+                        launch.CollabThreadId, launch.CollabTaskId, launch.CollabDeliveryId,
+                        target.ThreadId, target.TaskId, target.DeliveryId);
+                if (matchesInitial)
+                {
+                    _initialPromptSent = true;
+                    launch.Prompt = null;
+                    ReleaseOwnedCollabDelivery(launch.CollabDeliveryId);
+                }
+            }
+            if (!_isTurnActive && !IsTurnActive) return Task.CompletedTask;
+            if (target.HasIdentity
+                && (_activeCollabTurn is not { } active || !CollabDeliveryTracker.MatchesTurn(active, target)))
+            {
+                return Task.CompletedTask;
+            }
+            RejectAllPendingApprovals();
+            if (State == AgentGuiState.Connecting && QueuedPrompts.Count == 0)
+            {
+                try { _connectCts?.Cancel(); } catch (ObjectDisposedException) { }
             }
             return RequestCancelActiveTurnAsync(isManualStop: true);
         }
@@ -1924,17 +3199,28 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         return Dispatcher.UIThread.InvokeAsync(CancelOnUi);
     }
 
+    private void RejectAllPendingApprovals()
+    {
+        foreach (var approval in PendingApprovals)
+        {
+            if (!approval.IsResolved)
+            {
+                approval.TryRespond(null);
+            }
+        }
+    }
+
     /// <summary>
     /// A cancelled turn means different things for collaboration. After Stop it ends the task this session owed (and
     /// cancels what it delegated during the turn). After a "Send now" interrupt the session keeps working, so nothing is settled.
     /// </summary>
-    private void NotifyCollabTurnStopped(DateTimeOffset turnStartedAt, string? partialText)
+    private void NotifyCollabTurnStopped(DateTimeOffset turnStartedAt, string? partialText, CollabTurnRef? collabTurn)
     {
         if (_collab is null || !_manualStopRequested) return;
         var reason = string.IsNullOrWhiteSpace(partialText)
             ? "The user stopped this session before it finished."
             : "The user stopped this session before it finished. Partial output:\n" + (partialText.Length > 1500 ? partialText[..1500] + "…" : partialText);
-        _collab.NotifyTurnAborted(_item.Id, reason, failed: false, cancelDelegationsSince: turnStartedAt);
+        _collab.NotifyTurnAborted(_item.Id, reason, failed: false, collabTurn ?? new CollabTurnRef(), CollabExitReasons.CancelledByUser, cancelDelegationsSince: turnStartedAt);
     }
 
     private async Task RequestCancelActiveTurnAsync(bool isManualStop)
@@ -1945,6 +3231,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         if (isManualStop)
         {
             _manualStopRequested = true;
+            RejectAllPendingApprovals();
             if (_urgentPrompt is { } pendingUrgent)
             {
                 _urgentPrompt = null;
@@ -1960,6 +3247,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         // Clicking Stop a second time on the same active turn forces an immediate local abort.
         if (ReferenceEquals(_cancellingTurn, turnSettled))
         {
+            MarkCurrentTurnCancelled();
             try { turnCts?.Cancel(); } catch (ObjectDisposedException) { }
             return;
         }
@@ -1991,6 +3279,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                 else
                 {
                     // Agent did not settle session/prompt within grace window -> force local RPC abort.
+                    MarkCurrentTurnCancelled();
                     try { turnCts?.Cancel(); } catch (ObjectDisposedException) { }
                     try { await settledTask.WaitAsync(TimeSpan.FromMilliseconds(500)); } catch { }
                 }
@@ -2057,7 +3346,12 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     /// queued like the composer's while a turn runs, and whatever the person here is typing stays where it is.
     /// Returns once the prompt is sent or queued, not when the turn ends; false when there is no session to send to.
     /// </summary>
-    internal async Task<bool> SendExternalPromptAsync(string text, IEnumerable<string> attachmentPaths, IReadOnlyList<MentionToken>? mentions = null, bool immediate = false)
+    internal async Task<bool> SendExternalPromptAsync(
+        string text,
+        IEnumerable<string> attachmentPaths,
+        IReadOnlyList<MentionToken>? mentions = null,
+        bool immediate = false,
+        string? collabDeliveryId = null)
     {
         if (_disposed || _session is null) return false;
         var attached = await ReadAttachmentsAsync(attachmentPaths);
@@ -2075,11 +3369,19 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         text = text.Trim();
         if (text.Length == 0 && attached.Count == 0) return true;
         if (_session is null) return false;
-        if (text.Length > 0 && (_promptHistory.Count == 0 || _promptHistory[^1] != text))
+        var parsedCollab = CollabEnvelope.TryExtractCorrelation(text);
+        var effectiveDeliveryId = string.IsNullOrWhiteSpace(collabDeliveryId) ? null : collabDeliveryId.Trim();
+        if (text.Length > 0 && parsedCollab is null && (_promptHistory.Count == 0 || _promptHistory[^1] != text))
         {
             _promptHistory.Add(text);
         }
-        var prompt = CreateQueuedPrompt(text, attached);
+        var prompt = CreateQueuedPrompt(
+            text,
+            attached,
+            collabThreadId: parsedCollab?.ThreadId,
+            collabTaskId: parsedCollab?.TaskId,
+            collabDeliveryId: effectiveDeliveryId,
+            collabExpectReply: parsedCollab?.ExpectsReply ?? false);
         if (_isTurnActive || IsTurnActive)
         {
             if (immediate)
@@ -2087,7 +3389,8 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                 _ = InterruptAndSendAsync(prompt);
                 return true;
             }
-            EnqueuePrompt(text, attached);
+            QueuedPrompts.Add(prompt);
+            RefreshQueueState();
             return true;
         }
         // The turn runs on; the timeline shows the prompt before this returns.
@@ -2215,10 +3518,13 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     {
         if (string.IsNullOrWhiteSpace(path)) return;
         var full = Path.IsPathRooted(path) ? path : Path.Combine(WorkingDirectory, path);
-        if (File.Exists(full))
+        if (!File.Exists(full)) return;
+        if (_bots?.FindBotByBackingProjectId(_project.Id) is { } ownerBot)
         {
-            _opener.OpenFile(full);
+            _bots.OpenFile(ownerBot.Id, full);
+            return;
         }
+        _opener.OpenFile(full);
     }
 
     /// <summary>Opens the Style 2 full-script viewer modal for a large/multiline Bash command.</summary>
@@ -2302,20 +3608,82 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         OnPropertyChanged(nameof(HasExpandedBackgroundShellLogs));
     }
 
-    /// <summary>Opens the file's live Git working-tree diff inside Octopus's native DiffTabView.</summary>
+    /// <summary>Opens the file's live Git working-tree diff (or captured inline tool diff) inside Octopus's native DiffTabView.</summary>
     public void OpenToolDiff(string path)
     {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        var (key, full, _) = NormalizeImpactedPath(path);
         var commands = _workspaceCommands?.Invoke();
-        if (commands is null || string.IsNullOrWhiteSpace(path)) return;
-        var full = Path.IsPathRooted(path) ? path : Path.Combine(WorkingDirectory, path);
-        var rel = Path.GetRelativePath(WorkingDirectory, full).Replace('\\', '/');
-        commands.OpenDiff(new DiffTabRequest(WorkingDirectory, rel, full, Staged: false));
+        if (commands is null)
+        {
+            OpenToolFile(full);
+            return;
+        }
+
+        string? fallbackOriginal = null;
+        string? fallbackModified = null;
+        lock (_fileImpactGate)
+        {
+            if (_impactedDiffByKey.TryGetValue(key, out var snap))
+            {
+                fallbackOriginal = snap.OriginalText;
+                fallbackModified = snap.ModifiedText;
+            }
+        }
+
+        var repoRoot = TryFindGitRepositoryRoot(full);
+        if (repoRoot is null && fallbackOriginal is null && fallbackModified is null)
+        {
+            if (File.Exists(full))
+            {
+                OpenToolFile(full);
+                return;
+            }
+        }
+
+        var effectiveRoot = repoRoot ?? WorkingDirectory;
+        var rel = !string.IsNullOrWhiteSpace(effectiveRoot)
+            ? Path.GetRelativePath(effectiveRoot, full).Replace('\\', '/')
+            : Path.GetFileName(full);
+        commands.OpenDiff(new DiffTabRequest(
+            effectiveRoot,
+            rel,
+            full,
+            Staged: false,
+            FallbackOriginalText: fallbackOriginal,
+            FallbackModifiedText: fallbackModified));
+    }
+
+    private static string? TryFindGitRepositoryRoot(string fullPath)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(fullPath));
+            while (!string.IsNullOrWhiteSpace(dir))
+            {
+                var dotGit = Path.Combine(dir, ".git");
+                if (Directory.Exists(dotGit) || File.Exists(dotGit))
+                {
+                    return dir;
+                }
+                dir = Path.GetDirectoryName(dir);
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or IOException or UnauthorizedAccessException)
+        {
+        }
+        return null;
     }
 
     /// <summary>Navigates prompt history up (older) when the composer is single-line.</summary>
     public bool NavigateHistoryUp()
     {
         if (_promptHistory.Count == 0 || InputText.Contains('\n')) return false;
+        // Switching to a history entry replaces any edited collaboration draft.
+        if (_draftCollabTurn is not null)
+        {
+            AbandonDraftCollabTurn("The edited collaboration prompt was replaced by prompt history.");
+        }
         if (_historyCursor < 0)
         {
             _historyDraft = InputText;
@@ -2397,36 +3765,6 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     {
         for (var i = 0; i < FilteredCommands.Count; i++) FilteredCommands[i].IsSelected = i == SelectedPickerIndex;
         for (var i = 0; i < FilteredFiles.Count; i++) FilteredFiles[i].IsSelected = i == SelectedPickerIndex;
-    }
-
-    [RelayCommand]
-    private void ToggleCommandPopup()
-    {
-        if (!Composer.SupportsSlashCommands) return;
-        IsFilePopupOpen = false;
-        IsCommandPopupOpen = !IsCommandPopupOpen;
-        if (IsCommandPopupOpen) FilterCommands("");
-    }
-
-    /// <summary>
-    /// The composer's <c>@</c> button: types an <c>@</c> at the caret (which opens the picker through the normal query
-    /// path, so the picker and the text never disagree), or closes an open picker.
-    /// </summary>
-    [RelayCommand]
-    private void ToggleFilePopup()
-    {
-        IsCommandPopupOpen = false;
-        if (IsFilePopupOpen)
-        {
-            IsFilePopupOpen = false;
-            return;
-        }
-        var text = InputText;
-        var caret = Math.Clamp(_caretForPickers, 0, text.Length);
-        var lead = caret > 0 && !char.IsWhiteSpace(text[caret - 1]) ? " " : "";
-        InputText = string.Concat(text.AsSpan(0, caret), lead + "@", text.AsSpan(caret));
-        ComposerCaretIndex = caret + lead.Length + 1;
-        FocusComposerRequested?.Invoke(this, EventArgs.Empty);
     }
 
     [RelayCommand]
@@ -2658,6 +3996,30 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             }
         }
 
+        if (_pluginAgents is not null && _pluginAgents.GetContextProviders().Count > 0)
+        {
+            var seq = Interlocked.Increment(ref _pluginContextQuerySeq);
+            var capturedQuery = q;
+            _ = Task.Run(async () =>
+            {
+                var items = await _pluginAgents.QueryContextAsync(capturedQuery, WorkingDirectory, AgentId).ConfigureAwait(false);
+                if (items.Count == 0 || Volatile.Read(ref _pluginContextQuerySeq) != seq) return;
+                UiContext.PostToUi(() =>
+                {
+                    if (_disposed || Volatile.Read(ref _pluginContextQuerySeq) != seq) return;
+                    if (!string.Equals(_lastFileFilterQuery.Trim(), capturedQuery, StringComparison.Ordinal)) return;
+                    foreach (var s in items)
+                    {
+                        var tokenPath = $"{s.ProviderId}::{s.ItemId}";
+                        if (FilteredFiles.Any(f => f.Kind == "plugin" && f.FullPath == tokenPath)) continue;
+                        FilteredFiles.Add(new FileMentionSuggestion("plugin", tokenPath, s.Label, s.Detail ?? s.PluginName, s.Badge));
+                    }
+                    IsFilePopupOpen = FilteredFiles.Count > 0;
+                    SyncPickerHighlights();
+                });
+            });
+        }
+
         SelectedPickerIndex = 0;
         SyncPickerHighlights();
     }
@@ -2675,9 +4037,42 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         });
     }
 
-    private void OnSessionEvent(AcpRuntimeEvent evt)
+    private void MarkCurrentTurnCancelled()
+    {
+        _dropLateTurnEvents = true;
+        var epoch = Volatile.Read(ref _currentTurnEpoch);
+        if (epoch > 0)
+        {
+            Volatile.Write(ref _cancelledTurnEpoch, epoch);
+        }
+    }
+
+    private static Task RunOnUiAsync(Action action)
+    {
+        if (Application.Current is null || Dispatcher.UIThread.CheckAccess())
+        {
+            action();
+            return Task.CompletedTask;
+        }
+        return Dispatcher.UIThread.InvokeAsync(action).GetTask();
+    }
+
+    private static bool IsTurnScopedEvent(AcpRuntimeEvent evt) => evt is
+        AcpTextDeltaEvent
+        or AcpImageEvent
+        or AcpToolCallEvent
+        or AcpPlanEvent
+        or AcpPlanRemovedEvent
+        or AcpCompactionEvent;
+
+    private void OnSessionEvent(AcpRuntimeEvent evt, long sessionGeneration)
     {
         if (_disposed) return;
+
+        if (evt is AcpClosedEvent)
+        {
+            ReleaseActiveCredentialLeases(onlyGeneration: sessionGeneration);
+        }
 
         // Buffer session/load history replay off the UI thread so reopening a long conversation
         // builds the timeline in a single batch instead of posting hundreds of UI mutations.
@@ -2691,59 +4086,277 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             return;
         }
 
-        // Coalesce high-frequency streaming text deltas (~30fps) off the UI thread to avoid
-        // per-token Dispatcher hops and repeated Markdown re-layouts.
-        if (evt is AcpTextDeltaEvent textDelta)
+        // Stamp turn-scoped events with the current turn epoch; immediately drop late zombie events
+        // emitted by a cancelled turn so they can never spawn an orphan turn or bleed into the next turn.
+        var turnScoped = IsTurnScopedEvent(evt);
+        var epoch = turnScoped ? Volatile.Read(ref _currentTurnEpoch) : 0;
+        if (turnScoped && (_dropLateTurnEvents || (epoch > 0 && epoch == Volatile.Read(ref _cancelledTurnEpoch))))
         {
-            EnqueueTextDelta(textDelta);
             return;
         }
 
-        UiContext.Run(() =>
+        // Single FIFO ordered queue for BOTH text deltas and non-text structural events:
+        // consecutive text deltas coalesce ONLY with the queue tail when no barrier sits between them,
+        // eliminating the dual-queue race where Text(2) after Tool(A) could flush ahead of Tool(A).
+        if (evt is AcpTextDeltaEvent textDelta)
         {
-            if (_disposed) return;
-            // Flush any pending text before non-text events so chronological block ordering is exact.
-            FlushPendingTextDeltas();
-            switch (evt)
+            EnqueueTextDelta(textDelta, epoch);
+            return;
+        }
+
+        EnqueueRuntimeEvent(evt, epoch);
+    }
+
+    private void EnqueueTextDelta(AcpTextDeltaEvent delta, long turnEpoch)
+    {
+        if (string.IsNullOrEmpty(delta.Text)) return;
+        var shouldScheduleDelayed = false;
+        lock (_streamGate)
+        {
+            if (_eventQueue.Count > 0 && _eventQueue[^1] is { Kind: QueuedUiEventKind.TextDelta } last
+                && last.TurnEpoch == turnEpoch
+                && last.Channel == delta.Channel
+                && (string.IsNullOrEmpty(last.MessageId)
+                    || string.IsNullOrEmpty(delta.MessageId)
+                    || string.Equals(last.MessageId, delta.MessageId, StringComparison.Ordinal)))
             {
-                case AcpImageEvent img:
-                    EnsureActiveTurn().AddGeneratedImage(img.Image, img.MessageId);
-                    RequestAutoScrollIfPinned();
-                    break;
+                if (string.IsNullOrEmpty(last.MessageId) && !string.IsNullOrEmpty(delta.MessageId))
+                {
+                    last.MessageId = delta.MessageId;
+                }
+                last.TextBuffer!.Append(delta.Text);
+            }
+            else
+            {
+                _eventQueue.Add(new QueuedUiEvent
+                {
+                    Kind = QueuedUiEventKind.TextDelta,
+                    TurnEpoch = turnEpoch,
+                    Channel = delta.Channel,
+                    MessageId = delta.MessageId,
+                    TextBuffer = new StringBuilder(delta.Text),
+                });
+            }
 
-                case AcpToolCallEvent tc:
-                    HandleToolCallUpdate(tc.Update);
-                    RequestAutoScrollIfPinned();
-                    break;
+            if (!_delayedFlushScheduled && !_immediateFlushPosted)
+            {
+                _delayedFlushScheduled = true;
+                shouldScheduleDelayed = true;
+            }
+        }
 
-                case AcpPlanEvent plan:
-                    EnsureActiveTurn().SetPlan(plan.Entries, plan.Markdown);
-                    if (plan.Entries.Count > 0)
+        if (shouldScheduleDelayed)
+        {
+            _ = Task.Delay(StreamFlushIntervalMs).ContinueWith(
+                _ => UiContext.PostToUi(DrainEventQueue),
+                TaskScheduler.Default);
+        }
+    }
+
+    private void EnqueueRuntimeEvent(AcpRuntimeEvent evt, long turnEpoch)
+    {
+        var shouldPostImmediate = false;
+        lock (_streamGate)
+        {
+            _eventQueue.Add(new QueuedUiEvent
+            {
+                Kind = QueuedUiEventKind.RuntimeEvent,
+                TurnEpoch = turnEpoch,
+                RuntimeEvent = evt,
+            });
+            if (!_immediateFlushPosted)
+            {
+                _immediateFlushPosted = true;
+                shouldPostImmediate = true;
+            }
+        }
+
+        if (shouldPostImmediate)
+        {
+            UiContext.Run(DrainEventQueue);
+        }
+    }
+
+    /// <summary>
+    /// Enqueues an interactive UI barrier (permission / plan approval / question / URL elicitation)
+    /// into the exact same FIFO queue as streaming events so prior text/tools always materialize above the card.
+    /// </summary>
+    private void EnqueueBarrierAction(Action action, bool turnScoped = true)
+    {
+        var epoch = turnScoped ? Volatile.Read(ref _currentTurnEpoch) : 0;
+        var shouldPostImmediate = false;
+        lock (_streamGate)
+        {
+            _eventQueue.Add(new QueuedUiEvent
+            {
+                Kind = QueuedUiEventKind.BarrierAction,
+                TurnEpoch = epoch,
+                BarrierAction = action,
+            });
+            if (!_immediateFlushPosted)
+            {
+                _immediateFlushPosted = true;
+                shouldPostImmediate = true;
+            }
+        }
+
+        if (shouldPostImmediate)
+        {
+            UiContext.Run(DrainEventQueue);
+        }
+    }
+
+    private void DrainEventQueue()
+    {
+        List<QueuedUiEvent> batch;
+        lock (_streamGate)
+        {
+            _delayedFlushScheduled = false;
+            _immediateFlushPosted = false;
+            if (_eventQueue.Count == 0) return;
+            batch = _eventQueue;
+            _eventQueue = _drainBuffer;
+            _eventQueue.Clear();
+            _drainBuffer = batch;
+        }
+
+        if (_disposed)
+        {
+            batch.Clear();
+            return;
+        }
+
+        var hasMessageDelta = false;
+        var needsScroll = false;
+
+        try
+        {
+            for (var i = 0; i < batch.Count; i++)
+            {
+                if (_disposed) return;
+                var item = batch[i];
+
+                if (item.TurnEpoch > 0)
+                {
+                    var cancelledEpoch = Volatile.Read(ref _cancelledTurnEpoch);
+                    if (item.TurnEpoch == cancelledEpoch) continue;
+                    if (_uiActiveTurnEpoch > 0 && item.TurnEpoch != _uiActiveTurnEpoch) continue;
+                }
+
+                switch (item.Kind)
+                {
+                    case QueuedUiEventKind.TextDelta:
                     {
-                        SyncWorkflowTasksFromEntries(plan.Entries);
+                        var text = item.TextBuffer?.ToString();
+                        if (string.IsNullOrEmpty(text)) break;
+                        var turn = EnsureActiveTurn();
+                        var isThought = item.Channel == "reasoning";
+                        if (isThought)
+                        {
+                            turn.AppendThought(text, item.MessageId);
+                        }
+                        else
+                        {
+                            turn.AppendMessage(text, item.MessageId);
+                            hasMessageDelta = true;
+                        }
+                        _telemetry?.RecordStreamChunk(_item.Id, text, isThought);
+                        needsScroll = true;
+                        break;
                     }
-                    RequestAutoScrollIfPinned();
-                    break;
 
-                case AcpPlanRemovedEvent:
-                    WorkflowTasks.Clear();
-                    _activeTurn?.ClearPlan();
-                    NotifyOrchestrationProperties();
-                    break;
-
-                case AcpCompactionEvent comp:
-                    EnsureActiveTurn().SetCompactionNotice(comp.Update.Summary);
-                    RequestAutoScrollIfPinned();
-                    break;
-
-                case AcpElicitationCompletedEvent done:
-                    if (_urlElicitations.Remove(done.ElicitationId, out var activeUrlCard))
+                    case QueuedUiEventKind.RuntimeEvent when item.RuntimeEvent is { } evt:
                     {
-                        activeUrlCard.MarkCompletedFromServer();
+                        if (ProcessRuntimeEventOnUi(evt))
+                        {
+                            needsScroll = true;
+                        }
+                        break;
                     }
-                    break;
 
-                case AcpUsageEvent usage:
+                    case QueuedUiEventKind.BarrierAction when item.BarrierAction is { } barrier:
+                    {
+                        barrier();
+                        break;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            batch.Clear();
+        }
+
+        if (hasMessageDelta && TurnStreaming is not null && _activeTurn is { } active)
+        {
+            // Throttle full-markdown snapshot emission to <=5 Hz (200ms) so multi-KB streaming replies
+            // avoid O(N^2) LOH string allocations on every 33ms UI frame; TurnFinished always delivers the final text.
+            var nowTs = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (_lastTurnStreamingTimestamp == 0
+                || System.Diagnostics.Stopwatch.GetElapsedTime(_lastTurnStreamingTimestamp, nowTs).TotalMilliseconds >= TurnStreamingThrottleMs)
+            {
+                _lastTurnStreamingTimestamp = nowTs;
+                var markdownText = active.MarkdownText;
+                if (!string.IsNullOrEmpty(markdownText))
+                {
+                    TurnStreaming.Invoke(_item.Id, _activeOperationId, markdownText);
+                }
+            }
+        }
+        if (needsScroll)
+        {
+            RequestAutoScrollIfPinned();
+        }
+    }
+
+    private bool ProcessRuntimeEventOnUi(AcpRuntimeEvent evt)
+    {
+        switch (evt)
+        {
+            case AcpImageEvent img:
+                EnsureActiveTurn().AddGeneratedImage(img.Image, img.MessageId);
+                return true;
+
+            case AcpToolCallEvent tc:
+                HandleToolCallUpdate(tc.Update);
+                _pluginAgents?.NotifyToolCalled(_item.Id, AgentId, tc.Update.Title ?? tc.Update.Kind ?? "tool", tc.Update.Kind, tc.Update.Status);
+                return true;
+
+            case AcpPlanEvent plan:
+                EnsureActiveTurn().SetPlan(plan.Entries, plan.Markdown);
+                if (plan.Entries.Count > 0)
+                {
+                    SyncWorkflowTasksFromEntries(plan.Entries);
+                }
+                return true;
+
+            case AcpPlanRemovedEvent:
+                WorkflowTasks.Clear();
+                _activeTurn?.ClearPlan();
+                NotifyOrchestrationProperties();
+                return false;
+
+            case AcpCompactionEvent comp:
+                EnsureActiveTurn().SetCompactionNotice(comp.Update.Summary);
+                return true;
+
+            case AcpElicitationCompletedEvent done:
+                if (_urlElicitations.Remove(done.ElicitationId, out var activeUrlCard))
+                {
+                    activeUrlCard.MarkCompletedFromServer();
+                }
+                return false;
+
+            case AcpCumulativeUsageEvent cumulativeUsage:
+                _telemetry?.RecordCumulativeUsage(_item.Id, cumulativeUsage.Usage);
+                return false;
+
+            case AcpUsageEvent usage:
+                if (ContextUsed != usage.Usage.Used
+                    || ContextSize != usage.Usage.Size
+                    || ContextCostAmount != usage.Usage.CostAmount
+                    || !string.Equals(ContextCostCurrency, usage.Usage.CostCurrency, StringComparison.Ordinal))
+                {
                     ContextUsed = usage.Usage.Used;
                     ContextSize = usage.Usage.Size;
                     ContextCostAmount = usage.Usage.CostAmount;
@@ -2751,142 +4364,72 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                     OnPropertyChanged(nameof(HasContextUsage));
                     OnPropertyChanged(nameof(ContextUsageText));
                     OnPropertyChanged(nameof(ContextUsagePercent));
-                    break;
-
-                case AcpCommandsUpdatedEvent:
-                case AcpModesUpdatedEvent:
-                case AcpModelsUpdatedEvent:
-                case AcpConfigOptionsUpdatedEvent:
-                    if (_session is not null)
-                    {
-                        // When launched with fullAccessArgs (e.g. agy acp --dangerously-skip-permissions), the server's
-                        // reported mode may still say "default" even though full access is active -> preserve user's mode.
-                        var preservePerm = Composer.SelectedPermissionId == PermissionModes.Full
-                            && _definition.Acp?.FullAccessArgs is { Count: > 0 };
-                        Composer.UpdateFromSession(
-                            _session.Initialized,
-                            _session.Modes,
-                            _session.Models,
-                            _session.ConfigOptions,
-                            _session.AvailableCommands,
-                            preserveConfiguredPermission: preservePerm);
-                        _confirmedModelId = Composer.SelectedModelId;
-                    }
-                    break;
-
-                case AcpTitleUpdatedEvent title:
-                    if (!string.IsNullOrWhiteSpace(title.Title))
-                    {
-                        _projects.SetItemTitle(_item.Id, title.Title);
-                    }
-                    break;
-
-                case AcpClosedEvent closed:
-                    _activeTurn?.Complete();
-                    _activeTurn = null;
-                    State = AgentGuiState.Disconnected;
-                    if (!string.IsNullOrWhiteSpace(closed.Reason.Message) && string.IsNullOrWhiteSpace(ErrorBanner))
-                    {
-                        ErrorBanner = closed.Reason.Message;
-                        OnPropertyChanged(nameof(HasErrorBanner));
-                    }
-                    RefreshDiagnostics();
-                    break;
-            }
-        });
-    }
-
-    private void EnqueueTextDelta(AcpTextDeltaEvent delta)
-    {
-        if (string.IsNullOrEmpty(delta.Text)) return;
-        var shouldSchedule = false;
-        lock (_streamGate)
-        {
-            if (_pendingDeltas.Count > 0)
-            {
-                var last = _pendingDeltas[^1];
-                var compatibleId = string.IsNullOrEmpty(last.MessageId)
-                    || string.IsNullOrEmpty(delta.MessageId)
-                    || string.Equals(last.MessageId, delta.MessageId, StringComparison.Ordinal);
-                if (last.Channel == delta.Channel && compatibleId)
-                {
-                    if (string.IsNullOrEmpty(last.MessageId) && !string.IsNullOrEmpty(delta.MessageId))
-                    {
-                        _pendingDeltas[^1] = (last.Channel, delta.MessageId, last.Buffer);
-                    }
-                    last.Buffer.Append(delta.Text);
                 }
-                else
+                _telemetry?.RecordContextUsage(_item.Id, usage.Usage.Used, usage.Usage.Size, usage.Usage.CostAmount, usage.Usage.CostCurrency);
+                return false;
+
+            case AcpCommandsUpdatedEvent:
+            case AcpModesUpdatedEvent:
+            case AcpModelsUpdatedEvent:
+            case AcpConfigOptionsUpdatedEvent:
+                if (_session is not null)
                 {
-                    _pendingDeltas.Add((delta.Channel, delta.MessageId, new StringBuilder(delta.Text)));
+                    // When launched with fullAccessArgs (e.g. agy acp --dangerously-skip-permissions), the server's
+                    // reported mode may still say "default" even though full access is active -> preserve user's mode.
+                    var preservePerm = Composer.SelectedPermissionId == PermissionModes.Full
+                        && _definition.Acp?.FullAccessArgs is { Count: > 0 };
+                    Composer.UpdateFromSession(
+                        _session.Initialized,
+                        _session.Modes,
+                        _session.Models,
+                        _session.ConfigOptions,
+                        _session.AvailableCommands,
+                        preserveConfiguredPermission: preservePerm);
+                    _confirmedModelId = Composer.SelectedModelId;
                 }
-            }
-            else
-            {
-                _pendingDeltas.Add((delta.Channel, delta.MessageId, new StringBuilder(delta.Text)));
-            }
+                return false;
 
-            if (!_deltaFlushScheduled)
-            {
-                _deltaFlushScheduled = true;
-                shouldSchedule = true;
-            }
-        }
+            case AcpTitleUpdatedEvent title:
+                if (!string.IsNullOrWhiteSpace(title.Title))
+                {
+                    _projects.SetItemTitle(_item.Id, title.Title);
+                }
+                return false;
 
-        if (shouldSchedule)
-        {
-            _ = Task.Delay(StreamFlushIntervalMs).ContinueWith(
-                _ => UiContext.PostToUi(FlushPendingTextDeltas),
-                TaskScheduler.Default);
-        }
-    }
+            case AcpClosedEvent closed:
+                _activeTurn?.Complete(stopKind: AcpStopKinds.TransportLost);
+                _activeTurn = null;
+                _uiActiveTurnEpoch = 0;
+                State = AgentGuiState.Disconnected;
+                if (!string.IsNullOrWhiteSpace(closed.Reason.Message) && string.IsNullOrWhiteSpace(ErrorBanner))
+                {
+                    ErrorBanner = closed.Reason.Message;
+                    OnPropertyChanged(nameof(HasErrorBanner));
+                }
+                var (closedOwned, closedHadCollab) = DiscardQueuedCollabPromptsAndTakeOwnedOnUi();
+                RefreshDiagnostics();
+                if (closedHadCollab)
+                {
+                    var closedMsg = string.IsNullOrWhiteSpace(closed.Reason.Message)
+                        ? $"{AgentName} disconnected before finishing queued collaboration work."
+                        : $"{AgentName} disconnected: {closed.Reason.Message}";
+                    NotifyCollabSessionAbortedForDiscarded(closedMsg, closedOwned, closedHadCollab);
+                }
+                return false;
 
-    private void FlushPendingTextDeltas()
-    {
-        List<(string Channel, string? MessageId, string Text)>? batch = null;
-        lock (_streamGate)
-        {
-            _deltaFlushScheduled = false;
-            if (_pendingDeltas.Count == 0) return;
-            batch = new List<(string, string?, string)>(_pendingDeltas.Count);
-            for (var i = 0; i < _pendingDeltas.Count; i++)
-            {
-                var item = _pendingDeltas[i];
-                batch.Add((item.Channel, item.MessageId, item.Buffer.ToString()));
-            }
-            _pendingDeltas.Clear();
+            default:
+                return false;
         }
-
-        if (_disposed || batch is null) return;
-
-        var turn = EnsureActiveTurn();
-        var hasMessageDelta = false;
-        for (var i = 0; i < batch.Count; i++)
-        {
-            var (channel, messageId, text) = batch[i];
-            if (channel == "reasoning")
-            {
-                turn.AppendThought(text, messageId);
-            }
-            else
-            {
-                turn.AppendMessage(text, messageId);
-                hasMessageDelta = true;
-            }
-        }
-        if (hasMessageDelta && TurnStreaming is not null && !string.IsNullOrEmpty(turn.MarkdownText))
-        {
-            TurnStreaming.Invoke(_item.Id, _activeOperationId, turn.MarkdownText);
-        }
-        RequestAutoScrollIfPinned();
     }
 
     private void ClearPendingTextDeltas()
     {
         lock (_streamGate)
         {
-            _pendingDeltas.Clear();
-            _deltaFlushScheduled = false;
+            _eventQueue.Clear();
+            _delayedFlushScheduled = false;
+            _immediateFlushPosted = false;
+            _lastTurnStreamingTimestamp = 0;
         }
     }
 
@@ -2942,7 +4485,8 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                 _workspaceCommands is null ? null : OpenToolDiff,
                 OpenToolScript,
                 isReplay: true,
-                workingDirectory: WorkingDirectory);
+                workingDirectory: WorkingDirectory,
+                openPlanPreview: OpenPlanPreview);
             built.Add(currentAssistant);
             return currentAssistant;
         }
@@ -3009,6 +4553,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                     {
                         EnsureReplayAssistant().SetPlan([], update.PlanMarkdown);
                     }
+                    RecordToolCallFileImpacts(update, AgentName, AgentId, refreshImmediately: false);
                     EnsureReplayAssistant().UpsertToolCall(update);
                     break;
                 }
@@ -3034,6 +4579,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         {
             Timeline.Add(item);
         }
+        RefreshImpactedFiles();
 
         if (_promptHistory.Count == 0)
         {
@@ -3062,7 +4608,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     private AssistantTurnItem EnsureActiveTurn()
     {
         if (_activeTurn is not null) return _activeTurn;
-        var turn = new AssistantTurnItem(AgentId, AgentName, OpenToolFile, _workspaceCommands is null ? null : OpenToolDiff, OpenToolScript, workingDirectory: WorkingDirectory);
+        var turn = new AssistantTurnItem(AgentId, AgentName, OpenToolFile, _workspaceCommands is null ? null : OpenToolDiff, OpenToolScript, workingDirectory: WorkingDirectory, openPlanPreview: OpenPlanPreview);
         _activeTurn = turn;
         EnsureLiveTickTimer();
         Timeline.Add(turn);
@@ -3170,6 +4716,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             && _subagentsById.TryGetValue(update.ParentToolCallId!, out var parentSub))
         {
             parentSub.UpsertStep(update);
+            RecordToolCallFileImpacts(update, parentSub.DisplayTitle, AgentId, refreshImmediately: true);
             SyncSidebarSubagents();
             NotifyOrchestrationProperties();
             return;
@@ -3240,7 +4787,8 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             UpsertBackgroundShell(update, now);
         }
 
-        // 6. Regular timeline tool call (with Style 2 Large Bash handling)
+        // 6. Regular timeline tool call (with Style 2 Large Bash handling & impacted-files tracking)
+        RecordToolCallFileImpacts(update, AgentName, AgentId, refreshImmediately: true);
         EnsureActiveTurn().UpsertToolCall(update);
     }
 
@@ -3298,15 +4846,55 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     {
         if (replaceAll)
         {
-            WorkflowTasks.Clear();
+            // Reconcile tasks in place by Id to avoid tearing down active spinners and flickering the tray (#45).
+            var existingById = new Dictionary<string, WorkflowTaskViewModel>(WorkflowTasks.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var existing in WorkflowTasks)
+            {
+                existingById.TryAdd(existing.Id, existing);
+            }
+
+            var desired = new List<WorkflowTaskViewModel>(entries.Count);
+            var desiredIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var idx = 1;
             foreach (var entry in entries)
             {
                 var id = string.IsNullOrWhiteSpace(entry.Id) ? idx.ToString() : entry.Id!;
-                var vm = new WorkflowTaskViewModel(id, entry.Content, FocusSubagentById);
+                if (!existingById.TryGetValue(id, out var vm) || !desiredIds.Add(id))
+                {
+                    vm = new WorkflowTaskViewModel(id, entry.Content, FocusSubagentById);
+                    desiredIds.Add(id);
+                }
                 vm.Apply(entry, MatchSubagentIdByOwner(entry.Owner));
-                WorkflowTasks.Add(vm);
+                desired.Add(vm);
                 idx++;
+            }
+
+            // Remove items no longer present.
+            for (var i = WorkflowTasks.Count - 1; i >= 0; i--)
+            {
+                if (!desired.Contains(WorkflowTasks[i]))
+                {
+                    WorkflowTasks.RemoveAt(i);
+                }
+            }
+
+            // Align order and insert new items in place.
+            for (var i = 0; i < desired.Count; i++)
+            {
+                var target = desired[i];
+                if (i < WorkflowTasks.Count && ReferenceEquals(WorkflowTasks[i], target))
+                {
+                    continue;
+                }
+                var currentIdx = WorkflowTasks.IndexOf(target);
+                if (currentIdx >= 0)
+                {
+                    WorkflowTasks.Move(currentIdx, i);
+                }
+                else
+                {
+                    WorkflowTasks.Insert(i, target);
+                }
             }
         }
         else
@@ -3413,50 +5001,661 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         IsWorkflowTasksExpanded = true;
         CurrentPhase = WorkflowPhase.Idle;
         ScriptPreview.Close();
+        PlanPreview.Close();
+        ClearLocalFileImpacts();
         _subagents?.ReportExternal(_item.Id, []);
         NotifyOrchestrationProperties();
     }
 
     private void NotifyOrchestrationProperties()
     {
-        OnPropertyChanged(nameof(HasWorkflowTasks));
-        OnPropertyChanged(nameof(HasSubagents));
-        OnPropertyChanged(nameof(HasBackgroundShells));
-        OnPropertyChanged(nameof(HasActivityTray));
-        OnPropertyChanged(nameof(IsSingleBackgroundShell));
-        OnPropertyChanged(nameof(IsMultiActivityTray));
-        OnPropertyChanged(nameof(SingleBackgroundShell));
-        OnPropertyChanged(nameof(ShowCollapsedSingleShellActions));
-        OnPropertyChanged(nameof(ShowCollapsedSingleShellStop));
-        OnPropertyChanged(nameof(HasRunningSubagents));
-        OnPropertyChanged(nameof(HasRunningBackgroundShells));
-        OnPropertyChanged(nameof(HasRunningWorkflowTasks));
-        OnPropertyChanged(nameof(HasFailedWorkflowTasks));
-        OnPropertyChanged(nameof(ShowSpinnerInActivityHeader));
-        OnPropertyChanged(nameof(ShowRunningBashDotOnly));
-        OnPropertyChanged(nameof(HasFailedBackgroundShell));
-        OnPropertyChanged(nameof(HasRunningActivity));
-        OnPropertyChanged(nameof(HasFailedActivity));
-        OnPropertyChanged(nameof(HasCompletedActivity));
-        OnPropertyChanged(nameof(HasExpandedBackgroundShellLogs));
-        OnPropertyChanged(nameof(IsOnlyWorkflowTasks));
-        OnPropertyChanged(nameof(ShowWorkflowTasksSectionHeader));
-        OnPropertyChanged(nameof(IsWorkflowTasksListVisible));
-        OnPropertyChanged(nameof(WorkflowProgressPercent));
-        OnPropertyChanged(nameof(IsAllWorkflowTasksCompleted));
-        OnPropertyChanged(nameof(WorkflowProgressRatioText));
-        OnPropertyChanged(nameof(ActiveWorkflowTaskTitle));
-        OnPropertyChanged(nameof(ShowCollapsedActiveTaskPreview));
-        OnPropertyChanged(nameof(ShowMultiHeaderSummary));
-        OnPropertyChanged(nameof(ActivityTrayTitle));
-        OnPropertyChanged(nameof(ActivityTraySummary));
-        OnPropertyChanged(nameof(WorkflowTasksSummaryText));
+        var next = new OrchestrationSnapshot(
+            HasWorkflowTasks,
+            HasSubagents,
+            HasBackgroundShells,
+            HasActivityTray,
+            IsSingleBackgroundShell,
+            IsMultiActivityTray,
+            SingleBackgroundShell,
+            ShowCollapsedSingleShellActions,
+            ShowCollapsedSingleShellStop,
+            HasRunningSubagents,
+            HasRunningBackgroundShells,
+            HasRunningWorkflowTasks,
+            HasFailedWorkflowTasks,
+            ShowSpinnerInActivityHeader,
+            ShowRunningBashDotOnly,
+            HasFailedBackgroundShell,
+            HasRunningActivity,
+            HasFailedActivity,
+            HasCompletedActivity,
+            HasExpandedBackgroundShellLogs,
+            IsOnlyWorkflowTasks,
+            ShowWorkflowTasksSectionHeader,
+            IsWorkflowTasksListVisible,
+            WorkflowProgressPercent,
+            IsAllWorkflowTasksCompleted,
+            WorkflowProgressRatioText,
+            ActiveWorkflowTaskTitle,
+            ShowCollapsedActiveTaskPreview,
+            ShowMultiHeaderSummary,
+            ActivityTrayTitle,
+            ActivityTraySummary,
+            WorkflowTasksSummaryText);
+
+        var prev = _lastOrchestrationSnapshot;
+        _lastOrchestrationSnapshot = next;
+
+        if (prev is null)
+        {
+            OnPropertyChanged(nameof(HasWorkflowTasks));
+            OnPropertyChanged(nameof(HasSubagents));
+            OnPropertyChanged(nameof(HasBackgroundShells));
+            OnPropertyChanged(nameof(HasActivityTray));
+            OnPropertyChanged(nameof(IsSingleBackgroundShell));
+            OnPropertyChanged(nameof(IsMultiActivityTray));
+            OnPropertyChanged(nameof(SingleBackgroundShell));
+            OnPropertyChanged(nameof(ShowCollapsedSingleShellActions));
+            OnPropertyChanged(nameof(ShowCollapsedSingleShellStop));
+            OnPropertyChanged(nameof(HasRunningSubagents));
+            OnPropertyChanged(nameof(HasRunningBackgroundShells));
+            OnPropertyChanged(nameof(HasRunningWorkflowTasks));
+            OnPropertyChanged(nameof(HasFailedWorkflowTasks));
+            OnPropertyChanged(nameof(ShowSpinnerInActivityHeader));
+            OnPropertyChanged(nameof(ShowRunningBashDotOnly));
+            OnPropertyChanged(nameof(HasFailedBackgroundShell));
+            OnPropertyChanged(nameof(HasRunningActivity));
+            OnPropertyChanged(nameof(HasFailedActivity));
+            OnPropertyChanged(nameof(HasCompletedActivity));
+            OnPropertyChanged(nameof(HasExpandedBackgroundShellLogs));
+            OnPropertyChanged(nameof(IsOnlyWorkflowTasks));
+            OnPropertyChanged(nameof(ShowWorkflowTasksSectionHeader));
+            OnPropertyChanged(nameof(IsWorkflowTasksListVisible));
+            OnPropertyChanged(nameof(WorkflowProgressPercent));
+            OnPropertyChanged(nameof(IsAllWorkflowTasksCompleted));
+            OnPropertyChanged(nameof(WorkflowProgressRatioText));
+            OnPropertyChanged(nameof(ActiveWorkflowTaskTitle));
+            OnPropertyChanged(nameof(ShowCollapsedActiveTaskPreview));
+            OnPropertyChanged(nameof(ShowMultiHeaderSummary));
+            OnPropertyChanged(nameof(ActivityTrayTitle));
+            OnPropertyChanged(nameof(ActivityTraySummary));
+            OnPropertyChanged(nameof(WorkflowTasksSummaryText));
+            return;
+        }
+
+        if (prev.HasWorkflowTasks != next.HasWorkflowTasks) OnPropertyChanged(nameof(HasWorkflowTasks));
+        if (prev.HasSubagents != next.HasSubagents) OnPropertyChanged(nameof(HasSubagents));
+        if (prev.HasBackgroundShells != next.HasBackgroundShells) OnPropertyChanged(nameof(HasBackgroundShells));
+        if (prev.HasActivityTray != next.HasActivityTray) OnPropertyChanged(nameof(HasActivityTray));
+        if (prev.IsSingleBackgroundShell != next.IsSingleBackgroundShell) OnPropertyChanged(nameof(IsSingleBackgroundShell));
+        if (prev.IsMultiActivityTray != next.IsMultiActivityTray) OnPropertyChanged(nameof(IsMultiActivityTray));
+        if (!ReferenceEquals(prev.SingleBackgroundShell, next.SingleBackgroundShell)) OnPropertyChanged(nameof(SingleBackgroundShell));
+        if (prev.ShowCollapsedSingleShellActions != next.ShowCollapsedSingleShellActions) OnPropertyChanged(nameof(ShowCollapsedSingleShellActions));
+        if (prev.ShowCollapsedSingleShellStop != next.ShowCollapsedSingleShellStop) OnPropertyChanged(nameof(ShowCollapsedSingleShellStop));
+        if (prev.HasRunningSubagents != next.HasRunningSubagents) OnPropertyChanged(nameof(HasRunningSubagents));
+        if (prev.HasRunningBackgroundShells != next.HasRunningBackgroundShells) OnPropertyChanged(nameof(HasRunningBackgroundShells));
+        if (prev.HasRunningWorkflowTasks != next.HasRunningWorkflowTasks) OnPropertyChanged(nameof(HasRunningWorkflowTasks));
+        if (prev.HasFailedWorkflowTasks != next.HasFailedWorkflowTasks) OnPropertyChanged(nameof(HasFailedWorkflowTasks));
+        if (prev.ShowSpinnerInActivityHeader != next.ShowSpinnerInActivityHeader) OnPropertyChanged(nameof(ShowSpinnerInActivityHeader));
+        if (prev.ShowRunningBashDotOnly != next.ShowRunningBashDotOnly) OnPropertyChanged(nameof(ShowRunningBashDotOnly));
+        if (prev.HasFailedBackgroundShell != next.HasFailedBackgroundShell) OnPropertyChanged(nameof(HasFailedBackgroundShell));
+        if (prev.HasRunningActivity != next.HasRunningActivity) OnPropertyChanged(nameof(HasRunningActivity));
+        if (prev.HasFailedActivity != next.HasFailedActivity) OnPropertyChanged(nameof(HasFailedActivity));
+        if (prev.HasCompletedActivity != next.HasCompletedActivity) OnPropertyChanged(nameof(HasCompletedActivity));
+        if (prev.HasExpandedBackgroundShellLogs != next.HasExpandedBackgroundShellLogs) OnPropertyChanged(nameof(HasExpandedBackgroundShellLogs));
+        if (prev.IsOnlyWorkflowTasks != next.IsOnlyWorkflowTasks) OnPropertyChanged(nameof(IsOnlyWorkflowTasks));
+        if (prev.ShowWorkflowTasksSectionHeader != next.ShowWorkflowTasksSectionHeader) OnPropertyChanged(nameof(ShowWorkflowTasksSectionHeader));
+        if (prev.IsWorkflowTasksListVisible != next.IsWorkflowTasksListVisible) OnPropertyChanged(nameof(IsWorkflowTasksListVisible));
+        if (Math.Abs(prev.WorkflowProgressPercent - next.WorkflowProgressPercent) > 0.01) OnPropertyChanged(nameof(WorkflowProgressPercent));
+        if (prev.IsAllWorkflowTasksCompleted != next.IsAllWorkflowTasksCompleted) OnPropertyChanged(nameof(IsAllWorkflowTasksCompleted));
+        if (!string.Equals(prev.WorkflowProgressRatioText, next.WorkflowProgressRatioText, StringComparison.Ordinal)) OnPropertyChanged(nameof(WorkflowProgressRatioText));
+        if (!string.Equals(prev.ActiveWorkflowTaskTitle, next.ActiveWorkflowTaskTitle, StringComparison.Ordinal)) OnPropertyChanged(nameof(ActiveWorkflowTaskTitle));
+        if (prev.ShowCollapsedActiveTaskPreview != next.ShowCollapsedActiveTaskPreview) OnPropertyChanged(nameof(ShowCollapsedActiveTaskPreview));
+        if (prev.ShowMultiHeaderSummary != next.ShowMultiHeaderSummary) OnPropertyChanged(nameof(ShowMultiHeaderSummary));
+        if (!string.Equals(prev.ActivityTrayTitle, next.ActivityTrayTitle, StringComparison.Ordinal)) OnPropertyChanged(nameof(ActivityTrayTitle));
+        if (!string.Equals(prev.ActivityTraySummary, next.ActivityTraySummary, StringComparison.Ordinal)) OnPropertyChanged(nameof(ActivityTraySummary));
+        if (!string.Equals(prev.WorkflowTasksSummaryText, next.WorkflowTasksSummaryText, StringComparison.Ordinal)) OnPropertyChanged(nameof(WorkflowTasksSummaryText));
+    }
+
+    private void OpenImpactedFile(string fullPath)
+    {
+        IsImpactedFilesOpen = false;
+        OpenToolFile(fullPath);
+    }
+
+    private void OpenImpactedDiff(string fullPath)
+    {
+        IsImpactedFilesOpen = false;
+        OpenToolDiff(fullPath);
+    }
+
+    private void ClearLocalFileImpacts()
+    {
+        lock (_fileImpactGate)
+        {
+            _localFileImpactsByToolId.Clear();
+            _impactedDiffByKey.Clear();
+        }
+        IsImpactedFilesOpen = false;
+        RefreshImpactedFiles();
+        NotifyAncestorsImpactedFilesChanged();
+    }
+
+    private void RecordToolCallFileImpacts(AcpToolCallUpdate update, string sourceAgentLabel, string? sourceAgentId, bool refreshImmediately)
+    {
+        var toolId = string.IsNullOrWhiteSpace(update.ToolCallId)
+            ? $"tool-impact-{Interlocked.Increment(ref _fileImpactSequence)}"
+            : update.ToolCallId;
+
+        var extracted = ExtractFileImpacts(update, sourceAgentLabel, sourceAgentId);
+        if (extracted.Count == 0) return;
+
+        var changed = false;
+        lock (_fileImpactGate)
+        {
+            if (_localFileImpactsByToolId.TryGetValue(toolId, out var existing))
+            {
+                // Keep earliest sequence number and merge non-empty line stats so trailing status-only updates never regress data.
+                var seq = existing.Count > 0 ? existing[0].Sequence : Interlocked.Increment(ref _fileImpactSequence);
+                var merged = new List<RecordedFileImpact>(extracted.Count);
+                foreach (var item in extracted)
+                {
+                    var prev = existing.FirstOrDefault(e => string.Equals(e.NormalizedKey, item.NormalizedKey, StringComparison.Ordinal));
+                    var status = prev is not null && prev.Status == "A" && item.Status == "M" ? "A" : item.Status;
+                    var added = item.AddedLines > 0 || item.RemovedLines > 0 ? item.AddedLines : (prev?.AddedLines ?? 0);
+                    var removed = item.AddedLines > 0 || item.RemovedLines > 0 ? item.RemovedLines : (prev?.RemovedLines ?? 0);
+                    var originalText = prev?.OriginalText ?? item.OriginalText;
+                    var modifiedText = item.ModifiedText ?? prev?.ModifiedText;
+                    merged.Add(item with
+                    {
+                        Status = status,
+                        AddedLines = added,
+                        RemovedLines = removed,
+                        Sequence = prev?.Sequence ?? seq,
+                        OriginalText = originalText,
+                        ModifiedText = modifiedText,
+                    });
+                }
+                if (!FileImpactsEqual(existing, merged))
+                {
+                    _localFileImpactsByToolId[toolId] = merged;
+                    changed = true;
+                }
+            }
+            else
+            {
+                var seq = Interlocked.Increment(ref _fileImpactSequence);
+                _localFileImpactsByToolId[toolId] = [.. extracted.Select(e => e with { Sequence = seq })];
+                changed = true;
+            }
+        }
+
+        if (changed && refreshImmediately)
+        {
+            RefreshImpactedFiles();
+            NotifyAncestorsImpactedFilesChanged();
+        }
+    }
+
+    private List<RecordedFileImpact> ExtractFileImpacts(AcpToolCallUpdate update, string sourceAgentLabel, string? sourceAgentId)
+    {
+        var results = new List<RecordedFileImpact>();
+        var toolName = update.Name?.Trim() ?? "";
+        var kind = update.Kind?.Trim().ToLowerInvariant() ?? "";
+        var isDeleteTool = kind == "delete" || FileDeleteToolNames.Contains(toolName);
+        var isWriteTool = FileWriteToolNames.Contains(toolName);
+
+        if (update.Diffs.Count > 0)
+        {
+            foreach (var diff in update.Diffs)
+            {
+                if (string.IsNullOrWhiteSpace(diff.Path)) continue;
+                var (key, full, rel) = NormalizeImpactedPath(diff.Path);
+                if (key.Length == 0) continue;
+                var (added, removed) = CountSimpleDiffLines(diff.OldText, diff.NewText);
+                var status = isDeleteTool
+                    ? "D"
+                    : string.IsNullOrEmpty(diff.OldText) && !string.IsNullOrEmpty(diff.NewText) && kind != "move"
+                        ? "A"
+                        : "M";
+                // Never pin multi-hundred-KB file contents in _localFileImpactsByToolId across every edit;
+                // only keep small fallback snapshots (<= 64 KB) for non-git/untracked diff previews.
+                var origSnap = diff.OldText is { Length: <= MaxRetainedImpactTextChars } ? diff.OldText
+                    : diff.OldText is null && status == "A" ? "" : null;
+                var modSnap = diff.NewText is { Length: <= MaxRetainedImpactTextChars } ? diff.NewText
+                    : diff.NewText is null && status == "D" ? "" : null;
+                results.Add(new RecordedFileImpact(
+                    key,
+                    full,
+                    rel,
+                    status,
+                    added,
+                    removed,
+                    sourceAgentLabel,
+                    sourceAgentId,
+                    0,
+                    origSnap,
+                    modSnap));
+            }
+            return results;
+        }
+
+        var isMutating = kind is "edit" or "delete" or "move"
+            || isDeleteTool
+            || isWriteTool
+            || FileEditToolNames.Contains(toolName);
+        if (!isMutating) return results;
+
+        var rawPaths = new List<string>();
+        foreach (var loc in update.Locations)
+        {
+            if (!string.IsNullOrWhiteSpace(loc.Path)) rawPaths.Add(loc.Path);
+        }
+        if (rawPaths.Count == 0 && update.RawInput is { ValueKind: JsonValueKind.Object } rawIn)
+        {
+            foreach (var propName in FilePathInputPropertyNames)
+            {
+                if (rawIn.TryGetProperty(propName, out var el) && el.ValueKind == JsonValueKind.String
+                    && el.GetString() is { Length: > 0 } p)
+                {
+                    rawPaths.Add(p);
+                    break;
+                }
+            }
+        }
+        if (rawPaths.Count == 0) return results;
+
+        var inferredAdded = 0;
+        string? inferredContent = null;
+        if (isWriteTool && update.RawInput is { ValueKind: JsonValueKind.Object } writeIn)
+        {
+            foreach (var contentProp in FileContentInputPropertyNames)
+            {
+                if (writeIn.TryGetProperty(contentProp, out var el) && el.ValueKind == JsonValueKind.String
+                    && el.GetString() is { Length: > 0 } body)
+                {
+                    inferredAdded = CountNormalizedLines(body);
+                    inferredContent = body.Length <= MaxRetainedImpactTextChars ? body : null;
+                    break;
+                }
+            }
+        }
+
+        var defaultStatus = isDeleteTool ? "D" : isWriteTool ? "A" : "M";
+        var seenInCall = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var raw in rawPaths)
+        {
+            var (key, full, rel) = NormalizeImpactedPath(raw);
+            if (key.Length == 0 || !seenInCall.Add(key)) continue;
+            results.Add(new RecordedFileImpact(
+                key,
+                full,
+                rel,
+                defaultStatus,
+                inferredAdded,
+                0,
+                sourceAgentLabel,
+                sourceAgentId,
+                0,
+                inferredContent is not null ? "" : null,
+                inferredContent));
+        }
+        return results;
+    }
+
+    private (string NormalizedKey, string FullPath, string RelativePath) NormalizeImpactedPath(string rawPath)
+    {
+        var candidate = rawPath.Trim();
+        if (candidate.Length == 0) return ("", "", "");
+        string full;
+        try
+        {
+            full = Path.IsPathRooted(candidate)
+                ? Path.GetFullPath(candidate)
+                : !string.IsNullOrWhiteSpace(WorkingDirectory)
+                    ? Path.GetFullPath(Path.Combine(WorkingDirectory, candidate))
+                    : Path.GetFullPath(candidate);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            full = candidate;
+        }
+
+        var relative = !string.IsNullOrWhiteSpace(WorkingDirectory) && IsStrictlyWithinDirectory(full, WorkingDirectory)
+            ? Path.GetRelativePath(WorkingDirectory, full).Replace('\\', '/')
+            : candidate.Replace('\\', '/');
+        var key = OperatingSystem.IsLinux() ? full : full.ToLowerInvariant();
+        return (key, full, relative);
+    }
+
+    private List<RecordedFileImpact> SnapshotLocalFileImpacts(string? overrideAgentLabel = null)
+    {
+        lock (_fileImpactGate)
+        {
+            if (_localFileImpactsByToolId.Count == 0) return [];
+            var result = new List<RecordedFileImpact>(_localFileImpactsByToolId.Count);
+            foreach (var list in _localFileImpactsByToolId.Values)
+            {
+                foreach (var entry in list)
+                {
+                    result.Add(string.IsNullOrWhiteSpace(overrideAgentLabel)
+                        ? entry
+                        : entry with { AgentLabel = overrideAgentLabel! });
+                }
+            }
+            return result;
+        }
+    }
+
+    private void NotifyAncestorsImpactedFilesChanged()
+    {
+        var visited = new HashSet<string>(StringComparer.Ordinal) { _item.Id };
+        var parentId = _item.ParentItemId;
+        while (!string.IsNullOrWhiteSpace(parentId) && visited.Add(parentId))
+        {
+            if (TryGetActiveTabModel(parentId) is { } parentVm)
+            {
+                parentVm.RefreshImpactedFilesOnUi();
+                parentId = parentVm._item.ParentItemId;
+            }
+            else
+            {
+                parentId = _projects.FindItem(parentId)?.ParentItemId;
+            }
+        }
+    }
+
+    private void RefreshImpactedFilesOnUi()
+    {
+        if (_disposed) return;
+        SetUi(RefreshImpactedFiles);
+    }
+
+    /// <summary>Recomputes the deduplicated Session &amp; Team Impacted Files overview in place (zero flicker, #51).</summary>
+    internal void RefreshImpactedFiles()
+    {
+        if (_disposed) return;
+
+        var collected = new List<RecordedFileImpact>();
+        collected.AddRange(SnapshotLocalFileImpacts());
+
+        // Aggregate impacted files from spawned child collab sessions (recursively, cycle-safe).
+        if (_collab is not null)
+        {
+            var visited = new HashSet<string>(StringComparer.Ordinal) { _item.Id };
+            var queue = new Queue<ProjectItem>();
+            foreach (var child in _collab.GetSpawnedChildren(_item.Id))
+            {
+                if (visited.Add(child.Id)) queue.Enqueue(child);
+            }
+            while (queue.Count > 0)
+            {
+                var childItem = queue.Dequeue();
+                if (TryGetActiveTabModel(childItem.Id) is { } childVm)
+                {
+                    var childLabel = string.IsNullOrWhiteSpace(childItem.DisplayTitle) ? childVm.AgentName : childItem.DisplayTitle;
+                    collected.AddRange(childVm.SnapshotLocalFileImpacts(childLabel));
+                }
+                foreach (var grandChild in _collab.GetSpawnedChildren(childItem.Id))
+                {
+                    if (visited.Add(grandChild.Id)) queue.Enqueue(grandChild);
+                }
+            }
+        }
+
+        // Deduplicate by normalized path while preserving first-touch order, status priority, cumulative line stats, and agents.
+        var grouped = new Dictionary<string, (string FullPath, string RelativePath, string FirstStatus, string LastStatus, int Added, int Removed, List<string> Agents, string? FirstAgentId, int Touches, long MinSeq, long MaxSeq, string? FirstOriginal, string? LastModified)>(StringComparer.Ordinal);
+        foreach (var entry in collected)
+        {
+            if (!grouped.TryGetValue(entry.NormalizedKey, out var agg))
+            {
+                var rel = !string.IsNullOrWhiteSpace(WorkingDirectory) && IsStrictlyWithinDirectory(entry.FullPath, WorkingDirectory)
+                    ? Path.GetRelativePath(WorkingDirectory, entry.FullPath).Replace('\\', '/')
+                    : entry.RelativePath;
+                grouped[entry.NormalizedKey] = (
+                    entry.FullPath,
+                    rel,
+                    entry.Status,
+                    entry.Status,
+                    entry.AddedLines,
+                    entry.RemovedLines,
+                    string.IsNullOrWhiteSpace(entry.AgentLabel) ? [] : [entry.AgentLabel],
+                    entry.AgentId,
+                    1,
+                    entry.Sequence,
+                    entry.Sequence,
+                    entry.OriginalText,
+                    entry.ModifiedText);
+            }
+            else
+            {
+                var firstStatus = entry.Sequence < agg.MinSeq ? entry.Status : agg.FirstStatus;
+                var lastStatus = entry.Sequence >= agg.MaxSeq ? entry.Status : agg.LastStatus;
+                var firstOriginal = entry.Sequence < agg.MinSeq
+                    ? (entry.OriginalText ?? agg.FirstOriginal)
+                    : (agg.FirstOriginal ?? entry.OriginalText);
+                var lastModified = entry.Sequence >= agg.MaxSeq
+                    ? (entry.ModifiedText ?? agg.LastModified)
+                    : (agg.LastModified ?? entry.ModifiedText);
+                if (!string.IsNullOrWhiteSpace(entry.AgentLabel)
+                    && !agg.Agents.Contains(entry.AgentLabel, StringComparer.OrdinalIgnoreCase))
+                {
+                    agg.Agents.Add(entry.AgentLabel);
+                }
+                grouped[entry.NormalizedKey] = (
+                    agg.FullPath,
+                    agg.RelativePath,
+                    firstStatus,
+                    lastStatus,
+                    agg.Added + entry.AddedLines,
+                    agg.Removed + entry.RemovedLines,
+                    agg.Agents,
+                    agg.FirstAgentId ?? entry.AgentId,
+                    agg.Touches + 1,
+                    Math.Min(agg.MinSeq, entry.Sequence),
+                    Math.Max(agg.MaxSeq, entry.Sequence),
+                    firstOriginal,
+                    lastModified);
+            }
+        }
+
+        lock (_fileImpactGate)
+        {
+            _impactedDiffByKey.Clear();
+            foreach (var (key, agg) in grouped)
+            {
+                if (agg.FirstOriginal is not null || agg.LastModified is not null)
+                {
+                    _impactedDiffByKey[key] = (agg.FirstOriginal, agg.LastModified);
+                }
+            }
+        }
+
+        var ordered = grouped
+            .OrderBy(kv => kv.Value.MinSeq)
+            .ThenBy(kv => kv.Value.RelativePath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var existingByKey = new Dictionary<string, ImpactedFileItemViewModel>(ImpactedFiles.Count, StringComparer.Ordinal);
+        foreach (var existing in ImpactedFiles)
+        {
+            existingByKey.TryAdd(existing.NormalizedKey, existing);
+        }
+
+        var desiredKeys = new HashSet<string>(ordered.Select(kv => kv.Key), StringComparer.Ordinal);
+        for (var i = ImpactedFiles.Count - 1; i >= 0; i--)
+        {
+            if (!desiredKeys.Contains(ImpactedFiles[i].NormalizedKey))
+            {
+                ImpactedFiles.RemoveAt(i);
+            }
+        }
+
+        var totalAdded = 0;
+        var totalRemoved = 0;
+        var diffHandler = _workspaceCommands is null ? null : (Action<string>)OpenImpactedDiff;
+
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            var key = ordered[i].Key;
+            var agg = ordered[i].Value;
+            var effectiveStatus = agg.LastStatus == "D"
+                ? "D"
+                : agg.FirstStatus == "A"
+                    ? "A"
+                    : "M";
+            var agentsText = string.Join(", ", agg.Agents);
+            totalAdded += agg.Added;
+            totalRemoved += agg.Removed;
+
+            if (existingByKey.TryGetValue(key, out var item))
+            {
+                item.UpdateInPlace(effectiveStatus, agg.Added, agg.Removed, agentsText, agg.FirstAgentId, agg.Touches);
+                if (i >= ImpactedFiles.Count || !ReferenceEquals(ImpactedFiles[i], item))
+                {
+                    var curIdx = ImpactedFiles.IndexOf(item);
+                    if (curIdx >= 0) ImpactedFiles.Move(curIdx, i);
+                    else ImpactedFiles.Insert(i, item);
+                }
+            }
+            else
+            {
+                var created = new ImpactedFileItemViewModel(
+                    key,
+                    agg.FullPath,
+                    agg.RelativePath,
+                    effectiveStatus,
+                    agg.Added,
+                    agg.Removed,
+                    agentsText,
+                    agg.FirstAgentId,
+                    agg.Touches,
+                    OpenImpactedFile,
+                    diffHandler);
+                ImpactedFiles.Insert(i, created);
+            }
+        }
+
+        var count = ImpactedFiles.Count;
+        if (count == 0 && IsImpactedFilesOpen)
+        {
+            IsImpactedFilesOpen = false;
+        }
+
+        var countChanged = _lastImpactedCount != count;
+        var hadChanged = (_lastImpactedCount > 0) != (count > 0);
+        var addedChanged = _lastImpactedAdded != totalAdded;
+        var removedChanged = _lastImpactedRemoved != totalRemoved;
+
+        _lastImpactedCount = count;
+        _lastImpactedAdded = totalAdded;
+        _lastImpactedRemoved = totalRemoved;
+        ImpactedAddedTotal = totalAdded;
+        ImpactedRemovedTotal = totalRemoved;
+
+        if (hadChanged) OnPropertyChanged(nameof(HasImpactedFiles));
+        if (countChanged) OnPropertyChanged(nameof(ImpactedFilesCountText));
+        if (addedChanged)
+        {
+            OnPropertyChanged(nameof(ImpactedAddedTotal));
+            OnPropertyChanged(nameof(HasImpactedAdded));
+            OnPropertyChanged(nameof(ImpactedAddedText));
+        }
+        if (removedChanged)
+        {
+            OnPropertyChanged(nameof(ImpactedRemovedTotal));
+            OnPropertyChanged(nameof(HasImpactedRemoved));
+            OnPropertyChanged(nameof(ImpactedRemovedText));
+        }
+        if (countChanged || addedChanged || removedChanged)
+        {
+            OnPropertyChanged(nameof(ImpactedFilesSummaryText));
+            OnPropertyChanged(nameof(ImpactedFilesTooltip));
+        }
+    }
+
+    private static AgentGuiTabViewModel? TryGetActiveTabModel(string itemId)
+    {
+        if (ActiveTabModels.TryGetValue(itemId, out var weak) && weak.TryGetTarget(out var vm) && !vm._disposed)
+        {
+            return vm;
+        }
+        return null;
+    }
+
+    private static bool FileImpactsEqual(List<RecordedFileImpact> a, List<RecordedFileImpact> b)
+    {
+        if (a.Count != b.Count) return false;
+        for (var i = 0; i < a.Count; i++)
+        {
+            if (a[i] != b[i]) return false;
+        }
+        return true;
+    }
+
+    private static (int Added, int Removed) CountSimpleDiffLines(string? oldText, string? newText)
+    {
+        var oldLines = SplitNormalizedLines(oldText);
+        var newLines = SplitNormalizedLines(newText);
+        var prefix = 0;
+        while (prefix < oldLines.Length && prefix < newLines.Length && oldLines[prefix] == newLines[prefix])
+        {
+            prefix++;
+        }
+        var suffix = 0;
+        while (suffix < oldLines.Length - prefix
+            && suffix < newLines.Length - prefix
+            && oldLines[oldLines.Length - 1 - suffix] == newLines[newLines.Length - 1 - suffix])
+        {
+            suffix++;
+        }
+        var removed = oldLines.Length - suffix - prefix;
+        var added = newLines.Length - suffix - prefix;
+        return (Math.Max(0, added), Math.Max(0, removed));
+    }
+
+    private static string[] SplitNormalizedLines(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return [];
+        var normalized = text.Contains('\r') ? text.Replace("\r\n", "\n") : text;
+        return normalized.Split('\n');
+    }
+
+    private static int CountNormalizedLines(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return 0;
+        var count = 1;
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] == '\n') count++;
+        }
+        return count;
+    }
+
+    private bool _isViewVisible = true;
+
+    internal void SetViewVisible(bool visible)
+    {
+        if (_isViewVisible == visible) return;
+        _isViewVisible = visible;
+        if (visible)
+        {
+            if (_activeTurn is { IsStreaming: true })
+            {
+                _activeTurn.TickElapsed();
+            }
+            EnsureLiveTickTimer();
+        }
+        else
+        {
+            StopLiveTickTimer();
+        }
     }
 
     private void EnsureLiveTickTimer()
     {
         if (Application.Current is null || !Dispatcher.UIThread.CheckAccess()) return;
-        var need = HasRunningSubagents || HasRunningBackgroundShells || (_activeTurn is { IsStreaming: true });
+        var need = _isViewVisible && (HasRunningSubagents || HasRunningBackgroundShells || (_activeTurn is { IsStreaming: true }));
         if (need && _liveTickTimer is null)
         {
             _liveTickTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
@@ -3766,8 +5965,55 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         }
     }
 
-    private Task<string?> HandlePermissionRequestAsync(AcpPermissionRequest request, CancellationToken ct)
+    /// <summary>
+    /// Seals the active assistant turn right before appending a persistent decision card
+    /// (<see cref="PlanApprovalCardItem"/>, <see cref="QuestionCardItem"/>, <see cref="UrlElicitationCardItem"/>)
+    /// so all post-decision output spawns a fresh continuation turn strictly BELOW the resolved card
+    /// (preserving exact chronological order on Desktop, Remote Desktop, and Mobile).
+    /// </summary>
+    private void SealActiveTurnBeforeDecisionCard()
     {
+        if (_activeTurn is not { } current) return;
+        var hasContent = current.WorkStepCount > 0
+            || current.HasMarkdown
+            || current.HasGeneratedImages
+            || current.HasCompactionNotice
+            || current.HasError
+            || current.HasStopReasonNotice;
+        current.Complete(showDuration: false);
+        if (!hasContent)
+        {
+            Timeline.Remove(current);
+            current.Dispose();
+        }
+        _activeTurn = null;
+    }
+
+    private async Task<string?> HandlePermissionRequestAsync(AcpPermissionRequest request, CancellationToken ct)
+    {
+        if (!request.IsPlanApproval && _pluginAgents is not null)
+        {
+            var verdict = await _pluginAgents.EvaluateApprovalHooksAsync(
+                _item.Id,
+                AgentId,
+                WorkingDirectory,
+                request.ToolCall.Title,
+                request.ToolCall.Kind,
+                request.ToolCall.RawInput?.ToString(),
+                ct).ConfigureAwait(false);
+            if (verdict.IsDeny)
+            {
+                var rejectOption = request.Options.FirstOrDefault(o =>
+                    o.Kind.Contains("reject", StringComparison.OrdinalIgnoreCase)
+                    || o.Kind.Contains("deny", StringComparison.OrdinalIgnoreCase))?.OptionId;
+                var notice = string.IsNullOrWhiteSpace(verdict.Reason)
+                    ? PluginText.Get($"已由插件「{verdict.PluginName}」安全策略拦截工具调用。", $"Tool call blocked by plugin \"{verdict.PluginName}\".")
+                    : PluginText.Get($"已由插件「{verdict.PluginName}」拦截：{verdict.Reason}", $"Blocked by \"{verdict.PluginName}\": {verdict.Reason}");
+                SetUi(() => StatusDetail = notice);
+                return rejectOption;
+            }
+        }
+
         var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (request.IsPlanApproval)
         {
@@ -3781,9 +6027,8 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                     if (planCard is { IsResolved: false }) planCard.CancelCommand.Execute(null);
                 });
             });
-            SetUi(() =>
+            EnqueueBarrierAction(() =>
             {
-                FlushPendingTextDeltas();
                 var prev = State;
                 State = AgentGuiState.Waiting;
                 CurrentPhase = WorkflowPhase.PlanGate;
@@ -3801,12 +6046,13 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                         EnqueuePrompt(feedback!, []);
                     }
                 });
+                SealActiveTurnBeforeDecisionCard();
                 Timeline.Add(planCard);
                 OnPropertyChanged(nameof(ShowEmptyState));
                 OnPropertyChanged(nameof(HasTimeline));
                 ScrollToBottomRequested?.Invoke(this, true);
             });
-            return tcs.Task;
+            return await tcs.Task.ConfigureAwait(false);
         }
 
         PermissionCardItem? card = null;
@@ -3822,9 +6068,8 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             }
         });
 
-        SetUi(() =>
+        EnqueueBarrierAction(() =>
         {
-            FlushPendingTextDeltas();
             var prev = State;
             State = AgentGuiState.Waiting;
             void ResolvePermission(string? optionId)
@@ -3887,7 +6132,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                     allow => SetUi(() => ResolvePermission(allow ? allowOption : denyOption))));
             }
         });
-        return tcs.Task;
+        return await tcs.Task.ConfigureAwait(false);
     }
 
     private void AddPendingApproval(AgentGuiPendingApproval approval)
@@ -3958,9 +6203,8 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             });
         });
 
-        SetUi(() =>
+        EnqueueBarrierAction(() =>
         {
-            FlushPendingTextDeltas();
             var prev = State;
             State = AgentGuiState.Waiting;
             card = new QuestionCardItem(request, response =>
@@ -3969,6 +6213,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                 if (State == AgentGuiState.Waiting) State = prev == AgentGuiState.Working ? AgentGuiState.Working : AgentGuiState.Ready;
                 tcs.TrySetResult(response);
             });
+            SealActiveTurnBeforeDecisionCard();
             Timeline.Add(card);
             OnPropertyChanged(nameof(ShowEmptyState));
             OnPropertyChanged(nameof(HasTimeline));
@@ -3995,9 +6240,8 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
             });
         });
 
-        SetUi(() =>
+        EnqueueBarrierAction(() =>
         {
-            FlushPendingTextDeltas();
             var prev = State;
             State = AgentGuiState.Waiting;
             card = new UrlElicitationCardItem(
@@ -4011,6 +6255,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
                 },
                 url => _fileOpener?.OpenUrl(url));
             _urlElicitations[request.ElicitationId] = card;
+            SealActiveTurnBeforeDecisionCard();
             Timeline.Add(card);
             OnPropertyChanged(nameof(ShowEmptyState));
             OnPropertyChanged(nameof(HasTimeline));
@@ -4257,6 +6502,17 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         _ => null,
     };
 
+    /// <summary>The typed stop kind sent to remote mirrors; null when the reason is unknown or absent.</summary>
+    private static string? ClassifyStopKind(string? stopReason, bool manualStop) => stopReason switch
+    {
+        "end_turn" => AcpStopKinds.EndTurn,
+        "cancelled" => manualStop ? AcpStopKinds.ManualStop : AcpStopKinds.Cancelled,
+        "max_tokens" => AcpStopKinds.MaxTokens,
+        "max_turn_requests" => AcpStopKinds.MaxTurnRequests,
+        "refusal" => AcpStopKinds.Refusal,
+        _ => null,
+    };
+
     private async Task ApplyModeAsync(string modeId)
     {
         if (_session is null) return;
@@ -4489,6 +6745,14 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
 
     public Task<bool> HasRunningChildAsync() => Task.FromResult(State == AgentGuiState.Working || HasRunningSubagents || HasRunningBackgroundShells);
 
+    /// <summary>
+    /// True once an ACP session was started and is still alive: connecting (attach/initialize in flight) or
+    /// connected — the agent is running, working, or waiting on the user. Lifecycle code treats this like a
+    /// running terminal session: an ephemeral sandbox must never reap the worktree out from under it.
+    /// </summary>
+    public bool HasLiveSession =>
+        HasStarted && !_disposed && (State == AgentGuiState.Connecting || _session?.IsConnected == true);
+
     public async Task CloseAsync()
     {
         StopLiveTickTimer();
@@ -4499,8 +6763,140 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
 
     public Task RestartAsync() => ConnectAsync();
 
-    private async Task DisconnectInternalAsync()
+    private sealed record ConnectAttempt(long Generation, CancellationTokenSource Cancellation);
+
+    private sealed record LaunchedSessionEvidence(
+        long Generation,
+        string? AccountDirectory,
+        string? WorkingDirectory,
+        string? AccountId,
+        string? BackendRef,
+        string? Home,
+        bool AccountEnvironmentPresent);
+
+    /// <summary>
+    /// One coherent snapshot of the live connection's launch facts. A reconnect publishes a new generation, so a
+    /// reader never mixes the previous connection's account with the new connection's session.
+    /// </summary>
+    private CollabLaunchEvidence? ReadLaunchedEvidence()
     {
+        lock (_credentialLeaseGate)
+        {
+            if (_session?.IsConnected != true
+                || _launchedEvidence is not { } evidence
+                || evidence.Generation != Volatile.Read(ref _credentialSessionGeneration))
+            {
+                return null;
+            }
+            return new CollabLaunchEvidence(
+                evidence.AccountDirectory,
+                evidence.WorkingDirectory,
+                evidence.AccountId,
+                evidence.BackendRef,
+                evidence.Home,
+                evidence.AccountEnvironmentPresent);
+        }
+    }
+
+    /// <summary>Whether this connect attempt still owns the tab's session generation and cancellation source.</summary>
+    private bool IsCurrentConnectLocked(long generation, CancellationTokenSource cancellation) =>
+        !_disposed
+        && !cancellation.IsCancellationRequested
+        && Volatile.Read(ref _credentialSessionGeneration) == generation
+        && ReferenceEquals(_connectCts, cancellation);
+
+    private bool IsCurrentConnect(long generation, CancellationTokenSource cancellation)
+    {
+        lock (_credentialLeaseGate)
+        {
+            return IsCurrentConnectLocked(generation, cancellation);
+        }
+    }
+
+    private static void CancelIfAlive(CancellationTokenSource? cancellation)
+    {
+        if (cancellation is null) return;
+        try { cancellation.Cancel(); } catch (ObjectDisposedException) { }
+    }
+
+    private void AttachProcessExitCleanup(IAcpSession session, long sessionGeneration)
+    {
+        _ = session.ProcessExited.ContinueWith(
+            static (t, state) =>
+            {
+                _ = t.Exception;
+                var (vm, generation) = ((AgentGuiTabViewModel, long))state!;
+                vm.ReleaseActiveCredentialLeases(onlyGeneration: generation);
+            },
+            (this, sessionGeneration),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private void ReleaseActiveCredentialLeases(long? onlyGeneration = null)
+    {
+        IDisposable? collabLease;
+        IDisposable? botLease;
+        IDisposable? pluginLease;
+        lock (_credentialLeaseGate)
+        {
+            if (onlyGeneration is { } expected && Volatile.Read(ref _credentialSessionGeneration) != expected)
+            {
+                return;
+            }
+            collabLease = _activeCollabLease;
+            botLease = _activeBotScheduleLease;
+            pluginLease = _activePluginMcpLease;
+            _activeCollabLease = null;
+            _activeBotScheduleLease = null;
+            _activePluginMcpLease = null;
+        }
+        collabLease?.Dispose();
+        botLease?.Dispose();
+        pluginLease?.Dispose();
+    }
+
+    private async Task<ConnectAttempt?> DisconnectAndReserveConnectAsync()
+    {
+        IDisposable? collabLease;
+        IDisposable? botLease;
+        IDisposable? pluginLease;
+        IAcpSession? old;
+        Action<AcpRuntimeEvent>? oldHandler;
+        CancellationTokenSource? previousConnect;
+        CancellationTokenSource? previousTurn;
+        var cancellation = new CancellationTokenSource();
+        long generation;
+
+        lock (_credentialLeaseGate)
+        {
+            if (_disposed)
+            {
+                cancellation.Dispose();
+                return null;
+            }
+            generation = Interlocked.Increment(ref _credentialSessionGeneration);
+            previousConnect = _connectCts;
+            _connectCts = cancellation;
+            previousTurn = _turnCts;
+            _turnCts = null;
+            collabLease = _activeCollabLease;
+            botLease = _activeBotScheduleLease;
+            pluginLease = _activePluginMcpLease;
+            _activeCollabLease = null;
+            _activeBotScheduleLease = null;
+            _activePluginMcpLease = null;
+            old = _session;
+            oldHandler = _sessionEventHandler;
+            _session = null;
+            _sessionEventHandler = null;
+            _launchedEvidence = null;
+        }
+
+        collabLease?.Dispose();
+        botLease?.Dispose();
+        pluginLease?.Dispose();
         ClearPendingTextDeltas();
         ClearReplayBuffer();
         _activeTurn?.Complete();
@@ -4510,46 +6906,155 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         _manualStopRequested = false;
         _isTurnActive = false;
         SetUi(() => IsCancelling = false);
-        _connectCts?.Cancel();
-        _connectCts?.Dispose();
-        _connectCts = null;
-        _turnCts?.Cancel();
-        _turnCts?.Dispose();
-        _turnCts = null;
+        CancelIfAlive(previousConnect);
+        CancelIfAlive(previousTurn);
+        previousTurn?.Dispose();
 
-        var old = Interlocked.Exchange(ref _session, null);
         if (old is not null)
         {
-            old.EventReceived -= OnSessionEvent;
-            try { await old.DisposeAsync(); } catch { }
+            if (oldHandler is not null) old.EventReceived -= oldHandler;
+            try { await old.DisposeAsync().ConfigureAwait(false); } catch { }
+        }
+
+        lock (_credentialLeaseGate)
+        {
+            if (IsCurrentConnectLocked(generation, cancellation))
+            {
+                return new ConnectAttempt(generation, cancellation);
+            }
+            if (ReferenceEquals(_connectCts, cancellation))
+            {
+                _connectCts = null;
+            }
+            cancellation.Dispose();
+            return null;
+        }
+    }
+
+    private async Task DisconnectInternalAsync()
+    {
+        IDisposable? collabLease;
+        IDisposable? botLease;
+        IDisposable? pluginLease;
+        IAcpSession? old;
+        Action<AcpRuntimeEvent>? oldHandler;
+        CancellationTokenSource? connectCts;
+        CancellationTokenSource? turnCts;
+        lock (_credentialLeaseGate)
+        {
+            Interlocked.Increment(ref _credentialSessionGeneration);
+            collabLease = _activeCollabLease;
+            botLease = _activeBotScheduleLease;
+            pluginLease = _activePluginMcpLease;
+            _activeCollabLease = null;
+            _activeBotScheduleLease = null;
+            _activePluginMcpLease = null;
+            old = _session;
+            oldHandler = _sessionEventHandler;
+            _session = null;
+            _sessionEventHandler = null;
+            _launchedEvidence = null;
+            connectCts = _connectCts;
+            _connectCts = null;
+            turnCts = _turnCts;
+            _turnCts = null;
+        }
+        collabLease?.Dispose();
+        botLease?.Dispose();
+        pluginLease?.Dispose();
+        _pluginAgents?.NotifySessionEnded(_item.Id, AgentId, "disconnected");
+        ClearPendingTextDeltas();
+        ClearReplayBuffer();
+        _activeTurn?.Complete();
+        _activeTurn = null;
+        _urgentPrompt = null;
+        _cancellingTurn = null;
+        _manualStopRequested = false;
+        _isTurnActive = false;
+        SetUi(() => IsCancelling = false);
+        CancelIfAlive(connectCts);
+        CancelIfAlive(turnCts);
+        turnCts?.Dispose();
+
+        if (old is not null)
+        {
+            if (oldHandler is not null) old.EventReceived -= oldHandler;
+            try { await old.DisposeAsync().ConfigureAwait(false); } catch { }
         }
     }
 
     public void Dispose()
     {
         if (_disposed) return;
-        _disposed = true;
+        _budgetGuard?.Tripped -= OnBudgetTripped;
+        _telemetry?.Remove(_item.Id);
+        _pluginAgents?.NotifySessionEnded(_item.Id, AgentId, "disposed");
+        IDisposable? collabLease;
+        IDisposable? botLease;
+        IDisposable? pluginLease;
+        IAcpSession? old;
+        Action<AcpRuntimeEvent>? oldHandler;
+        CancellationTokenSource? connectCts;
+        CancellationTokenSource? turnCts;
+        lock (_credentialLeaseGate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            Interlocked.Increment(ref _credentialSessionGeneration);
+            collabLease = _activeCollabLease;
+            botLease = _activeBotScheduleLease;
+            pluginLease = _activePluginMcpLease;
+            _activeCollabLease = null;
+            _activeBotScheduleLease = null;
+            _activePluginMcpLease = null;
+            old = _session;
+            oldHandler = _sessionEventHandler;
+            _session = null;
+            _sessionEventHandler = null;
+            _launchedEvidence = null;
+            connectCts = _connectCts;
+            _connectCts = null;
+            turnCts = _turnCts;
+            _turnCts = null;
+        }
+        collabLease?.Dispose();
+        botLease?.Dispose();
+        pluginLease?.Dispose();
+        _collabSub?.Dispose();
+        _collabSub = null;
+        if (ActiveTabModels.TryGetValue(_item.Id, out var existingRef)
+            && existingRef.TryGetTarget(out var existingTarget)
+            && ReferenceEquals(existingTarget, this))
+        {
+            ActiveTabModels.TryRemove(_item.Id, out _);
+        }
         if (_collab is not null)
         {
-            _collab.Changed -= OnCollabChanged;
-            _collab.UnregisterGuiSession(_item.Id);
+            var owned = TakeAllOwnedCollabDeliveries();
+            _collab.UnregisterGuiSession(this, owned.Count > 0 ? owned : null);
         }
         WeakReferenceMessenger.Default.UnregisterAll(this);
         ScriptPreview.PropertyChanged -= OnScriptPreviewPropertyChanged;
+        PlanPreview.PropertyChanged -= OnPlanPreviewPropertyChanged;
         StopLiveTickTimer();
         ClearPendingTextDeltas();
         ClearReplayBuffer();
         _activeTurn?.Complete();
         _activeTurn = null;
-        _connectCts?.Cancel();
-        _turnCts?.Cancel();
-        var old = Interlocked.Exchange(ref _session, null);
+        CancelIfAlive(connectCts);
+        CancelIfAlive(turnCts);
+        turnCts?.Dispose();
         if (old is not null)
         {
-            old.EventReceived -= OnSessionEvent;
+            if (oldHandler is not null) old.EventReceived -= oldHandler;
             _ = old.DisposeAsync().AsTask();
         }
         // Release collections & transient buffers promptly when a tab closes.
+        lock (_fileImpactGate)
+        {
+            _localFileImpactsByToolId.Clear();
+            _impactedDiffByKey.Clear();
+        }
         UiContext.Run(() =>
         {
             DisposeAndClearTimeline();

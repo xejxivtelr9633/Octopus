@@ -143,6 +143,122 @@ public class ThemeReaderTests
         Assert.Empty(composed.Problems);
         Assert.Equal(fx, composed.Effects);
     }
+
+    [Fact]
+    public void Reads_liquid_glass_effect_and_accepts_translucent_light_glass_contrast()
+    {
+        var result = ThemeReader.Parse("""
+            {
+              "schema": 1,
+              "name": "Apple Liquid Glass Light",
+              "appearance": "light",
+              "accent": "#007AFF",
+              "corners": 0.95,
+              "colors": {
+                "Background": "#F6F8FCBF",
+                "Surface": "#FFFFFFCC",
+                "SurfaceMuted": "#EDF2F89E",
+                "Foreground": "#1D1D1F",
+                "TextSecondary": "#3C3C43",
+                "Accent": "#007AFF",
+                "AccentForeground": "#FFFFFF"
+              },
+              "effects": {
+                "glass": {
+                  "backdrop": "vibrancy",
+                  "material": "liquid",
+                  "tintOpacity": 0.58,
+                  "workspaceOpacity": 0.80,
+                  "terminalOpacity": 0.88,
+                  "specularRim": { "enabled": true, "intensity": 0.72, "pointerFollow": true },
+                  "frostNoiseOpacity": 0.025,
+                  "fallbackMesh": true,
+                  "agentIridescentShimmer": true
+                }
+              }
+            }
+            """);
+
+        Assert.True(result.IsUsable);
+        Assert.Empty(result.Issues);
+        var glass = result.Theme!.Effects?.Glass;
+        Assert.NotNull(glass);
+        Assert.Equal(GlassBackdropKind.Vibrancy, glass!.Backdrop);
+        Assert.Equal(GlassMaterialKind.Liquid, glass.Material);
+        Assert.Equal(0.58, glass.TintOpacity, 3);
+        Assert.Equal(0.80, glass.WorkspaceOpacity, 3);
+        Assert.Equal(0.88, glass.TerminalOpacity, 3);
+        Assert.True(glass.SpecularRim!.Enabled);
+        Assert.Equal(0.72, glass.SpecularRim.Intensity, 3);
+        Assert.True(glass.SpecularRim.PointerFollow);
+        Assert.Equal(0.025, glass.FrostNoiseOpacity, 3);
+        Assert.True(glass.FallbackMesh);
+        Assert.True(glass.AgentIridescentShimmer);
+
+        var composed = ThemeComposer.Compose(ThemeAppearance.Light, result.Theme, UserAppearance.FollowTheme);
+        Assert.True(composed.IsAcceptable);
+        Assert.Equal(0.95, composed.ExplicitCorners);
+        Assert.Equal(glass, composed.Effects?.Glass);
+
+        Assert.True(ThemeColor.TryParse("#FFFFFFCC", out var translucentWhite));
+        Assert.Equal("#CCFFFFFF", translucentWhite.ToAvaloniaHex());
+        Assert.True(ThemeColor.TryParse("#1D1D1F", out var opaqueInk));
+        Assert.Equal("#1D1D1F", opaqueInk.ToAvaloniaHex());
+    }
+
+    [Fact]
+    public void Reads_vscode_style_workbench_tokens_and_chrome_geometry()
+    {
+        var result = ThemeReader.Parse("""
+            {
+              "schema": 1,
+              "name": "Apple Liquid Glass V2",
+              "appearance": "light",
+              "colors": { "Background": "#F8FAFECC", "Surface": "#FFFFFFCC", "Foreground": "#1D1D1F" },
+              "workbench": {
+                "window.background": "#00000000",
+                "activityBar.background": "#FFFFFF24",
+                "sideBar.background": "#FFFFFF42",
+                "sideBar.border": "#FFFFFF99",
+                "workspace.background": "#FFFFFFBF",
+                "list.activeSelectionBackground": "#007AFF24",
+                "composer.background": "#FFFFFFBA",
+                "statusBar.background": "#00000000"
+              },
+              "chrome": {
+                "layout": "floating-islands",
+                "islandMargin": 8,
+                "islandRadius": 16,
+                "tabStyle": "pill",
+                "composerRadius": 20,
+                "rowRadius": 9,
+                "inputStyle": "pill",
+                "statusBarStyle": "floating"
+              }
+            }
+            """);
+
+        Assert.True(result.IsUsable);
+        Assert.Empty(result.Issues);
+        var t = result.Theme!;
+        Assert.Equal("#00000000", t.Workbench["window.background"]);
+        Assert.Equal("#FFFFFF42", t.Workbench["sideBar.background"]);
+        Assert.Equal("#007AFF24", t.Workbench["list.activeSelectionBackground"]);
+        Assert.NotNull(t.Chrome);
+        Assert.Equal(ThemeChromeLayout.FloatingIslands, t.Chrome!.Layout);
+        Assert.Equal(8, t.Chrome.IslandMargin);
+        Assert.Equal(16, t.Chrome.IslandRadius);
+        Assert.Equal(ThemeTabStyle.Pill, t.Chrome.TabStyle);
+        Assert.Equal(20, t.Chrome.ComposerRadius);
+        Assert.Equal(9, t.Chrome.RowRadius);
+        Assert.Equal(ThemeInputStyle.Pill, t.Chrome.InputStyle);
+        Assert.Equal(ThemeStatusBarStyle.Floating, t.Chrome.StatusBarStyle);
+
+        var composed = ThemeComposer.Compose(ThemeAppearance.Light, t, UserAppearance.FollowTheme);
+        Assert.True(composed.IsAcceptable);
+        Assert.Equal("#00000000", composed.Workbench!["window.background"]);
+        Assert.Equal(ThemeChromeLayout.FloatingIslands, composed.Chrome!.Layout);
+    }
 }
 
 public class ThemeComposerTests

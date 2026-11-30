@@ -18,10 +18,25 @@ public interface ITabContentRegistry
     Control GetOrCreateDiff(DiffTabRequest request);
     ITabContent? Find(string itemId);
     /// <summary>
+    /// Returns every already-open (or detached-but-running) GUI agent view model without creating any new tabs.
+    /// </summary>
+    IReadOnlyList<AgentGui.AgentGuiTabViewModel> GetOpenAgentGuis() => [];
+    /// <summary>
     /// The item's tab was closed but the item keeps running: lets go of what only draws it and keeps what runs it.
     /// <see cref="GetOrCreate"/> gives it a control again; <see cref="ReleaseAsync"/> still ends it.
     /// </summary>
     void Detach(string itemId);
+    /// <summary>
+    /// Captures and unregisters the current owner of <paramref name="itemId"/> so any later
+    /// <see cref="GetOrCreate"/> starts a replacement owner while disposal of the captured owner may be deferred
+    /// across a dispatcher or async boundary. Returns null when no active owner exists to capture.
+    /// </summary>
+    Func<Task>? CaptureForRelease(string itemId);
+    /// <summary>
+    /// Waits for any captured or in-flight release of <paramref name="itemId"/> to finish (starting any deferred
+    /// captured releases for <paramref name="itemId"/>) without disturbing a currently active owner.
+    /// </summary>
+    Task WaitForReleaseAsync(string itemId);
     /// <summary>
     /// Closes the content of the item (ends its process) and forgets it. A second call while the first one is still
     /// ending the process waits for the same end.
@@ -33,4 +48,9 @@ public interface ITabContentRegistry
     Task<bool> AnyRunningChildAsync();
     /// <summary>True when a tab holds edits that are not saved (quitting needs a confirmation).</summary>
     Task<bool> AnyUnsavedChangesAsync();
+    /// <summary>
+    /// The absolute paths of files whose open tab (a file viewer or a diff editor) holds edits that are not on disk.
+    /// Cross-file replace skips these so a write it makes can never discard what the person typed.
+    /// </summary>
+    IReadOnlySet<string> GetUnsavedFilePaths() => new HashSet<string>();
 }

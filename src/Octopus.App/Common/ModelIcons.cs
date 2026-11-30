@@ -108,6 +108,7 @@ public static partial class ModelIcons
         new("tiangong", TiangongRegex(), SafeForDescription: true),
 
         // Open-weight, routing, coding & multimodal labs
+        new("devin", DevinRegex(), SafeForDescription: true),
         new("cursor", CursorModelRegex()),
         new("githubcopilot", CopilotRegex(), SafeForDescription: true),
         new("ollama", OllamaRegex()),
@@ -361,6 +362,9 @@ public static partial class ModelIcons
 
     [GeneratedRegex(@"tiangong", RegexOptions.IgnoreCase)]
     private static partial Regex TiangongRegex();
+
+    [GeneratedRegex(@"(?:^|[/\-_\s])(?:swe[-_\s]?\d|devin|cognition)(?:$|[-_\s.\d])", RegexOptions.IgnoreCase)]
+    private static partial Regex DevinRegex();
 
     [GeneratedRegex(@"(?:^|[/\-_\s])(?:composer(?:$|[-_\s\d])|cursor-)", RegexOptions.IgnoreCase)]
     private static partial Regex CursorModelRegex();

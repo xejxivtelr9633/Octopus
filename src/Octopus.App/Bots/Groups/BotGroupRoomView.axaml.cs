@@ -2,6 +2,10 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
+using Octopus.App.AgentGui;
+using Octopus.App.Services;
+using StreamMark.Avalonia.Extensions;
 
 namespace Octopus.App.Bots.Groups;
 
@@ -12,6 +16,7 @@ public partial class BotGroupRoomView : UserControl
     public BotGroupRoomView()
     {
         InitializeComponent();
+        MarkdownServices.SetServices(this, MarkdownImageCacheService.TryCurrent?.DefaultServices ?? AgentMarkdownLinks.DefaultServices);
         ComposerInput.AddHandler(KeyDownEvent, OnComposerKeyDown, RoutingStrategies.Tunnel);
     }
 
@@ -31,14 +36,21 @@ public partial class BotGroupRoomView : UserControl
         }
     }
 
+    private ScrollViewer? FindTranscriptScrollViewer() =>
+        TranscriptList.GetVisualDescendants().OfType<ScrollViewer>().FirstOrDefault();
+
     private void OnScrollToBottomRequested(object? sender, bool force)
     {
         Dispatcher.UIThread.Post(() =>
         {
-            var remaining = TranscriptScroller.Extent.Height - TranscriptScroller.Viewport.Height - TranscriptScroller.Offset.Y;
+            if (FindTranscriptScrollViewer() is not { } scroller)
+            {
+                return;
+            }
+            var remaining = scroller.Extent.Height - scroller.Viewport.Height - scroller.Offset.Y;
             if (force || remaining < 120)
             {
-                TranscriptScroller.ScrollToEnd();
+                scroller.ScrollToEnd();
             }
         }, DispatcherPriority.Background);
     }
@@ -68,10 +80,12 @@ public partial class BotGroupRoomView : UserControl
         }
         else if (e.Key == Key.Escape)
         {
-            if (_model.IsReplyPickerOpen || _model.IsMentionPickerOpen)
+            if (_model.IsReplyPickerOpen || _model.IsMentionPickerOpen || _model.IsPermissionPickerOpen || _model.IsImpactedFilesOpen)
             {
                 _model.IsReplyPickerOpen = false;
                 _model.IsMentionPickerOpen = false;
+                _model.IsPermissionPickerOpen = false;
+                _model.IsImpactedFilesOpen = false;
                 e.Handled = true;
             }
         }

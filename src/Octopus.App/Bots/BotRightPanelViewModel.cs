@@ -4,6 +4,7 @@ using Avalonia.Media.Imaging;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Octopus.Agents;
+using Octopus.Agents.Providers;
 using Octopus.App.Activity;
 using Octopus.App.Common;
 using Octopus.App.Bots.Remote;
@@ -39,7 +40,7 @@ public enum ConnectorStatusTone
     Danger
 }
 
-public sealed partial class BotConnectorItemViewModel : ObservableObject
+public sealed partial class BotConnectorItemViewModel : ObservableObject, IDisposable
 {
     private readonly string _botId;
     private readonly IBotService? _bots;
@@ -334,6 +335,13 @@ public sealed partial class BotConnectorItemViewModel : ObservableObject
         _remove(Id);
     }
 
+    public void Dispose()
+    {
+        _oauthCts?.Cancel();
+        _oauthCts?.Dispose();
+        _oauthCts = null;
+    }
+
     private void SetStatus(string text, ConnectorStatusTone tone)
     {
         ProbeStatusText = text;
@@ -416,6 +424,7 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
     private readonly IAgentScanner? _scanner;
     private readonly ISettingsStore? _settings;
     private readonly IModelDiscovery? _modelDiscovery;
+    private readonly IModelProviderService? _providers;
     private readonly Dictionary<string, IReadOnlyList<AgentOption>> _discoveredModels = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _modelDiscoveryCts;
     private string? _modelDiscoveryKey;
@@ -530,7 +539,8 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
         IAgentScanner? scanner = null,
         ISettingsStore? settings = null,
         BotScheduler? scheduler = null,
-        IModelDiscovery? modelDiscovery = null)
+        IModelDiscovery? modelDiscovery = null,
+        IModelProviderService? providers = null)
     {
         _bots = bots;
         _scheduler = scheduler;
@@ -544,21 +554,34 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
         _scanner = scanner;
         _settings = settings;
         _modelDiscovery = modelDiscovery;
+        _providers = providers;
 
         Files.OpenRequested += (_, path) => OpenBotFile(path);
         Search.OpenRequested += (_, path) => OpenBotFile(path);
 
         _bots.Changed += OnBotsChanged;
-        _activity?.Changed += (_, _) => UiContext.Run(RefreshStatusAndChats);
+        _activity?.Changed += OnActivityChanged;
+        _providers?.Changed += OnProvidersChanged;
         ArcLanguage.Changed += OnLanguageChanged;
 
         BuildStaleDayOptions();
         Refresh();
     }
 
+    private void OnActivityChanged(object? sender, string itemId) => UiContext.Run(() =>
+    {
+        if (_disposed) return;
+        var bot = _bots.CurrentBot;
+        if (bot is null || !bot.Chats.Any(c => string.Equals(c.Id, itemId, StringComparison.Ordinal)))
+        {
+            return;
+        }
+        RefreshStatusAndChats();
+    });
+
     private void OnBotsChanged(object? sender, BotChangedEventArgs e) => UiContext.Run(() =>
     {
-        if (!IsLocal) return;
+        if (_disposed || !IsLocal) return;
         var current = CurrentBot;
         var sameBot = HasBot && current is not null && string.Equals(BotId, current.Id, StringComparison.Ordinal);
         if (sameBot && e.Bot is not null && !string.Equals(e.Bot.Id, current!.Id, StringComparison.Ordinal)
@@ -593,6 +616,25 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
         Refresh();
     });
 
+    private void OnProvidersChanged(object? sender, EventArgs e) => UiContext.Run(() =>
+    {
+        if (_disposed || _bots.CurrentBot is not { } bot)
+        {
+            return;
+        }
+        var wasHydrating = _hydrating;
+        _hydrating = true;
+        try
+        {
+            BuildModelOptions(bot.AgentId, bot.Model);
+            SelectedModelId = HasModelOptions ? (bot.Model ?? "") : "";
+        }
+        finally
+        {
+            _hydrating = wasHydrating;
+        }
+    });
+
     public void Dispose()
     {
         _disposed = true;
@@ -600,8 +642,20 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
         _remoteRow?.PropertyChanged -= OnRemoteRowChanged;
         _remoteFilesWatch?.Dispose();
         _bots.Changed -= OnBotsChanged;
+        _activity?.Changed -= OnActivityChanged;
+        _providers?.Changed -= OnProvidersChanged;
         ArcLanguage.Changed -= OnLanguageChanged;
+        DisposeConnectors();
         CancelModelDiscovery();
+    }
+
+    private void DisposeConnectors()
+    {
+        foreach (var conn in Connectors)
+        {
+            conn.Dispose();
+        }
+        Connectors.Clear();
     }
 
     public FileTreeViewModel Files { get; }
@@ -892,13 +946,24 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
         {
             var definition = string.IsNullOrWhiteSpace(agentId) ? null : _catalog.Find(agentId);
             var profile = definition is null ? null : _settings?.Current.Agents.ProfileOf(definition.Id);
-            var discovered = definition is not null && _discoveredModels.TryGetValue(definition.Id, out var cached) ? cached : null;
-            next = NewBotDialogViewModel.BuildModelSelectOptions(definition, profile, discovered, currentModel);
+            var discovered = definition is not null
+                && (NewBotDialogViewModel.IsLocalHostKey(_bots.CurrentBot?.HostDeviceKey)
+                    || !string.Equals(definition.Capabilities.Model?.Discover?.Kind, "acp", StringComparison.OrdinalIgnoreCase))
+                && _discoveredModels.TryGetValue(definition.Id, out var cached) ? cached : null;
+            var hostKey = _bots.CurrentBot?.HostDeviceKey;
+            var compatibleProviders = definition is not null && _providers is not null && NewBotDialogViewModel.IsLocalHostKey(hostKey)
+                ? _providers.ListCompatibleProviders(definition)
+                : null;
+            next = NewBotDialogViewModel.BuildModelSelectOptions(definition, profile, discovered, currentModel, compatibleProviders);
         }
 
         HasModelOptions = next.Count > 0;
         if (ModelOptions.Count == next.Count
-            && !ModelOptions.Where((opt, i) => !Equals(opt.Value, next[i].Value) || opt.Label != next[i].Label).Any())
+            && !ModelOptions.Where((opt, i) =>
+                !Equals(opt.Value, next[i].Value)
+                || opt.Label != next[i].Label
+                || opt.Group != next[i].Group
+                || opt.Meta != next[i].Meta).Any())
         {
             return;
         }
@@ -917,7 +982,8 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
             return;
         }
         var definition = _catalog.Find(bot.AgentId);
-        if (!NewBotDialogViewModel.CanDiscoverModels(definition, _scanner, bot.HostDeviceKey, out var executable))
+        var profile = definition is null ? null : _settings?.Current.Agents.ProfileOf(definition.Id);
+        if (!NewBotDialogViewModel.CanDiscoverModels(definition, _scanner, bot.HostDeviceKey, out var executable, profile))
         {
             CancelModelDiscovery();
             return;
@@ -934,7 +1000,6 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
         var cts = new CancellationTokenSource();
         _modelDiscoveryCts = cts;
         var ct = cts.Token;
-        var profile = _settings?.Current.Agents.ProfileOf(definition.Id);
         var envOverrides = NewBotDialogViewModel.BuildDiscoveryEnvironmentOverrides(definition, profile);
 
         _ = DiscoverModelsCoreAsync(bot.Id, definition, executable, envOverrides, ct);
@@ -1129,7 +1194,7 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
 
         // Connectors (preserve expanded edit state across non-save refreshes)
         var editingIds = Connectors.Where(c => c.IsEditing).Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
-        Connectors.Clear();
+        DisposeConnectors();
         foreach (var conn in bot.Connectors)
         {
             var item = new BotConnectorItemViewModel(

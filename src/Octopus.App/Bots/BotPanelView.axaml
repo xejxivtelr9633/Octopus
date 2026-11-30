@@ -323,7 +323,7 @@
         </Style>
     </UserControl.Styles>
 
-    <Grid RowDefinitions="Auto,Auto,Auto,*" Background="{arc:ArcDesignTokenResource SurfaceMuted}">
+    <Grid RowDefinitions="Auto,Auto,Auto,*" Background="Transparent">
         <!-- Header: Bots + count -->
         <Grid ColumnDefinitions="Auto,Auto,*" Margin="12,8,8,2" ColumnSpacing="6">
             <TextBlock Text="{l:AppLangResource BotsTitle}" FontSize="14"

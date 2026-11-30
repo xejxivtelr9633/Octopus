@@ -3,7 +3,7 @@
 // durationMs (the window's length) lets the popover tell how much of the window has passed and whether, at the current
 // pace, it runs out before it resets; tag is a qualifier kept in the short label ("7d Opus").
 // Only official sources: Claude's status line, Codex's app-server, Antigravity CLI's /usage, Copilot CLI's
-// account.getQuota and Cursor's `about`.
+// account.getQuota, Cursor's `about` and Devin CLI's `auth status`.
 // Nothing here reads another tool's credentials (design 12 §9 is still undecided).
 
 import { env } from 'octopus';
@@ -229,6 +229,24 @@ export function cursorFromAbout(data) {
       reason: 'noOfficialSource',
       hint: t('Cursor 的用量只在网页控制台提供。', 'Cursor shows usage only in its web dashboard.'),
       action: { label: t('打开控制台', 'Open dashboard'), url: 'https://cursor.com/dashboard?tab=usage' },
+    },
+  };
+}
+
+// ───────────────────────── Devin CLI: plan only ─────────────────────────
+
+/** `devin auth status` (parsed as key-values and reduced by the probe) → the tier/plan. Devin has no machine-readable quota command. */
+export function devinFromAccount(data) {
+  const account = data?.account && typeof data.account === 'object' ? data.account : undefined;
+  const text = v => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined);
+  return {
+    plan: text(account?.plan) ?? text(account?.tier),
+    windows: [],
+    source: 'official',
+    unavailable: {
+      reason: 'noOfficialSource',
+      hint: t('Devin CLI 没有提供可读取的额度命令；在 Devin 里输入 /usage 可以查看本次会话和额度摘要。', 'Devin CLI offers no readable quota command; type /usage in Devin for the session and quota summary.'),
+      action: { label: t('打开控制台', 'Open dashboard'), url: 'https://app.devin.ai' },
     },
   };
 }

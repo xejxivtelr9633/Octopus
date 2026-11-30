@@ -8,6 +8,11 @@ public interface IAgentCatalog
 {
     IReadOnlyList<AgentDefinition> Definitions { get; }
     AgentDefinition? Find(string agentId);
+    /// <summary>
+    /// The original built-in definition for an id, even when a user file replaced it; null for an id with no built-in.
+    /// Used to keep a supported route when an older user file predates that metadata.
+    /// </summary>
+    AgentDefinition? FindBuiltIn(string agentId) => null;
     /// <summary>Reads the user's definitions again.</summary>
     void Reload();
     event EventHandler? Changed;
@@ -79,7 +84,11 @@ public sealed record AgentCompileRequest(
     IReadOnlyList<string>? AdditionalDirectories = null,
     IReadOnlyDictionary<string, string>? AccountEnvironment = null,
     IReadOnlyList<string>? UnsetEnvironment = null,
-    string? ModelPrefix = null);
+    string? ModelPrefix = null,
+    IReadOnlyDictionary<string, string>? ForceEnvironmentValues = null,
+    IReadOnlyList<string>? BackendArgs = null,
+    string? DefaultAccountEnvironment = null,
+    string? DefaultAccountDirectory = null);
 
 /// <summary>
 /// Pure function from a definition, the user's profile and one launch's options to a command. No IO.

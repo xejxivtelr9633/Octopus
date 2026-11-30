@@ -162,6 +162,64 @@ public class TerminalLaunchPlannerTests
     }
 
     [Fact]
+    public void PlanAgent_with_unset_environment_keeps_session_tokens_out_of_shell_command_arguments()
+    {
+        var env = new DirtyEnvironment();
+        var planner = new TerminalLaunchPlanner(new FakeResolver(), new ShellCommandBuilder(), env);
+        const string syntheticCollabToken = "synthetic-collab-token-value";
+        const string syntheticSignalToken = "synthetic-signal-token-value";
+        var command = new AgentCommand(
+            "codex",
+            ["-c", "mcp_servers.octopus_collab.env_vars=[\"OCTOPUS_COLLAB_TOKEN\"]"],
+            new Dictionary<string, string>
+            {
+                ["CODEX_HOME"] = "/tmp/codex-account",
+                ["OCTOPUS_COLLAB_URL"] = "http://127.0.0.1:45678/mcp",
+                ["OCTOPUS_COLLAB_TOKEN"] = syntheticCollabToken,
+                ["OCTOPUS_SIGNAL_TOKEN"] = syntheticSignalToken,
+                ["OCTOPUS_ITEM_ID"] = "item-1",
+            },
+            ["OPENAI_API_KEY"]);
+
+        var spec = planner.PlanAgent(command, Path.GetTempPath());
+
+        Assert.Equal(syntheticCollabToken, spec.Environment["OCTOPUS_COLLAB_TOKEN"]);
+        Assert.Equal(syntheticSignalToken, spec.Environment["OCTOPUS_SIGNAL_TOKEN"]);
+        Assert.Equal("/tmp/codex-account", spec.Environment["CODEX_HOME"]);
+        Assert.False(spec.Environment.ContainsKey("OPENAI_API_KEY"));
+
+        var commandLine = spec.Arguments[^1];
+        Assert.Contains("unset OPENAI_API_KEY;", commandLine, StringComparison.Ordinal);
+        Assert.Contains("export CODEX_HOME=/tmp/codex-account;", commandLine, StringComparison.Ordinal);
+        Assert.DoesNotContain(syntheticCollabToken, commandLine, StringComparison.Ordinal);
+        Assert.DoesNotContain(syntheticSignalToken, commandLine, StringComparison.Ordinal);
+        Assert.DoesNotContain("export OCTOPUS_COLLAB_TOKEN=", commandLine, StringComparison.Ordinal);
+        Assert.DoesNotContain("export OCTOPUS_SIGNAL_TOKEN=", commandLine, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FilterCommandLineSafeEnvironment_preserves_windows_case_insensitive_comparer_and_strips_mixed_case_tokens()
+    {
+        var input = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Codex_Home"] = "/tmp/codex-win",
+            ["octopus_collab_token"] = "synthetic-mixed-collab",
+            ["Octopus_Signal_Token"] = "synthetic-mixed-signal",
+            ["OCTOPUS_ITEM_ID"] = "item-win",
+        };
+
+        var filtered = TerminalLaunchPlanner.FilterCommandLineSafeEnvironment(input, StringComparer.OrdinalIgnoreCase);
+
+        Assert.False(filtered.ContainsKey("OCTOPUS_COLLAB_TOKEN"));
+        Assert.False(filtered.ContainsKey("octopus_collab_token"));
+        Assert.False(filtered.ContainsKey("OCTOPUS_SIGNAL_TOKEN"));
+        Assert.True(filtered.TryGetValue("CODEX_HOME", out var codexHome));
+        Assert.Equal("/tmp/codex-win", codexHome);
+        Assert.True(filtered.TryGetValue("octopus_item_id", out var itemId));
+        Assert.Equal("item-win", itemId);
+    }
+
+    [Fact]
     public void PlanAgent_wraps_working_directory_inside_shell_command_for_powershell()
     {
         var pwshResolver = new PowerShellFakeResolver();
@@ -174,6 +232,48 @@ public class TerminalLaunchPlannerTests
         Assert.Equal(dir, spec.WorkingDirectory);
         Assert.StartsWith($"Set-Location -LiteralPath '{dir.Replace("'", "''")}'; ", spec.Arguments[^1]);
         Assert.EndsWith("& claude --model opus", spec.Arguments[^1]);
+    }
+
+    [Fact]
+    public void PlanConditionalAgent_keeps_secrets_out_of_command_line_and_falls_back_on_non_posix_shells()
+    {
+        const string secret = "synthetic-conditional-token";
+        var attached = new AgentCommand(
+            "claude",
+            ["--mcp-config", "/tmp/cfg.json", "hello world"],
+            new Dictionary<string, string>
+            {
+                ["OCTOPUS_COLLAB_URL"] = "http://127.0.0.1:1234/mcp",
+                ["OCTOPUS_COLLAB_TOKEN"] = secret,
+                ["OCTOPUS_ITEM_ID"] = "item-1",
+            },
+            ["ANTHROPIC_API_KEY"]);
+        var detached = new AgentCommand("claude", ["hello world"], new Dictionary<string, string>(), ["ANTHROPIC_API_KEY"]);
+        var unsetVars = new[] { "OCTOPUS_COLLAB_URL", "OCTOPUS_COLLAB_TOKEN", "OCTOPUS_ITEM_ID" };
+
+        if (!OperatingSystem.IsWindows())
+        {
+            var posixPlanner = new TerminalLaunchPlanner(new FakeResolver(), new ShellCommandBuilder(), new DirtyEnvironment());
+            Assert.True(posixPlanner.SupportsConditionalAgentLaunch());
+            Assert.False(posixPlanner.SupportsConditionalAgentLaunch("/opt/fish"));
+            var spec = posixPlanner.PlanConditionalAgent(attached, detached, "/opt/bin/claude", unsetVars, Path.GetTempPath());
+            var cmd = spec.Arguments[^1];
+            Assert.Contains("\\command -v -- claude", cmd, StringComparison.Ordinal);
+            Assert.Contains("-ef /opt/bin/claude", cmd, StringComparison.Ordinal);
+            Assert.Contains("unset _oct_p OCTOPUS_COLLAB_URL OCTOPUS_COLLAB_TOKEN OCTOPUS_ITEM_ID;", cmd, StringComparison.Ordinal);
+            Assert.DoesNotContain(secret, cmd, StringComparison.Ordinal);
+            Assert.Equal(secret, spec.Environment["OCTOPUS_COLLAB_TOKEN"]);
+
+            var fishFallback = posixPlanner.PlanConditionalAgent(attached, detached, "/opt/bin/claude", unsetVars, Path.GetTempPath(), "/opt/fish");
+            Assert.False(fishFallback.Environment.ContainsKey("OCTOPUS_COLLAB_TOKEN"));
+            Assert.DoesNotContain("--mcp-config", fishFallback.Arguments[^1], StringComparison.Ordinal);
+        }
+
+        var pwshPlanner = new TerminalLaunchPlanner(new PowerShellFakeResolver(), new ShellCommandBuilder(), new FakeEnvironment());
+        Assert.False(pwshPlanner.SupportsConditionalAgentLaunch());
+        var fallback = pwshPlanner.PlanConditionalAgent(attached, detached, "/opt/bin/claude", unsetVars, Path.GetTempPath());
+        Assert.False(fallback.Environment.ContainsKey("OCTOPUS_COLLAB_TOKEN"));
+        Assert.DoesNotContain("--mcp-config", fallback.Arguments[^1], StringComparison.Ordinal);
     }
 
     private sealed class PowerShellFakeResolver : IShellResolver

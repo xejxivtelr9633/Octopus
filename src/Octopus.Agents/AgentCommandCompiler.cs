@@ -44,6 +44,10 @@ public sealed class AgentCommandCompiler : IAgentCommandCompiler
         }
 
         args.AddRange(caps.BaseArgs);
+        if (request.BackendArgs is { Count: > 0 })
+        {
+            args.AddRange(request.BackendArgs);
+        }
         foreach (var (k, v) in caps.BaseEnv)
         {
             env[k] = v;
@@ -222,7 +226,25 @@ public sealed class AgentCommandCompiler : IAgentCommandCompiler
             }
         }
 
-        return new AgentCommand(executable, args, env, unsets);
+        // An explicit env-directory account must survive interactive shell startup files, which run after the process
+        // environment is installed and before the agent command. The terminal planner re-exports this final value.
+        IReadOnlyList<string>? forced = null;
+        if (def.Accounts is { Mode: AccountModes.EnvDir, Env: { Length: > 0 } envName }
+            && !string.IsNullOrWhiteSpace(launch?.AccountId)
+            && !(unsets?.Contains(envName, StringComparer.Ordinal) ?? false))
+        {
+            forced = [envName];
+        }
+
+        return new AgentCommand(
+            executable,
+            args,
+            env,
+            unsets,
+            forced,
+            request.ForceEnvironmentValues,
+            request.DefaultAccountEnvironment,
+            request.DefaultAccountDirectory);
     }
 
     public string Preview(AgentCompileRequest request)
@@ -276,7 +298,8 @@ public sealed class AgentCommandCompiler : IAgentCommandCompiler
                 return name;
             }
         }
-        return def.Detect.Executables.Count > 0 ? def.Detect.Executables[0] : def.Id;
+        var first = def.Detect?.Executables?.FirstOrDefault(name => !string.IsNullOrWhiteSpace(name));
+        return string.IsNullOrWhiteSpace(first) ? def.Id : first;
     }
 
     private static void ApplyFeature(AgentFeature feature, AgentProfile profile, List<string> args, Dictionary<string, string> env)
@@ -294,10 +317,6 @@ public sealed class AgentCommandCompiler : IAgentCommandCompiler
                     return;
                 }
                 AddTemplate(args, feature.Args, "true");
-                if (!string.IsNullOrEmpty(feature.Env))
-                {
-                    env[feature.Env] = string.IsNullOrEmpty(feature.EnvValue) ? "true" : feature.EnvValue;
-                }
                 break;
             case "list":
                 var items = raw.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -309,18 +328,14 @@ public sealed class AgentCommandCompiler : IAgentCommandCompiler
                 {
                     AddTemplate(args, feature.Args, item);
                 }
-                if (!string.IsNullOrEmpty(feature.Env))
-                {
-                    env[feature.Env] = string.Join(',', items);
-                }
                 break;
             default:
                 AddTemplate(args, feature.Args, raw);
-                if (!string.IsNullOrEmpty(feature.Env))
-                {
-                    env[feature.Env] = raw;
-                }
                 break;
+        }
+        if (!string.IsNullOrEmpty(feature.Env) && AgentLaunchEnvironment.TryGetFeatureValue(feature, profile, out var value))
+        {
+            env[feature.Env] = value;
         }
     }
 

@@ -102,7 +102,7 @@ public class RemoteEndToEndTests
         {
             Workspace = new HostWorkspace(Projects, AppHost.Get<IItemLaunchService>(), Programs, Sessions, AppHost.Get<ITabContentRegistry>(),
                 AppHost.Get<IItemActivityService>(), AppHost.Get<IAgentCatalog>(), AppHost.Get<IAgentScanner>(), AppHost.Get<ISettingsStore>(), AppHost.Get<IShellResolver>(),
-                AppHost.Get<Octopus.FileSystem.IFileTreeService>(), AppHost.Get<Octopus.Git.IGitService>(), AppHost.Get<Octopus.App.Common.PathComparer>());
+                AppHost.Get<Octopus.FileSystem.IFileTreeService>(), AppHost.Get<Octopus.Git.IGitService>(), AppHost.Get<Octopus.App.Common.PathComparer>(), bots: AppHost.Get<Octopus.App.Bots.IBotService>());
             Service = new RemoteHostService(Identity, () => new DeviceDescription("Studio", DeviceKind.Desktop), Devices, Workspace, hello ?? Hello(terminalBuild));
         }
 
@@ -126,11 +126,11 @@ public class RemoteEndToEndTests
     private static readonly LaunchSpec Remote = new("remote", [], null, new Dictionary<string, string>());
 
     /// <summary>Connects a paired device to the host.</summary>
-    private static async Task<RemoteHostClient> Connect(HostSide host, DeviceIdentity device, string terminalBuild = "build-1", ConnectOptions? options = null, PeerExpectation? expected = null)
+    private static async Task<RemoteHostClient> Connect(HostSide host, DeviceIdentity device, string terminalBuild = "build-1", ConnectOptions? options = null, PeerExpectation? expected = null, HelloMessage? deviceHello = null)
     {
         var (a, b) = InMemoryTransport.CreatePair();
         _ = host.Service.ServeAsync(b);
-        return await Wait(RemoteHostClient.ConnectAsync(a, device, Laptop, expected ?? PeerExpectation.Paired(host.Identity.PublicKey), Hello(terminalBuild), options));
+        return await Wait(RemoteHostClient.ConnectAsync(a, device, Laptop, expected ?? PeerExpectation.Paired(host.Identity.PublicKey), deviceHello ?? Hello(terminalBuild), options));
     }
 
     /// <summary>Waits while the UI thread keeps running what the host posts to it (the test itself is on that thread).</summary>
@@ -157,6 +157,84 @@ public class RemoteEndToEndTests
             await Task.Delay(5);
         }
         Assert.True(done(), what);
+    }
+
+    [AvaloniaFact]
+    public async Task Collaboration_capability_is_negotiated_over_the_handshake_and_absent_on_an_older_host()
+    {
+        // The name is a wire contract: both sides advertise it in hello and share it only when both lists contain it.
+        const string collab = "collab.remote";
+        Assert.Contains(collab, RemoteHostRuntime.Hello.Capabilities);
+        Assert.Contains("collab.stopReasons", RemoteHostRuntime.Hello.Capabilities);
+
+        static HelloMessage With(string terminalBuild, bool collab) => new()
+        {
+            AppVersion = "test",
+            Capabilities = collab
+                ? [RemoteMethods.CapabilityWorkspace, RemoteMethods.CapabilityAcpGui, "collab.remote", "collab.stopReasons"]
+                : [RemoteMethods.CapabilityWorkspace, RemoteMethods.CapabilityAcpGui],
+            TerminalBuild = terminalBuild,
+        };
+
+        await using var newHost = new HostSide(hello: With("build-1", collab: true));
+        using var device = DeviceIdentity.Create();
+        newHost.Devices.Add(device.PublicKey, Laptop);
+        await using var client = await Connect(newHost, device, deviceHello: With("build-1", collab: true));
+        Assert.Contains(collab, RemoteHello.Shared(client.OwnHello, client.HostHello));
+        Assert.True(client.SupportsCollabRemote);
+        Assert.True(client.SupportsCollabStopReasons);
+
+        await using var oldHost = new HostSide(hello: With("build-1", collab: false));
+        using var other = DeviceIdentity.Create();
+        oldHost.Devices.Add(other.PublicKey, Laptop);
+        await using var oldClient = await Connect(oldHost, other, deviceHello: With("build-1", collab: true));
+        Assert.DoesNotContain(collab, RemoteHello.Shared(oldClient.OwnHello, oldClient.HostHello));
+        Assert.False(oldClient.SupportsCollabRemote);
+        Assert.False(oldClient.SupportsCollabStopReasons);
+    }
+
+    [AvaloniaFact]
+    public async Task MobileSettings_RoundTripThroughHostAndBackToAnotherClient()
+    {
+        await using var host = new HostSide();
+        var bots = AppHost.Get<Octopus.App.Bots.IBotService>();
+        var bot = bots.CreateBot(new Octopus.App.Bots.NewBotRequest("Local sandbox", "claude", "#5b5bd6",
+            "blank", null, "local"));
+        var oldId = bot.HomeChatId;
+        var tabs = AppHost.Get<ITabContentRegistry>();
+        using var dock = new BotDockController(bot, bots, tabs,
+            new CloseConfirmation(tabs, AppHost.Get<IDialogService>()), new Avalonia.Controls.Border());
+        Assert.Equal(oldId, dock.Layout.ActivePane?.Id);
+        using var phone = DeviceIdentity.Create();
+        using var other = DeviceIdentity.Create();
+        var mobile = new DeviceDescription("Sandbox phone", DeviceKind.Phone);
+        host.Devices.Add(phone.PublicKey, mobile);
+        host.Devices.Add(other.PublicKey, Laptop);
+        var (a, b) = InMemoryTransport.CreatePair();
+        _ = host.Service.ServeAsync(b);
+        await using var client = await Wait(RemoteHostClient.ConnectAsync(a, phone, mobile,
+            PeerExpectation.Paired(host.Identity.PublicKey), Hello("build-1")));
+        await using var reader = await Connect(host, other);
+
+        var result = await Wait(client.UpdateBotAsync(new UpdateBotMessage { BotId = bot.Id, AgentId = "codex" }));
+        Assert.Equal("codex", result.AgentId);
+        var newId = Assert.IsType<string>(result.HomeChatId);
+        Assert.NotEqual(oldId, newId);
+        Assert.Contains(result.Chats, c => c.Id == newId && c.AgentId == "codex" && c.Kind == "home");
+        Assert.Contains(result.Chats, c => c.Id == oldId && c.AgentId == "claude" && c.Kind == "chat");
+        var desktop = bots.Bots.Single(x => x.Id == bot.Id);
+        Assert.Equal(newId, bots.GetBackingProject(desktop).ActiveItemId);
+        await Until(() => dock.Layout.ActivePane?.Id == newId, "an already-open desktop pane switched to the new Home");
+        var reread = (await Wait(reader.ListBotsAsync())).Single(x => x.Id == bot.Id);
+        Assert.Equal("codex", reread.AgentId);
+        Assert.Equal(newId, reread.HomeChatId);
+
+        bots.UpdateBotSettings(bot.Id, x => x.AgentId = "opencode");
+        var reverse = (await Wait(client.ListBotsAsync())).Single(x => x.Id == bot.Id);
+        Assert.Equal("opencode", reverse.AgentId);
+        Assert.NotEqual(newId, reverse.HomeChatId);
+        Assert.Contains(reverse.Chats, c => c.Id == reverse.HomeChatId && c.AgentId == "opencode");
+        Assert.Contains(reverse.Chats, c => c.Id == newId && c.AgentId == "codex" && c.Kind == "chat");
     }
 
     private static Project AddHostProject(string name = "octopus-remote-") =>

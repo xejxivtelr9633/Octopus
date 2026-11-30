@@ -62,7 +62,7 @@
         </Style>
     </UserControl.Styles>
 
-    <Grid Background="{arc:ArcDesignTokenResource SurfaceMuted}" RowDefinitions="Auto,Auto,*">
+    <Grid Background="{DynamicResource OctopusThemePanelBackground}" RowDefinitions="Auto,Auto,*">
         <!-- Top drag bar aligned with window chrome -->
         <Border x:Name="TopBar" Height="{DynamicResource OctopusTopRowHeight}" Background="Transparent"
                 PointerPressed="OnTopBarPointerPressed" />
@@ -317,28 +317,31 @@
                         <TextBlock Classes="caption" Margin="2,0" Text="{l:AppLangResource BotSettingsSectionAgent}" />
                         <Border Classes="bot-settings-group">
                             <StackPanel>
-                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10" Margin="12,6">
+                                <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="10" Margin="12,6">
                                     <lucide:LucideIcon Kind="Bot" Size="15" Foreground="{arc:ArcDesignTokenResource TextSecondary}" VerticalAlignment="Center" />
                                     <TextBlock Grid.Column="1" Classes="body" Text="{l:AppLangResource BotDialogAgentLabel}" VerticalAlignment="Center" />
-                                    <arc:Select Grid.Column="2" Size="Small" MinWidth="118" MaxWidth="156" AutoScrollToSelectedItem="False"
-                                                ItemsSource="{Binding AgentOptions}"
-                                                IsEnabled="{Binding CanChangeSettings}" SelectedValue="{Binding SelectedAgentId, Mode=TwoWay}" />
+                                    <common:SearchableSelect x:Name="BotAgentSelect" Grid.Column="2" HorizontalAlignment="Stretch" MinWidth="104"
+                                                             EnableSearch="True" Alignment="End"
+                                                             ItemsSource="{Binding AgentOptions}"
+                                                             IsEnabled="{Binding CanChangeSettings}" SelectedValue="{Binding SelectedAgentId, Mode=TwoWay}" />
                                 </Grid>
                                 <Border Classes="bot-settings-sep" IsVisible="{Binding HasModelOptions}" />
-                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10" Margin="12,6" IsVisible="{Binding HasModelOptions}">
+                                <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="10" Margin="12,6" IsVisible="{Binding HasModelOptions}">
                                     <lucide:LucideIcon Kind="Sparkles" Size="15" Foreground="{arc:ArcDesignTokenResource TextSecondary}" VerticalAlignment="Center" />
                                     <TextBlock Grid.Column="1" Classes="body" Text="{l:AppLangResource BotSettingsDefaultModel}" VerticalAlignment="Center" />
-                                    <arc:Select Grid.Column="2" Size="Small" MinWidth="118" MaxWidth="156" AutoScrollToSelectedItem="False"
-                                                ItemsSource="{Binding ModelOptions}"
-                                                IsEnabled="{Binding CanChangeExtendedSettings}" SelectedValue="{Binding SelectedModelId, Mode=TwoWay}" />
+                                    <common:SearchableSelect x:Name="BotModelSelect" Grid.Column="2" HorizontalAlignment="Stretch" MinWidth="104"
+                                                             EnableSearch="True" GroupByTag="True" ShowModelIcons="True" Alignment="End"
+                                                             ItemsSource="{Binding ModelOptions}"
+                                                             IsEnabled="{Binding CanChangeExtendedSettings}" SelectedValue="{Binding SelectedModelId, Mode=TwoWay}" />
                                 </Grid>
                                 <Border Classes="bot-settings-sep" />
-                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10" Margin="12,6">
+                                <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="10" Margin="12,6">
                                     <lucide:LucideIcon Kind="Shield" Size="15" Foreground="{arc:ArcDesignTokenResource TextSecondary}" VerticalAlignment="Center" />
                                     <TextBlock Grid.Column="1" Classes="body" Text="{l:AppLangResource BotSettingsPermission}" VerticalAlignment="Center" />
-                                    <arc:Select Grid.Column="2" Size="Small" MinWidth="118" MaxWidth="156" AutoScrollToSelectedItem="False"
-                                                ItemsSource="{Binding PermissionOptions}"
-                                                IsEnabled="{Binding CanChangeExtendedSettings}" SelectedValue="{Binding SelectedPermissionMode, Mode=TwoWay}" />
+                                    <common:SearchableSelect x:Name="BotPermissionSelect" Grid.Column="2" HorizontalAlignment="Stretch" MinWidth="104"
+                                                             EnableSearch="True" Alignment="End"
+                                                             ItemsSource="{Binding PermissionOptions}"
+                                                             IsEnabled="{Binding CanChangeExtendedSettings}" SelectedValue="{Binding SelectedPermissionMode, Mode=TwoWay}" />
                                 </Grid>
                                 <Border Classes="bot-settings-sep" />
                                 <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10" Margin="12,9">
@@ -382,12 +385,13 @@
                     <StackPanel Spacing="6">
                         <TextBlock Classes="caption" Margin="2,0" Text="{l:AppLangResource BotSettingsSectionItems}" />
                         <Border Classes="bot-settings-group" Padding="12,6">
-                            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+                            <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="10">
                                 <lucide:LucideIcon Kind="Hourglass" Size="15" Foreground="{arc:ArcDesignTokenResource TextSecondary}" VerticalAlignment="Center" />
                                 <TextBlock Grid.Column="1" Classes="body" Text="{l:AppLangResource BotSettingsStaleAfter}" VerticalAlignment="Center" />
-                                <arc:Select Grid.Column="2" Size="Small" MinWidth="0" Width="88" AutoScrollToSelectedItem="False"
-                                            ItemsSource="{Binding StaleDayOptions}"
-                                            IsEnabled="{Binding CanChangeExtendedSettings}" SelectedValue="{Binding StaleAfterDaysKey, Mode=TwoWay}" />
+                                <common:SearchableSelect x:Name="BotStaleDaysSelect" Grid.Column="2" HorizontalAlignment="Stretch" MinWidth="88"
+                                                         EnableSearch="True" Alignment="End" PopupMinWidth="180"
+                                                         ItemsSource="{Binding StaleDayOptions}"
+                                                         IsEnabled="{Binding CanChangeExtendedSettings}" SelectedValue="{Binding StaleAfterDaysKey, Mode=TwoWay}" />
                             </Grid>
                         </Border>
                     </StackPanel>
@@ -431,12 +435,13 @@
                                     </Grid>
                                 </Button>
                                 <Border Classes="bot-settings-sep" />
-                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10" Margin="12,6">
+                                <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="10" Margin="12,6">
                                     <lucide:LucideIcon Kind="Users" Size="15" Foreground="{arc:ArcDesignTokenResource TextSecondary}" VerticalAlignment="Center" />
                                     <TextBlock Grid.Column="1" Classes="body" Text="{l:AppLangResource BotSettingsWhoCanAsk}" VerticalAlignment="Center" />
-                                    <arc:Select Grid.Column="2" Size="Small" MinWidth="118" MaxWidth="156" AutoScrollToSelectedItem="False"
-                                                ItemsSource="{Binding WhoCanAskOptions}"
-                                                IsEnabled="{Binding CanChangeExtendedSettings}" SelectedValue="{Binding SelectedWhoCanAsk, Mode=TwoWay}" />
+                                    <common:SearchableSelect x:Name="BotWhoCanAskSelect" Grid.Column="2" HorizontalAlignment="Stretch" MinWidth="104"
+                                                             EnableSearch="True" Alignment="End"
+                                                             ItemsSource="{Binding WhoCanAskOptions}"
+                                                             IsEnabled="{Binding CanChangeExtendedSettings}" SelectedValue="{Binding SelectedWhoCanAsk, Mode=TwoWay}" />
                                 </Grid>
                                 <Border Classes="bot-settings-sep" />
                                 <Button Classes="row" Padding="12,9" IsEnabled="{Binding IsLocal}" Command="{Binding OpenConnectorCatalogCommand}">
@@ -889,17 +894,8 @@
                 </StackPanel>
             </Grid>
 
-            <StackPanel Grid.Row="1" Margin="{DynamicResource OctopusExplorerSearchMargin}" Spacing="{DynamicResource OctopusExplorerSearchSpacing}"
-                        DataContext="{Binding Search}" x:DataType="search:FileSearchViewModel" IsVisible="{Binding HasRoot}">
-                <arc:SegmentedControl HorizontalAlignment="Stretch" SelectedValue="{Binding ModeKey, Mode=TwoWay}"
-                                      AutomationProperties.Name="{l:AppLangResource ExplorerSearchMode}">
-                    <arc:SegmentedOption Value="name" Label="{l:AppLangResource ExplorerSearchByName}" />
-                    <arc:SegmentedOption Value="content" Label="{l:AppLangResource ExplorerSearchByContent}" />
-                </arc:SegmentedControl>
-                <arc:SearchField Size="Small" IsLabelVisible="False"
-                                 Label="{Binding Placeholder}" Placeholder="{Binding Placeholder}"
-                                 Text="{Binding Query, Mode=TwoWay}" />
-            </StackPanel>
+            <search:SearchControlsView Grid.Row="1" Margin="{DynamicResource OctopusExplorerSearchMargin}"
+                                       DataContext="{Binding Search}" IsVisible="{Binding HasRoot}" />
 
             <Panel Grid.Row="2" IsVisible="{Binding !Search.IsActive}">
                 <files:FileTreeView DataContext="{Binding Files}" />

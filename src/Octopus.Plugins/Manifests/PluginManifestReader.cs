@@ -198,15 +198,20 @@ public static partial class PluginManifestReader
         {
             return null;
         }
-        engines.WarnUnknown("api", "octopus");
+        engines.WarnUnknown("api", "engine", "octopus");
         var api = engines.Integer("api", required: true, min: 0);
+        var engineRange = engines.String("engine");
+        if (engineRange is not null && !VersionRange.TryParse(engineRange, out _))
+        {
+            engines.Log.Error(engines.At("engine"), $"\"{engineRange}\" is not a valid plugin engine version range (use comparators such as \">=2.0.0 <3.0.0\")");
+        }
         var range = engines.String("octopus");
         if (range is not null && !VersionRange.TryParse(range, out _))
         {
             engines.Log.Warn(engines.At("octopus"), $"\"{range}\" is not a supported range (use comparators such as \">=0.4.0 <2.0.0\"); ignored");
             range = null;
         }
-        return api is null ? null : new PluginEngines((int)Math.Min(api.Value, int.MaxValue), range);
+        return api is null ? null : new PluginEngines((int)Math.Min(api.Value, int.MaxValue), range, engineRange);
     }
 
     private static IReadOnlyList<string> ReadActivation(ManifestObject m)

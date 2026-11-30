@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Octopus.Core.Agents;
 using Octopus.Platform;
 
@@ -143,6 +144,23 @@ internal static class ProbeProcess
             }
             return new ProbeOutcome(ProbeErrorKind.None, null, Encoding.UTF8.GetString(buffer.WrittenSpan));
         }
+        if (string.Equals(probe.Parse, "keyValues", StringComparison.OrdinalIgnoreCase))
+        {
+            var values = ParseKeyValues(Encoding.UTF8.GetString(bytes.Span));
+            if (values is null)
+            {
+                return ProbeOutcome.Fail(ProbeErrorKind.InvalidOutput, "the output has no key-value lines");
+            }
+            try
+            {
+                using var document = JsonDocument.Parse(values.ToJsonString());
+                return Select(probe, document.RootElement);
+            }
+            catch (JsonException)
+            {
+                return ProbeOutcome.Fail(ProbeErrorKind.InvalidOutput, "the key-value output could not be read");
+            }
+        }
         try
         {
             using var document = JsonDocument.Parse(bytes);
@@ -152,6 +170,63 @@ internal static class ProbeProcess
         {
             return ProbeOutcome.Fail(ProbeErrorKind.InvalidOutput, "the output is not JSON");
         }
+    }
+
+
+    /// <summary>
+    /// Reads the human-friendly "Section:" / indented "Key: value" output of an agent command into lower-camel-case
+    /// JSON, so a probe can still select only the harmless fields it needs (and never hand the email or identifiers
+    /// printed next to them to a plugin). Top-level key-value lines are supported too; non-key lines are ignored.
+    /// </summary>
+    private static JsonObject? ParseKeyValues(string text)
+    {
+        var root = new JsonObject();
+        var current = root;
+        foreach (var raw in text.Split('\n'))
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            var indented = raw[0] is ' ' or '\t';
+            var line = raw.Trim();
+            var colon = line.IndexOf(':');
+            if (colon <= 0) continue;
+            var name = KeyName(line[..colon]);
+            if (name.Length == 0) continue;
+            var value = line[(colon + 1)..].Trim();
+            if (!indented)
+            {
+                if (value.Length == 0)
+                {
+                    var section = new JsonObject();
+                    root[name] = section;
+                    current = section;
+                }
+                else
+                {
+                    root[name] = value;
+                    current = root;
+                }
+                continue;
+            }
+            current[name] = value;
+        }
+        return root.Count > 0 ? root : null;
+    }
+
+    private static string KeyName(string raw)
+    {
+        var builder = new StringBuilder(raw.Length);
+        var upperNext = false;
+        foreach (var c in raw.Trim())
+        {
+            if (!char.IsLetterOrDigit(c))
+            {
+                upperNext = builder.Length > 0;
+                continue;
+            }
+            builder.Append(builder.Length == 0 ? char.ToLowerInvariant(c) : upperNext ? char.ToUpperInvariant(c) : char.ToLowerInvariant(c));
+            upperNext = false;
+        }
+        return builder.ToString();
     }
 
     private static async Task<ProbeOutcome> RunJsonRpcAsync(

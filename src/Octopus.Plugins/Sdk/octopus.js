@@ -226,6 +226,7 @@ let currentLanguage = envSnapshot.language;
 export const env = Object.freeze({
   appVersion: envSnapshot.appVersion,
   apiVersion: envSnapshot.apiVersion,
+  engineVersion: envSnapshot.engineVersion ?? '',
   platform: envSnapshot.platform,
   get language() { return currentLanguage; },
   isDev: !!envSnapshot.isDev,
@@ -270,7 +271,12 @@ export const commands = Object.freeze({
 export const projects = Object.freeze({
   get current() { return sync('projects.current') ?? undefined; },
   onDidChangeCurrent: onHost('projects.current'),
+  onDidChangeProjects: onHost('projects.changed'),
   all: () => request('projects.all'),
+  items: projectId => request('projects.items', { projectId }),
+  select: projectId => request('projects.select', { projectId }),
+  setHidden: (projectId, hidden) => request('projects.setHidden', { projectId, hidden: !!hidden }),
+  activateItem: (itemOrProjectId, maybeItemId) => request('projects.activateItem', { itemId: maybeItemId ?? itemOrProjectId }),
 });
 
 export const devices = Object.freeze({
@@ -692,13 +698,94 @@ export const panels = Object.freeze({
 });
 
 export const sidebar = Object.freeze({
+  registerLayout: provider('sidebarLayout'),
   registerSection(sectionId, impl) {
     const reg = provider('sidebarSection')(sectionId, impl);
-    handle(`sidebar.items:${sectionId}`, project => impl.getItems(project));
+    if (impl.getItems) handle(`sidebar.items:${sectionId}`, project => impl.getItems(project));
     if (impl.getChildren) handle(`sidebar.children:${sectionId}`, id => impl.getChildren(id));
     if (impl.onActivate) handle(`sidebar.activate:${sectionId}`, id => impl.onActivate(id));
     return Object.assign(reg, { refresh: () => notify('sidebar.refresh', { sectionId }) });
   },
+});
+
+// ───────────────────────── status bar & layout ─────────────────────────
+
+export const statusBar = Object.freeze({
+  create(id) {
+    const item = {
+      onClick: undefined,
+      popover: undefined,
+      update: state => notify('statusBar.update', { id, state }),
+      dispose: () => { handlers.delete(`statusBar.click:${id}`); notify('statusBar.remove', { id }); },
+    };
+    handle(`statusBar.click:${id}`, () => {
+      if (item.popover) {
+        const view = createView({ instanceId: `statusBar:${id}` });
+        view.instance = item.popover;
+        return { tree: view.renderTree(), instanceId: view.instanceId };
+      }
+      item.onClick?.();
+      return null;
+    });
+    notify('statusBar.create', { id });
+    return item;
+  },
+});
+
+export const layout = Object.freeze({
+  get current() { return sync('layout.current') ?? undefined; },
+  onDidChange: onHost('layout.changed'),
+  applyPreset: presetId => request('layout.applyPreset', { presetId }),
+});
+
+export const sessions = Object.freeze({
+  list: () => request('sessions.list'),
+  get active() { return sync('sessions.active') ?? undefined; },
+  sendPrompt: (itemId, prompt, options = {}) => request('sessions.sendPrompt', { itemId, prompt, ...options }),
+  cancel: itemId => request('sessions.cancel', { itemId }),
+  onDidStartSession: onHost('sessions.started'),
+  onDidEndSession: onHost('sessions.ended'),
+  onDidStartTurn: onHost('sessions.turnStarted'),
+  onDidFinishTurn: onHost('sessions.turnFinished'),
+  onDidToolCall: onHost('sessions.toolCalled'),
+  get activeTelemetry() { return sync('sessions.activeTelemetry') ?? undefined; },
+  onDidChangeTelemetry: onHost('sessions.telemetry'),
+});
+
+// ───────────────────────── MCP (tools & servers) ─────────────────────────
+
+export const mcp = Object.freeze({
+  /**
+   * Registers an in-process JS MCP tool hosted by Octopus's unified `octopus-plugins` MCP gateway.
+   * `id` must be declared under `contributes.mcpTools` and requires the `mcp.tools` permission.
+   */
+  registerTool(id, impl) {
+    const fn = typeof impl === 'function' ? impl : impl?.execute;
+    if (typeof fn !== 'function') throw new OctopusError('InvalidArg', 'mcp.registerTool requires an execute(args, ctx) function.');
+    const key = `mcp.tool:${id}`;
+    const h = handle(key, (args, ctx) => fn(args ?? {}, ctx ?? {}));
+    const reg = provider('mcpTool')(id, impl);
+    notify('mcp.tool.meta', {
+      id,
+      name: typeof impl === 'object' ? impl?.name ?? null : null,
+      description: typeof impl === 'object' ? impl?.description ?? null : null,
+      inputSchema: typeof impl === 'object' ? impl?.inputSchema ?? null : null,
+    });
+    return disposable(() => { h.dispose(); reg.dispose(); notify('mcp.tool.remove', { id }); });
+  },
+  /**
+   * Registers a dynamic MCP server provider evaluated when an agent launches.
+   * `id` must be declared under `contributes.mcpServers` (`dynamic: true`) and requires `mcp.servers`.
+   */
+  registerServer(id, impl) {
+    const fn = typeof impl === 'function' ? impl : impl?.resolve;
+    if (typeof fn !== 'function') throw new OctopusError('InvalidArg', 'mcp.registerServer requires a resolve(launchCtx) function.');
+    const key = `mcp.server:${id}`;
+    const h = handle(key, ctx => fn(ctx ?? {}));
+    const reg = provider('mcpServer')(id, impl);
+    return disposable(() => { h.dispose(); reg.dispose(); });
+  },
+  listServers: () => request('mcp.servers.list'),
 });
 
 export const decorations = Object.freeze({
@@ -763,12 +850,53 @@ export const agents = Object.freeze({
   usageList: agentId => sync('usage.list', { agentId }) ?? [],
   // Public prices (USD per million tokens) of the named models, from the host's models.dev index; refresh asks models.dev again.
   modelPrices: (models, options = {}) => request('usage.prices', { models: [...models], refresh: !!options.refresh }),
+  /** Reports estimated USD spend totals ({ today, week, month, perAgentToday }) to the host hard-budget guard. */
+  reportSpend: snapshot => notify('usage.reportSpend', snapshot ?? {}),
   onDidChangeUsage: onHost('usage.changed'),
   registerStatusProvider(agentId, impl) {
     const key = `status:${agentId}`;
     handle(key, signal => impl.onSignal(signal));
     notify('status.register', { agentId, key });
     return disposable(() => { handlers.delete(key); notify('status.unregister', { agentId }); });
+  },
+  /**
+   * Runs before an agent session starts; may return `{ mcpServers?, env?, instructions?, promptSuffix? }`.
+   * Requires `contributes.launchContributors` + `agents.launchHooks` permission.
+   */
+  registerLaunchContributor(id, impl) {
+    const fn = typeof impl === 'function' ? impl : impl?.contribute;
+    if (typeof fn !== 'function') throw new OctopusError('InvalidArg', 'agents.registerLaunchContributor requires a contribute(ctx) function.');
+    const key = `agent.launch:${id}`;
+    const h = handle(key, ctx => fn(ctx ?? {}));
+    const reg = provider('launchContributor')(id, impl);
+    return disposable(() => { h.dispose(); reg.dispose(); });
+  },
+  /**
+   * Registers a custom `@mention` context provider (`query(text, ctx)` and `resolve(itemId, ctx)`).
+   * Requires `contributes.contextProviders` + `agents.context` permission.
+   */
+  registerContextProvider(id, impl) {
+    if (!impl || typeof impl.query !== 'function' || typeof impl.resolve !== 'function') {
+      throw new OctopusError('InvalidArg', 'agents.registerContextProvider requires { query, resolve }.');
+    }
+    const qKey = `agent.context.query:${id}`;
+    const rKey = `agent.context.resolve:${id}`;
+    const hq = handle(qKey, (query, ctx) => impl.query(query ?? '', ctx ?? {}));
+    const hr = handle(rKey, (itemId, ctx) => impl.resolve(itemId, ctx ?? {}));
+    const reg = provider('contextProvider')(id, impl);
+    return disposable(() => { hq.dispose(); hr.dispose(); reg.dispose(); });
+  },
+  /**
+   * Evaluates agent tool approval requests before execution; may return `{ decision: 'deny' | 'ask' | 'allow', reason? }`.
+   * Requires `contributes.approvalHooks` + `agents.approval` permission.
+   */
+  registerApprovalHook(id, impl) {
+    const fn = typeof impl === 'function' ? impl : impl?.evaluate;
+    if (typeof fn !== 'function') throw new OctopusError('InvalidArg', 'agents.registerApprovalHook requires an evaluate(req) function.');
+    const key = `agent.approval:${id}`;
+    const h = handle(key, req => fn(req ?? {}));
+    const reg = provider('approvalHook')(id, impl);
+    return disposable(() => { h.dispose(); reg.dispose(); });
   },
 });
 

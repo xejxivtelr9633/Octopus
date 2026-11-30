@@ -199,13 +199,12 @@ public class RemoteBotTimelineTests
             _ => Task.FromResult(true), _ => { }, _ => { });
         var view = new RemoteBotConversationView();
         var original = new AgentGuiTabView();
-        var localComposer = original.FindControl<AgentComposerView>("ComposerView");
         var remoteComposer = view.FindControl<AgentComposerView>("ComposerView");
-        Assert.NotNull(localComposer);
         Assert.NotNull(remoteComposer);
-        Assert.Same(localComposer, original.ComposerControl);
-        Assert.Same(localComposer.Input, localComposer.FindControl<TextBox>("ComposerInput"));
-        Assert.NotNull(localComposer.FindControl<TKCode.Arc.Button>("SendButton"));
+        Assert.NotNull(original.FindControl<TextBox>("ComposerInput"));
+        Assert.Same(remoteComposer.Input, remoteComposer.FindControl<TextBox>("ComposerInput"));
+        Assert.NotNull(original.FindControl<TKCode.Arc.Button>("SendButton"));
+        Assert.NotNull(remoteComposer.FindControl<TKCode.Arc.Button>("SendButton"));
         Assert.Single(original.GetLogicalDescendants().OfType<AgentConversationHeaderView>());
         Assert.Single(view.GetLogicalDescendants().OfType<AgentConversationHeaderView>());
         Assert.Single(original.GetLogicalDescendants().OfType<AgentConversationEmptyView>());

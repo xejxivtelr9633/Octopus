@@ -1,29 +1,28 @@
-using System.ComponentModel;
 using System.Reflection;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
-using Octopus.Mobile.Account;
+using Octopus.Core.Common;
 using Octopus.Mobile.Common;
-using Octopus.Mobile.Diagnostics;
 using Octopus.Mobile.Localization;
 using Octopus.Mobile.Shell;
 using Octopus.Mobile.Updates;
 using Octopus.Mobile.Voice;
 using Octopus.Mobile.Workspace;
-using TKCode.Arc;
 
 namespace Octopus.Mobile.Settings;
 
 /// <summary>
-/// Unified mobile Settings Center pushed from the "Me" tab's Settings button:
-/// appearance &amp; theme, background anti-freeze protection, terminal &amp; voice input, account/server &amp; hosts, and updates/about.
+/// Focused mobile Preferences page pushed from the "Me" tab (Scheme 1 — zero duplication with Me tab):
+/// appearance &amp; theme, terminal &amp; voice input, background anti-freeze recovery, and image cache management.
 /// </summary>
 public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 {
+    private static readonly int[] CacheLimitMbOptions = [64, 128, 256, 512];
+
     private readonly IRemoteWorkspace _workspace;
-    private readonly IAccountSession _account;
     private readonly INavigator _navigator;
-    private readonly Action<Uri> _openBrowser;
+    private bool _syncingPrefs;
+    private Task? _refreshCacheTask;
 
     public SettingsViewModel(
         IRemoteWorkspace workspace,
@@ -32,11 +31,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         Action<Uri>? openBrowser = null,
         MobileUpdater? updater = null)
     {
+        _ = account;
+        _ = openBrowser;
+        _ = updater;
         _workspace = workspace;
-        _account = account;
         _navigator = navigator;
-        _openBrowser = openBrowser ?? (_ => { });
-        Updater = updater ?? MobileUpdater.Unsupported;
 
         ThemeLabels =
         [
@@ -45,92 +44,59 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             MobileLangResources.Get(MobileLangResourceKind.SettingsThemeLight),
         ];
 
+        CacheLimitLabels = [.. CacheLimitMbOptions.Select(mb => $"{mb} MB")];
+        CacheUsageSummary = MobileLangResources.Get(MobileLangResourceKind.SettingsCacheUsageLoading);
+
         SyncFromPreferences();
         MobilePreferences.Current.Changed += OnPreferencesChanged;
         MobileHost.Voice.Changed += OnVoiceChanged;
-        MobileDiagnostics.CollectionEnabledChanged += OnDiagnosticsChanged;
-        Updater.PropertyChanged += OnUpdaterChanged;
+        _ = RefreshCacheUsageAsync();
     }
 
-    public MobileUpdater Updater { get; }
-    public IReadOnlyList<string> ThemeLabels { get; }
+    public event Action<string>? ToastRequested;
 
-    [ObservableProperty] public partial string SearchQuery { get; set; } = "";
+    public IReadOnlyList<string> ThemeLabels { get; }
+    public IReadOnlyList<string> CacheLimitLabels { get; }
+
     [ObservableProperty] public partial int SelectedThemeIndex { get; set; }
     [ObservableProperty] public partial bool CompactDensity { get; set; }
     [ObservableProperty] public partial bool SuspendStreamInBackground { get; set; }
     [ObservableProperty] public partial bool SnapshotResyncOnResume { get; set; }
     [ObservableProperty] public partial double TerminalFontSize { get; set; }
     [ObservableProperty] public partial bool TerminalPasteConfirm { get; set; }
-    [ObservableProperty] public partial string? ProbeStatusMessage { get; set; }
     [ObservableProperty] public partial bool IsProbing { get; set; }
+    [ObservableProperty] public partial int SelectedCacheLimitIndex { get; set; }
+    [ObservableProperty] public partial string CacheUsageSummary { get; private set; } = "";
+    [ObservableProperty] public partial long CacheDiskBytes { get; private set; }
+    [ObservableProperty] public partial long CacheMemoryBytes { get; private set; }
+    [ObservableProperty] public partial bool IsLoadingCacheUsage { get; private set; }
+    [ObservableProperty] public partial bool IsClearingCache { get; private set; }
 
-    public bool HasProbeStatus => !string.IsNullOrWhiteSpace(ProbeStatusMessage);
-    public bool HasSearchQuery => !string.IsNullOrWhiteSpace(SearchQuery);
-    public string TerminalFontSizeText => $"{TerminalFontSize:0.#} pt";
-    public string TerminalFontPreviewText => MobileLangResources.Format(MobileLangResourceKind.SettingsTerminalFontPreview, TerminalFontSizeText);
-    public bool CanSmallerFont => TerminalFontSize > 8;
-    public bool CanLargerFont => TerminalFontSize < 20;
-    public bool IsVoiceSupported => MobileHost.Voice.IsSupported;
-    public string VoiceEngineName => VoiceService.NameOf(MobileHost.Voice.Settings.Engine);
+    public bool CanClearCache => !IsClearingCache && !IsLoadingCacheUsage && (CacheDiskBytes > 0 || CacheMemoryBytes > 0);
 
-    public bool IsSignedIn => _account.IsSignedIn;
-    public bool IsLocalOnly => _account.IsLocalOnly;
-    public bool IsSignedOut => !_account.IsSignedIn;
-    public string AccountName => IsSignedIn
-        ? _account.Name ?? MobileLangResources.Get(MobileLangResourceKind.Account)
-        : MobileLangResources.Get(MobileLangResourceKind.NotSignedIn);
-    public string? ActiveServerUrl => !string.IsNullOrWhiteSpace(_account.Server) ? _account.Server : _account.OfficialServer;
-    public string ServerHostDisplay => WelcomeViewModel.FormatHost(ActiveServerUrl) ?? "octoterm.si";
-    public Uri? AccountWebUri
+    /// <summary>Unified single toggle for background stream suspension + single-snapshot resume recovery.</summary>
+    public bool BackgroundAntiFreezeProtection
     {
-        get
+        get => SuspendStreamInBackground && SnapshotResyncOnResume;
+        set
         {
-            if (!IsSignedIn || string.IsNullOrWhiteSpace(ActiveServerUrl)) return null;
-            var raw = ActiveServerUrl.Trim();
-            if (!raw.Contains("://", StringComparison.Ordinal)) raw = "https://" + raw;
-            return Uri.TryCreate(raw.TrimEnd('/') + "/account", UriKind.Absolute, out var uri) ? uri : null;
+            SuspendStreamInBackground = value;
+            SnapshotResyncOnResume = value;
+            OnPropertyChanged();
         }
     }
-    public bool HasAccountWeb => AccountWebUri is not null;
 
-    public string OnlineHostsSummary => MobileLangResources.Format(
-        MobileLangResourceKind.SettingsOnlineHostsSummary,
-        _workspace.Hosts.Count(h => h.IsOnline && h.IsPaired),
-        _workspace.Hosts.Count);
+    public string TerminalFontSizeText => $"{TerminalFontSize:0.#} pt";
+    public string TerminalFontPreviewText => MobileLangResources.Format(MobileLangResourceKind.SettingsTerminalFontPreview, TerminalFontSizeText);
+    public bool CanSmallerFont => TerminalFontSize > 8.05;
+    public bool CanLargerFont => TerminalFontSize < 19.95;
+    public bool IsVoiceSupported => MobileHost.Voice.IsSupported;
+    public string VoiceEngineName => VoiceService.NameOf(MobileHost.Voice.Settings.Engine);
 
     public string AppVersionText =>
         typeof(SettingsViewModel).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0]
         ?? "1.0.0";
-
-    public BadgeTone DiagnosticsBadgeTone => MobileDiagnostics.IsCollectionEnabled ? BadgeTone.Success : BadgeTone.Neutral;
-    public string DiagnosticsBadgeText => MobileLangResources.Get(
-        MobileDiagnostics.IsCollectionEnabled ? MobileLangResourceKind.DiagnosticsStatusOn : MobileLangResourceKind.DiagnosticsStatusOff);
-
-    // Instant section search filtering
-    public bool ShowAppearanceSection => MatchesSearch("外观", "主题", "深色", "浅色", "紧凑", "density", "theme", "dark", "light", "appearance");
-    public bool ShowPerformanceSection => MatchesSearch("后台", "卡顿", "卡死", "快照", "流式", "重连", "探测", "background", "freeze", "snapshot", "stream", "reconnect", "performance");
-    public bool ShowTerminalSection => MatchesSearch("终端", "字号", "粘贴", "语音", "输入", "terminal", "font", "paste", "voice", "input");
-    public bool ShowAccountSection => MatchesSearch("账号", "设备", "主机", "服务器", "配对", "密码", "登录", "退出", "account", "server", "host", "device", "pair");
-    public bool ShowAboutSection => MatchesSearch("关于", "版本", "更新", "重置", "默认", "日志", "崩溃", "异常", "诊断", "反馈", "about", "version", "update", "reset", "default", "log", "crash", "diag", "feedback", "bug");
-    public bool HasNoSearchResults =>
-        HasSearchQuery
-        && !ShowAppearanceSection
-        && !ShowPerformanceSection
-        && !ShowTerminalSection
-        && !ShowAccountSection
-        && !ShowAboutSection;
-
-    partial void OnSearchQueryChanged(string value)
-    {
-        OnPropertyChanged(nameof(HasSearchQuery));
-        OnPropertyChanged(nameof(ShowAppearanceSection));
-        OnPropertyChanged(nameof(ShowPerformanceSection));
-        OnPropertyChanged(nameof(ShowTerminalSection));
-        OnPropertyChanged(nameof(ShowAccountSection));
-        OnPropertyChanged(nameof(ShowAboutSection));
-        OnPropertyChanged(nameof(HasNoSearchResults));
-    }
+    public string VersionFooterText => $"Octopus v{AppVersionText}";
 
     partial void OnSelectedThemeIndexChanged(int value)
     {
@@ -144,8 +110,19 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     }
 
     partial void OnCompactDensityChanged(bool value) => MobilePreferences.Current.CompactDensity = value;
-    partial void OnSuspendStreamInBackgroundChanged(bool value) => MobilePreferences.Current.SuspendStreamInBackground = value;
-    partial void OnSnapshotResyncOnResumeChanged(bool value) => MobilePreferences.Current.SnapshotResyncOnResume = value;
+
+    partial void OnSuspendStreamInBackgroundChanged(bool value)
+    {
+        MobilePreferences.Current.SuspendStreamInBackground = value;
+        OnPropertyChanged(nameof(BackgroundAntiFreezeProtection));
+    }
+
+    partial void OnSnapshotResyncOnResumeChanged(bool value)
+    {
+        MobilePreferences.Current.SnapshotResyncOnResume = value;
+        OnPropertyChanged(nameof(BackgroundAntiFreezeProtection));
+    }
+
     partial void OnTerminalPasteConfirmChanged(bool value) => MobilePreferences.Current.TerminalPasteConfirm = value;
 
     partial void OnTerminalFontSizeChanged(double value)
@@ -157,13 +134,93 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(CanLargerFont));
     }
 
-    partial void OnProbeStatusMessageChanged(string? value) => OnPropertyChanged(nameof(HasProbeStatus));
-
     [RelayCommand]
     private void Back() => _navigator.Back();
 
     [RelayCommand]
-    private void ClearSearch() => SearchQuery = "";
+    private void SmallerFont() => TerminalFontSize = Math.Max(8, TerminalFontSize - 1);
+
+    [RelayCommand]
+    private void LargerFont() => TerminalFontSize = Math.Min(20, TerminalFontSize + 1);
+
+    [RelayCommand]
+    private void OpenVoiceSettings() => _navigator.ShowVoiceSettings();
+
+    [RelayCommand]
+    private async Task ProbeHostsNowAsync()
+    {
+        if (IsProbing) return;
+        IsProbing = true;
+        try
+        {
+            _workspace.OnAppForegrounded();
+            await _workspace.RefreshAsync();
+            ToastRequested?.Invoke(MobileLangResources.Get(MobileLangResourceKind.SettingsProbeDone));
+        }
+        finally
+        {
+            IsProbing = false;
+        }
+    }
+
+    partial void OnCacheDiskBytesChanged(long value) => OnPropertyChanged(nameof(CanClearCache));
+    partial void OnCacheMemoryBytesChanged(long value) => OnPropertyChanged(nameof(CanClearCache));
+    partial void OnIsLoadingCacheUsageChanged(bool value) => OnPropertyChanged(nameof(CanClearCache));
+    partial void OnIsClearingCacheChanged(bool value) => OnPropertyChanged(nameof(CanClearCache));
+
+    partial void OnSelectedCacheLimitIndexChanged(int value)
+    {
+        if (_syncingPrefs || value < 0 || value >= CacheLimitMbOptions.Length) return;
+        var maxMb = CacheLimitMbOptions[value];
+        MobilePreferences.Current.MarkdownImageCacheMaxMb = maxMb;
+        _ = ApplyCacheLimitAsync(maxMb);
+    }
+
+    [RelayCommand]
+    public Task RefreshCacheUsageAsync()
+    {
+        if (_refreshCacheTask is { IsCompleted: false } inflight) return inflight;
+        var task = RefreshCacheUsageCoreAsync();
+        _refreshCacheTask = task;
+        return task;
+    }
+
+    private async Task RefreshCacheUsageCoreAsync()
+    {
+        IsLoadingCacheUsage = true;
+        try
+        {
+            var pipeline = MobileMarkdownImagePipeline.Resolve(_workspace);
+            var usage = await pipeline.GetUsageAsync().ConfigureAwait(false);
+            await OnUiAsync(() => ApplyUsageSnapshot(usage)).ConfigureAwait(false);
+        }
+        finally
+        {
+            await OnUiAsync(() => IsLoadingCacheUsage = false).ConfigureAwait(false);
+        }
+    }
+
+    [RelayCommand]
+    public async Task ClearImageCacheAsync()
+    {
+        if (IsClearingCache) return;
+        IsClearingCache = true;
+        try
+        {
+            var pipeline = MobileMarkdownImagePipeline.Resolve(_workspace);
+            await pipeline.ClearCacheAsync().ConfigureAwait(false);
+            var usage = await pipeline.GetUsageAsync().ConfigureAwait(false);
+            await OnUiAsync(() =>
+            {
+                ApplyUsageSnapshot(usage);
+                ToastRequested?.Invoke(MobileLangResources.Get(MobileLangResourceKind.SettingsCacheCleared));
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            await OnUiAsync(() => IsClearingCache = false).ConfigureAwait(false);
+        }
+    }
 
     [RelayCommand]
     private void ResetDefaults()
@@ -174,97 +231,83 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         MobilePreferences.Current.SnapshotResyncOnResume = true;
         MobilePreferences.Current.TerminalFontSize = 12;
         MobilePreferences.Current.TerminalPasteConfirm = true;
-        ProbeStatusMessage = MobileLangResources.Get(MobileLangResourceKind.SettingsResetDone);
+        MobilePreferences.Current.MarkdownImageCacheMaxMb = MobilePreferences.DefaultImageCacheMaxMb;
+        _ = ApplyCacheLimitAsync(MobilePreferences.DefaultImageCacheMaxMb);
+        ToastRequested?.Invoke(MobileLangResources.Get(MobileLangResourceKind.SettingsResetDone));
     }
 
-    [RelayCommand]
-    private void SmallerFont() => TerminalFontSize = Math.Max(8, TerminalFontSize - 1);
-
-    [RelayCommand]
-    private void LargerFont() => TerminalFontSize = Math.Min(20, TerminalFontSize + 1);
-
-    [RelayCommand]
-    private async Task ProbeHostsNowAsync()
+    private async Task ApplyCacheLimitAsync(int maxMb)
     {
-        if (IsProbing) return;
-        IsProbing = true;
-        ProbeStatusMessage = null;
-        try
-        {
-            _workspace.OnAppForegrounded();
-            await _workspace.RefreshAsync();
-            ProbeStatusMessage = MobileLangResources.Get(MobileLangResourceKind.SettingsProbeDone);
-            OnPropertyChanged(nameof(OnlineHostsSummary));
-        }
-        finally
-        {
-            IsProbing = false;
-        }
+        var pipeline = MobileMarkdownImagePipeline.Resolve(_workspace);
+        await pipeline.SetMaxDiskCacheMbAsync(maxMb).ConfigureAwait(false);
+        var usage = await pipeline.GetUsageAsync().ConfigureAwait(false);
+        await OnUiAsync(() => ApplyUsageSnapshot(usage)).ConfigureAwait(false);
     }
 
-    [RelayCommand]
-    private void OpenVoiceSettings() => _navigator.ShowVoiceSettings();
-
-    [RelayCommand]
-    private void OpenDiagnostics() => _navigator.ShowDiagnostics();
-
-    [RelayCommand]
-    private void OpenAddHost() => _navigator.ShowAddHost();
-
-    [RelayCommand]
-    private void OpenCustomServer() => _navigator.ShowCustomServer();
-
-    [RelayCommand]
-    private void OpenAccountWeb()
+    private void ApplyUsageSnapshot(MobileCacheUsage usage)
     {
-        if (AccountWebUri is { } uri) _openBrowser(uri);
+        CacheDiskBytes = usage.DiskBytes;
+        CacheMemoryBytes = usage.MemoryBytes;
+        CacheUsageSummary = MobileLangResources.Format(
+            MobileLangResourceKind.SettingsCacheUsageSummary,
+            RemoteMarkdownImageUri.FormatBytes(usage.DiskBytes),
+            RemoteMarkdownImageUri.FormatBytes(usage.MaxDiskBytes),
+            RemoteMarkdownImageUri.FormatBytes(usage.MemoryBytes));
     }
-
-    [RelayCommand]
-    private void SignIn() => _navigator.ShowSignIn();
-
-    [RelayCommand]
-    private void SignOut() => _account.SignOut();
-
-    [RelayCommand]
-    private void LeaveLocal() => _account.LeaveLocalOnly();
 
     private void SyncFromPreferences()
     {
-        var prefs = MobilePreferences.Current;
-        SelectedThemeIndex = (int)prefs.ThemeMode;
-        CompactDensity = prefs.CompactDensity;
-        SuspendStreamInBackground = prefs.SuspendStreamInBackground;
-        SnapshotResyncOnResume = prefs.SnapshotResyncOnResume;
-        TerminalFontSize = prefs.TerminalFontSize;
-        TerminalPasteConfirm = prefs.TerminalPasteConfirm;
+        _syncingPrefs = true;
+        try
+        {
+            var prefs = MobilePreferences.Current;
+            SelectedThemeIndex = (int)prefs.ThemeMode;
+            CompactDensity = prefs.CompactDensity;
+            SuspendStreamInBackground = prefs.SuspendStreamInBackground;
+            SnapshotResyncOnResume = prefs.SnapshotResyncOnResume;
+            TerminalFontSize = prefs.TerminalFontSize;
+            TerminalPasteConfirm = prefs.TerminalPasteConfirm;
+            SelectedCacheLimitIndex = IndexOfCacheLimit(prefs.MarkdownImageCacheMaxMb);
+            OnPropertyChanged(nameof(BackgroundAntiFreezeProtection));
+        }
+        finally
+        {
+            _syncingPrefs = false;
+        }
+    }
+
+    private static int IndexOfCacheLimit(int maxMb)
+    {
+        var bestIdx = 1;
+        var bestDiff = int.MaxValue;
+        for (var i = 0; i < CacheLimitMbOptions.Length; i++)
+        {
+            var diff = Math.Abs(CacheLimitMbOptions[i] - maxMb);
+            if (diff < bestDiff)
+            {
+                bestDiff = diff;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
+    }
+
+    private static Task OnUiAsync(Action action)
+    {
+        if (Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+        {
+            action();
+            return Task.CompletedTask;
+        }
+        return Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(action).GetTask();
     }
 
     private void OnPreferencesChanged() => Avalonia.Threading.Dispatcher.UIThread.Post(SyncFromPreferences);
     private void OnVoiceChanged() => Avalonia.Threading.Dispatcher.UIThread.Post(() => OnPropertyChanged(nameof(VoiceEngineName)));
-    private void OnDiagnosticsChanged(bool _) => Avalonia.Threading.Dispatcher.UIThread.Post(() =>
-    {
-        OnPropertyChanged(nameof(DiagnosticsBadgeTone));
-        OnPropertyChanged(nameof(DiagnosticsBadgeText));
-    });
-    private void OnUpdaterChanged(object? sender, PropertyChangedEventArgs e) => OnPropertyChanged(nameof(Updater));
-
-    private bool MatchesSearch(params string[] keywords)
-    {
-        var q = SearchQuery.Trim();
-        if (q.Length == 0) return true;
-        foreach (var kw in keywords)
-        {
-            if (kw.Contains(q, StringComparison.OrdinalIgnoreCase)) return true;
-        }
-        return false;
-    }
 
     public void Dispose()
     {
         MobilePreferences.Current.Changed -= OnPreferencesChanged;
         MobileHost.Voice.Changed -= OnVoiceChanged;
-        MobileDiagnostics.CollectionEnabledChanged -= OnDiagnosticsChanged;
-        Updater.PropertyChanged -= OnUpdaterChanged;
     }
 }

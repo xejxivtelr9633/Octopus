@@ -67,8 +67,12 @@ public sealed class PluginManager : IPluginHostOwner, IAsyncDisposable, IDisposa
         RuntimeFactory = runtimeFactory;
         Paths = paths;
         Router = new PluginApiRouter([new ManagerModule(this), .. modules]);
-        _state.Changed += (_, _) => RefreshGrants();
+        _state.Changed += OnStateChanged;
     }
+
+    private int _disposed;
+
+    private void OnStateChanged(object? sender, EventArgs e) => RefreshGrants();
 
     public PluginApiRouter Router { get; }
     public IPluginRuntimeFactory RuntimeFactory { get; }
@@ -118,12 +122,33 @@ public sealed class PluginManager : IPluginHostOwner, IAsyncDisposable, IDisposa
                 }
             }
         }
+        MigrateLegacyRecords(wanted.Values);
         foreach (var (id, package) in wanted)
         {
             if (_hosts.ContainsKey(id)) continue;
             var host = new PluginHost(package, GrantsFor(package), this);
             if (_hosts.TryAdd(id, host)) HostChanged?.Invoke(this, host);
         }
+    }
+
+    private void MigrateLegacyRecords(IEnumerable<PluginPackage> packages)
+    {
+        var pending = packages
+            .Where(p => p.Manifest is not null
+                && PluginGrants.NeedsLegacyMigration(_state.Current.Find(p.Id), p.Manifest, p.Source))
+            .ToList();
+        if (pending.Count == 0) return;
+
+        _state.Update(d =>
+        {
+            foreach (var package in pending)
+            {
+                if (d.Find(package.Id) is { } record && package.Manifest is not null)
+                {
+                    PluginGrants.TryMigrateLegacyRecord(record, package.Manifest, package.Source);
+                }
+            }
+        });
     }
 
     private async Task RetireAsync(PluginHost host)
@@ -167,28 +192,37 @@ public sealed class PluginManager : IPluginHostOwner, IAsyncDisposable, IDisposa
         }
     }
 
-    /// <summary>For containers that dispose synchronously (the app's, at exit): waits up to 3 seconds off the caller's context.</summary>
-    public void Dispose() => Task.Run(() => DisposeAsync().AsTask()).GetAwaiter().GetResult();
+    /// <summary>For containers that dispose synchronously (the app's, at exit): waits up to 1 second off the caller's context.</summary>
+    public void Dispose()
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        Task.Run(() => DisposeAsync().AsTask()).GetAwaiter().GetResult();
+    }
 
     public async ValueTask DisposeAsync()
     {
-        if (_shutdown.IsCancellationRequested) return;
-        _shutdown.Cancel();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _state.Changed -= OnStateChanged;
+        try { _shutdown.Cancel(); } catch (ObjectDisposedException) { }
         var hosts = _hosts.Values.ToList();
         _hosts.Clear();
-        var all = Task.WhenAll(hosts.Select(async h =>
+        if (hosts.Count > 0)
         {
-            await h.DeactivateAsync(PluginHostState.Stopped).ConfigureAwait(false);
-            await h.DisposeAsync().ConfigureAwait(false);
-        }));
-        try
-        {
-            await all.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            var all = Task.WhenAll(hosts.Select(async h =>
+            {
+                await h.DeactivateAsync(PluginHostState.Stopped).ConfigureAwait(false);
+                await h.DisposeAsync().ConfigureAwait(false);
+            }));
+            try
+            {
+                await all.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // Bounded shutdown: stop waiting after 1 second.
+            }
         }
-        catch (TimeoutException)
-        {
-            // Bounded shutdown: stop waiting after 3 seconds.
-        }
+        _shutdown.Dispose();
     }
 
     // ---------------------------------------------------------------- activation
@@ -319,7 +353,7 @@ public sealed class PluginManager : IPluginHostOwner, IAsyncDisposable, IDisposa
     // ---------------------------------------------------------------- grants
 
     private PluginGrants GrantsFor(PluginPackage package) =>
-        new(package.Manifest!, _state.Current.Find(package.Id), package.Source == PluginSource.Builtin);
+        new(package.Manifest!, _state.Current.Find(package.Id), package.Source == PluginSource.Builtin, package.Source);
 
     private void RefreshGrants()
     {
@@ -401,17 +435,34 @@ public sealed class PluginManager : IPluginHostOwner, IAsyncDisposable, IDisposa
             {
                 var key = call.RequiredString("permission");
                 var grants = call.Plugin.Grants;
-                if (grants.Has(key)) return PluginReply.Of(true);
-                var request = grants.Manifest.Permissions.Requests.FirstOrDefault(r => r.Key == key);
-                if (request is null || (grants.Record?.Denied.Contains(key) ?? false)) return PluginReply.Of(false);
-                var granted = await manager._consent.RequestPermissionAsync(call.Plugin, request, call.String("reason"), ct).ConfigureAwait(false);
-                manager._state.Update(d =>
+                var matching = grants.Manifest.Permissions.Requests.Where(r => r.Key == key).ToList();
+                if (matching.Count == 0) return PluginReply.Of(false);
+                var ungranted = matching.Where(r => !grants.IsGranted(r)).ToList();
+                if (ungranted.Count == 0) return PluginReply.Of(true);
+
+                var reason = call.String("reason");
+                var allGranted = true;
+                foreach (var request in ungranted)
                 {
-                    var record = d.Find(call.Plugin.Id) ?? (d.Plugins[call.Plugin.Id] = new PluginRecord { Enabled = true, Source = call.Plugin.Package.Source, Version = call.Plugin.Manifest.Version });
-                    if (granted) record.Grants[key] = request.Details.FirstOrDefault() ?? "granted";
-                    else if (!record.Denied.Contains(key)) record.Denied.Add(key);
-                });
-                return PluginReply.Of(granted);
+                    if (call.Plugin.Grants.IsGranted(request)) continue;
+                    if (call.Plugin.Grants.IsDenied(request))
+                    {
+                        allGranted = false;
+                        continue;
+                    }
+                    var granted = await manager._consent.RequestPermissionAsync(call.Plugin, request, reason, ct).ConfigureAwait(false);
+                    manager._state.Update(d =>
+                    {
+                        var record = d.Find(call.Plugin.Id) ?? (d.Plugins[call.Plugin.Id] = new PluginRecord { Enabled = true, Source = call.Plugin.Package.Source, Version = call.Plugin.Manifest.Version });
+                        PluginGrants.SetGrant(record, call.Plugin.Manifest, request, granted, call.Plugin.Package.Source);
+                    });
+                    if (!granted)
+                    {
+                        allGranted = false;
+                        break;
+                    }
+                }
+                return PluginReply.Of(allGranted);
             });
         }
     }

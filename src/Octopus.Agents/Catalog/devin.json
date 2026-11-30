@@ -24,8 +24,23 @@
       }
     },
     "prompt": { "mode": "positional" },
+    "model": {
+      "args": ["--model", "{value}"],
+      "allowCustom": false,
+      "discover": { "kind": "acp" }
+    },
     "extraArgs": true,
     "env": { "allowCustom": true }
+  },
+  "probes": {
+    "account": {
+      "kind": "command",
+      "args": ["auth", "status", "--process-model", "in-process"],
+      "parse": "keyValues",
+      "select": ["account.tier", "account.plan"],
+      "timeoutMs": 10000,
+      "minIntervalSec": 3600
+    }
   },
   "acp": {
     "mode": "native",

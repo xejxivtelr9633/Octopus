@@ -3,6 +3,9 @@ using System.Text.Json.Serialization;
 using Avalonia;
 using Avalonia.Styling;
 using Avalonia.Threading;
+using TKCode.Arc;
+using TKCode.Arc.Mobile.DesignTokens;
+using TKCode.Arc.Themes.Corners;
 
 namespace Octopus.Mobile.Common;
 
@@ -30,6 +33,11 @@ public sealed class MobilePreferences
     private double _terminalFontSize = 12;
     private bool _terminalPasteConfirm = true;
     private bool _diagnosticsCollectionEnabled;
+    private int _markdownImageCacheMaxMb = DefaultImageCacheMaxMb;
+
+    public const int DefaultImageCacheMaxMb = 128;
+    public const int MinImageCacheMaxMb = 32;
+    public const int MaxImageCacheMaxMb = 1024;
 
     public static MobilePreferences Current { get; } = new();
 
@@ -121,6 +129,19 @@ public sealed class MobilePreferences
         }
     }
 
+    /// <summary>Maximum disk cache size (in MiB) for Markdown and remote-host images.</summary>
+    public int MarkdownImageCacheMaxMb
+    {
+        get => _markdownImageCacheMaxMb;
+        set
+        {
+            var clamped = Math.Clamp(value, MinImageCacheMaxMb, MaxImageCacheMaxMb);
+            if (_markdownImageCacheMaxMb == clamped) return;
+            _markdownImageCacheMaxMb = clamped;
+            SaveAndNotify();
+        }
+    }
+
     /// <summary>Loads persisted preferences from <paramref name="dataDirectory"/> if present and applies theme.</summary>
     public void Load(string? dataDirectory)
     {
@@ -141,6 +162,9 @@ public sealed class MobilePreferences
                         _terminalFontSize = Math.Clamp(data.TerminalFontSize, 8, 20);
                         _terminalPasteConfirm = data.TerminalPasteConfirm;
                         _diagnosticsCollectionEnabled = data.DiagnosticsCollectionEnabled;
+                        _markdownImageCacheMaxMb = data.MarkdownImageCacheMaxMb is >= MinImageCacheMaxMb and <= MaxImageCacheMaxMb
+                            ? data.MarkdownImageCacheMaxMb
+                            : DefaultImageCacheMaxMb;
                     }
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
@@ -153,7 +177,25 @@ public sealed class MobilePreferences
         Changed?.Invoke();
     }
 
-    /// <summary>Applies the active theme preference to Avalonia's root Application (safe from any thread).</summary>
+    /// <summary>Scale applied to all Arc component corner radii on mobile (half of Arc's default radii; pills stay round).</summary>
+    public const double ArcCornerScale = 0.5;
+
+    /// <summary>Applies the saved appearance and halved Arc component corners during <c>AppBuilder.UseArc(arc => arc.WithTheme(...))</c> before the first frame.</summary>
+    public void ApplyStartupTheme(ArcThemeBuilder theme)
+    {
+        theme.Appearance(ToArcAppearance(_themeMode))
+             .Corners(ArcCornerStyle.Scale(ArcCornerScale))
+             // TKCode.Arc.Themes.Corners covers ArcDesign + desktop control tokens; halve TKCode.Arc.Mobile's own radius tokens too.
+             .Token(SheetTokens.Identity, "PanelRadius", "8,8,0,0")
+             .Token(ModalPageTokens.Identity, "SheetRadius", "8,8,0,0")
+             .Token(BannerNotificationTokens.Identity, "CardRadius", "7")
+             .Token(RadioCardTokens.Identity, "FocusRingRadius", "9.5")
+             .Token(SegmentedTokens.Identity, "TrackRadius", "5")
+             .Token(SegmentedItemTokens.Identity, "ItemRadius", "4")
+             .Token(CheckboxTokens.Identity, "BoxRadius", "3");
+    }
+
+    /// <summary>Applies the active theme preference to both Arc's design-token manager and Avalonia's root Application (safe from any thread).</summary>
     public void ApplyTheme() => ApplyThemeToApplication(_themeMode);
 
     /// <summary>Resets all preferences to defaults (useful for tests).</summary>
@@ -169,6 +211,7 @@ public sealed class MobilePreferences
             _terminalFontSize = 12;
             _terminalPasteConfirm = true;
             _diagnosticsCollectionEnabled = false;
+            _markdownImageCacheMaxMb = DefaultImageCacheMaxMb;
         }
         Diagnostics.MobileDiagnostics.SetCollectionEnabled(false);
         ApplyThemeToApplication(_themeMode);
@@ -191,6 +234,7 @@ public sealed class MobilePreferences
                 TerminalFontSize = _terminalFontSize,
                 TerminalPasteConfirm = _terminalPasteConfirm,
                 DiagnosticsCollectionEnabled = _diagnosticsCollectionEnabled,
+                MarkdownImageCacheMaxMb = _markdownImageCacheMaxMb,
             };
         }
         if (path is not null)
@@ -208,25 +252,55 @@ public sealed class MobilePreferences
         Changed?.Invoke();
     }
 
+    private static ArcAppearance ToArcAppearance(MobileThemeMode mode) => mode switch
+    {
+        MobileThemeMode.Dark => ArcAppearance.Dark,
+        MobileThemeMode.Light => ArcAppearance.Light,
+        _ => ArcAppearance.System,
+    };
+
     private static void ApplyThemeToApplication(MobileThemeMode mode)
     {
+        var appearance = ToArcAppearance(mode);
         var variant = mode switch
         {
             MobileThemeMode.Dark => ThemeVariant.Dark,
             MobileThemeMode.Light => ThemeVariant.Light,
             _ => ThemeVariant.Default,
         };
-        if (Application.Current is null) return;
+
+        void ApplyNow()
+        {
+            try
+            {
+                // Update Arc's design token palette (Background, Surface, Foreground, Border, etc.) — setting
+                // RequestedThemeVariant alone does not update ArcDesignTokenResource bindings.
+                ArcTheme.Apply(t => t.Appearance(appearance));
+            }
+            catch (InvalidOperationException)
+            {
+                // ArcRuntime may not be initialized yet in pure unit tests without a headless Avalonia app.
+            }
+
+            if (Application.Current is { } app)
+            {
+                app.RequestedThemeVariant = variant;
+            }
+        }
+
+        if (Application.Current is null)
+        {
+            ApplyNow();
+            return;
+        }
+
         if (Dispatcher.UIThread.CheckAccess())
         {
-            Application.Current.RequestedThemeVariant = variant;
+            ApplyNow();
         }
         else
         {
-            Dispatcher.UIThread.Post(() =>
-            {
-                if (Application.Current is { } app) app.RequestedThemeVariant = variant;
-            });
+            Dispatcher.UIThread.Post(ApplyNow);
         }
     }
 }
@@ -240,6 +314,7 @@ internal sealed class MobilePreferencesData
     public double TerminalFontSize { get; set; } = 12;
     public bool TerminalPasteConfirm { get; set; } = true;
     public bool DiagnosticsCollectionEnabled { get; set; }
+    public int MarkdownImageCacheMaxMb { get; set; } = MobilePreferences.DefaultImageCacheMaxMb;
 }
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, WriteIndented = true)]

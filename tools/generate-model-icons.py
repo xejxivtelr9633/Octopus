@@ -72,6 +72,7 @@ MODEL_ICONS: dict[str, str] = {
     "ollama": "ollama",
     "openrouter": "openrouter",
     "cursor": "cursor",
+    "devin": "devin-color",
     "githubcopilot": "githubcopilot",
     "xiaomimimo": "xiaomimimo",
     "longcat": "longcat-color",

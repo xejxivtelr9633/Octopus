@@ -7,18 +7,20 @@ import { agents, app, commands, config, env, indicators, notifications, permissi
 import * as adapters from './adapters.js';
 import { API_TAB, renderPopover } from './popover.js';
 import { PROVIDERS, providerById } from './providers.js';
-import { HistoryView } from './history.js';
+import { HistoryView, budgetSpendSummary, ensureScanned, onChange as onHistoryChange } from './history.js';
 
-const AGENTS = ['claude', 'codex', 'agy', 'copilot', 'grok', 'cursor', 'opencode'];
+const AGENTS = ['claude', 'codex', 'agy', 'copilot', 'grok', 'cursor', 'opencode', 'devin'];
 const CODEX_INTERVAL = 5 * 60_000;
 const COPILOT_INTERVAL = 5 * 60_000;
 const CURSOR_INTERVAL = 24 * 60 * 60_000;
+const DEVIN_INTERVAL = 24 * 60 * 60_000;
 // A cached reading younger than this is used as it is: opening the app or tab does not ask again. Slightly under the
 // refresh interval for polled agents, so a scheduled run (which may come a little early) still finds the reading stale.
 const CODEX_FRESH = 3 * 60_000;
 const AGY_FRESH = 5 * 60_000;
 const COPILOT_FRESH = 3 * 60_000;
 const CURSOR_FRESH = 20 * 60 * 60_000;
+const DEVIN_FRESH = 20 * 60 * 60_000;
 // API providers: every 10 minutes while the window is visible; a reading younger than 8 minutes is not asked again.
 const API_INTERVAL = 10 * 60_000;
 const API_FRESH = 8 * 60_000;
@@ -136,6 +138,13 @@ export async function activate(ctx) {
     ctx.subscriptions.push(scheduler.every(CURSOR_INTERVAL, () => refreshCursor(), { whenVisible: true }));
   }
 
+  // Devin: only the plan from `devin auth status`, once a day. Its `/usage` answer is interactive text, not a
+  // machine-readable official source, so quota windows are not emulated.
+  if (state.get('devin')?.installed) {
+    setTimeout(() => refreshDevin(), 5_500);
+    ctx.subscriptions.push(scheduler.every(DEVIN_INTERVAL, () => refreshDevin(), { whenVisible: true }));
+  }
+
   // API providers with a key: soon after start, then every 10 minutes while the window is visible.
   setTimeout(() => refreshProviders(), 6_000);
   ctx.subscriptions.push(scheduler.every(API_INTERVAL, () => refreshProviders(), { whenVisible: true, runOnWake: true, jitter: 0.2 }));
@@ -152,6 +161,18 @@ export async function activate(ctx) {
   }));
   ctx.subscriptions.push(commands.register('octopus.agent-usage.refresh', () => refreshAll()));
   ctx.subscriptions.push(views.register('octopus.agent-usage.history', { open: viewContext => new HistoryView(viewContext) }));
+
+  // Report estimated daily/weekly/monthly spend back to the host hard-budget guard.
+  const publishBudgetSpend = () => {
+    try {
+      agents.reportSpend(budgetSpendSummary());
+    } catch {
+      // Host may not support reportSpend in older builds; ignore quietly.
+    }
+  };
+  ctx.subscriptions.push(onHistoryChange(publishBudgetSpend));
+  setTimeout(() => { ensureScanned(); publishBudgetSpend(); }, 2_000);
+  ctx.subscriptions.push(scheduler.every(2 * 60_000, () => { ensureScanned(); publishBudgetSpend(); }));
 
   updateIndicator();
 }
@@ -182,7 +203,7 @@ function isFresh(agentId, account, maxAge) {
 
 /** Brings back the last reading of every account from the host's cache (`usage-cache.json`), with its own age. */
 function restoreCache() {
-  for (const id of ['claude', 'codex', 'agy', 'copilot', 'cursor']) {
+  for (const id of ['claude', 'codex', 'agy', 'copilot', 'cursor', 'devin']) {
     const entry = state.get(id);
     if (!entry?.installed) continue;
     let cached;
@@ -277,6 +298,17 @@ async function refreshCursor({ force = false } = {}) {
     state.get('cursor').error = result.message ?? result.error;
     // `retry`: this is not an answer, so the next start asks again instead of trusting it for a day.
     publish('cursor', '', { ...adapters.cursorFromAbout(undefined), plan: undefined, retry: true });
+  }
+}
+
+async function refreshDevin({ force = false } = {}) {
+  if (!state.get('devin')?.installed || !permissions.has('agents.probes.devin.account')) return;
+  if (!force && isFresh('devin', '', DEVIN_FRESH)) return;
+  const result = await agents.runProbe('devin', 'account');
+  if (result.ok) publish('devin', '', adapters.devinFromAccount(result.data), result.completedAt);
+  else {
+    state.get('devin').error = result.message ?? result.error;
+    publish('devin', '', { ...adapters.devinFromAccount(undefined), plan: undefined, retry: true });
   }
 }
 
@@ -401,7 +433,7 @@ function mergeSession(agentId, session) {
 async function refreshAll() {
   const force = { force: true };
   await Promise.all([
-    refreshCodex(force), refreshAgy(force), refreshCopilot(force), refreshCursor(force),
+    refreshCodex(force), refreshAgy(force), refreshCopilot(force), refreshCursor(force), refreshDevin(force),
     refreshClaudeCommand(force), refreshClaudePlans(force), refreshProviders(force),
   ]);
   refreshViews();

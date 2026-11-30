@@ -46,10 +46,18 @@ public sealed class ProjectWorkspace
     public bool IsCollapsed { get; set; }
     /// <summary>Pinned workspaces are always protected from automatic cleanup.</summary>
     public bool IsPinned { get; set; }
+    /// <summary>
+    /// True when a delegated task created or audited this worktree. Scheduled cleanup must retain unmerged, unpushed
+    /// or unresolved work here even when the repository has no remote and the configured rule would otherwise match.
+    /// Ordinary user workspaces keep their existing cleanup behavior.
+    /// </summary>
+    public bool IsDelegated { get; set; }
     /// <summary>Commit hash recorded when the workspace was created; helps detect fast-forward merges.</summary>
     public string? InitialHead { get; set; }
     /// <summary>Last observed activity in this workspace (null falls back to <see cref="CreatedAt"/>).</summary>
     public DateTimeOffset? LastActivityAt { get; set; }
+    /// <summary>Dedicated sandbox binding when the project runs with per-worktree sandboxes (design/22-沙盒与Worktree隔离执行环境.md §3.1).</summary>
+    public Sandboxes.WorkspaceSandboxBinding? Sandbox { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 
     public string DisplayName => !string.IsNullOrWhiteSpace(Branch) ? Branch : Name;

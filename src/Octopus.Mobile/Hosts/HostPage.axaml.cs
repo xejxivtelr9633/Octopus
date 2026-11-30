@@ -1,5 +1,6 @@
 using System.Collections.Specialized;
 using Avalonia;
+using Avalonia.Threading;
 using Octopus.Mobile.Common;
 using Octopus.Mobile.Localization;
 using Octopus.Mobile.Shell;
@@ -11,6 +12,8 @@ namespace Octopus.Mobile.Hosts;
 public partial class HostPage : Page, IClosablePage
 {
     private readonly HostViewModel _viewModel;
+    private readonly LongPress _rowLongPress;
+    private bool _closed;
 
     public HostPage(HostViewModel viewModel)
     {
@@ -25,16 +28,23 @@ public partial class HostPage : Page, IClosablePage
         viewModel.GroupEditor.MoveSheetChanged += FillMoveGroupActions;
         viewModel.Host.ProjectGroups.CollectionChanged += OnProjectGroupsChanged;
         // Holding a session row opens its menu (design/ui/移动端功能扩展方案.html, M-C ①).
-        _ = new LongPress(this, OnLongPress);
-        FillModels();
-        FillBaseBranches();
-        FillExistingBranches();
-        FillTaskOptions();
-        FillMoveGroupActions();
+        _rowLongPress = new LongPress(this, OnLongPress, edgeGuard: 16);
+        // Defer populating hidden ActionSheets past the initial push transition so tapping a host feels instantaneous.
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_closed) return;
+            FillModels();
+            FillBaseBranches();
+            FillExistingBranches();
+            FillTaskOptions();
+            FillMoveGroupActions();
+        }, DispatcherPriority.Background);
     }
 
     public void OnClosed()
     {
+        _closed = true;
+        _rowLongPress.Dispose();
         _viewModel.NewSession.Models.CollectionChanged -= OnModelsChanged;
         _viewModel.NewSession.BaseBranches.CollectionChanged -= OnBaseBranchesChanged;
         _viewModel.NewSession.AvailableExistingBranches.CollectionChanged -= OnExistingBranchesChanged;

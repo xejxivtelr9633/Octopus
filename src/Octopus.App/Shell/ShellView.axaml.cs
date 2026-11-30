@@ -1,9 +1,13 @@
 using Avalonia;
 using Avalonia.Controls;
+using Octopus.App.Composition;
 using Octopus.App.Explorer.Subagent;
 using Octopus.App.Launcher;
+using Octopus.App.Plugins;
 using Octopus.App.Settings;
 using Octopus.App.Sidebar;
+using Octopus.App.Workspace;
+using Octopus.Plugins.Runtime;
 using TKCode.Arc;
 
 namespace Octopus.App.Shell;
@@ -12,6 +16,7 @@ public partial class ShellView : UserControl
 {
     private ShellViewModel? _model;
     private SettingsView? _settings;
+    private PluginSidebarSurfaceHost? _pluginSidebarLayout;
     private readonly PanelSlide _left;
     private readonly PanelSlide _right;
     /// <summary>What the columns are heading for (the model's state as the view last applied it).</summary>
@@ -45,6 +50,7 @@ public partial class ShellView : UserControl
         if (_model is not null)
         {
             _model.SettingsRequested -= OnSettingsRequested;
+            _model.ProjectContextChanged -= OnProjectContextChanged;
             _model.PluginPanelOpenRequested -= OnPluginPanelOpenRequested;
             _model.SubagentOpenRequested -= OnSubagentOpenRequested;
             _model.Launcher.CloseRequested -= OnLauncherCloseRequested;
@@ -52,11 +58,13 @@ public partial class ShellView : UserControl
             _model.Account.MenuRequested -= OnAccountMenuRequested;
             _model.Account.MenuCloseRequested -= OnAccountMenuCloseRequested;
             _model.PropertyChanged -= OnModelPropertyChanged;
+            _model.Workspace.PropertyChanged -= OnWorkspacePropertyChanged;
         }
         _model = DataContext as ShellViewModel;
         if (_model is not null)
         {
             _model.SettingsRequested += OnSettingsRequested;
+            _model.ProjectContextChanged += OnProjectContextChanged;
             _model.PluginPanelOpenRequested += OnPluginPanelOpenRequested;
             _model.SubagentOpenRequested += OnSubagentOpenRequested;
             _model.Launcher.CloseRequested += OnLauncherCloseRequested;
@@ -64,19 +72,34 @@ public partial class ShellView : UserControl
             _model.Account.MenuRequested += OnAccountMenuRequested;
             _model.Account.MenuCloseRequested += OnAccountMenuCloseRequested;
             _model.PropertyChanged += OnModelPropertyChanged;
+            _model.Workspace.PropertyChanged += OnWorkspacePropertyChanged;
             // The saved state is shown as it is, without a slide.
             _leftCollapsed = _model.IsSidebarCollapsed;
             _rightOpen = _model.IsRightPanelOpen;
             _left.Jump(_model.LeftColumnWidth.Value);
             _right.Jump(_model.RightColumnWidth.Value);
             ApplyProject();
+            SyncPluginSidebarLayout();
         }
         UpdateInsets();
     }
 
+    private void OnProjectContextChanged(object? sender, EventArgs e) => ApplyProject();
+
     private void OnPluginPanelOpenRequested(object? sender, string panelId) => RightPanel.Model.ShowPluginPanel(panelId);
 
     private void OnSubagentOpenRequested(object? sender, OpenSubagentPanelRequested request) => RightPanel.Model.ShowSubagent(request);
+
+    private void OnWorkspacePropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(WorkspaceViewModel.ShowDockLayout)
+            or nameof(WorkspaceViewModel.IsGroupRoomActive)
+            or nameof(WorkspaceViewModel.IsBotMode)
+            or nameof(WorkspaceViewModel.HasProject))
+        {
+            UpdateInsets();
+        }
+    }
 
     private void OnModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
@@ -88,14 +111,18 @@ public partial class ShellView : UserControl
         {
             SyncRight();
         }
-        if (e.PropertyName == nameof(ShellViewModel.IsBotMode))
+        if (e.PropertyName is nameof(ShellViewModel.IsBotMode) or nameof(ShellViewModel.IsBotGroupActive) or nameof(ShellViewModel.IsPluginMarketplaceMode))
         {
             SyncRightPanelActive();
+            UpdateInsets();
         }
-        if (e.PropertyName is nameof(ShellViewModel.CurrentProjectPath) or nameof(ShellViewModel.CurrentProjectRootPath) or nameof(ShellViewModel.CurrentWorkspaceBranch)
-            or nameof(ShellViewModel.CurrentProjectName) or nameof(ShellViewModel.CurrentProjectSshHost) or nameof(ShellViewModel.CurrentProjectRemoteHost))
+        if (e.PropertyName is nameof(ShellViewModel.ActivePluginSidebarLayoutId) or nameof(ShellViewModel.ShowPluginSidebarLayout))
         {
-            ApplyProject();
+            SyncPluginSidebarLayout();
+        }
+        if (e.PropertyName == nameof(ShellViewModel.LeftInset))
+        {
+            UpdateInsets();
         }
     }
 
@@ -159,11 +186,13 @@ public partial class ShellView : UserControl
             return;
         }
         // The area keeps its open width, pinned to the clip's right edge: the sidebar slides off to the left.
-        LeftArea.Width = _model!.RailWidth + _model.PanelWidth;
+        LeftArea.Width = _model!.EffectiveRailWidth + _model.PanelWidth;
         LeftArea.HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right;
         LeftClip.IsVisible = true;
         LeftSplitter.IsVisible = false;
-        // The lead of the first tab strip appears when the sidebar is gone, never while it is still on its way.
+        // Keep CollapsedLead in layout while sliding so its measured width drives UpdateLeftInset(),
+        // then OnLeftArrived hides it (IsVisible = false) when expanded or reveals it when collapsed.
+        CollapsedLead.IsVisible = true;
         CollapsedLead.Opacity = 0;
         CollapsedLead.IsHitTestVisible = false;
     }
@@ -181,6 +210,7 @@ public partial class ShellView : UserControl
         var visible = !_leftCollapsed;
         LeftClip.IsVisible = visible;
         LeftSplitter.IsVisible = visible;
+        CollapsedLead.IsVisible = !visible;
         CollapsedLead.Opacity = visible ? 0 : 1;
         CollapsedLead.IsHitTestVisible = !visible;
         ThawWorkspace();
@@ -267,27 +297,37 @@ public partial class ShellView : UserControl
     private void UpdateLeftInset()
     {
         var lead = CollapsedLead.Bounds.Width;
+        if (lead <= 0 && CollapsedLead.IsVisible)
+        {
+            CollapsedLead.Measure(Size.Infinity);
+            lead = CollapsedLead.DesiredSize.Width;
+        }
         // The strip must not start inside the lead's room (the system's window buttons are there): when the workspace's
         // left edge is nearer to the window's edge than the lead is wide, the strip gives way by the difference, so the
         // tabs stand still while the last part of the slide runs.
-        WorkspaceHost.LeftInset = _left.IsSliding
+        var leftInset = _left.IsSliding
             ? Math.Max(0, lead - Main.ColumnDefinitions[0].Width.Value)
             : _leftCollapsed ? lead : 0;
+        WorkspaceHost.LeftInset = leftInset;
+        PluginMarketplaceHost.LeftInset = leftInset;
+        PluginMarketplaceHost.IsSidebarCollapsed = _leftCollapsed;
     }
 
     /// <summary>The first tab strip leaves room for the collapsed lead, the last one for the toolbar.</summary>
     private void UpdateInsets()
     {
         UpdateLeftInset();
+        WorkspaceHost.HasRightChromeOverlay = !_rightOpen;
+        var trailing = TopRight.Bounds.Width + 6;
         if (!_right.IsSliding)
         {
             // Panel closed: the toolbar sits left of the corner switch. Panel open: the switch is over the panel's own top row.
             var open = _rightOpen;
-            Toolbar.Margin = new Thickness(0, 0, open ? 6 : TopRight.Bounds.Width + 6, 0);
+            Toolbar.Margin = new Thickness(0, 0, open ? 6 : trailing, 0);
             WorkspaceHost.RightInset = Toolbar.IsVisible ? Toolbar.Bounds.Width + Toolbar.Margin.Right : 0;
+            PluginMarketplaceHost.RightInset = open ? 0 : trailing;
         }
         // The panel's top row stops where the corner switch (with the caption buttons, where there are any) begins.
-        var trailing = TopRight.Bounds.Width + 6;
         RightPanel.TrailingInset = trailing;
         BotRightPanel.TrailingInset = trailing;
         BotGroupRightPanel.TrailingInset = trailing;
@@ -310,7 +350,12 @@ public partial class ShellView : UserControl
     {
         if (_model is { IsRightPanelOpen: true })
         {
-            _model.CommitRightPanelWidth(Main.ColumnDefinitions[4].ActualWidth);
+            var width = Main.ColumnDefinitions[4].ActualWidth;
+            if (width > 0)
+            {
+                _model.CommitRightPanelWidth(width);
+            }
+            UpdateInsets();
         }
     }
 
@@ -380,8 +425,40 @@ public partial class ShellView : UserControl
     {
         if (_model is not null && _model.IsSidebarVisible)
         {
-            _model.CommitPanelWidth(LeftArea.Bounds.Width - _model.RailWidth);
+            _model.CommitPanelWidth(LeftArea.Bounds.Width - _model.EffectiveRailWidth);
         }
+    }
+
+    private void SyncPluginSidebarLayout()
+    {
+        var layoutId = _model?.ActivePluginSidebarLayoutId;
+        var visible = _model?.ShowPluginSidebarLayout == true && !string.IsNullOrEmpty(layoutId);
+        if (!visible || string.IsNullOrEmpty(layoutId))
+        {
+            _pluginSidebarLayout?.SetSurfaceVisible(false);
+            return;
+        }
+        if (Design.IsDesignMode) return;
+        if (_pluginSidebarLayout is not null && string.Equals(_pluginSidebarLayout.ProviderId, layoutId, StringComparison.Ordinal))
+        {
+            _pluginSidebarLayout.SetSurfaceVisible(true);
+            return;
+        }
+        if (_pluginSidebarLayout is not null)
+        {
+            _pluginSidebarLayout.SetSurfaceVisible(false);
+            _pluginSidebarLayout.Dispose();
+            _pluginSidebarLayout = null;
+        }
+        if (AppHost.Services.GetService(typeof(PluginWorkbench)) is not PluginWorkbench workbench
+            || AppHost.Services.GetService(typeof(PluginSidebarService)) is not PluginSidebarService sidebar
+            || AppHost.Services.GetService(typeof(IPluginProjectContext)) is not IPluginProjectContext projects)
+        {
+            return;
+        }
+        _pluginSidebarLayout = new PluginSidebarSurfaceHost("sidebarLayout", layoutId, workbench, sidebar, projects);
+        PluginSidebarLayoutHost.Content = _pluginSidebarLayout;
+        _pluginSidebarLayout.SetSurfaceVisible(true);
     }
 
     private void OnSettingsRequested(object? sender, string? section)
@@ -392,11 +469,13 @@ public partial class ShellView : UserControl
         }
         var view = _settings = new SettingsView { InitialSection = section };
         _model?.StarPrompt.SetSettingsOpen(true);
+        _model?.CoWorkPrompt.SetSettingsOpen(true);
         view.CloseRequested += (_, _) =>
         {
             Overlay.Children.Remove(view);
             _settings = null;
             _model?.StarPrompt.SetSettingsOpen(false);
+            _model?.CoWorkPrompt.SetSettingsOpen(false);
             _model?.Workspace.FocusActive();
         };
         Overlay.Children.Add(view);

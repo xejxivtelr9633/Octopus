@@ -24,6 +24,24 @@ public class CompilerTests
     }
 
     [Fact]
+    public void Malformed_detection_falls_back_to_the_agent_id()
+    {
+        var nullDetect = new AgentDefinition { Id = "broken", Name = "Broken", Detect = null! };
+        var nullExecutables = new AgentDefinition
+        {
+            Id = "broken",
+            Name = "Broken",
+            Detect = new AgentDetect { Executables = null! },
+        };
+        foreach (var definition in new[] { nullDetect, nullExecutables })
+        {
+            var command = Compiler.Compile(new AgentCompileRequest(
+                definition, new AgentProfile(), null, PermissionModes.Default, null));
+            Assert.Equal("broken", command.Executable);
+        }
+    }
+
+    [Fact]
     public void Installed_path_contributes_its_file_name()
     {
         Assert.Equal("claude", Compile("claude", installed: "/home/x/.npm-global/bin/claude").Executable);

@@ -4,7 +4,7 @@
 // conversation text never reaches the plugin. Files are scanned incrementally and the result is kept for the rest
 // of the session.
 
-import { env, fs, permissions, ui } from 'octopus';
+import { env, fs, permissions, projects, ui } from 'octopus';
 import { costOf, ensurePrices, priceSource } from './pricing.js';
 import { compact } from './bill.js';
 import { openBillExport } from './export.js';
@@ -14,11 +14,20 @@ const DAY = 24 * 60 * 60_000;
 // The tab charts up to 30 days; the bill export reaches back as far as this (a quarter, or a month and a half more).
 const MAX_DAYS = 92;
 const num0 = v => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+// The project key of records with no working directory at all (some agents log none): it groups "we don't know" rows
+// without dropping them, and a budget can even be set on it. It is not a path, so it can never collide with one.
+const UNKNOWN_PROJECT = '?';
 
 /** path → per-file incremental cursor/state */
 const files = new Map();
-/** `${day}|${agent}|${model}` → { requests, input, output, cache, total, cost, unpriced } (cost in USD at API list prices) */
+/** `${day}|${cwd}|${agent}|${model}` → { requests, input, output, cache, total, cost, unpriced } (cost in USD at API list prices) */
 const totals = new Map();
+/**
+ * Local projects as `projects.all` last answered them: [{ key, name, roots }], where `key` is the normalized project
+ * root path and `roots` every directory belonging to the project (its root and its branch workspaces). Null when the
+ * host did not answer (no grant or an older host): recorded directories then stay as they were read.
+ */
+let projectIndex = null;
 let scanning;
 let progress = { done: 0, total: 0 };
 let skipped = 0;
@@ -33,8 +42,8 @@ const SOURCES = [
     modelsOf: (file, rows) => rows.map(row => row[2]),
     select: ['timestamp', 'requestId', 'message.model', 'message.usage.input_tokens', 'message.usage.output_tokens',
       'message.usage.cache_creation_input_tokens', 'message.usage.cache_read_input_tokens',
-      'message.usage.cache_creation.ephemeral_1h_input_tokens'],
-    add(file, [timestamp, requestId, model, input, output, cacheWrite, cacheRead, write1h]) {
+      'message.usage.cache_creation.ephemeral_1h_input_tokens', 'cwd'],
+    add(file, [timestamp, requestId, model, input, output, cacheWrite, cacheRead, write1h, cwd]) {
       // Claude writes one line per content block of a reply, consecutively in the same transcript file, all with the
       // same request id and usage. Only a small per-file window is needed instead of retaining every id for 92 days.
       if (requestId) {
@@ -47,7 +56,7 @@ const SOURCES = [
       const oneHour = Math.min(write1h ?? 0, cacheWrite ?? 0);
       record(timestamp, 'claude', model ?? 'unknown', {
         input: input ?? 0, output: output ?? 0, cacheRead: cacheRead ?? 0, cacheWrite5m: (cacheWrite ?? 0) - oneHour, cacheWrite1h: oneHour,
-      });
+      }, { cwd });
     },
   },
   {
@@ -59,8 +68,10 @@ const SOURCES = [
       'payload.info.total_token_usage.cached_input_tokens', 'payload.info.total_token_usage.total_tokens'],
     async prepare(file, path) {
       if (file.model !== undefined) return;
-      const first = await fs.scanJsonLines(path, { where: { type: 'turn_context' }, select: ['payload.model'], limit: 1 });
+      // The first turn_context line carries the model and the directory the session runs in.
+      const first = await fs.scanJsonLines(path, { where: { type: 'turn_context' }, select: ['payload.model', 'payload.cwd'], limit: 1 });
       file.model = first.rows[0]?.[0] ?? 'unknown';
+      file.cwd = first.rows[0]?.[1];
     },
     add(file, [timestamp, input, output, cached, total]) {
       // Codex reports running totals per session: the usage of a turn is the difference to the previous total.
@@ -70,7 +81,7 @@ const SOURCES = [
       const delta = { input: (input ?? 0) - last.input, output: (output ?? 0) - last.output, cached: (cached ?? 0) - last.cached };
       file.lastTotal = { input: input ?? 0, output: output ?? 0, cached: cached ?? 0, total };
       if (delta.input + delta.output <= 0) return;
-      record(timestamp, 'codex', file.model ?? 'unknown', { input: Math.max(0, delta.input - delta.cached), output: delta.output, cacheRead: Math.max(0, delta.cached) });
+      record(timestamp, 'codex', file.model ?? 'unknown', { input: Math.max(0, delta.input - delta.cached), output: delta.output, cacheRead: Math.max(0, delta.cached) }, { cwd: file.cwd });
     },
   },
   {
@@ -85,7 +96,8 @@ const SOURCES = [
       const out = num0(output);
       const cr = num0(cacheRead);
       if (inp + out + cr <= 0) return;
-      // Antigravity CLI records non-cached input_tokens separately from cache_read_tokens.
+      // Antigravity CLI records non-cached input_tokens separately from cache_read_tokens; its transcript has no
+      // working directory, so these rows stay unattributed.
       record(timestamp, 'agy', model || file.model || 'unknown', { input: inp, output: out, cacheRead: cr });
     },
   },
@@ -98,6 +110,13 @@ const SOURCES = [
       'data.model', 'data.inputTokens', 'data.outputTokens', 'data.cacheReadTokens', 'data.cacheWriteTokens',
       'data.modelMetrics',
     ],
+    async prepare(file, path) {
+      if (file.cwdPrepared) return;
+      file.cwdPrepared = true;
+      // session.start carries the directory the session runs in (data.context.cwd).
+      const first = await fs.scanJsonLines(path, { where: { type: 'session.start' }, select: ['data.context.cwd'], limit: 1 });
+      file.cwd = first.rows[0]?.[0];
+    },
     modelsOf(file, rows) {
       const models = [];
       for (const row of rows) {
@@ -126,7 +145,7 @@ const SOURCES = [
         // Copilot's inputTokens includes cacheReadTokens and cacheWriteTokens (verified against shutdown tokenDetails).
         record(timestamp, 'copilot', model || 'unknown', {
           input: Math.max(0, rawIn - cacheRead - cacheWrite), output: out, cacheRead, cacheWrite5m: cacheWrite,
-        });
+        }, { cwd: file.cwd });
         return;
       }
       if (type === 'session.shutdown' && !file.hasPerCallUsage && metrics && typeof metrics === 'object') {
@@ -153,7 +172,7 @@ const SOURCES = [
           if (dIn + dOut + dCr + dCw <= 0) continue;
           record(timestamp, 'copilot', model || 'unknown', {
             input: Math.max(0, dIn - dCr - dCw), output: dOut, cacheRead: dCr, cacheWrite5m: dCw,
-          }, { requests: Math.max(1, dReq) });
+          }, { requests: Math.max(1, dReq), cwd: file.cwd });
         }
       }
     },
@@ -163,6 +182,8 @@ const SOURCES = [
     kind: 'json',
     glob: 'sessions/**/usage.json',
     async scanFile(file, path) {
+      // usage.json holds no cwd, but its address is sessions/<encoded cwd>/<session>/usage.json.
+      if (file.cwd === undefined) file.cwd = grokCwdOf(path) ?? null;
       const text = await fs.readText(path);
       let data;
       try {
@@ -209,7 +230,7 @@ const SOURCES = [
             ? u.costUsdTicks / 1e10 : undefined;
           record(timestamp, 'grok', model || 'unknown', {
             input: Math.max(0, rawIn - cacheRead - cacheWrite), output: out, cacheRead, cacheWrite5m: cacheWrite,
-          }, { requests: Math.max(1, num0(u.modelCalls)), directCost });
+          }, { requests: Math.max(1, num0(u.modelCalls)), directCost, cwd: file.cwd });
         }
         if (turns) file.seenTurns.add(key);
         else file.recordedSession = true;
@@ -219,10 +240,80 @@ const SOURCES = [
   },
 ];
 
-function record(timestamp, agent, model, tokens, { requests = 1, directCost } = {}) {
+/** The directory Grok sessions keep in their path: sessions/<percent-encoded cwd>/<session>/usage.json. */
+function grokCwdOf(path) {
+  const parts = String(path).split(/[\\/]/);
+  if (parts.length < 3 || parts[parts.length - 1] !== 'usage.json') return undefined;
+  try {
+    return decodeURIComponent(parts[parts.length - 3]);
+  } catch {
+    return undefined;
+  }
+}
+
+/** A directory string in one comparable shape: forward slashes, no trailing separator ("/" keeps it). */
+function normalizeDir(path) {
+  if (typeof path !== 'string') return '';
+  let s = path.trim().replace(/\\/g, '/');
+  while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+  return s;
+}
+
+/** True when `dir` is `root` itself or a directory inside it. Case folds on macOS and Windows, whose file systems do; Linux paths differ by case. */
+function insideDir(dir, root) {
+  const fold = env.platform === 'linux' ? s => s : s => s.toLowerCase();
+  const d = fold(dir);
+  const r = fold(root);
+  return d === r || (r === '/' ? d !== r : d.startsWith(r + '/'));
+}
+
+/** The projects as `projects.all` answers them, for attributing recorded directories; failures leave the index as it is. */
+async function refreshProjects() {
+  try {
+    const all = await projects.all();
+    const index = [];
+    for (const p of Array.isArray(all) ? all : []) {
+      if (p?.locationKind !== 'local' || typeof p.path !== 'string' || p.path.length === 0) continue;
+      const roots = [p.path, ...(Array.isArray(p.workspaces) ? p.workspaces : [])].map(normalizeDir).filter(r => r.length > 0);
+      if (roots.length > 0) index.push({ key: normalizeDir(p.path), name: typeof p.name === 'string' && p.name.length > 0 ? p.name : undefined, roots });
+    }
+    projectIndex = index;
+  } catch {
+    // No projects permission or an older host: recorded directories stay as they were read.
+  }
+}
+
+/**
+ * The stable project key of a recorded working directory: the owning local project's root when the directory is a
+ * project or a branch workspace of one (or inside them), the directory itself otherwise, and `UNKNOWN_PROJECT` when
+ * the record names no directory at all.
+ */
+function projectKeyOf(cwd) {
+  const dir = normalizeDir(cwd);
+  if (dir.length === 0) return UNKNOWN_PROJECT;
+  if (projectIndex) {
+    let best = null;
+    for (const p of projectIndex) {
+      for (const root of p.roots) {
+        if (insideDir(dir, root) && (!best || root.length > best.length)) best = { key: p.key, length: root.length };
+      }
+    }
+    if (best) return best.key;
+  }
+  return dir;
+}
+
+/** What the history table shows for a project key: the project's name, `(unattributed)` for the unknown bucket, else the path. */
+function projectLabelOf(key) {
+  if (key === UNKNOWN_PROJECT) return t('（未归属）', '(unattributed)');
+  const project = projectIndex?.find(p => p.key === key);
+  return project?.name ?? key;
+}
+
+function record(timestamp, agent, model, tokens, { requests = 1, directCost, cwd } = {}) {
   const ms = Date.parse(timestamp);
   if (!Number.isFinite(ms) || ms < Date.now() - MAX_DAYS * DAY) return;
-  const key = `${localDay(ms)}|${agent}|${model}`;
+  const key = `${localDay(ms)}|${normalizeDir(cwd)}|${agent}|${model}`;
   const row = totals.get(key) ?? { requests: 0, input: 0, output: 0, cache: 0, total: 0, cost: 0, unpriced: 0 };
   const { input = 0, output = 0, cacheRead = 0, cacheWrite5m = 0, cacheWrite1h = 0 } = tokens;
   const cache = cacheRead + cacheWrite5m + cacheWrite1h;
@@ -251,12 +342,22 @@ function lastDays(count) {
   return days;
 }
 
-/** Every day, agent and model counted so far, as the bill export reads them (see bill.js). */
+/** Every day, agent and model counted so far, as the bill export reads them (see bill.js). Project paths stay out: the per-directory rows are merged back into one row per day, agent and model. */
 export function usageRows() {
-  return [...totals].map(([key, row]) => {
-    const [day, agent, model] = key.split('|');
-    return { day, agent, model, requests: row.requests, input: row.input, output: row.output, cache: row.cache, cost: row.cost, unpriced: row.unpriced };
-  });
+  const merged = new Map();
+  for (const [key, row] of totals) {
+    const [day, , agent, model] = key.split('|');
+    const id = `${day}|${agent}|${model}`;
+    const m = merged.get(id) ?? { day, agent, model, requests: 0, input: 0, output: 0, cache: 0, cost: 0, unpriced: 0 };
+    m.requests += row.requests;
+    m.input += row.input;
+    m.output += row.output;
+    m.cache += row.cache;
+    m.cost += row.cost;
+    m.unpriced += row.unpriced;
+    merged.set(id, m);
+  }
+  return [...merged.values()];
 }
 
 /**
@@ -268,7 +369,7 @@ export function costSummary() {
   const today = days[days.length - 1];
   const result = new Map();
   for (const [key, row] of totals) {
-    const [day, agent] = key.split('|');
+    const [day, , agent] = key.split('|');
     if (!days.includes(day)) continue;
     const entry = result.get(agent) ?? { today: 0, week: 0 };
     entry.week += row.cost;
@@ -276,6 +377,37 @@ export function costSummary() {
     result.set(agent, entry);
   }
   return result;
+}
+
+/**
+ * Aggregated estimated USD spend totals ({ today, week, month, perAgentToday, perProjectToday }) for the host
+ * hard-budget guard. `perProjectToday` keys are project root paths where the recorded directory belongs to a project,
+ * the directory itself otherwise, and `?` for rows with no directory at all.
+ */
+export function budgetSpendSummary() {
+  const monthDays = lastDays(30);
+  const weekSet = new Set(monthDays.slice(-7));
+  const monthSet = new Set(monthDays);
+  const todayDay = monthDays[monthDays.length - 1];
+  let today = 0;
+  let week = 0;
+  let month = 0;
+  const perAgentToday = {};
+  const perProjectToday = {};
+  for (const [key, row] of totals) {
+    const [day, cwd, agent] = key.split('|');
+    if (!monthSet.has(day)) continue;
+    const c = Number.isFinite(row.cost) ? row.cost : 0;
+    month += c;
+    if (weekSet.has(day)) week += c;
+    if (day === todayDay) {
+      today += c;
+      perAgentToday[agent] = (perAgentToday[agent] ?? 0) + c;
+      const project = projectKeyOf(cwd);
+      perProjectToday[project] = (perProjectToday[project] ?? 0) + c;
+    }
+  }
+  return { today, week, month, perAgentToday, perProjectToday };
 }
 
 /** New prices change every cost already counted: forget the totals, so the next scan reads every record again. */
@@ -310,6 +442,7 @@ export function scan({ refreshPrices = false } = {}) {
     try {
       // Costs are counted as the rows are read: prices synced since the last scan mean counting everything again.
       if (await ensurePrices([], { check: true, refresh: refreshPrices })) forget();
+      await refreshProjects();
       const work = [];
       for (const source of SOURCES) {
         if (!permissions.has(`fs.agentData.${source.agent}`)) continue;
@@ -424,7 +557,7 @@ export class HistoryView {
           onChange: v => this.set('days', Number(v)),
         }),
         ui.segmented({
-          value: this.groupBy, options: [{ value: 'model', label: t('按模型', 'By model') }, { value: 'agent', label: t('按智能体', 'By agent') }],
+          value: this.groupBy, options: [{ value: 'model', label: t('按模型', 'By model') }, { value: 'agent', label: t('按智能体', 'By agent') }, { value: 'project', label: t('按项目', 'By project') }],
           onChange: v => this.set('groupBy', v),
         }),
         // Rescan also has the host sync the prices from models.dev; changed prices recount everything.
@@ -455,13 +588,15 @@ export class HistoryView {
     let cost = 0;
     let unpriced = 0;
     for (const [key, row] of totals) {
-      const [day, agent, model] = key.split('|');
+      const [day, cwd, agent, model] = key.split('|');
       const index = days.indexOf(day);
       if (index < 0) continue;
       tokensPerDay[index] += row.total;
       costPerDay[index] += row.cost;
-      const group = this.groupBy === 'agent' ? agent : `${agent}|${model}`;
-      const g = groups.get(group) ?? { agent, model: this.groupBy === 'agent' ? undefined : model, input: 0, output: 0, cache: 0, total: 0, cost: 0, unpriced: 0 };
+      const group = this.groupBy === 'agent' ? agent
+        : this.groupBy === 'project' ? projectKeyOf(cwd)
+        : `${agent}|${model}`;
+      const g = groups.get(group) ?? { key: group, agent, model: this.groupBy === 'model' ? model : undefined, input: 0, output: 0, cache: 0, total: 0, cost: 0, unpriced: 0 };
       g.input += row.input; g.output += row.output; g.cache += row.cache; g.total += row.total; g.cost += row.cost; g.unpriced += row.unpriced;
       groups.set(group, g);
       sum += row.total;
@@ -500,20 +635,21 @@ export class HistoryView {
         }),
       ]));
       const byAgent = this.groupBy === 'agent';
+      const byProject = this.groupBy === 'project';
       // A model with nothing counted (Claude's "<synthetic>" replies) is left out. Cost first: it is what the table is for.
       const rows = [...groups.values()].filter(g => g.total > 0).sort((a, b) => b.cost - a.cost || b.total - a.total).map(g => ({
-        id: `${g.agent}|${g.model ?? ''}`,
+        id: byProject ? `project|${g.key}` : `${g.agent}|${g.model ?? ''}`,
         cells: [
-          ...(byAgent ? [] : [g.model]), g.agent,
+          ...(byProject ? [projectLabelOf(g.key)] : byAgent ? [g.agent] : [g.model, g.agent]),
           g.unpriced > 0 && g.cost === 0 ? '—' : round2(g.cost), percent(g.cost, cost), g.input, g.output, g.cache, g.total,
         ],
       }));
-      body.push(ui.card({ title: byAgent ? t('按智能体', 'By agent') : t('按模型', 'By model') }, [
+      body.push(ui.card({ title: byProject ? t('按项目', 'By project') : byAgent ? t('按智能体', 'By agent') : t('按模型', 'By model') }, [
         ui.table({
           key: this.groupBy,
           columns: [
-            ...(byAgent ? [] : [{ id: 'model', title: t('模型', 'Model') }]),
-            { id: 'agent', title: t('智能体', 'Agent') },
+            ...(byProject ? [{ id: 'project', title: t('项目', 'Project') }] : byAgent ? [] : [{ id: 'model', title: t('模型', 'Model') }]),
+            ...(byProject ? [] : [{ id: 'agent', title: t('智能体', 'Agent') }]),
             { id: 'cost', title: t('费用', 'Cost'), type: 'number', sortable: true, format: 'usd' },
             { id: 'share', title: t('占比', 'Share'), align: 'end' },
             { id: 'input', title: t('输入', 'Input'), type: 'number', sortable: true, format: 'compact' },

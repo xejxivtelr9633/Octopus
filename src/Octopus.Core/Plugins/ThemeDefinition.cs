@@ -27,6 +27,8 @@ public sealed class ThemeDefinition
     public double? FontScale { get; init; }
     /// <summary>Arc design tokens (<c>Background</c>, <c>Foreground</c>…) → color.</summary>
     public IReadOnlyDictionary<string, string> Colors { get; init; } = new Dictionary<string, string>();
+    /// <summary>Fine-grained VS Code-style workbench region tokens (<c>sideBar.background</c>, <c>statusBar.background</c>…) → color.</summary>
+    public IReadOnlyDictionary<string, string> Workbench { get; init; } = new Dictionary<string, string>();
     /// <summary>Arc control identity → color-typed control token → color.</summary>
     public IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> Controls { get; init; } = new Dictionary<string, IReadOnlyDictionary<string, string>>();
     public TerminalColors? Terminal { get; init; }
@@ -37,9 +39,51 @@ public sealed class ThemeDefinition
     /// <summary>Installed font family names; ignored when the system does not have them.</summary>
     public string? UiFont { get; init; }
     public string? MonoFont { get; init; }
-    /// <summary>Optional declarative visual effects (input glow, ambient grid, HUD corners) rendered safely by the host.</summary>
+    /// <summary>Optional declarative chrome geometry (floating glass islands, capsule tabs, composer radius).</summary>
+    public ThemeChrome? Chrome { get; init; }
+    /// <summary>Optional declarative visual effects (input glow, ambient grid, HUD corners, glass) rendered safely by the host.</summary>
     public ThemeEffects? Effects { get; init; }
 }
+
+/// <summary>Overall shell chrome layout style.</summary>
+public enum ThemeChromeLayout
+{
+    Docked,
+    FloatingIslands,
+}
+
+/// <summary>Tab strip visual style.</summary>
+public enum ThemeTabStyle
+{
+    Default,
+    Pill,
+    Underline,
+}
+
+/// <summary>Input field visual style.</summary>
+public enum ThemeInputStyle
+{
+    Default,
+    Pill,
+}
+
+/// <summary>Status bar visual presentation.</summary>
+public enum ThemeStatusBarStyle
+{
+    Docked,
+    Floating,
+}
+
+/// <summary>Declarative chrome geometry customization enabling Apple macOS floating islands, capsule pills, etc.</summary>
+public sealed record ThemeChrome(
+    ThemeChromeLayout Layout = ThemeChromeLayout.Docked,
+    double? IslandMargin = null,
+    double? IslandRadius = null,
+    ThemeTabStyle TabStyle = ThemeTabStyle.Default,
+    double? ComposerRadius = null,
+    double? RowRadius = null,
+    ThemeInputStyle InputStyle = ThemeInputStyle.Default,
+    ThemeStatusBarStyle StatusBarStyle = ThemeStatusBarStyle.Docked);
 
 /// <summary>Terminal colors. <see cref="Ansi"/> has exactly 16 entries when present; entries 16–255 stay xterm's cube and grey ramp.</summary>
 public sealed record TerminalColors(string? Foreground, string? Background, string? Cursor, string? Selection, IReadOnlyList<string>? Ansi);
@@ -71,9 +115,47 @@ public sealed record ChromeGlowEffect(
 /// <summary>Subtle background pattern rendered behind the workspace.</summary>
 public sealed record AmbientGridEffect(string Pattern, double Opacity);
 
+/// <summary>Window-level translucency backdrop mode requested by a glass theme.</summary>
+public enum GlassBackdropKind
+{
+    None,
+    Vibrancy,
+    Acrylic,
+    Mica,
+    Simulated,
+}
+
+/// <summary>Preferred native vibrancy material flavour (used primarily on macOS AppKit).</summary>
+public enum GlassMaterialKind
+{
+    Sidebar,
+    UnderWindow,
+    Hud,
+    Liquid,
+}
+
+/// <summary>Fresnel specular rim highlight rendered around floating glass surfaces and composer cards.</summary>
+public sealed record GlassSpecularRimEffect(
+    bool Enabled = true,
+    double Intensity = 0.72,
+    bool PointerFollow = true);
+
+/// <summary>Declarative Apple-style Vibrancy / Liquid Glass material settings rendered natively by the host.</summary>
+public sealed record GlassEffect(
+    GlassBackdropKind Backdrop = GlassBackdropKind.Vibrancy,
+    GlassMaterialKind Material = GlassMaterialKind.Liquid,
+    double TintOpacity = 0.56,
+    double WorkspaceOpacity = 0.78,
+    double TerminalOpacity = 0.88,
+    GlassSpecularRimEffect? SpecularRim = null,
+    double FrostNoiseOpacity = 0.028,
+    bool FallbackMesh = true,
+    bool AgentIridescentShimmer = true);
+
 /// <summary>Optional declarative visual effects that themes may request; the host renders them natively and honours reduced motion.</summary>
 public sealed record ThemeEffects(
     InputGlowEffect? InputGlow = null,
     ChromeGlowEffect? ChromeGlow = null,
     AmbientGridEffect? AmbientGrid = null,
-    bool HudCorners = false);
+    bool HudCorners = false,
+    GlassEffect? Glass = null);

@@ -25,6 +25,16 @@ public enum WorkspaceProtectionReason
     GitStatusUnavailable = 1 << 5,
     /// <summary>Workspace was recently created/active; blocks automatic removal under the Unchanged rule only.</summary>
     GracePeriod = 1 << 6,
+    /// <summary>
+    /// A delegated worktree still has unmerged/unpushed commits, an unresolved HEAD, or no resolvable default ref.
+    /// It is retained even in repositories without a remote, where the ordinary unpushed check cannot see the work.
+    /// </summary>
+    DelegatedWorkUnmerged = 1 << 7,
+    /// <summary>
+    /// The delegated workspace registration no longer matches the worktree at its path (different repository, missing
+    /// linked worktree, or different branch). The path may now hold unrelated user work, so cleanup must retain it.
+    /// </summary>
+    DelegatedWorktreeIdentityMismatch = 1 << 8,
 }
 
 /// <summary>Evaluation snapshot of one branch workspace for manual inspection or automatic cleanup.</summary>
@@ -89,6 +99,40 @@ public sealed record WorkspaceCleanupRunSummary(
     public int BranchesDeletedCount => Results.Count(r => r.Removed && r.BranchDeleted);
     public int SkippedCount => Results.Count(r => r.SkippedDueToProtection);
     public int FailedCount => Results.Count(r => !r.Removed && !r.SkippedDueToProtection);
+}
+
+/// <summary>What happened to a delegated worktree at the end of its delegation.</summary>
+public enum DelegatedWorktreeAuditState
+{
+    /// <summary>Left on disk; its work is not safe to remove or the user has not enabled a matching rule.</summary>
+    Retained,
+    /// <summary>Clean and covered by an enabled user cleanup rule; later scheduled cleanup may remove it.</summary>
+    EligibleForCleanup,
+}
+
+/// <summary>
+/// Read-only result of auditing a delegated worktree. The audit never removes, merges or discards anything; it keeps
+/// dirty, ahead, untracked or uncertain work and only tells the existing cleanup service whether the user's settings
+/// may consider the workspace later.
+/// </summary>
+public sealed record DelegatedWorktreeAudit(
+    string WorkspaceId,
+    string Path,
+    string? Branch,
+    DelegatedWorktreeAuditState State,
+    bool IsDirty,
+    bool HasUntracked,
+    bool IsAhead,
+    bool IsUncertain,
+    bool Registered,
+    int UncommittedChangeCount,
+    int UntrackedCount,
+    int CommitsAhead,
+    WorkspaceCleanupReason MatchedReasons,
+    WorkspaceProtectionReason Protections,
+    string Reason)
+{
+    public bool IsRetained => State == DelegatedWorktreeAuditState.Retained;
 }
 
 /// <summary>Runtime configuration for the automatic workspace cleanup scheduler (tests disable <see cref="AutoStart"/>).</summary>

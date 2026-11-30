@@ -80,6 +80,85 @@ public class FileSearchServiceTests
     }
 
     [Fact]
+    public async Task Replace_keeps_the_files_unix_mode_and_undo_restores_content_and_mode()
+    {
+        if (OperatingSystem.IsWindows()) return; // the bits are the Unix part of the story
+        using var t = new TempTree();
+        using var backups = new TempTree();
+        var script = t.File("run.sh", "foo bar\n");
+        var mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        File.SetUnixFileMode(script, mode);
+
+        var summary = await _service.ReplaceInFilesAsync(t.Root, "foo", "baz", new ContentSearchOptions(),
+            backupRootDirectory: backups.Root);
+        Assert.Equal(1, summary.FilesModified);
+        // The temp-file-plus-move write must not drop the execute bit.
+        Assert.Equal(mode, File.GetUnixFileMode(script));
+        Assert.Equal("baz bar\n", File.ReadAllText(script));
+
+        // Undo restores the bytes AND the bits recorded at backup time — not whatever the file has since.
+        File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        var restored = await _service.RestoreReplaceBackupAsync(summary.BackupDirectory!);
+        Assert.Equal(1, restored);
+        Assert.Equal("foo bar\n", File.ReadAllText(script));
+        Assert.Equal(mode, File.GetUnixFileMode(script));
+    }
+
+    [Fact]
+    public async Task A_replace_failing_mid_run_keeps_a_manifest_so_undo_still_works()
+    {
+        if (OperatingSystem.IsWindows()) return; // the failure below is a read-only directory
+        using var t = new TempTree();
+        using var backups = new TempTree();
+        var a = t.File("a.txt", "foo\n");
+        var b = t.File("b.txt", "foo foo\n");
+        var lockedDir = t.Dir("lockeddir");
+        var c = Path.Combine(lockedDir, "c.txt");
+        File.WriteAllText(c, "foo\n");
+        // r-x: the atomic write cannot create its temp file in here.
+        File.SetUnixFileMode(lockedDir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            await Assert.ThrowsAnyAsync<Exception>(() => _service.ReplaceInFilesAsync(
+                t.Root, "foo", "baz", new ContentSearchOptions(), backupRootDirectory: backups.Root));
+        }
+        finally
+        {
+            File.SetUnixFileMode(lockedDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        // The walk is breadth-first: a.txt and b.txt were replaced before lockeddir/c.txt failed.
+        Assert.Equal("baz\n", File.ReadAllText(a));
+        Assert.Equal("baz baz\n", File.ReadAllText(b));
+
+        // The manifest was persisted per file, so everything already replaced can be restored.
+        var backupDir = Assert.Single(Directory.GetDirectories(backups.Root));
+        var manifest = File.ReadAllLines(Path.Combine(backupDir, "manifest.tsv"));
+        Assert.Equal(3, manifest.Length); // a and b were written; c's backup completed before its write failed
+        var restored = await _service.RestoreReplaceBackupAsync(backupDir);
+        Assert.Equal(3, restored);
+        Assert.Equal("foo\n", File.ReadAllText(a));
+        Assert.Equal("foo foo\n", File.ReadAllText(b));
+        Assert.Equal("foo\n", File.ReadAllText(c));
+    }
+
+    [Fact]
+    public async Task A_dry_run_counts_every_match_without_writing_anything()
+    {
+        using var t = new TempTree();
+        var file = t.File("many.txt", string.Join('\n', Enumerable.Repeat("hit", 33)) + "\n");
+        var dirty = t.File("dirty.txt", "hit\n");
+        var summary = await _service.ReplaceInFilesAsync(t.Root, "hit", "x", new ContentSearchOptions(),
+            dirtyFiles: new HashSet<string> { dirty }, dryRun: true);
+        Assert.Equal(1, summary.FilesModified);
+        Assert.Equal(33, summary.ReplacementsMade); // more than the 20 rows a content search would show
+        Assert.Single(summary.SkippedDirtyFiles, dirty);
+        Assert.Null(summary.BackupDirectory);
+        Assert.Equal(33, File.ReadAllText(file).Split('\n', StringSplitOptions.RemoveEmptyEntries).Length);
+        Assert.Equal("hit\n", File.ReadAllText(dirty));
+    }
+
+    [Fact]
     public async Task Search_can_be_cancelled()
     {
         using var t = new TempTree();

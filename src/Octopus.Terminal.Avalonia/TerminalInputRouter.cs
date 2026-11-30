@@ -15,7 +15,8 @@ public sealed class TerminalInputRouter(
     Func<Task<string?>> saveClipboardImage,
     Func<string, Task> setClipboardText,
     Func<string, bool, Task<bool>> allowPaste,
-    Action openSearch) : IDisposable
+    Action openSearch,
+    Func<bool>? focusRecovery = null) : IDisposable
 {
     private const KeyMods Relevant = KeyMods.Shift | KeyMods.Ctrl | KeyMods.Alt | KeyMods.Super;
     private const int WheelLinesPerNotch = 3;
@@ -312,9 +313,17 @@ public sealed class TerminalInputRouter(
             case TerminalShortcut.Find:
                 openSearch();
                 return true;
+            case TerminalShortcut.FocusRecovery:
+                return focusRecovery?.Invoke() == true;
             case TerminalShortcut.SelectAll:
                 session.Use(c => c.Select(SelectionRequest.All()));
                 return true;
+            case TerminalShortcut.PreviousPrompt:
+                return !session.CachedInputModes.AlternateScreen && session.JumpToPreviousPrompt();
+            case TerminalShortcut.NextPrompt:
+                return !session.CachedInputModes.AlternateScreen && session.JumpToNextPrompt();
+            case TerminalShortcut.PreviousFailedCommand:
+                return !session.CachedInputModes.AlternateScreen && session.JumpToPreviousFailedCommand();
             default:
                 return false;
         }

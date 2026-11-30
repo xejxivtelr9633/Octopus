@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Media;
 using Octopus.Storage;
 using TKCode.Arc;
+using TKCode.Arc.Themes.Corners;
 
 namespace Octopus.App.Appearance;
 
@@ -46,8 +47,15 @@ public sealed class ThemeService(ISettingsStore settings) : IDisposable
     /// Compact corners, density-appropriate Arc tokens, and a dock layout that starts at the window's top edge: no padding
     /// around it, a thin gap between groups, and tab strips as tall as the top row (design 03 section 1.1).
     /// </summary>
-    public static void ConfigureWorkspace(ArcThemeBuilder theme, UiDensityMetrics? metrics = null) =>
-        (metrics ?? UiDensityMetrics.Compact).ApplyToArc(theme);
+    public static void ConfigureWorkspace(ArcThemeBuilder theme, UiDensityMetrics? metrics = null)
+    {
+        var resolved = metrics ?? UiDensityMetrics.Compact;
+        resolved.ApplyToArc(theme);
+        if (Plugins.PluginThemes.ActiveComposed?.ExplicitCorners is { } themeCorners)
+        {
+            theme.Corners(ArcCornerStyle.Scale(themeCorners));
+        }
+    }
 
     /// <summary>Writes the current layout style's dynamic resources into <see cref="Application.Current"/>.</summary>
     public void ApplyDensityResources()
@@ -57,6 +65,7 @@ public sealed class ThemeService(ISettingsStore settings) : IDisposable
         if (Application.Current is { } app)
         {
             metrics.WriteResources(app.Resources);
+            WorkbenchThemeResources.Apply(app, Plugins.PluginThemes.ActiveComposed);
         }
     }
 
@@ -75,6 +84,7 @@ public sealed class ThemeService(ISettingsStore settings) : IDisposable
         if (Application.Current is { } app)
         {
             metrics.WriteResources(app.Resources);
+            WorkbenchThemeResources.Apply(app, Plugins.PluginThemes.ActiveComposed);
         }
         if (appliedChanged || savedChanged)
         {
@@ -92,6 +102,7 @@ public sealed class ThemeService(ISettingsStore settings) : IDisposable
         if (Application.Current is { } app)
         {
             metrics.WriteResources(app.Resources);
+            WorkbenchThemeResources.Apply(app, Plugins.PluginThemes.ActiveComposed);
         }
         if (needsArcSync)
         {

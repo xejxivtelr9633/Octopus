@@ -124,7 +124,7 @@ public sealed class AgentProbe
     /// <summary><c>jsonRpcStdio</c>: the requests, sent in order, each after the previous one was answered.</summary>
     public List<ProbeRpcRequest> Requests { get; set; } = [];
 
-    /// <summary><c>command</c>: how standard output is read, <c>json</c> (default) or <c>text</c>.</summary>
+    /// <summary><c>command</c>: how standard output is read, <c>json</c> (default), <c>text</c>, or <c>keyValues</c> (indented "Key: value" lines).</summary>
     public string Parse { get; set; } = "json";
 
     /// <summary>Top-level dotted paths kept from the result; everything else is dropped. Empty keeps the whole result.</summary>

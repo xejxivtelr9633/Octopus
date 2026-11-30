@@ -136,6 +136,87 @@ public sealed class BotDefaultModelTests
     }
 
     [AvaloniaFact]
+    public async Task RemoteBotModel_ReportsOptionsAndValidatesSavedDefault()
+    {
+        var bots = AppHost.Get<IBotService>();
+        var workspace = AppHost.Get<Octopus.App.Remote.HostWorkspace>();
+        var bot = bots.CreateBot(new NewBotRequest("Remote model", "claude", "#5b5bd6", "blank", null,
+            "local", null, "saved-test-model"));
+        var request = new Octopus.Remote.Protocol.BotDefaultModelsRequest { BotId = bot.Id, AgentId = bot.AgentId };
+        var options = await workspace.ListBotDefaultModelsAsync(request, Xunit.TestContext.Current.CancellationToken);
+        Assert.Contains(options.Models, m => m.Id == "saved-test-model");
+        var current = Assert.Single(await workspace.ListBotsAsync(), b => b.Id == bot.Id);
+        Assert.True(current.CanEditDefaultModel);
+        Assert.Equal("saved-test-model", current.DefaultModelId);
+
+        var update = new Octopus.Remote.Protocol.UpdateBotMessage { BotId = bot.Id, AgentId = bot.AgentId, DefaultModelId = "not-a-configured-model" };
+        await Assert.ThrowsAsync<Octopus.Remote.Protocol.RemoteException>(() => workspace.UpdateBotAsync(update));
+        Assert.Equal("saved-test-model", bots.Bots.Single(b => b.Id == bot.Id).Model);
+
+        var next = options.Models.First(m => m.Id != "saved-test-model").Id;
+        update.DefaultModelId = next;
+        var saved = await workspace.UpdateBotAsync(update);
+        Assert.Equal(next, saved.DefaultModelId);
+        Assert.Equal(next, bots.GetBackingProject(bots.Bots.Single(b => b.Id == bot.Id)).Items.Single(i => i.Id == bot.HomeChatId).Launch?.Model);
+
+        update.DefaultModelId = "";
+        var updated = await workspace.UpdateBotAsync(update);
+        Assert.Null(updated.DefaultModelId);
+        Assert.Null(bots.Bots.Single(b => b.Id == bot.Id).Model);
+        Assert.Equal(bot.HomeChatId, updated.HomeChatId);
+        Assert.Single(updated.Chats, c => c.Kind == "home");
+    }
+
+    [AvaloniaFact]
+    public void UpdateBotSettings_ExplicitModelWithSameIdOnNewHarness_IsNotCleared()
+    {
+        var bots = AppHost.Get<IBotService>();
+        var bot = bots.CreateBot(new NewBotRequest("Shared model ID", "claude", "#5b5bd6", "blank", null,
+            "local", null, "model-from-both"));
+        bots.UpdateBotSettings(bot.Id, target => target.AgentId = "codex", modelExplicit: true);
+        var updated = bots.Bots.Single(b => b.Id == bot.Id);
+        Assert.Equal("model-from-both", updated.Model);
+        Assert.Equal("model-from-both", bots.GetBackingProject(updated).Items.Single(i => i.Id == updated.HomeChatId).Launch?.Model);
+        Assert.Equal("codex", updated.Chats.Single(c => c.Id == updated.HomeChatId).AgentId);
+    }
+
+    [AvaloniaFact]
+    public void UpdateBotSettings_AgentChange_StartsNewHomeAndPreservesOriginalSession()
+    {
+        var bots = AppHost.Get<IBotService>();
+        var bot = bots.CreateBot(new NewBotRequest("Harness switch", "claude", "#5b5bd6", "blank", null,
+            "local", null, "claude-sonnet-4-6"));
+        var original = bot.Chats.Single(c => c.Id == bot.HomeChatId);
+        original.SessionId = "old-native-session";
+        original.AcpSessionId = "old-acp-session";
+
+        bots.UpdateBotSettings(bot.Id, target => target.AgentId = "codex");
+
+        var updated = bots.Bots.Single(b => b.Id == bot.Id);
+        var home = updated.Chats.Single(c => c.Kind == Octopus.Core.Bots.BotChatKind.Home);
+        var history = updated.Chats.Single(c => c.Id == original.Id);
+        var backing = bots.GetBackingProject(updated);
+        Assert.NotEqual(original.Id, home.Id);
+        Assert.Equal(home.Id, updated.HomeChatId);
+        Assert.Equal(home.Id, updated.ActiveChatId);
+        Assert.Equal(home.Id, bots.CurrentChat?.Id);
+        Assert.Equal(home.Id, backing.ActiveItemId);
+        Assert.Equal("codex", home.AgentId);
+        Assert.Equal("codex", backing.Items.Single(i => i.Id == home.Id).AgentId);
+        Assert.Null(home.SessionId);
+        Assert.Null(home.AcpSessionId);
+        Assert.Null(updated.Model);
+        Assert.Equal(Octopus.Core.Bots.BotChatKind.Chat, history.Kind);
+        Assert.Equal("claude", history.AgentId);
+        Assert.Equal("claude-sonnet-4-6", history.Model);
+        Assert.Equal("old-native-session", history.SessionId);
+        Assert.Equal("old-acp-session", history.AcpSessionId);
+
+        bots.UpdateBotSettings(bot.Id, target => target.AgentId = "codex");
+        Assert.Equal(home.Id, bots.Bots.Single(b => b.Id == bot.Id).HomeChatId);
+    }
+
+    [AvaloniaFact]
     public void ShareCodec_AndImportBot_RoundTripDefaultModel()
     {
         var bots = AppHost.Get<IBotService>();
@@ -207,6 +288,35 @@ public sealed class BotDefaultModelTests
         // Resetting back to follow-agent clears bot.Model
         right.SelectedModelId = "";
         Assert.Null(bots.Bots.Single(b => b.Id == bot.Id).Model);
+    }
+
+    [AvaloniaFact]
+    public async Task HermesBot_UsesDiscoveredModelIdForHomeAndNewGroupSession()
+    {
+        const string choice = "custom:local::provider/model";
+        var bots = AppHost.Get<IBotService>();
+        var catalog = AppHost.Get<IAgentCatalog>();
+        var scanner = new StubAgentScanner([new AgentInstallation { AgentId = "hermes", Path = "hermes" }]);
+        var discovery = new FakeModelDiscovery(def =>
+            def.Capabilities.Model?.Discover?.Kind == "acp"
+                ? [new AgentOption { Id = choice, Label = "Provider Model" }]
+                : []);
+        var bot = bots.CreateBot(new NewBotRequest("Hermes Picker Test", "hermes", "#5b5bd6", "blank", null));
+
+        using var right = new BotRightPanelViewModel(
+            bots, AppHost.Get<IDialogService>(), catalog, AppHost.Get<IFileOpener>(),
+            AppHost.Get<FileTreeViewModel>(), AppHost.Get<FileSearchViewModel>(),
+            scanner: scanner, settings: AppHost.Get<ISettingsStore>(), modelDiscovery: discovery);
+        right.OpenSettingsCommand.Execute(null);
+        await WaitUntilAsync(() => right.ModelOptions.Any(o => Equals(o.Value, choice)));
+        Assert.Contains(right.ModelOptions, o => Equals(o.Value, choice) && o.Label == "Provider Model");
+
+        right.SelectedModelId = choice;
+        var saved = bots.Bots.Single(b => b.Id == bot.Id);
+        Assert.Equal(choice, saved.Model);
+        Assert.Equal(choice, bots.GetBackingProject(saved).Items.Single(i => i.Id == saved.HomeChatId).Launch?.Model);
+        var groupChat = bots.CreateGroupMemberChat(saved.Id, "hermes-model-test", null, "Room")!;
+        Assert.Equal(choice, bots.GetGroupMemberBackingItem(saved.Id, groupChat.Id)?.Launch?.Model);
     }
 
     [AvaloniaFact]

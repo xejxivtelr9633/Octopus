@@ -42,6 +42,8 @@ public partial class ExplorerPanelView : UserControl
     private Window? _window;
     private bool _settingProject;
     private bool _trailingInsetScheduled;
+    private bool _syncOptionsPending;
+    private bool _syncPluginHostPending;
 
     static ExplorerPanelView()
     {
@@ -67,15 +69,22 @@ public partial class ExplorerPanelView : UserControl
         DataContext = Model;
         ApplyTrailingInset();
         // The room changes with the panel's width, and the tabs' worst-case width with the available options and counts.
-        // Skip intermediate label-reveal frames so switching tabs never makes the tab bar jump between rows.
-        SizeChanged += (_, _) => ApplyTrailingInset();
-        Tabs.SizeChanged += (_, _) => { if (!Tabs.IsLabelAnimating) ApplyTrailingInset(); };
+        // Skip intermediate label-reveal frames and height-only resizes so switching tabs never causes spurious layout work.
+        SizeChanged += (_, e) =>
+        {
+            if (Math.Abs(e.NewSize.Width - e.PreviousSize.Width) > 0.5) ApplyTrailingInset();
+        };
+        Tabs.SizeChanged += (_, e) =>
+        {
+            if (!Tabs.IsLabelAnimating && Math.Abs(e.NewSize.Width - e.PreviousSize.Width) > 0.5) ApplyTrailingInset();
+        };
         Tabs.LabelsSettled += ScheduleTrailingInset;
         Model.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName is nameof(ExplorerPanelViewModel.HasProject) or nameof(ExplorerPanelViewModel.IsGitRepository) or nameof(ExplorerPanelViewModel.IsSshProject) or nameof(ExplorerPanelViewModel.IsHostProject) or nameof(ExplorerPanelViewModel.HasSubagentTab))
             {
-                SyncOptions();
+                if (Model.IsBatchUpdating) _syncOptionsPending = true;
+                else SyncOptions();
             }
             else if (e.PropertyName == nameof(ExplorerPanelViewModel.GitTabTooltip) && _gitOption is not null)
             {
@@ -89,16 +98,44 @@ public partial class ExplorerPanelView : UserControl
             {
                 _subagentOption.Title = Model.SubagentTabTooltip;
             }
-            else if (e.PropertyName is nameof(ExplorerPanelViewModel.TabKey) or nameof(ExplorerPanelViewModel.ActivePluginPanelId) or nameof(ExplorerPanelViewModel.IsPluginPanelTab))
+            else if (e.PropertyName == nameof(ExplorerPanelViewModel.TabKey))
             {
-                SyncPluginTabExpandedStates();
-                SyncPluginHost();
+                if (Model.IsBatchUpdating)
+                {
+                    _syncPluginHostPending = true;
+                }
+                else
+                {
+                    SyncPluginTabExpandedStates();
+                    SyncPluginHost();
+                }
             }
         };
         Model.PluginPanelsChanged += (_, _) =>
         {
-            SyncOptions();
-            SyncPluginHost();
+            if (Model.IsBatchUpdating)
+            {
+                _syncOptionsPending = true;
+                _syncPluginHostPending = true;
+            }
+            else
+            {
+                SyncOptions();
+                SyncPluginHost();
+            }
+        };
+        Model.TabStateBatchCompleted += (_, _) =>
+        {
+            var syncOptions = _syncOptionsPending;
+            var syncPluginHost = _syncPluginHostPending;
+            _syncOptionsPending = false;
+            _syncPluginHostPending = false;
+            if (syncOptions) SyncOptions();
+            if (syncPluginHost)
+            {
+                if (!syncOptions) SyncPluginTabExpandedStates();
+                SyncPluginHost();
+            }
         };
         _filesOption = TabOption("files", LucideIconKind.Files, AppLangResourceKind.ExplorerTabFiles, m => m.IsFilesTab);
         SyncOptions();
@@ -130,57 +167,86 @@ public partial class ExplorerPanelView : UserControl
     /// </summary>
     private void SyncOptions()
     {
-        _gitOption ??= TabOption("git", LucideIconKind.GitBranch, AppLangResourceKind.ExplorerTabChanges, m => m.IsGitTab,
-            m => m.ChangeCountText, m => m.HasChanges, ArcDesignTokenKind.Accent);
-        _gitOption.Title = Model.GitTabTooltip;
-        _sessionsOption ??= TabOption("sessions", LucideIconKind.History, AppLangResourceKind.ExplorerTabSessions, m => m.IsSessionsTab);
-        _tunnelsOption ??= TabOption("tunnels", LucideIconKind.Waypoints, AppLangResourceKind.ExplorerTabTunnels, m => m.IsTunnelsTab,
-            m => m.RunningTunnelsText, m => m.HasRunningTunnels, ArcDesignTokenKind.Success);
-        _tunnelsOption.Title = Model.TunnelsTabTooltip;
-        _subagentOption ??= TabOption("subagent", LucideIconKind.Bot, AppLangResourceKind.ExplorerTabSubagent, m => m.IsSubagentTab,
-            m => m.SubagentCountText, m => m.HasSubagentCount, ArcDesignTokenKind.Accent);
-        _subagentOption.Title = Model.SubagentTabTooltip;
-
-        var wanted = new List<ToggleGroupOption>();
+        var visiblePlugins = Model.VisiblePluginPanels;
+        var wanted = new List<ToggleGroupOption>(4 + visiblePlugins.Count);
         if (Model.HasProject)
         {
             wanted.Add(_filesOption);
-            if (Model.IsGitRepository) wanted.Add(_gitOption);
+            if (Model.IsGitRepository)
+            {
+                _gitOption ??= TabOption("git", LucideIconKind.GitBranch, AppLangResourceKind.ExplorerTabChanges, m => m.IsGitTab,
+                    m => m.ChangeCountText, m => m.HasChanges, ArcDesignTokenKind.Accent);
+                _gitOption.Title = Model.GitTabTooltip;
+                wanted.Add(_gitOption);
+            }
             // Sessions are this computer's and tunnels an SSH host's: a project on a computer running Octopus has neither.
-            if (Model.IsSshProject) wanted.Add(_tunnelsOption);
-            else if (!Model.IsHostProject) wanted.Add(_sessionsOption);
+            if (Model.IsSshProject)
+            {
+                _tunnelsOption ??= TabOption("tunnels", LucideIconKind.Waypoints, AppLangResourceKind.ExplorerTabTunnels, m => m.IsTunnelsTab,
+                    m => m.RunningTunnelsText, m => m.HasRunningTunnels, ArcDesignTokenKind.Success);
+                _tunnelsOption.Title = Model.TunnelsTabTooltip;
+                wanted.Add(_tunnelsOption);
+            }
+            else if (!Model.IsHostProject)
+            {
+                _sessionsOption ??= TabOption("sessions", LucideIconKind.History, AppLangResourceKind.ExplorerTabSessions, m => m.IsSessionsTab);
+                wanted.Add(_sessionsOption);
+            }
         }
         if (Model.HasSubagentTab)
         {
+            _subagentOption ??= TabOption("subagent", LucideIconKind.Bot, AppLangResourceKind.ExplorerTabSubagent, m => m.IsSubagentTab,
+                m => m.SubagentCountText, m => m.HasSubagentCount, ArcDesignTokenKind.Accent);
+            _subagentOption.Title = Model.SubagentTabTooltip;
             wanted.Add(_subagentOption);
         }
 
-        var activePluginIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var panel in Model.VisiblePluginPanels)
+        if (visiblePlugins.Count > 0 || _pluginTabVisuals.Count > 0 || _pluginHosts.Count > 0)
         {
-            activePluginIds.Add(panel.Id);
-            var visual = GetOrCreatePluginTab(panel);
-            UpdatePluginTab(visual, panel);
-            wanted.Add(visual.Option);
-        }
-
-        foreach (var staleId in _pluginTabVisuals.Keys.Where(id => !activePluginIds.Contains(id)).ToList())
-        {
-            if (_pluginTabVisuals.Remove(staleId, out var removed)) removed.BadgeColorBinding?.Dispose();
-        }
-        foreach (var staleHost in _pluginHosts.Keys.Where(id => !activePluginIds.Contains(id)).ToList())
-        {
-            if (_pluginHosts.Remove(staleHost, out var host))
+            var activePluginIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var panel in visiblePlugins)
             {
-                if (ReferenceEquals(PluginPanelSlot.Child, host)) PluginPanelSlot.Child = null;
-                host.Dispose();
+                activePluginIds.Add(panel.Id);
+                var visual = GetOrCreatePluginTab(panel);
+                UpdatePluginTab(visual, panel);
+                wanted.Add(visual.Option);
             }
+
+            if (_pluginTabVisuals.Count > activePluginIds.Count)
+            {
+                foreach (var staleId in _pluginTabVisuals.Keys.Where(id => !activePluginIds.Contains(id)).ToList())
+                {
+                    if (_pluginTabVisuals.Remove(staleId, out var removed)) removed.BadgeColorBinding?.Dispose();
+                }
+            }
+            if (_pluginHosts.Count > 0)
+            {
+                foreach (var staleHost in _pluginHosts.Keys.Where(id => !activePluginIds.Contains(id)).ToList())
+                {
+                    if (_pluginHosts.Remove(staleHost, out var host))
+                    {
+                        if (ReferenceEquals(PluginPanelSlot.Child, host)) PluginPanelSlot.Child = null;
+                        host.Dispose();
+                    }
+                }
+            }
+
+            SyncPluginTabExpandedStates();
         }
 
-        SyncPluginTabExpandedStates();
-        if (Tabs.Items.Cast<object>().SequenceEqual(wanted)) return;
+        if (OptionsEqual(Tabs.Items, wanted)) return;
         Tabs.ReplaceOptions(wanted, Model.TabKey);
         ScheduleTrailingInset();
+    }
+
+    private static bool OptionsEqual(ItemCollection items, List<ToggleGroupOption> wanted)
+    {
+        if (items.Count != wanted.Count) return false;
+        for (var i = 0; i < wanted.Count; i++)
+        {
+            if (!Equals(items[i], wanted[i])) return false;
+        }
+        return true;
     }
 
     private PluginTabVisual GetOrCreatePluginTab(PluginPanelItem panel)
@@ -250,6 +316,7 @@ public partial class ExplorerPanelView : UserControl
 
     private void SyncPluginTabExpandedStates()
     {
+        if (_pluginTabVisuals.Count == 0) return;
         var current = Model.TabKey;
         foreach (var (id, visual) in _pluginTabVisuals)
         {
@@ -260,6 +327,7 @@ public partial class ExplorerPanelView : UserControl
     private void SyncPluginHost()
     {
         var activeId = Model.IsPluginPanelTab ? Model.ActivePluginPanelId : null;
+        if (activeId is null && _pluginHosts.Count == 0) return;
         foreach (var (id, host) in _pluginHosts)
         {
             host.SetPanelVisible(Model.IsActive && string.Equals(id, activeId, StringComparison.Ordinal));
@@ -372,11 +440,19 @@ public partial class ExplorerPanelView : UserControl
     /// </summary>
     private void ApplyTrailingInset()
     {
-        var tabsWidth = Tabs.ComputeMaxSettledWidth();
-        var need = Tabs.Margin.Left + tabsWidth + TabsGap;
-        var available = Bounds.Width - TrailingInset;
-        var isWrapped = Grid.GetRow(Tabs) == 1;
-        var fits = Bounds.Width <= 0 || (isWrapped ? need + WrapHysteresis <= available : need <= available);
+        bool fits;
+        if (Bounds.Width <= 0 || !Tabs.IsVisible)
+        {
+            fits = true;
+        }
+        else
+        {
+            var tabsWidth = Tabs.ComputeMaxSettledWidth();
+            var need = Tabs.Margin.Left + tabsWidth + TabsGap;
+            var available = Bounds.Width - TrailingInset;
+            var isWrapped = Grid.GetRow(Tabs) == 1;
+            fits = isWrapped ? need + WrapHysteresis <= available : need <= available;
+        }
         var row = fits ? 0 : 1;
         if (Grid.GetRow(Tabs) == row) return;
         Grid.SetRow(Tabs, row);

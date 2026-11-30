@@ -1,38 +1,302 @@
 # Octopus Plugin Host API Reference (API v0)
 
-Your `main.js` ES module exports:
+All host APIs are imported as ES modules from `'octopus'`.
+
+```js
+import {
+  agents, app, clipboard, commands, config, decorations, devices, editors,
+  env, fs, git, indicators, l10n, layout, mcp, net, notifications, panels,
+  permissions, process, projects, scheduler, secrets, sessions, shell,
+  sidebar, statusBar, system, terminals, theme, ui, views, workspace,
+} from 'octopus';
+```
+
+## 1. Entry Point & `ctx` Object
 
 ```js
 export async function activate(ctx) {
-  // Register commands, views, editors, indicators, usageProviders, etc.
-  // Push returned disposables onto ctx.subscriptions.
+  // ctx.id, ctx.version, ctx.pluginPath, ctx.dataPath, ctx.tmpPath
+  // ctx.subscriptions: Array<{ dispose(): void }> (auto-disposed in reverse order)
+  // ctx.globalState: { get(key, fallback?), set(key, value), delete(key) }
+  // ctx.projectState(projectId): { get(key, fallback?), set(key, value), delete(key) }
+  // ctx.log: console (writes to Settings → Plugins → Log)
 }
 
-export function deactivate() {
-  // Optional cleanup; host also disposes ctx.subscriptions in reverse order.
+export function deactivate() {}
+```
+
+---
+
+## 2. MCP Extensions (`mcp`) — Zero-Subprocess Tools & Launch Injection
+
+Octopus injects plugin MCPs automatically into **both ACP GUI sessions and CLI terminal launches** (Claude Code, Codex CLI, OpenCode).
+
+### 2.1 Hosted JS MCP Tools (`contributes.mcpTools` + `mcp.registerTool`)
+
+Requires `"permissions": { "mcp": { "tools": true } }` (Medium risk). Tools are served over Octopus's unified loopback Streamable HTTP gateway (`octopus-plugins`) with per-session 256-bit Bearer Token + automatic lease revocation.
+
+```json
+"contributes": {
+  "mcpTools": [
+    {
+      "id": "acme.tools.query_notes",
+      "name": "query_notes",
+      "description": "Search project notes by keyword",
+      "agents": ["*"],
+      "when": "hasProject",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "query": { "type": "string" } },
+        "required": ["query"]
+      }
+    }
+  ]
 }
 ```
 
-## Key Context Objects (`ctx`)
+```js
+ctx.subscriptions.push(
+  mcp.registerTool('acme.tools.query_notes', {
+    async execute(args, callCtx) {
+      // callCtx: { itemId, projectId, projectName, projectPath, agentId }
+      const hits = searchNotes(callCtx.projectPath, args.query);
+      // May return a string, JSON object, or standard MCP { content: [{ type: 'text', text }], isError? }
+      return { content: [{ type: 'text', text: JSON.stringify(hits, null, 2) }] };
+    },
+  })
+);
+```
 
-- `ctx.subscriptions`: `Array<{ dispose(): void }>` — auto-disposed on disable/unload.
-- `ctx.globalState`: `get(key)`, `set(key, value)`, `delete(key)` — persisted in `~/.octopus/plugin-data/<id>/state.json`.
-- `ctx.projectState`: project-scoped key-value store.
-- `ctx.config`: `get(key)`, `onDidChange(cb)` — reads `contributes.configuration` values.
-- `ctx.commands.register(id, handler)` — handles a declared command.
-- `ctx.views.register(viewId, provider)` — renders a declarative view tab.
-- `ctx.editors.register(editorId, provider)` — renders custom file editors (e.g. `*.csv`).
-- `ctx.indicators.register(indicatorId, provider)` — top-right status indicator + popover.
-- `ctx.usage.registerProvider(id, provider)` — supplies coding agent quota/usage windows.
-- `ctx.fs`: scoped filesystem API (`data`, `tmp`, `project`, `external`, `agentData`, `picked`).
-- `ctx.net.fetch(url, init)` — HTTPS fetch restricted to `permissions.net.hosts`.
-- `ctx.secrets`: `get(key)`, `set(key, value)`, `delete(key)` — OS keychain storage.
-- `ctx.git`: read-only Git status/branch/diff helpers (`permissions.git`).
-- `ctx.projects`: current project & project list (`permissions.projects`).
-- `ctx.notifications.show({ title, body, tone })` — desktop notifications.
-- `ctx.log.info / warn / error(msg)` — visible in Settings → Plugins → Log.
+### 2.2 External / Dynamic MCP Servers (`contributes.mcpServers` + `mcp.registerServer`)
 
-## Contribution Points (`contributes`)
+Requires `"permissions": { "mcp": { "servers": true } }` (High risk).
 
-- **Declarative (no `main.js` required)**: `themes`, `iconThemes`, `agents`, `agentFeatures`, `prompts`, `terminalProfiles`, `terminalLinks`, `keybindings`, `menus`, `configuration`, `languages`.
-- **Code-backed (require `main.js`)**: `commands`, `views`, `editors`, `panels`, `sidebarSections`, `indicators`, `usageProviders`, `taskProviders`, `statusProviders`.
+- **Static** (`"dynamic": false`, default): zero JS needed; injected directly on agent launch.
+- **Dynamic** (`"dynamic": true`): `mcp.registerServer(id, resolve)` runs right before agent launch to compute `url`, `headers` (e.g. from `secrets`), `args`, or `env`. Return `null` or `{ enabled: false }` to skip injection for this session.
+
+```json
+"contributes": {
+  "mcpServers": [
+    {
+      "id": "acme.jira.mcp",
+      "name": "acme-jira",
+      "transport": "http",
+      "dynamic": true,
+      "agents": ["claude", "codex", "agy"],
+      "when": "hasProject"
+    }
+  ]
+}
+```
+
+```js
+ctx.subscriptions.push(
+  mcp.registerServer('acme.jira.mcp', async launchCtx => {
+    // launchCtx: { agentId, projectPath, itemId, serverId }
+    const token = await secrets.get('jira_token');
+    if (!token) return null;
+    return {
+      transport: 'http',
+      url: 'https://mcp.example.com/jira',
+      headers: { Authorization: `Bearer ${token}` },
+    };
+  })
+);
+```
+
+- `await mcp.listServers()` — lists configured user + plugin MCP servers and hosted tools (requires `mcp.tools` or `mcp.servers`).
+
+---
+
+## 3. Agent Hooks, `@mention` Context, Guardrails & Skills (`agents`, `sessions`)
+
+### 3.1 Pre-Launch Contributors (`contributes.launchContributors`)
+
+Requires `"permissions": { "agents": { "launchHooks": true } }` (High risk; returning `mcpServers` also requires `mcp.servers`).
+
+```js
+ctx.subscriptions.push(
+  agents.registerLaunchContributor('acme.demo.launch', async launchCtx => {
+    // launchCtx: { agentId, projectPath, itemId }
+    return {
+      instructions: 'Always follow the ACME coding standard in this repository.',
+      promptSuffix: undefined,
+      env: { ACME_TEAM_MODE: 'strict' }, // Sensitive keys (PATH, LD_PRELOAD, DYLD_*, OCTOPUS_* tokens) are blocked by host
+      mcpServers: [],
+    };
+  })
+);
+```
+
+### 3.2 Custom `@mention` Context Providers (`contributes.contextProviders`)
+
+Requires `"permissions": { "agents": { "context": true } }` (Medium risk).
+
+```json
+"contributes": {
+  "contextProviders": [
+    {
+      "id": "acme.demo.issues",
+      "trigger": "issue",
+      "title": "Project Issues",
+      "description": "Reference open issues with @issue",
+      "icon": "lucide:circle-dot"
+    }
+  ]
+}
+```
+
+```js
+ctx.subscriptions.push(
+  agents.registerContextProvider('acme.demo.issues', {
+    async query(text, ctx) {
+      // Returns up to 12 suggestions shown in the composer @-picker
+      return [{ id: 'ISS-42', label: 'ISS-42 Fix auth timeout', detail: 'High priority', badge: '@issue' }];
+    },
+    async resolve(itemId, ctx) {
+      return { title: itemId, content: 'Full markdown details injected into the prompt…' };
+    },
+  })
+);
+```
+
+### 3.3 Tool Approval Guardrail Hooks (`contributes.approvalHooks`)
+
+Requires `"permissions": { "agents": { "approval": true } }` (High risk). Evaluated before an agent executes a privileged tool; any hook returning `{ decision: 'deny', reason }` blocks the call immediately.
+
+```js
+ctx.subscriptions.push(
+  agents.registerApprovalHook('acme.guard.policy', async req => {
+    // req: { itemId, agentId, projectPath, title, kind, input }
+    if ((req.input ?? '').includes('rm -rf /')) {
+      return { decision: 'deny', reason: 'Destructive root deletion is blocked by ACME policy.' };
+    }
+    return { decision: 'ask' };
+  })
+);
+```
+
+### 3.4 Bundled Agent Skills (`contributes.skills` — Pure Declarative)
+
+```json
+"contributes": {
+  "skills": [
+    {
+      "id": "acme.demo.review-skill",
+      "name": "acme-code-review",
+      "description": "ACME PR review checklist",
+      "path": "skills/acme-code-review"
+    }
+  ]
+}
+```
+
+### 3.5 Agent Sessions & Live Telemetry (`sessions`)
+
+- **Live Telemetry (no extra permission required)**:
+  - `sessions.activeTelemetry` — snapshot `{ itemId, agentId, agentName, modelId, isStreaming, currentTps, averageTps, isTpsEstimated, cacheHitRate, sessionCacheHitRate, lastInputTokens, lastOutputTokens, lastThoughtTokens, lastCachedReadTokens, lastCachedWriteTokens, totalTokens, turnCount, contextUsed, contextSize, costAmount, costCurrency }`
+  - `sessions.onDidChangeTelemetry(snapshot => ...)`
+- **Session Inspection & Lifecycle Events** (requires `agents.sessions.read`):
+  - `await sessions.list()` / `sessions.active`
+  - `sessions.onDidStartSession(cb)`, `sessions.onDidEndSession(cb)`
+  - `sessions.onDidStartTurn(cb)`, `sessions.onDidFinishTurn(cb)`
+  - `sessions.onDidToolCall(cb)`
+- **Session Control** (requires `agents.sessions.control`):
+  - `await sessions.sendPrompt(itemId, prompt)`
+  - `await sessions.cancel(itemId)`
+
+### 3.6 Other `agents` APIs
+
+- `await agents.list()`, `await agents.launch(agentId, options)` (`agents.launch`)
+- `agents.onSignal(agentId, channel, cb)`, `agents.lastSignal(agentId, channel, itemId)`
+- `await agents.runProbe(agentId, probe, options)`, `agents.accounts(agentId)`, `await agents.discoverAccounts(agentId)`
+- `agents.registerUsageProvider(agentId)`, `agents.usage(agentId, account)`, `agents.onDidChangeUsage(cb)`
+- `agents.registerStatusProvider(agentId, { onSignal })`
+
+---
+
+## 4. Workbench Layout, Sidebar, Menus & Status Bar
+
+### 4.1 Bottom Status Bar (`contributes.statusBar` + `statusBar.create`)
+
+```json
+"contributes": {
+  "statusBar": [
+    { "id": "acme.demo.metric", "title": "My Metric", "icon": "lucide:zap", "alignment": "left", "order": 20 }
+  ]
+}
+```
+
+```js
+const item = statusBar.create('acme.demo.metric');
+item.update({ visible: true, icon: 'lucide:zap', text: '64.2 tok/s', level: 'success', tooltip: 'Click for details' });
+item.popover = { render: () => ui.column({ gap: 2, width: 280 }, [ui.text('Details', { variant: 'heading' })]) };
+ctx.subscriptions.push(item);
+```
+
+### 4.2 Custom Sidebar Layouts, Sections, Layout Presets & Project Menus
+
+- **`contributes.sidebarLayouts`** + `sidebar.registerLayout(id, { open(ctx) { ... } })`: replace the entire primary sidebar with a declarative `ui.*` tree (set `"hideActivityBar": true` for Codex-style single-column layouts).
+- **`contributes.sidebarSections`** + `sidebar.registerSection(id, { open(ctx) { ... } })`: inject a collapsible, user-reorderable section into the sidebar.
+- **`contributes.layoutPresets`** (pure declarative): bundle named workbench presets (`showActivityBar`, `sidebarMode`, `showRightPanel`, `showStatusBar`, `sidebarSections`).
+- **`contributes.menus`**: inject commands into `"sidebar/project/context"`, `"sidebar/item/context"`, `"editor/title"`, `"explorer/context"`, etc. Project menu commands receive `{ projectId, projectName, projectPath, isHidden }` as their first argument.
+- **`layout`**: `layout.current`, `layout.onDidChange(cb)`, `await layout.applyPreset(presetId)`.
+
+### 4.3 Views, Panels, Editors, Top Indicators & Declarative `ui`
+
+- `views.register(viewId, provider)`, `editors.register(editorId, provider)`
+- `panels.register(panelId, provider)`, `panels.setBadge(panelId, text, options)`, `await panels.open(panelId)`
+- `indicators.create(id)` (top-right toolbar indicator + popover)
+- Declarative UI primitives: `ui.column`, `ui.row`, `ui.text`, `ui.button`, `ui.iconButton`, `ui.badge`, `ui.progress`, `ui.divider`, `ui.tabs`, `ui.emptyState`, `ui.input`, `ui.select`, `ui.switch`, `ui.card`, `ui.state(initial)`, `ui.toast(message, options)`, `ui.confirm(...)`, `ui.prompt(...)`, `ui.pick(...)`.
+
+---
+
+## 5. UI & Terminal Color Themes (`contributes.themes`, `theme`)
+
+Themes support full UI tokens, glass/glow visual effects, AND terminal palettes (including **independent Light/Dark terminal theme selection** in **Settings → Terminal** and **Plugin Marketplace**):
+
+```json
+{
+  "name": "Midnight",
+  "appearance": "dark",
+  "colors": { "Background": "#0B0F17", "Surface": "#101622", "Foreground": "#E5E7EB", "Accent": "#38BDF8" },
+  "terminal": {
+    "foreground": "#E2E8F0",
+    "background": "#0A0E17",
+    "cursor": "#38BDF8",
+    "selection": "#38BDF866",
+    "ansi": ["#1E2028", "#F87171", "...16 hex colors total..."]
+  },
+  "effects": { "glass": { "terminalOpacity": 0.88 } }
+}
+```
+
+- `terminal.selection`: supports `#RRGGBB` (host applies `0x70` alpha automatically for legibility) or `#RRGGBBAA` (exact alpha preserved).
+- Runtime theming (requires `"theme": true`): `theme.register(id, definition, label)`, `theme.setOverrides(key, definition)`.
+
+---
+
+## 6. Core Platform APIs
+
+- **`projects`**: `projects.current`, `projects.onDidChangeCurrent(cb)`, `projects.onDidChangeProjects(cb)`, `await projects.all()`, `await projects.items(projectId?)`, `await projects.select(projectId)`, `await projects.setHidden(projectId, hidden)`, `await projects.activateItem(itemId)` (list/mutations require `projects`).
+- **`workspace`**: `workspace.activeItem`, `workspace.items(projectId?)`, `openFile`, `openView`, `activate`, `close`.
+- **`fs`**: `fs.data`, `fs.tmp`, `fs.project`, `fs.external`, `fs.agentData`, `fs.picked` (`readText`, `writeText`, `readDir`, `stat`, `exists`, `delete`).
+- **`net.fetch(url, init)`**, **`process.run(program, args, options)`**, **`git`**, **`secrets`**, **`config`**, **`devices`**, **`system`**, **`terminals`**, **`clipboard`**, **`notifications`**, **`shell.open`**, **`l10n`**, **`scheduler`**, **`permissions`**.
+- **`env`**: `env.appVersion` (Octopus desktop version), `env.apiVersion` (`0`), `env.engineVersion` (independent Plugin Engine semver, currently `"2.0.0"`), `env.platform`, `env.language`, `env.isDev`, `env.onDidChangeLanguage(cb)`.
+
+### Plugin Engine Version Gating (`engines.engine`)
+
+Octopus versions its plugin runtime independently from the desktop app release via `PluginApi.CurrentEngineVersion` (currently `2.0.0`):
+
+```json
+"engines": {
+  "api": 0,
+  "engine": ">=2.0.0",
+  "octopus": ">=1.0.0"
+}
+```
+
+- `engines.api` (required, currently `0`): coarse manifest/protocol major.
+- `engines.engine` (recommended): semver range (`>=2.0.0`, `>=2.0.0 <3.0.0`, `^2.0.0`, etc.) checked against the host's dedicated Plugin Engine version (`1.0.0` = initial Jaunt runtime; `2.0.0` = MCP tools/servers, agent hooks, session control/telemetry, workbench layouts/status bar, bundled skills, terminal selection/independent themes).
+- `engines.octopus` (optional): semver range checked against the desktop app version when a plugin depends on a specific app build.
+- Malformed `engines.engine` ranges are manifest errors. Packages whose `engines.engine` range does not include the host's engine version are rejected at **install time** (`.octoplugin` / marketplace / deep link) before files are copied, and marked `Incompatible` if present on disk or in dev directories.

@@ -171,7 +171,8 @@ public sealed class RemoteGitService(RemoteClientRuntime runtime, string hostId)
         string repositoryRoot,
         string worktreePath,
         string? baseRef = null,
-        CancellationToken cancellationToken = default) =>
+        CancellationToken cancellationToken = default,
+        bool allowObjectWrites = true) =>
         Task.FromResult(new GitWorkspaceCleanupProbe(null, null, null, 0, false, false, false, false, 0, null, false, 0, StatusUnavailable: true));
 }
 

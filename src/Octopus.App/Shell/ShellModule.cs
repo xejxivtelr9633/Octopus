@@ -28,14 +28,20 @@ internal static class ShellModule
         services.AddSingleton<IProjectIconStore, ProjectIconStore>();
         services.AddSingleton<IDialogService, DialogService>();
         services.AddSingleton<IProjectService, ProjectService>();
+        services.AddSingleton<WorkbenchLayoutService>();
         services.AddSingleton<IItemLaunchService, ItemLaunchService>();
         services.AddSingleton<Octopus.App.Activity.IItemActivityService, Octopus.App.Activity.ItemActivityService>();
+        services.AddSingleton<Octopus.App.Activity.ISessionTelemetryService, Octopus.App.Activity.SessionTelemetryService>();
         services.AddSingleton<Octopus.App.Activity.ISubagentService, Octopus.App.Activity.SubagentService>();
         services.AddSingleton<IItemOpener, ItemOpener>();
         services.AddSingleton<Octopus.App.Files.Lsp.ILanguageServerManager, Octopus.App.Files.Lsp.LanguageServerManager>();
         services.AddSingleton<Octopus.App.Services.Workspaces.IGitHubTaskProvider, Octopus.App.Services.Workspaces.GhCliTaskProvider>();
+        services.AddSingleton<Octopus.App.Services.Forge.IPullRequestProvider, Octopus.App.Services.Forge.GhCliPullRequestProvider>();
+        services.AddSingleton<Octopus.App.Services.Forge.IPullRequestReviewSessionStore, Octopus.App.Services.Forge.PullRequestReviewSessionStore>();
         services.AddSingleton<Octopus.App.Services.Workspaces.IWorkspaceManager, Octopus.App.Services.Workspaces.WorkspaceManager>();
         services.AddSingleton<Octopus.App.Services.Workspaces.IWorkspaceCleanupService, Octopus.App.Services.Workspaces.WorkspaceCleanupService>();
+        services.AddSingleton<Octopus.App.Services.Workspaces.IWorkspaceConvergenceService, Octopus.App.Services.Workspaces.WorkspaceConvergenceService>();
+        services.AddSingleton<Octopus.App.Services.Sandboxes.SandboxLifecycleCoordinator>();
         // Terminal sessions by item id: they live apart from the tabs that show them (design/12-远程操作.md §4.1).
         services.AddSingleton<Octopus.Terminal.Avalonia.TerminalSessionRegistry>();
         services.AddSingleton<ITabContentRegistry, TabContentRegistry>();
@@ -45,11 +51,15 @@ internal static class ShellModule
         // Device side: the hosts this computer is paired with and the connections to them.
         services.AddSingleton<Octopus.App.Remote.RelayAccess>();
         services.AddSingleton<Octopus.App.Remote.CoWorkIntegrationService>();
+        services.AddSingleton<Octopus.App.Remote.ICoWorkIntegrationState>(p => p.GetRequiredService<Octopus.App.Remote.CoWorkIntegrationService>());
         services.AddSingleton<Octopus.Agents.Providers.ICoWorkProviderBridge>(p => p.GetRequiredService<Octopus.App.Remote.CoWorkIntegrationService>());
         services.AddSingleton<Octopus.App.Remote.RemoteClientRuntime>();
         services.AddSingleton<Octopus.App.Remote.RemoteProjects>();
         services.AddSingleton<Octopus.App.Remote.RemoteProjectAccess>();
+        services.AddSingleton<MarkdownImageCacheService>();
         services.AddSingleton<Octopus.App.Remote.RemoteHostRuntime>();
+        services.AddSingleton<Octopus.App.Remote.CloudAutoStartOptions>();
+        services.AddSingleton<Octopus.App.Remote.CloudAutoStartService>();
         services.AddSingleton<CloseConfirmation>();
 
         // View models
@@ -58,11 +68,15 @@ internal static class ShellModule
         services.AddSingleton<IWorkspaceCommands>(p => p.GetRequiredService<WorkspaceViewModel>());
         services.AddSingleton<DeviceSwitcherViewModel>();
         services.AddSingleton<Account.AccountViewModel>();
+        services.AddSingleton<Octopus.App.Plugins.Marketplace.PluginMarketplaceViewModel>();
         services.AddSingleton<ProjectRailViewModel>();
         services.AddSingleton<ProjectPanelViewModel>();
+        services.AddSingleton<CodexSidebarViewModel>();
         services.AddSingleton<LauncherViewModel>();
         services.AddSingleton<Octopus.App.StarPrompt.StarPromptOptions>();
         services.AddSingleton<Octopus.App.StarPrompt.StarPromptViewModel>();
+        services.AddSingleton<Octopus.App.CoWorkPrompt.CoWorkPromptOptions>();
+        services.AddSingleton<Octopus.App.CoWorkPrompt.CoWorkPromptViewModel>();
         services.AddSingleton<ShellViewModel>();
     }
 }

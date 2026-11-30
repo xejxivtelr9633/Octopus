@@ -1,4 +1,5 @@
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input.Platform;
@@ -7,12 +8,17 @@ using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.Threading;
 using Octopus.Core.Terminals;
+using Octopus.Terminal.Avalonia.CommandBlocks;
+using Octopus.Terminal.Avalonia.InlineImages;
 using TKCode.Terminal.Avalonia;
 using TKCode.Terminal.Core;
 using Cursor = Avalonia.Input.Cursor;
 using DragDrop = Avalonia.Input.DragDrop;
 using DragDropEffects = Avalonia.Input.DragDropEffects;
 using DragEventArgs = Avalonia.Input.DragEventArgs;
+using Key = Avalonia.Input.Key;
+using KeyEventArgs = Avalonia.Input.KeyEventArgs;
+using RoutingStrategies = Avalonia.Interactivity.RoutingStrategies;
 using StandardCursorType = Avalonia.Input.StandardCursorType;
 
 namespace Octopus.Terminal.Avalonia;
@@ -24,6 +30,7 @@ namespace Octopus.Terminal.Avalonia;
 public sealed class TerminalControl : Decorator
 {
     private static readonly FontFamily DefaultFont = new("Menlo, Cascadia Mono, Consolas, DejaVu Sans Mono, monospace");
+    private static readonly TerminalSize DefaultBackgroundGrid = new(80, 24, 0, 0);
 
     public static readonly StyledProperty<FontFamily> FontFamilyProperty =
         AvaloniaProperty.Register<TerminalControl, FontFamily>(nameof(FontFamily), DefaultFont);
@@ -40,8 +47,36 @@ public sealed class TerminalControl : Decorator
     public static readonly StyledProperty<string> ExitedMessageFormatProperty =
         AvaloniaProperty.Register<TerminalControl, string>(nameof(ExitedMessageFormat), "Process exited ({0}). Press Enter to restart.");
 
+    public static readonly StyledProperty<string> RecoveryMessageProperty =
+        AvaloniaProperty.Register<TerminalControl, string>(
+            nameof(RecoveryMessage),
+            "Collaboration paste was cancelled before submit. Clear the terminal prompt or restart, then confirm when input is clean.");
+
+    public static readonly StyledProperty<string> RecoveryFocusHintFormatProperty =
+        AvaloniaProperty.Register<TerminalControl, string>(
+            nameof(RecoveryFocusHintFormat),
+            "Press {0} to focus actions.");
+
+    public static readonly StyledProperty<string> RecoveryConfirmLabelProperty =
+        AvaloniaProperty.Register<TerminalControl, string>(nameof(RecoveryConfirmLabel), "Input is clean");
+
+    public static readonly StyledProperty<string> RecoveryRestartLabelProperty =
+        AvaloniaProperty.Register<TerminalControl, string>(nameof(RecoveryRestartLabel), "Restart");
+
     public static readonly StyledProperty<bool> ConfirmMultilinePasteProperty =
         AvaloniaProperty.Register<TerminalControl, bool>(nameof(ConfirmMultilinePaste), true);
+
+    public static readonly StyledProperty<bool> EnableInlineImagesProperty =
+        AvaloniaProperty.Register<TerminalControl, bool>(nameof(EnableInlineImages), true);
+
+    public static readonly StyledProperty<int> InlineImageMaxMemoryMbProperty =
+        AvaloniaProperty.Register<TerminalControl, int>(nameof(InlineImageMaxMemoryMb), 32);
+
+    public static readonly StyledProperty<int> InlineImageMaxSingleMbProperty =
+        AvaloniaProperty.Register<TerminalControl, int>(nameof(InlineImageMaxSingleMb), 8);
+
+    public static readonly StyledProperty<bool> EnableShellIntegrationProperty =
+        AvaloniaProperty.Register<TerminalControl, bool>(nameof(EnableShellIntegration), true);
 
     public static readonly StyledProperty<Control?> SearchBarProperty =
         AvaloniaProperty.Register<TerminalControl, Control?>(nameof(SearchBar));
@@ -56,6 +91,9 @@ public sealed class TerminalControl : Decorator
         AvaloniaProperty.RegisterDirect<TerminalControl, int?>(nameof(ExitCode), o => o.ExitCode);
 
     private readonly TerminalView _view = new() { Padding = 8, ClipToBounds = true };
+    private readonly TerminalInlineImageLayer _inlineImagesBelow;
+    private readonly TerminalInlineImageLayer _inlineImagesAbove;
+    private readonly TerminalCommandBlockLayer _commandBlocksLayer;
     private readonly ScrollBar _scrollBar = new()
     {
         Orientation = Orientation.Vertical,
@@ -76,10 +114,19 @@ public sealed class TerminalControl : Decorator
     };
     private readonly Border _messageBar;
     private readonly TextBlock _message = new() { TextWrapping = TextWrapping.Wrap };
+    private readonly Border _recoveryBar;
+    private readonly TextBlock _recoveryText = new() { TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+    private readonly Button _markCleanButton = new() { Name = "MarkInputCleanButton", Padding = new Thickness(10, 4), Focusable = true };
+    private readonly Button _restartRecoveryButton = new() { Name = "RestartTerminalRecoveryButton", Padding = new Thickness(10, 4), Focusable = true };
+    private TerminalSession? _displayedRecoverySession;
+    private TerminalPendingInputRecovery? _displayedRecovery;
+    private bool _restartingFromRecovery;
 
+    private Func<string, TerminalLaunch?>? _launchFactory;
     private LaunchSpec? _spec;
     private ITerminalConnectionFactory? _factory;
     private TerminalSession? _session;
+    private Action<long, string, TerminalExit>? _linkExitedHandler;
     // With a registry the session belongs to it (under _key) and outlives this control; without one it is the control's own.
     private TerminalSessionRegistry? _registry;
     private string? _key;
@@ -104,6 +151,7 @@ public sealed class TerminalControl : Decorator
     private long? _searchPosition;
     private bool _dark = true;
     private bool _startFailed;
+    private bool _startWhenHidden;
     private string? _title;
     private bool _isRunning;
     private int? _exitCode;
@@ -111,6 +159,12 @@ public sealed class TerminalControl : Decorator
     public TerminalControl()
     {
         _view.GlyphProviders.Add(RecordCircleGlyph.Instance);
+        _inlineImagesBelow = new TerminalInlineImageLayer(TerminalLayerPlacement.BelowText, () => _session?.InlineImages, () => EnableInlineImages);
+        _inlineImagesAbove = new TerminalInlineImageLayer(TerminalLayerPlacement.AboveText, () => _session?.InlineImages, () => EnableInlineImages);
+        _commandBlocksLayer = new TerminalCommandBlockLayer(() => _session?.CommandBlocks, () => EnableShellIntegration);
+        _view.Layers.Add(_inlineImagesBelow);
+        _view.Layers.Add(_inlineImagesAbove);
+        _view.Layers.Add(_commandBlocksLayer);
         _overlay = new SelectionOverlay(_view);
         _messageBar = new Border
         {
@@ -120,13 +174,47 @@ public sealed class TerminalControl : Decorator
             IsHitTestVisible = false,
             Child = _message,
         };
+        var recoveryButtons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(12, 0, 0, 0),
+            Children = { _markCleanButton, _restartRecoveryButton },
+        };
+        var recoveryLayout = new DockPanel { LastChildFill = true };
+        DockPanel.SetDock(recoveryButtons, Dock.Right);
+        recoveryLayout.Children.Add(recoveryButtons);
+        recoveryLayout.Children.Add(_recoveryText);
+        _recoveryBar = new Border
+        {
+            Name = "PendingInputRecoveryBar",
+            Padding = new Thickness(12, 6),
+            BorderThickness = new Thickness(0, 1, 0, 0),
+            IsVisible = false,
+            Child = recoveryLayout,
+        };
+        _markCleanButton.Click += (_, _) => OnMarkCleanButtonClicked();
+        _restartRecoveryButton.Click += (_, _) => _ = OnRestartRecoveryButtonClickedAsync();
+        _recoveryBar.AddHandler(KeyDownEvent, OnRecoveryBarKeyDown, RoutingStrategies.Tunnel);
+        ApplyRecoveryText();
         var surface = new Grid { Children = { _view, _overlay, _dropOverlay, _messageBar, _searchHost } };
+        Grid.SetRow(surface, 0);
+        Grid.SetColumn(surface, 0);
+        Grid.SetRow(_scrollBar, 0);
         Grid.SetColumn(_scrollBar, 1);
+        Grid.SetRow(_recoveryBar, 1);
+        Grid.SetColumn(_recoveryBar, 0);
+        Grid.SetColumnSpan(_recoveryBar, 2);
+        Grid.SetRow(_background, 0);
+        Grid.SetColumn(_background, 0);
+        Grid.SetRowSpan(_background, 2);
         Grid.SetColumnSpan(_background, 2);
         Child = new Grid
         {
+            RowDefinitions = new RowDefinitions("*,Auto"),
             ColumnDefinitions = new ColumnDefinitions("*,12"),
-            Children = { _background, surface, _scrollBar },
+            Children = { _background, surface, _scrollBar, _recoveryBar },
         };
         _scrollBar.ValueChanged += (_, e) =>
         {
@@ -166,8 +254,29 @@ public sealed class TerminalControl : Decorator
     /// <summary>Text shown after the process exited. <c>{0}</c> is the exit code. Meant to be localised.</summary>
     public string ExitedMessageFormat { get => GetValue(ExitedMessageFormatProperty); set => SetValue(ExitedMessageFormatProperty, value); }
 
+    /// <summary>Message shown in the recovery strip when a collaboration paste was cancelled before submit. Meant to be localised.</summary>
+    public string RecoveryMessage { get => GetValue(RecoveryMessageProperty); set => SetValue(RecoveryMessageProperty, value); }
+
+    /// <summary>Shortcut hint format appended to <see cref="RecoveryMessage"/> (<c>{0}</c> is the focus-recovery shortcut). Meant to be localised.</summary>
+    public string RecoveryFocusHintFormat { get => GetValue(RecoveryFocusHintFormatProperty); set => SetValue(RecoveryFocusHintFormatProperty, value); }
+
+    /// <summary>Label for the action that confirms terminal input is clean. Meant to be localised.</summary>
+    public string RecoveryConfirmLabel { get => GetValue(RecoveryConfirmLabelProperty); set => SetValue(RecoveryConfirmLabelProperty, value); }
+
+    /// <summary>Label for the action that restarts the terminal from the recovery strip. Meant to be localised.</summary>
+    public string RecoveryRestartLabel { get => GetValue(RecoveryRestartLabelProperty); set => SetValue(RecoveryRestartLabelProperty, value); }
+
     /// <summary>Ask before pasting text with more than one line (not needed when the program uses bracketed paste).</summary>
     public bool ConfirmMultilinePaste { get => GetValue(ConfirmMultilinePasteProperty); set => SetValue(ConfirmMultilinePasteProperty, value); }
+
+    /// <summary>Whether Kitty graphics and iTerm2 (OSC 1337) inline images are rendered.</summary>
+    public bool EnableInlineImages { get => GetValue(EnableInlineImagesProperty); set => SetValue(EnableInlineImagesProperty, value); }
+
+    /// <summary>Per-terminal memory cap (MB) for inline image LRU cache.</summary>
+    public int InlineImageMaxMemoryMb { get => GetValue(InlineImageMaxMemoryMbProperty); set => SetValue(InlineImageMaxMemoryMbProperty, value); }
+
+    /// <summary>Maximum decoded size (MB) allowed for a single inline image.</summary>
+    public int InlineImageMaxSingleMb { get => GetValue(InlineImageMaxSingleMbProperty); set => SetValue(InlineImageMaxSingleMbProperty, value); }
 
     /// <summary>
     /// Shows the confirmation for a multi-line paste and returns true to paste. Without one the text is pasted
@@ -232,11 +341,66 @@ public sealed class TerminalControl : Decorator
     /// <summary>The process exited. The argument is the exit code.</summary>
     public event EventHandler<int?>? Exited;
 
+    /// <summary>A link owned by this control exited, carrying its originating generation and link identifier.</summary>
+    public event EventHandler<TerminalLinkExitedEventArgs>? LinkExited;
+
+    /// <summary>Starting the process failed. The argument is the failure.</summary>
+    public event EventHandler<Exception>? StartFailed;
+
     /// <summary>The program rang the bell.</summary>
     public event EventHandler? Bell;
 
+    public bool EnableShellIntegration
+    {
+        get => GetValue(EnableShellIntegrationProperty);
+        set => SetValue(EnableShellIntegrationProperty, value);
+    }
+
+    /// <summary>Raised when the user right-clicks a tracked command block (for context menu actions).</summary>
+    public event EventHandler<TerminalCommandBlock>? CommandBlockContextRequested;
+
+    public async Task<bool> CopyBlockOutputAsync(long blockId)
+    {
+        var text = _session?.ReadBlockOutput(blockId);
+        if (string.IsNullOrEmpty(text)) return false;
+        await SetClipboardTextAsync(text).ConfigureAwait(true);
+        return true;
+    }
+
+    public bool RerunCommandBlock(long blockId) => _session?.RerunBlock(blockId) == true;
+    public bool ToggleCommandBlockCollapse(long blockId) => _session?.CommandBlocks.ToggleCollapse(blockId) == true;
+    public bool JumpToPreviousFailedCommand() => _session?.JumpToPreviousFailedCommand() == true;
+
+    public void SearchInCommandBlock(long blockId)
+    {
+        OpenSearch();
+        var block = _session?.CommandBlocks.FindById(blockId);
+        if (block is not null && !string.IsNullOrWhiteSpace(block.CommandLine))
+        {
+            SetSearchQuery(block.CommandLine);
+        }
+    }
+
     /// <summary>A new frame was rendered in the terminal viewport.</summary>
     public event EventHandler? FrameUpdated;
+
+    /// <summary>
+    /// Active recovery state when a bracketed collaboration paste was cancelled before submit on the live link, or
+    /// null when input is clean or no link is running.
+    /// </summary>
+    public TerminalPendingInputRecovery? PendingInputRecovery => _session?.GetPendingInputRecovery();
+
+    /// <summary>Pending cancelled-paste recovery state changed (entered or cleared).</summary>
+    public event EventHandler? PendingInputRecoveryChanged;
+
+    /// <summary>Explicitly confirms terminal input is clean for the active session, unfencing collaboration.</summary>
+    public bool MarkInputClean()
+    {
+        if (_session is not { } session) return false;
+        var cleared = session.MarkInputClean();
+        if (Dispatcher.UIThread.CheckAccess()) UpdateRecoveryBar();
+        return cleared;
+    }
 
     /// <summary>
     /// Runs <paramref name="spec"/>. Safe to call before the control has been laid out: the process starts once the
@@ -250,7 +414,17 @@ public sealed class TerminalControl : Decorator
     /// on another device before this control existed) is shown as it is, and <paramref name="spec"/> is not started a
     /// second time. Calling this again on a control that shows a session replaces that session with a new run.
     /// </summary>
-    public void Start(LaunchSpec spec, ITerminalConnectionFactory factory, TerminalSessionRegistry? registry, string? key)
+    public void Start(LaunchSpec spec, ITerminalConnectionFactory factory, TerminalSessionRegistry? registry, string? key, bool startWhenHidden = false) =>
+        Start(_ => new TerminalLaunch(spec), factory, registry, key, initialSpec: spec, startWhenHidden: startWhenHidden);
+
+    /// <summary>
+    /// Starts the terminal using a deferred launch factory invoked only when a new process is started (not on registry
+    /// reattach), keeping per-process credential leases bound to the process lifetime.
+    /// </summary>
+    public void Start(Func<string, TerminalLaunch?> launchFactory, ITerminalConnectionFactory factory, TerminalSessionRegistry? registry = null, string? key = null, bool startWhenHidden = false) =>
+        Start(launchFactory, factory, registry, key, initialSpec: null, startWhenHidden: startWhenHidden);
+
+    private void Start(Func<string, TerminalLaunch?> launchFactory, ITerminalConnectionFactory factory, TerminalSessionRegistry? registry, string? key, LaunchSpec? initialSpec, bool startWhenHidden)
     {
         var old = _session;
         var (oldRegistry, oldKey) = (_registry, _key);
@@ -260,9 +434,11 @@ public sealed class TerminalControl : Decorator
             _ = oldRegistry is not null && oldKey is not null ? oldRegistry.CloseAsync(oldKey, old) : old.DisposeAsync().AsTask();
         }
         (_registry, _key) = registry is not null && key is not null ? (registry, key) : (null, null);
-        _spec = spec;
+        _launchFactory = launchFactory;
+        _spec = initialSpec;
         _factory = factory;
         _startFailed = false;
+        _startWhenHidden = startWhenHidden;
         Title = null;
         ExitCode = null;
         IsRunning = false;
@@ -270,11 +446,18 @@ public sealed class TerminalControl : Decorator
         TryStartSession();
     }
 
+    /// <summary>Starts the configured session immediately with a default grid even before the control has layout bounds.</summary>
+    public void EnsureStartedWhenHidden()
+    {
+        _startWhenHidden = true;
+        TryStartSession();
+    }
+
     /// <summary>Restarts the same command (after it exited, or replacing the running process).</summary>
     public async Task RestartAsync()
     {
-        if (_spec is null || _factory is null) return;
-        if (_session is null)
+        if (_launchFactory is null || _factory is null) return;
+        if (_session is not { } session)
         {
             _startFailed = false;
             HideMessage();
@@ -285,13 +468,22 @@ public sealed class TerminalControl : Decorator
         ExitCode = null;
         try
         {
-            await _session.RestartAsync();
-            IsRunning = _session.IsRunning;
+            await session.RestartAsync();
+            if (ReferenceEquals(_session, session))
+            {
+                _spec = session.Spec;
+                IsRunning = session.IsRunning;
+                UpdateRecoveryBar();
+            }
         }
         catch (Exception ex)
         {
-            ShowMessage(ex.Message);
-            IsRunning = false;
+            if (ReferenceEquals(_session, session))
+            {
+                ShowMessage(ex.Message);
+                IsRunning = false;
+                UpdateRecoveryBar();
+            }
         }
     }
 
@@ -301,8 +493,10 @@ public sealed class TerminalControl : Decorator
         var session = _session;
         var (registry, key) = (_registry, _key);
         DetachSession();
+        _launchFactory = null;
         _spec = null;
         _factory = null;
+        _startWhenHidden = false;
         (_registry, _key) = (null, null);
         IsRunning = false;
         if (session is null) return;
@@ -350,6 +544,15 @@ public sealed class TerminalControl : Decorator
 
     /// <summary>Gives the keyboard focus to the terminal.</summary>
     public void FocusTerminal() => _view.Focus();
+
+    /// <summary>Moves keyboard focus to the recovery strip's primary action when the strip is visible.</summary>
+    public bool FocusRecovery()
+    {
+        if (!_recoveryBar.IsVisible) return false;
+        if (_markCleanButton.IsEffectivelyEnabled && _markCleanButton.Focus()) return true;
+        if (_restartRecoveryButton.IsEffectivelyEnabled && _restartRecoveryButton.Focus()) return true;
+        return false;
+    }
 
     /// <summary>True when the foreground process in the terminal is not the shell itself (ask before closing).</summary>
     public Task<bool> HasRunningChildAsync() => _session?.HasRunningChildAsync() ?? Task.FromResult(false);
@@ -463,6 +666,14 @@ public sealed class TerminalControl : Decorator
         base.OnPropertyChanged(change);
         if (change.Property == IsVisibleProperty) _session?.SetVisible(IsOnScreen());
         if (change.Property == SearchBarProperty) _searchHost.Child = SearchBar;
+        if (change.Property == RecoveryMessageProperty
+            || change.Property == RecoveryFocusHintFormatProperty
+            || change.Property == RecoveryConfirmLabelProperty
+            || change.Property == RecoveryRestartLabelProperty
+            || change.Property == KeymapProperty)
+        {
+            ApplyRecoveryText();
+        }
         if (change.Property == FontFamilyProperty)
         {
             _view.FontFamily = FontFamily;
@@ -473,7 +684,36 @@ public sealed class TerminalControl : Decorator
             _view.FontSize = FontSize;
             RefitGrid();
         }
+        else if (change.Property == EnableInlineImagesProperty
+            || change.Property == InlineImageMaxMemoryMbProperty
+            || change.Property == InlineImageMaxSingleMbProperty)
+        {
+            ApplyInlineImageSettings();
+        }
+        else if (change.Property == EnableShellIntegrationProperty)
+        {
+            if (_session is { } session) session.EnableShellIntegration = EnableShellIntegration;
+            _view.InvalidateVisual();
+        }
     }
+
+    private void ApplyInlineImageSettings()
+    {
+        if (_session is { } session)
+        {
+            session.InlineImages.MaxMemoryBytes = Math.Clamp(InlineImageMaxMemoryMb, 4, 256) * 1024L * 1024L;
+            session.InlineImages.MaxSingleImageBytes = Math.Clamp(InlineImageMaxSingleMb, 1, 64) * 1024L * 1024L;
+            session.EnableInlineImages = EnableInlineImages;
+        }
+        if (!EnableInlineImages)
+        {
+            _inlineImagesBelow.ClearBitmaps();
+            _inlineImagesAbove.ClearBitmaps();
+        }
+        _view.InvalidateVisual();
+    }
+
+    private void OnInlineImagesChanged() => Dispatcher.UIThread.Post(() => _view.InvalidateVisual(), DispatcherPriority.Render);
 
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
@@ -538,29 +778,51 @@ public sealed class TerminalControl : Decorator
 
     private void TryStartSession()
     {
-        if (_session is not null || _startFailed || _spec is null || _factory is null) return;
-        if (_view.Bounds is not { Width: > 0, Height: > 0 } bounds || TopLevel.GetTopLevel(this) is null) return;
-        var grid = _view.GridSizeFor(bounds.Size);
-        if (grid.Columns < 2) return;
+        if (_session is not null || _startFailed || _launchFactory is null || _factory is null) return;
+        TerminalSize grid;
+        if (_view.Bounds is { Width: > 0, Height: > 0 } bounds && TopLevel.GetTopLevel(this) is not null)
+        {
+            grid = _view.GridSizeFor(bounds.Size);
+            if (grid.Columns < 2) return;
+        }
+        else if (_startWhenHidden)
+        {
+            grid = DefaultBackgroundGrid;
+        }
+        else
+        {
+            return;
+        }
 
-        TerminalSession session;
+        TerminalSession? session;
         var created = true;
         try
         {
             if (_registry is not null && _key is not null)
             {
-                session = _registry.GetOrStart(_key, _spec, _factory, grid, TerminalPalettes.For(_dark),
+                session = _registry.TryGetOrStart(_key, _launchFactory, _factory, grid, TerminalPalettes.For(_dark),
                     TerminalPalettes.SchemeFor(_dark), Math.Max(100, ScrollbackLines), out created);
             }
             else
             {
-                session = new TerminalSession(_spec, _factory, grid, TerminalPalettes.For(_dark),
+                var ownedSession = new TerminalSession(_launchFactory, _factory, grid, TerminalPalettes.For(_dark),
                     TerminalPalettes.SchemeFor(_dark), Math.Max(100, ScrollbackLines), IsOnScreen)
                 { IsMirror = IsMirror };
-                try { session.Start(); }
+                try
+                {
+                    if (ownedSession.TryStart())
+                    {
+                        session = ownedSession;
+                    }
+                    else
+                    {
+                        _ = ownedSession.DisposeAsync().AsTask();
+                        session = null;
+                    }
+                }
                 catch
                 {
-                    _ = session.DisposeAsync().AsTask();
+                    _ = ownedSession.DisposeAsync().AsTask();
                     throw;
                 }
             }
@@ -570,16 +832,36 @@ public sealed class TerminalControl : Decorator
             _startFailed = true;
             IsRunning = false;
             ShowMessage(ex.Message);
+            StartFailed?.Invoke(this, ex);
             return;
         }
+        if (session is null)
+        {
+            _startFailed = true;
+            IsRunning = false;
+            return;
+        }
+        _spec = session.Spec;
         session.FrameReady += OnFrame;
         session.TitleChanged += OnTitle;
         session.Bell += OnBell;
-        session.Exited += OnExited;
+        Action<long, string, TerminalExit> linkExitedHandler = (generation, linkId, exit) =>
+        {
+            if (!ReferenceEquals(_session, session)) return;
+            OnLinkExited(session, generation, linkId, exit);
+        };
+        _linkExitedHandler = linkExitedHandler;
+        session.LinkExited += linkExitedHandler;
         session.SizeOwnerChanged += OnSizeOwnerChanged;
+        session.PendingInputRecoveryChanged += OnPendingInputRecoveryChanged;
+        session.InlineImages.Changed += OnInlineImagesChanged;
+        session.CommandBlocks.Changed += OnCommandBlocksChanged;
         _session = session;
-        _router = new TerminalInputRouter(session, () => Keymap, GetClipboardTextAsync, SaveClipboardImageAsync, SetClipboardTextAsync, AllowPasteAsync, OpenSearch);
+        session.EnableShellIntegration = EnableShellIntegration;
+        ApplyInlineImageSettings();
+        _router = new TerminalInputRouter(session, () => Keymap, GetClipboardTextAsync, SaveClipboardImageAsync, SetClipboardTextAsync, AllowPasteAsync, OpenSearch, FocusRecovery);
         IsRunning = session.IsRunning;
+        UpdateRecoveryBar();
         if (!created)
         {
             // It ran before this control existed: take what it has (its program's title, how it ended) and give it this
@@ -600,13 +882,25 @@ public sealed class TerminalControl : Decorator
             session.FrameReady -= OnFrame;
             session.TitleChanged -= OnTitle;
             session.Bell -= OnBell;
-            session.Exited -= OnExited;
+            if (_linkExitedHandler is { } linkExitedHandler)
+            {
+                session.LinkExited -= linkExitedHandler;
+                _linkExitedHandler = null;
+            }
             session.SizeOwnerChanged -= OnSizeOwnerChanged;
+            session.PendingInputRecoveryChanged -= OnPendingInputRecoveryChanged;
+            session.InlineImages.Changed -= OnInlineImagesChanged;
+            session.CommandBlocks.Changed -= OnCommandBlocksChanged;
             session.SetViewer(null);
         }
+        _inlineImagesBelow.ClearBitmaps();
+        _inlineImagesAbove.ClearBitmaps();
         _router?.Dispose();
         _router = null;
         _session = null;
+        _displayedRecoverySession = null;
+        _displayedRecovery = null;
+        _recoveryBar.IsVisible = false;
         _view.Snapshot = null;
         _frame = null;
         _scrollBar.IsVisible = false;
@@ -666,7 +960,19 @@ public sealed class TerminalControl : Decorator
 
     private void OnBell() => Bell?.Invoke(this, EventArgs.Empty);
 
-    private void OnExited(TerminalExit exit) => Exited?.Invoke(this, ShowExit(exit));
+    private void OnLinkExited(TerminalSession session, long generation, string linkId, TerminalExit exit)
+    {
+        var isCurrentLink = ReferenceEquals(_session, session)
+            && session.Generation == generation
+            && string.Equals(session.CurrentLinkId, linkId, StringComparison.Ordinal);
+        var code = exit.ExitCode ?? (exit.Signal is { } s ? 128 + s : null);
+        if (isCurrentLink)
+        {
+            ShowExit(exit);
+            Exited?.Invoke(this, code);
+        }
+        LinkExited?.Invoke(this, new TerminalLinkExitedEventArgs(session, generation, linkId, code, isCurrentLink));
+    }
 
     private int? ShowExit(TerminalExit exit)
     {
@@ -682,6 +988,120 @@ public sealed class TerminalControl : Decorator
     {
         if (_session is { SizeOwner: null }) RecomputeGrid();
     });
+
+    private void OnPendingInputRecoveryChanged() => Dispatcher.UIThread.Post(() =>
+    {
+        UpdateRecoveryBar();
+        PendingInputRecoveryChanged?.Invoke(this, EventArgs.Empty);
+    });
+
+    private void ApplyRecoveryText()
+    {
+        var shortcut = Keymap?.FormatShortcut(TerminalShortcut.FocusRecovery);
+        var hint = FormatRecoveryFocusHint(RecoveryFocusHintFormat, shortcut);
+        var message = CombineRecoveryMessage(RecoveryMessage, hint);
+        var confirmLabel = RecoveryConfirmLabel;
+        var restartLabel = RecoveryRestartLabel;
+        _recoveryText.Text = message;
+        _markCleanButton.Content = confirmLabel;
+        _restartRecoveryButton.Content = restartLabel;
+        AutomationProperties.SetName(_recoveryBar, message);
+        AutomationProperties.SetName(_markCleanButton, confirmLabel);
+        AutomationProperties.SetName(_restartRecoveryButton, restartLabel);
+        ToolTip.SetTip(_markCleanButton, hint);
+    }
+
+    private static string? FormatRecoveryFocusHint(string? format, string? shortcut)
+    {
+        if (string.IsNullOrWhiteSpace(format) || string.IsNullOrWhiteSpace(shortcut)) return null;
+        return format.Contains("{0}", StringComparison.Ordinal)
+            ? string.Format(format, shortcut)
+            : format;
+    }
+
+    private static string CombineRecoveryMessage(string? message, string? hint)
+    {
+        if (string.IsNullOrWhiteSpace(hint)) return message ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(message)) return hint;
+        return message.EndsWith('。') ? message + hint : $"{message} {hint}";
+    }
+
+    private void OnRecoveryBarKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            FocusTerminal();
+        }
+    }
+
+    private void UpdateRecoveryBar()
+    {
+        var session = _session;
+        var recovery = session?.GetPendingInputRecovery();
+        if (session is null || recovery is null)
+        {
+            _displayedRecoverySession = null;
+            _displayedRecovery = null;
+            _recoveryBar.IsVisible = false;
+            return;
+        }
+        _displayedRecoverySession = session;
+        _displayedRecovery = recovery;
+        _restartRecoveryButton.IsEnabled = !_restartingFromRecovery;
+        _recoveryBar.IsVisible = true;
+    }
+
+    private void OnMarkCleanButtonClicked()
+    {
+        var session = _session;
+        if (session is null
+            || !ReferenceEquals(_displayedRecoverySession, session)
+            || _displayedRecovery is not { } displayed)
+        {
+            UpdateRecoveryBar();
+            return;
+        }
+        if (session.MarkInputClean(displayed.RecoveryId))
+        {
+            UpdateRecoveryBar();
+            FocusTerminal();
+        }
+        else
+        {
+            UpdateRecoveryBar();
+        }
+    }
+
+    private async Task OnRestartRecoveryButtonClickedAsync()
+    {
+        if (_restartingFromRecovery) return;
+        var session = _session;
+        if (session is null
+            || !ReferenceEquals(_displayedRecoverySession, session)
+            || _displayedRecovery is not { } displayed
+            || session.GetPendingInputRecovery()?.RecoveryId != displayed.RecoveryId)
+        {
+            UpdateRecoveryBar();
+            return;
+        }
+        _restartingFromRecovery = true;
+        _restartRecoveryButton.IsEnabled = false;
+        try
+        {
+            await RestartAsync();
+            if (ReferenceEquals(_session, session) && IsRunning)
+            {
+                FocusTerminal();
+            }
+        }
+        finally
+        {
+            _restartingFromRecovery = false;
+            _restartRecoveryButton.IsEnabled = true;
+            UpdateRecoveryBar();
+        }
+    }
 
     /// <summary>
     /// The person is using this view: the terminal takes this view's size again if a view on another device had it
@@ -726,10 +1146,23 @@ public sealed class TerminalControl : Decorator
                     _hoverCell = e.Cell;
                     _lastLinkHeld = held;
                     SetHover(held ? FindLink(e.Cell) : null);
+                    UpdateCommandBlockTooltip(e.Cell);
                 }
                 break;
             case TerminalPointerKind.Press when e.Mouse.Button == MouseButton.Left && !held:
                 ReclaimSize();
+                if (TryToggleCommandBlockAtGutter(e))
+                {
+                    e.Handled = true;
+                    return;
+                }
+                break;
+            case TerminalPointerKind.Press when e.Mouse.Button == MouseButton.Right:
+                if (TryRaiseCommandBlockContext(e))
+                {
+                    e.Handled = true;
+                    return;
+                }
                 break;
             case TerminalPointerKind.Press when e.Mouse.Button == MouseButton.Left && held:
                 if (FindLink(e.Cell) is { } link)
@@ -756,6 +1189,60 @@ public sealed class TerminalControl : Decorator
                 return;
         }
         _router?.HandlePointer(e);
+    }
+
+    private void OnCommandBlocksChanged(object? sender, EventArgs e) => OnInlineImagesChanged();
+
+    private TerminalCommandBlock? CommandBlockAtCell(ViewportPoint cell)
+    {
+        if (!EnableShellIntegration || _frame is not { } frame || _session is not { } session || !session.CommandBlocks.HasBlocks)
+            return null;
+        return session.CommandBlocks.BlockAtAbsoluteRow(frame.Scrollbar.Offset + cell.Row);
+    }
+
+    private bool TryToggleCommandBlockAtGutter(TerminalPointerEventArgs e)
+    {
+        if (e.Cell.Column > 0) return false;
+        var block = CommandBlockAtCell(e.Cell);
+        if (block is null || block.OutputStartRow is null) return false;
+        // Toggle when clicking the gutter bar (column 0 on prompt row or any collapsed output row).
+        var absRow = _frame!.Scrollbar.Offset + e.Cell.Row;
+        if (absRow == block.PromptRow || block.IsCollapsed)
+        {
+            return _session?.CommandBlocks.ToggleCollapse(block.Id) == true;
+        }
+        return false;
+    }
+
+    private bool TryRaiseCommandBlockContext(TerminalPointerEventArgs e)
+    {
+        if (CommandBlockContextRequested is null) return false;
+        var block = CommandBlockAtCell(e.Cell);
+        if (block is null) return false;
+        CommandBlockContextRequested.Invoke(this, block);
+        return true;
+    }
+
+    private void UpdateCommandBlockTooltip(ViewportPoint cell)
+    {
+        if (cell.Column > 1 || !EnableShellIntegration)
+        {
+            ToolTip.SetTip(_view, null);
+            return;
+        }
+        var block = CommandBlockAtCell(cell);
+        if (block is null)
+        {
+            ToolTip.SetTip(_view, null);
+            return;
+        }
+        var status = block.IsRunning
+            ? "Running"
+            : (block.ExitCode is { } code ? $"Exit {code}" : block.State.ToString());
+        var tip = string.IsNullOrWhiteSpace(block.CommandLine)
+            ? status
+            : $"{block.CommandLine} ({status})";
+        ToolTip.SetTip(_view, tip);
     }
 
     private LinkHit? FindLink(ViewportPoint cell) =>
@@ -828,11 +1315,16 @@ public sealed class TerminalControl : Decorator
     {
         var palette = TerminalPalettes.For(_dark);
         var fg = ToColor(palette.Foreground);
-        _background.Background = new global::Avalonia.Media.Immutable.ImmutableSolidColorBrush(ToColor(palette.Background));
+        var bgOpacity = TerminalPalettes.BackgroundOpacityFor(_dark);
+        _background.Background = new global::Avalonia.Media.Immutable.ImmutableSolidColorBrush(ToColor(palette.Background), bgOpacity);
         _dropOverlay.Background = new global::Avalonia.Media.Immutable.ImmutableSolidColorBrush(fg, 0.06);
         _dropOverlay.BorderBrush = new global::Avalonia.Media.Immutable.ImmutableSolidColorBrush(fg, 0.45);
         _messageBar.Background = new global::Avalonia.Media.Immutable.ImmutableSolidColorBrush(fg, 0.14);
         _message.Foreground = new global::Avalonia.Media.Immutable.ImmutableSolidColorBrush(fg);
+        _recoveryBar.Background = new global::Avalonia.Media.Immutable.ImmutableSolidColorBrush(ToColor(palette.Background));
+        _recoveryBar.BorderBrush = new global::Avalonia.Media.Immutable.ImmutableSolidColorBrush(fg, 0.35);
+        _recoveryText.Foreground = new global::Avalonia.Media.Immutable.ImmutableSolidColorBrush(fg);
+        _overlay.SetSelectionColor(TerminalPalettes.SelectionColorFor(_dark));
     }
 
     private void OnDragOver(object? sender, DragEventArgs e)
@@ -901,4 +1393,14 @@ public sealed class TerminalPathActivatedEventArgs(string path, int? line, int? 
     public string Path { get; } = path;
     public int? Line { get; } = line;
     public int? Column { get; } = column;
+}
+
+/// <summary>Exit event for a specific terminal link generation (see <see cref="TerminalControl.LinkExited"/>).</summary>
+public sealed class TerminalLinkExitedEventArgs(TerminalSession session, long generation, string linkId, int? exitCode, bool isCurrentLink) : EventArgs
+{
+    public TerminalSession Session { get; } = session;
+    public long Generation { get; } = generation;
+    public string LinkId { get; } = linkId;
+    public int? ExitCode { get; } = exitCode;
+    public bool IsCurrentLink { get; } = isCurrentLink;
 }

@@ -17,11 +17,17 @@ public sealed class PluginsDocument
     public PluginRecord? Find(string id) => Plugins.GetValueOrDefault(id);
 }
 
-/// <summary><c>&lt;plugin id&gt;/&lt;theme id&gt;</c> per appearance; null is Octopus's own theme.</summary>
+/// <summary>
+/// <c>&lt;plugin id&gt;/&lt;theme id&gt;</c> per appearance; null is Octopus's own theme.
+/// <see cref="TerminalLight"/> and <see cref="TerminalDark"/> optionally override only the terminal palette
+/// independently of the UI theme (<c>null</c> follows the active UI theme; <c>"__default__"</c> forces Octopus's built-in terminal palette).
+/// </summary>
 public sealed class PluginThemeChoice
 {
     public string? Light { get; set; }
     public string? Dark { get; set; }
+    public string? TerminalLight { get; set; }
+    public string? TerminalDark { get; set; }
 }
 
 public sealed class PluginRecord
@@ -33,6 +39,10 @@ public sealed class PluginRecord
     public DateTimeOffset? InstalledAt { get; set; }
     /// <summary>Permission key (see <see cref="PermissionRequest.Key"/>) → granted access, e.g. <c>"read"</c> or <c>"granted"</c>.</summary>
     public Dictionary<string, string> Grants { get; set; } = [];
+    /// <summary>Scope-bound permission grants accepted by the user (mode, paths/globs/hosts/programs, exclusions).</summary>
+    public List<PluginPermissionGrant> ScopedGrants { get; set; } = [];
+    /// <summary>Scope-bound permission requests the user declined (mode, paths/globs/hosts/programs, exclusions).</summary>
+    public List<PluginPermissionGrant> ScopedDenied { get; set; } = [];
     /// <summary>Granted locations: external paths, agent data directories, paths picked in a file dialog.</summary>
     public List<PluginPathGrant> PathGrants { get; set; } = [];
     /// <summary>Permission keys the user turned down; not asked again.</summary>
@@ -42,6 +52,13 @@ public sealed class PluginRecord
     /// <summary>Recent crash times, for the restart back-off.</summary>
     public List<DateTimeOffset> Crashes { get; set; } = [];
 }
+
+/// <summary>One accepted or declined permission entry bound to its mode, scope details, and exclusions.</summary>
+public sealed record PluginPermissionGrant(
+    string Key,
+    string? Access = null,
+    IReadOnlyList<string>? Details = null,
+    IReadOnlyList<string>? Exclude = null);
 
 /// <param name="Scope"><c>external</c>, <c>agentData</c> or <c>picked</c>.</param>
 /// <param name="Agent">For <c>agentData</c>: the agent whose directory this is.</param>

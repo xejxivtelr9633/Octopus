@@ -13,14 +13,17 @@
              xmlns:chrome="using:Octopus.App.Shell.Chrome"
              xmlns:account="using:Octopus.App.Account"
              xmlns:plugins="using:Octopus.App.Plugins"
+             xmlns:marketplace="using:Octopus.App.Plugins.Marketplace"
              xmlns:star="using:Octopus.App.StarPrompt"
+             xmlns:cowork="using:Octopus.App.CoWorkPrompt"
              xmlns:updates="using:Octopus.App.Updates"
              xmlns:vm="using:Octopus.App.Shell"
              x:Class="Octopus.App.Shell.ShellView"
              x:DataType="vm:ShellViewModel">
-    <Grid x:Name="Root" Background="{arc:ArcDesignTokenResource SurfaceMuted}">
+    <Grid x:Name="Root" Background="{DynamicResource OctopusThemeWindowBackground}">
         <appearance:ThemeAmbientGridOverlay />
-        <Grid x:Name="Main">
+        <Grid x:Name="ShellFrame" RowDefinitions="*,Auto,Auto">
+        <Grid x:Name="Main" Grid.Row="0">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="0" />
                 <ColumnDefinition Width="Auto" />
@@ -32,6 +35,18 @@
             <!-- Left column: the traffic-light row, then the project rail and the project panel. -->
             <!-- The clip is what the slide animation narrows; the area inside keeps its full width meanwhile (ShellView.axaml.cs). -->
             <Border x:Name="LeftClip" ClipToBounds="True">
+            <Border x:Name="SidebarIsland"
+                    Classes="chrome-island"
+                    Margin="{DynamicResource OctopusThemeSidebarIslandMargin}"
+                    CornerRadius="{DynamicResource OctopusThemeIslandCornerRadius}"
+                    BorderThickness="{DynamicResource OctopusThemeIslandBorderThickness}"
+                    BorderBrush="{DynamicResource OctopusThemeSideBarBorder}"
+                    Background="{DynamicResource OctopusThemeSideBarBackground}"
+                    ClipToBounds="True">
+            <Panel>
+            <appearance:ThemeGlassBackdrop CornerRadius="{DynamicResource OctopusThemeIslandRadiusValue}"
+                                           BlurSigma="0"
+                                           SheenOpacity="0.82" />
             <Grid x:Name="LeftArea" RowDefinitions="Auto,*" HorizontalAlignment="Stretch" ClipToBounds="True">
                 <Grid x:Name="SidebarLead" Height="{DynamicResource OctopusTopRowHeight}" ColumnDefinitions="Auto,*,Auto" Margin="0,0,6,0">
                     <Border Width="{Binding LeftInset}" />
@@ -40,40 +55,70 @@
                                RenderOptions.BitmapInterpolationMode="HighQuality" />
                         <TextBlock Classes="body" FontWeight="SemiBold" VerticalAlignment="Center" Text="Octopus" />
                     </StackPanel>
-                    <arc:Button Grid.Column="2" Classes="icon" Variant="Ghost" VerticalAlignment="Center"
-                                Command="{Binding ToggleSidebarCommand}"
-                                AutomationProperties.Name="{l:AppLangResource ToggleSidebar}"
-                                arc:Tooltip.Tip="{l:AppLangResource ToggleSidebar}" arc:Tooltip.Side="Bottom">
-                        <lucide:LucideIcon Kind="PanelLeftClose" Size="{DynamicResource OctopusTopIconSize}" />
-                    </arc:Button>
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+                        <arc:Button Classes="icon" Variant="Ghost" VerticalAlignment="Center"
+                                    Command="{Binding ToggleSidebarCommand}"
+                                    AutomationProperties.Name="{l:AppLangResource ToggleSidebar}"
+                                    arc:Tooltip.Tip="{l:AppLangResource ToggleSidebar}" arc:Tooltip.Side="Bottom">
+                            <lucide:LucideIcon Kind="PanelLeftClose" Size="{DynamicResource OctopusTopIconSize}" />
+                        </arc:Button>
+                    </StackPanel>
                 </Grid>
                 <Grid Grid.Row="1" ColumnDefinitions="Auto,*">
-                    <Border BorderThickness="0,0,1,0" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}">
+                    <Border IsVisible="{Binding ShowActivityBar}" BorderThickness="0,0,1,0" BorderBrush="{DynamicResource OctopusThemeActivityBarBorder}">
                         <sidebar:ProjectRailView DataContext="{Binding Rail}" />
                     </Border>
-                    <Panel Grid.Column="1" IsVisible="{Binding !IsBotMode}">
+                    <Panel Grid.Column="1" IsVisible="{Binding ShowClassicProjectSidebar}">
                         <sidebar:ProjectPanelView DataContext="{Binding Panel}" />
                     </Panel>
-                    <Panel Grid.Column="1" IsVisible="{Binding IsBotMode}">
+                    <Panel Grid.Column="1" IsVisible="{Binding ShowCodexProjectSidebar}">
+                        <sidebar:CodexSidebarView x:Name="CodexSidebar" DataContext="{Binding CodexSidebar}" />
+                    </Panel>
+                    <Panel Grid.Column="1" IsVisible="{Binding ShowPluginSidebarLayout}">
+                        <ContentControl x:Name="PluginSidebarLayoutHost" />
+                    </Panel>
+                    <Panel Grid.Column="1" IsVisible="{Binding ShowBotSidebar}">
                         <bots:BotPanelView x:Name="BotPanel" DataContext="{Binding BotPanel}" />
+                    </Panel>
+                    <Panel Grid.Column="1" IsVisible="{Binding IsPluginMarketplaceMode}">
+                        <marketplace:PluginMarketplaceSidebarView DataContext="{Binding PluginMarketplace}" />
                     </Panel>
                 </Grid>
             </Grid>
+            <appearance:ThemeGlassRimOverlay CornerRadius="{DynamicResource OctopusThemeIslandRadiusValue}" IntensityScale="0.92" />
+            </Panel>
+            </Border>
             </Border>
 
             <GridSplitter x:Name="LeftSplitter" Grid.Column="1" Width="{DynamicResource OctopusSplitterWidth}"
-                          Background="{arc:ArcDesignTokenResource SurfaceMuted}"
+                          Background="{DynamicResource OctopusThemeSplitterBackground}"
                           DragCompleted="OnSplitterDragCompleted" />
 
             <!-- The workspace reaches the window's top edge: its tab strips are the top row. -->
             <Grid Grid.Column="2" x:Name="WorkspaceArea" ClipToBounds="True">
-                <workspace:WorkspaceView x:Name="WorkspaceHost" DataContext="{Binding Workspace}" />
+                <Border x:Name="WorkspaceIsland"
+                        Classes="chrome-island"
+                        Margin="{DynamicResource OctopusThemeWorkspaceIslandMargin}"
+                        CornerRadius="{DynamicResource OctopusThemeIslandCornerRadius}"
+                        BorderThickness="{DynamicResource OctopusThemeIslandBorderThickness}"
+                        BorderBrush="{DynamicResource OctopusThemeWorkspaceBorder}"
+                        ClipToBounds="True">
+                    <Panel>
+                        <Panel IsVisible="{Binding !IsPluginMarketplaceMode}">
+                            <workspace:WorkspaceView x:Name="WorkspaceHost" DataContext="{Binding Workspace}" />
+                        </Panel>
+                        <Panel IsVisible="{Binding IsPluginMarketplaceMode}">
+                            <marketplace:PluginMarketplaceWorkspaceView x:Name="PluginMarketplaceHost" DataContext="{Binding PluginMarketplace}" />
+                        </Panel>
+                        <appearance:ThemeGlassRimOverlay CornerRadius="{DynamicResource OctopusThemeIslandRadiusValue}" IntensityScale="0.65" />
+                    </Panel>
+                </Border>
 
                 <!-- Collapsed sidebar: the traffic-light room, the name and the toggle join the first tab strip. -->
-                <!-- Always laid out (the workspace needs its width while the sidebar slides); shown by code once collapsed. -->
+                <!-- Hidden while expanded; kept in layout during slides and shown once collapsed (ShellView.axaml.cs). -->
                 <StackPanel x:Name="CollapsedLead" Orientation="Horizontal" Height="{DynamicResource OctopusTopRowHeight}"
                             HorizontalAlignment="Left" VerticalAlignment="Top"
-                            Opacity="0" IsHitTestVisible="False">
+                            IsVisible="False" Opacity="0" IsHitTestVisible="False">
                     <Border Width="{Binding LeftInset}" />
                     <Image Width="{DynamicResource OctopusLogoSize}" Height="{DynamicResource OctopusLogoSize}" Margin="10,0,0,0" Source="avares://Octopus/Assets/Icon/logo.png"
                            RenderOptions.BitmapInterpolationMode="HighQuality" />
@@ -89,7 +134,7 @@
                 <!-- Split, over the right end of the top row. The "+" lives in each group's own tab strip (WorkspaceView). -->
                 <StackPanel x:Name="Toolbar" Orientation="Horizontal" Height="{DynamicResource OctopusTopRowHeight}" Spacing="2"
                             HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,0,40,0"
-                            IsVisible="{Binding Workspace.ShowDockLayout}">
+                            IsVisible="{Binding ShowWorkspaceToolbar}">
                     <!-- Plugin indicators (design/plugins/05-界面能力.md §7), e.g. the agents' usage. -->
                     <plugins:IndicatorStrip Margin="0,0,4,0" />
                     <arc:Button Classes="icon" Variant="Ghost" VerticalAlignment="Center"
@@ -102,10 +147,18 @@
             </Grid>
 
             <GridSplitter x:Name="RightSplitter" Grid.Column="3" Width="{DynamicResource OctopusSplitterWidth}" IsVisible="False"
-                          Background="{arc:ArcDesignTokenResource SurfaceMuted}"
+                          Background="{DynamicResource OctopusThemeSplitterBackground}"
                           DragCompleted="OnRightSplitterDragCompleted" />
             <!-- The right panel switches between Project Explorer, single-Bot panel, and Bot Group panel. -->
             <Border x:Name="RightClip" Grid.Column="4" ClipToBounds="True">
+                <Border x:Name="RightIsland"
+                        Classes="chrome-island"
+                        Margin="{DynamicResource OctopusThemeRightIslandMargin}"
+                        CornerRadius="{DynamicResource OctopusThemeIslandCornerRadius}"
+                        BorderThickness="{DynamicResource OctopusThemeIslandBorderThickness}"
+                        BorderBrush="{DynamicResource OctopusThemePanelBorder}"
+                        ClipToBounds="True">
+                <Panel>
                 <Grid x:Name="RightPanelHost" IsVisible="False">
                     <Panel IsVisible="{Binding !IsBotMode}">
                         <explorer:ExplorerPanelView x:Name="RightPanel" />
@@ -117,12 +170,107 @@
                         <botGroups:BotGroupRightPanelView x:Name="BotGroupRightPanel" DataContext="{Binding ActiveGroupRightPanel}" />
                     </Panel>
                 </Grid>
+                <appearance:ThemeGlassRimOverlay CornerRadius="{DynamicResource OctopusThemeIslandRadiusValue}" IntensityScale="0.8" />
+                </Panel>
+                </Border>
             </Border>
+        </Grid>
+
+        <!-- Persistent visible banner whenever the hard usage budget circuit breaker is tripped (Issue #78). -->
+        <Border x:Name="BudgetTrippedBar" Grid.Row="1"
+                IsVisible="{Binding ShowBudgetTrippedBanner}"
+                Background="{arc:ArcDesignTokenResource DangerSubtle}"
+                BorderBrush="{arc:ArcDesignTokenResource Danger}"
+                BorderThickness="0,1,0,0"
+                Padding="10,4">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <lucide:LucideIcon Kind="ShieldAlert" Size="14" Foreground="{arc:ArcDesignTokenResource Danger}" VerticalAlignment="Center" />
+                    <TextBlock FontSize="12" FontWeight="SemiBold" Foreground="{arc:ArcDesignTokenResource Danger}"
+                               Text="{Binding BudgetBannerText}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <arc:Button Size="Small" Variant="Secondary" Content="{Binding BudgetBypassOnceLabel}" Command="{Binding BypassBudgetOnceCommand}" />
+                    <arc:Button Size="Small" Variant="Secondary" Content="{Binding BudgetBypass30MinLabel}" Command="{Binding BypassBudget30MinCommand}" />
+                    <arc:Button Size="Small" Variant="Ghost" Content="{Binding BudgetSettingsLabel}" Command="{Binding OpenBudgetSettingsCommand}" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Minimal 24px bottom status bar: quiet context + plugin telemetry on the left, mode/layout/panel/settings controls on the right. -->
+        <Border x:Name="StatusBar" Grid.Row="2" Height="24"
+                IsVisible="{Binding ShowStatusBar}"
+                Background="{DynamicResource OctopusThemeStatusBarBackground}"
+                BorderBrush="{DynamicResource OctopusThemeStatusBarBorder}"
+                BorderThickness="{DynamicResource OctopusThemeStatusBarBorderThickness}"
+                Padding="6,0">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <Button Classes="status-bar-btn" Classes.active="{Binding IsSidebarVisible}"
+                            Command="{Binding ToggleSidebarCommand}"
+                            AutomationProperties.Name="{l:AppLangResource ToggleSidebar}"
+                            arc:Tooltip.Tip="{l:AppLangResource ToggleSidebar}" arc:Tooltip.Side="Top">
+                        <Panel>
+                            <lucide:LucideIcon Kind="PanelLeftClose" Size="12" IsVisible="{Binding IsSidebarVisible}" />
+                            <lucide:LucideIcon Kind="PanelLeftOpen" Size="12" IsVisible="{Binding IsSidebarCollapsed}" />
+                        </Panel>
+                    </Button>
+                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center"
+                                IsVisible="{Binding ShowStatusProjectContext}">
+                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                            <lucide:LucideIcon Kind="Laptop" Size="11" Foreground="{arc:ArcDesignTokenResource TextMuted}" VerticalAlignment="Center" />
+                            <TextBlock Classes="hint" FontSize="11" Text="{Binding StatusDeviceName}"
+                                       MaxWidth="140" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                        </StackPanel>
+                        <TextBlock Classes="hint" FontSize="11" Text="·" IsVisible="{Binding HasStatusContext}" VerticalAlignment="Center" />
+                        <TextBlock Classes="hint" FontSize="11" Foreground="{arc:ArcDesignTokenResource TextSecondary}"
+                                   IsVisible="{Binding HasStatusContext}" Text="{Binding StatusContextName}"
+                                   MaxWidth="220" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                        <StackPanel Orientation="Horizontal" Spacing="3" VerticalAlignment="Center"
+                                    IsVisible="{Binding HasCurrentWorkspaceBranch}">
+                            <TextBlock Classes="hint" FontSize="11" Text="·" Margin="0,0,3,0" VerticalAlignment="Center" />
+                            <lucide:LucideIcon Kind="GitBranch" Size="11" Foreground="{arc:ArcDesignTokenResource AccentStrong}" VerticalAlignment="Center" />
+                            <TextBlock Classes="hint" FontSize="11" Foreground="{arc:ArcDesignTokenResource AccentStrong}"
+                                       Text="{Binding CurrentWorkspaceBranch}"
+                                       MaxWidth="180" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </StackPanel>
+                    <!-- Left-aligned plugin status bar items (e.g. live session TPS & cache hit rate) -->
+                    <plugins:StatusBarPluginStrip x:Name="LeftStatusBarPluginStrip" Alignment="Left" Margin="4,0,0,0" />
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                    <!-- Right-aligned plugin status bar items -->
+                    <plugins:StatusBarPluginStrip x:Name="RightStatusBarPluginStrip" Alignment="Right" Margin="0,0,4,0" />
+                    <TextBlock Classes="hint" FontSize="11" Text="{Binding StatusModeText}"
+                               IsVisible="{Binding ShowStatusModeText}"
+                               Margin="0,0,4,0" VerticalAlignment="Center" />
+                    <Button Classes="status-bar-btn" Classes.active="{Binding IsRightPanelOpen}"
+                            IsVisible="{Binding ShowStatusRightPanelButton}"
+                            Command="{Binding ToggleRightPanelCommand}"
+                            AutomationProperties.Name="{l:AppLangResource ToggleRightPanel}"
+                            arc:Tooltip.Tip="{l:AppLangResource ToggleRightPanel}" arc:Tooltip.Side="Top">
+                        <lucide:LucideIcon Kind="PanelRight" Size="12" />
+                    </Button>
+                    <Button Classes="status-bar-btn"
+                            IsVisible="{Binding ShowStatusSettingsButton}"
+                            Command="{Binding OpenSettingsPageCommand}"
+                            AutomationProperties.Name="{l:AppLangResource Settings}"
+                            arc:Tooltip.Tip="{l:AppLangResource Settings}" arc:Tooltip.Side="Top">
+                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                            <lucide:LucideIcon Kind="Settings" Size="11" VerticalAlignment="Center" />
+                            <TextBlock FontSize="11" Text="{l:AppLangResource Settings}" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
         </Grid>
 
         <!-- Top right corner, always: the account capsule (Scheme B), the right panel switch, and caption buttons. -->
         <StackPanel x:Name="TopRight" Orientation="Horizontal" Height="{DynamicResource OctopusTopRowHeight}" Spacing="4" Margin="0,0,6,0"
                     HorizontalAlignment="Right" VerticalAlignment="Top">
+            <Panel VerticalAlignment="Center">
             <Button x:Name="AccountCapsuleButton"
                     Classes="account-capsule"
                     Classes.cta="{Binding Account.ShowSignedOutCapsule}"
@@ -157,6 +305,8 @@
                     </Panel>
                 </StackPanel>
             </Button>
+            <appearance:ThemeGlassRimOverlay CornerRadius="13" IntensityScale="0.9" />
+            </Panel>
             <arc:Button Classes="icon" Variant="Ghost" VerticalAlignment="Center"
                         Command="{Binding ToggleRightPanelCommand}"
                         AutomationProperties.Name="{l:AppLangResource ToggleRightPanel}"
@@ -185,7 +335,11 @@
 
         <!-- Non-intrusive GitHub Star floating pill at the bottom right (Scheme C); yields to UpdateCard and Settings. -->
         <star:StarPromptView x:Name="StarPrompt" DataContext="{Binding StarPrompt}"
-                             HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,24,24" />
+                             HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,24,36" />
+
+        <!-- Non-intrusive CoWork binding reminder pill at the bottom right; yields to UpdateCard, StarPrompt, and Settings. -->
+        <cowork:CoWorkPromptView x:Name="CoWorkPrompt" DataContext="{Binding CoWorkPrompt}"
+                                 HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,24,36" />
 
         <!-- The settings page covers the whole window. -->
         <Grid x:Name="Overlay" />

@@ -166,22 +166,28 @@ public sealed partial class AgentScanner : IAgentScanner
         string? path,
         CancellationToken ct)
     {
+        // A malformed user file can carry a null detect block; it simply has nothing to probe.
+        if (def.Detect is not { } detect)
+        {
+            return null;
+        }
+
         var env = new Dictionary<string, string>(loginEnv,
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-        foreach (var (k, v) in def.Detect.ProbeEnv)
+        foreach (var (k, v) in detect.ProbeEnv)
         {
             env[k] = v;
         }
 
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var ownDirectories = def.Detect.ExtraDirs
+        var ownDirectories = detect.ExtraDirs
             .Select(d => AgentSearchPaths.Expand(d, home, Environment.GetEnvironmentVariable))
             .Where(d => d.Length > 0 && Directory.Exists(d))
             .ToList();
         var searchPath = WithSearchDirectories(path, ownDirectories);
         var tried = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
-        foreach (var name in def.Detect.Executables)
+        foreach (var name in detect.Executables)
         {
             IReadOnlyList<string> candidates;
             try
@@ -204,7 +210,7 @@ public sealed partial class AgentScanner : IAgentScanner
                 ProcessResult result;
                 try
                 {
-                    result = await _runner.RunAsync(candidate, def.Detect.VersionArgs, WithRuntimeNextToIt(env, candidate, searchPath), null, ProbeTimeout, ct)
+                    result = await _runner.RunAsync(candidate, detect.VersionArgs, WithRuntimeNextToIt(env, candidate, searchPath), null, ProbeTimeout, ct)
                         .ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
@@ -216,7 +222,7 @@ public sealed partial class AgentScanner : IAgentScanner
                     continue;
                 }
                 var output = StripAnsi(result.StandardOutput + "\n" + result.StandardError);
-                if (!MatchesFingerprint(def.Detect.Fingerprint, output))
+                if (!MatchesFingerprint(detect.Fingerprint, output))
                 {
                     continue;
                 }
@@ -285,11 +291,12 @@ public sealed partial class AgentScanner : IAgentScanner
 
     internal static string? ExtractVersion(AgentDefinition def, string output)
     {
-        if (!string.IsNullOrEmpty(def.Detect.VersionRegex))
+        var versionRegex = def.Detect?.VersionRegex;
+        if (!string.IsNullOrEmpty(versionRegex))
         {
             try
             {
-                var match = Regex.Match(output, def.Detect.VersionRegex, RegexOptions.Multiline, TimeSpan.FromSeconds(1));
+                var match = Regex.Match(output, versionRegex, RegexOptions.Multiline, TimeSpan.FromSeconds(1));
                 if (match.Success)
                 {
                     return match.Groups.Count > 1 && match.Groups[1].Success ? match.Groups[1].Value : match.Value;

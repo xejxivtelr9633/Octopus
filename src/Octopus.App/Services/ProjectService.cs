@@ -335,6 +335,28 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
         }
     }
 
+    public void SetProjectSandbox(string projectId, Octopus.Core.Sandboxes.ProjectSandboxConfig? sandbox)
+    {
+        var project = Find(projectId);
+        if (project is null)
+        {
+            return;
+        }
+        project.Sandbox = sandbox;
+        Raise(ProjectChangeKind.ProjectSandbox, project);
+    }
+
+    public void SetProjectHidden(string projectId, bool hidden)
+    {
+        var project = Find(projectId);
+        if (project is null || project.IsHidden == hidden)
+        {
+            return;
+        }
+        project.IsHidden = hidden;
+        Raise(ProjectChangeKind.Projects, project);
+    }
+
     public void SetCurrent(string projectId)
     {
         var project = Find(projectId);
@@ -419,7 +441,8 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
         {
             return remembered;
         }
-        return _document.Projects.FirstOrDefault(p => DeviceKeys.Matches(p, deviceKey));
+        return _document.Projects.FirstOrDefault(p => DeviceKeys.Matches(p, deviceKey) && !p.IsHidden)
+            ?? _document.Projects.FirstOrDefault(p => DeviceKeys.Matches(p, deviceKey));
     }
 
     // ---- groups ----
@@ -674,6 +697,43 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
     public ProjectItem? FindItem(string itemId) =>
         _document.Projects.SelectMany(p => p.Items).FirstOrDefault(i => i.Id == itemId);
 
+    public string? ProjectKeyOf(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        var dir = path.Trim();
+        // Usage records normalize to forward slashes whatever the platform; match them against local roots anyway.
+        if (Path.DirectorySeparatorChar == '\\') dir = dir.Replace('/', '\\');
+        if (dir.Length > 1) dir = dir.TrimEnd('/', '\\');
+        if (dir == "?") return dir;
+        // The longest matching root wins, so a branch workspace of one project inside another project's directory is
+        // still counted under the project it was created for.
+        string? best = null;
+        var bestLength = -1;
+        foreach (var project in _document.Projects)
+        {
+            // Only a local project can own a directory an agent ran in here; a remote or SSH path is on that machine.
+            if (!DeviceKeys.Matches(project, DeviceKeys.Local)) continue;
+            foreach (var root in RootsOf(project))
+            {
+                if (root.Length > bestLength && paths.IsUnderOrEqual(root, dir))
+                {
+                    best = project.Path;
+                    bestLength = root.Length;
+                }
+            }
+        }
+        return best ?? dir;
+    }
+
+    private static IEnumerable<string> RootsOf(Project project)
+    {
+        if (!string.IsNullOrWhiteSpace(project.Path)) yield return project.Path;
+        foreach (var workspace in project.Workspaces)
+        {
+            if (!string.IsNullOrWhiteSpace(workspace.Path)) yield return workspace.Path;
+        }
+    }
+
     public bool WasRestored(string itemId) => _restored.Contains(itemId);
 
     // ---- items ----
@@ -906,12 +966,18 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
 
     private void ScheduleSave()
     {
+        CancellationTokenSource? previous;
         CancellationTokenSource source;
         lock (_saveGate)
         {
-            _pending?.Cancel();
+            previous = _pending;
             source = _pending = new CancellationTokenSource();
             _lastSave = SaveLaterAsync(source.Token);
+        }
+        if (previous is not null)
+        {
+            try { previous.Cancel(); } catch (ObjectDisposedException) { }
+            previous.Dispose();
         }
     }
 
@@ -970,6 +1036,7 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
             Icon = project.Icon,
             Image = project.Image,
             IsExpanded = project.IsExpanded,
+            IsHidden = project.IsHidden,
             GroupId = project.GroupId,
             ActiveItemId = activeItemId,
             DockLayout = hasTransient ? null : project.DockLayout,
@@ -978,6 +1045,7 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
             Tunnels = [.. project.Tunnels],
             AgentAccounts = new Dictionary<string, string>(project.AgentAccounts, StringComparer.Ordinal),
             AgentBackends = new Dictionary<string, string>(project.AgentBackends, StringComparer.Ordinal),
+            Sandbox = project.Sandbox,
             CreatedAt = project.CreatedAt,
         };
     }

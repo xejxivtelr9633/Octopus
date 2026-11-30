@@ -32,6 +32,13 @@ public interface IDialogService
     /// </summary>
     Task<ProjectAppearanceChoice?> AskProjectAppearanceAsync(Octopus.Core.Projects.Project project);
 
+    /// <summary>Opens the project sandbox &amp; per-worktree isolation configuration dialog; null when cancelled.</summary>
+    Task<Octopus.Core.Sandboxes.ProjectSandboxConfig?> AskProjectSandboxAsync(Octopus.Core.Projects.Project project) =>
+        Task.FromResult<Octopus.Core.Sandboxes.ProjectSandboxConfig?>(null);
+
+    /// <summary>Displays container/sandbox stdout &amp; stderr logs with a refresh button.</summary>
+    Task ShowSandboxLogsAsync(string title, Func<Task<string>> loadLogs) => Task.CompletedTask;
+
     /// <summary>
     /// Lets the person choose what a device's badge shows (the same color, icon or picture choices as projects); null when dismissed.
     /// </summary>
@@ -113,6 +120,24 @@ public interface IDialogService
     /// <summary>Asks whether closing the main window should minimize to the system tray or quit Octopus.</summary>
     Task<CloseWindowPromptResult> AskCloseWindowActionAsync() =>
         Task.FromResult(new CloseWindowPromptResult(CloseWindowDecision.Quit, false));
+
+    /// <summary>Shows the multi-worktree aggregated review &amp; convergence modal for a project.</summary>
+    Task<Octopus.App.Services.Workspaces.ConvergenceResult?> ShowWorktreeConvergenceAsync(
+        Octopus.Core.Projects.Project project,
+        Octopus.App.Services.Workspaces.IWorkspaceConvergenceService convergence,
+        Octopus.Git.IGitService git,
+        IItemOpener? opener = null,
+        Action<Octopus.App.Files.DiffTabRequest>? openDiff = null,
+        Action<string>? switchToWorkspace = null) =>
+        Task.FromResult<Octopus.App.Services.Workspaces.ConvergenceResult?>(null);
+
+    /// <summary>Prompts for Pull Request metadata (title, Markdown body, base branch, draft, reviewers) before creating a PR.</summary>
+    Task<Octopus.App.Services.Forge.CreatePullRequestRequest?> AskCreatePullRequestAsync(
+        string currentBranch,
+        IReadOnlyList<string> baseBranches,
+        string? defaultTitle = null,
+        string? defaultBody = null) =>
+        Task.FromResult<Octopus.App.Services.Forge.CreatePullRequestRequest?>(null);
 }
 
 /// <summary>Choice returned by the window-close tray prompt.</summary>
@@ -134,4 +159,9 @@ public sealed record ProjectAppearanceChoice(string? Color, string? Icon, string
 /// folder is a path on that host and is not checked here; without one it is an existing local folder.
 /// </summary>
 /// <param name="RemoteHost">The device id of a paired Octopus host when the folder is there; null otherwise.</param>
-public sealed record NewProjectChoice(string Path, string Name, string? SshHost = null, string? RemoteHost = null);
+public sealed record NewProjectChoice(
+    string Path,
+    string Name,
+    string? SshHost = null,
+    string? RemoteHost = null,
+    Octopus.Core.Sandboxes.ProjectSandboxConfig? Sandbox = null);

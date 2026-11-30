@@ -148,6 +148,33 @@ public sealed class ProbeRunnerTests : IDisposable
     }
 
     [Fact]
+    public async Task Key_value_command_output_becomes_json_and_select_hides_the_rest()
+    {
+        var script = Script(_dir.Path, "devin", """
+            printf '%s\n' 'Logged in (via Devin).'
+            printf '%s\n' ''
+            printf '%s\n' 'User:'
+            printf '%s\n' '  Name:              token'
+            printf '%s\n' '  Email:             me@example.com'
+            printf '%s\n' 'Account:'
+            printf '%s\n' '  Tier:              Devin Pro'
+            printf '%s\n' '  Plan:              Pro'
+            printf '%s\n' '  Team ID:           secret-team-id'
+            """);
+        var definition = Agent("devin", new()
+        {
+            ["account"] = new AgentProbe { Parse = "keyValues", Select = ["account.tier", "account.plan"] },
+        });
+
+        var result = await Run(definition, "account", script);
+
+        Assert.True(result.Success, result.Message);
+        Assert.Equal("""{"account":{"tier":"Devin Pro","plan":"Pro"}}""", result.Json);
+        Assert.DoesNotContain("example.com", result.Json);
+        Assert.DoesNotContain("secret-team-id", result.Json);
+    }
+
+    [Fact]
     public async Task A_non_zero_exit_is_a_failure()
     {
         var failing = Script(_dir.Path, "fail", "echo '{}'; exit 3\n");

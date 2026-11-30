@@ -10,6 +10,8 @@ using Octopus.App.Bots.Remote;
 using Octopus.App.Common;
 using Octopus.App.Explorer.Subagent;
 using Octopus.App.Launcher;
+using Octopus.App.Localization;
+using Octopus.App.Plugins.Marketplace;
 using Octopus.App.Services;
 using Octopus.App.Shell.Chrome;
 using Octopus.App.Shell.Keymap;
@@ -20,16 +22,17 @@ using Octopus.Storage;
 namespace Octopus.App.Shell;
 
 /// <summary>The main window: sidebar state, the settings overlay, and the keyboard shortcuts.</summary>
-public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSubagentPanelRequested>, IRecipient<FocusSubagentRequested>, IRecipient<OpenBotSettingsRequested>
+public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSubagentPanelRequested>, IRecipient<FocusSubagentRequested>, IRecipient<OpenBotSettingsRequested>, IDisposable
 {
     public const double MinPanelWidth = 200;
     public const double MaxPanelWidth = 420;
     public const double MinRightPanelWidth = 220;
     public const double MinSubagentPanelWidth = 400;
-    public const double MaxRightPanelWidth = 680;
+    public const double MaxRightPanelWidth = 900;
 
     private readonly ISettingsStore _settings;
     private readonly ThemeService _theme;
+    private readonly double _baseLeftInset;
     private readonly IAppKeymap _keymap;
     private readonly IItemOpener _opener;
     private readonly IWorkspaceCommands _workspaceCommands;
@@ -38,6 +41,8 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
     private readonly ISubagentService? _subagents;
     private readonly IBotService? _bots;
     private readonly IBotGroupService? _botGroups;
+    private readonly Octopus.Core.Usage.IUsageBudgetGuard? _budgetGuard;
+    private readonly WorkbenchLayoutService? _layout;
 
     public ShellViewModel(
         ISettingsStore settings,
@@ -56,6 +61,7 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
         LauncherViewModel launcher,
         Octopus.App.Updates.UpdateCardViewModel updateCard,
         Octopus.App.StarPrompt.StarPromptViewModel starPrompt,
+        Octopus.App.CoWorkPrompt.CoWorkPromptViewModel coWorkPrompt,
         Octopus.App.Plugins.PluginPanels? pluginPanels = null,
         ISubagentService? subagents = null,
         IBotService? bots = null,
@@ -63,6 +69,10 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
         BotRightPanelViewModel? botRightPanel = null,
         IBotGroupService? botGroups = null,
         BotGroupRightPanelViewModel? botGroupRightPanel = null,
+        Octopus.Core.Usage.IUsageBudgetGuard? budgetGuard = null,
+        PluginMarketplaceViewModel? pluginMarketplace = null,
+        WorkbenchLayoutService? layout = null,
+        CodexSidebarViewModel? codexSidebar = null,
         SharedBotsViewModel? sharedBots = null,
         Octopus.App.Remote.RemoteProjectAccess? hostFiles = null)
     {
@@ -76,6 +86,29 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
         _subagents = subagents;
         _bots = bots;
         _botGroups = botGroups;
+        _budgetGuard = budgetGuard;
+        _layout = layout;
+        CodexSidebar = codexSidebar;
+        PluginMarketplace = pluginMarketplace;
+        _layout?.Changed += (_, _) => UiContext.Run(SyncLayoutState);
+        _settings.Changed += (_, _) => UiContext.Run(SyncLayoutState);
+        if (PluginMarketplace is not null)
+        {
+            IsPluginMarketplaceMode = PluginMarketplace.IsActive;
+            PluginMarketplace.ActiveChanged += (_, _) => UiContext.Run(() =>
+            {
+                IsPluginMarketplaceMode = PluginMarketplace.IsActive;
+                if (IsPluginMarketplaceMode && IsSidebarCollapsed)
+                {
+                    IsSidebarCollapsed = false;
+                }
+            });
+        }
+        if (_budgetGuard is not null)
+        {
+            RefreshBudgetBanner(_budgetGuard.CurrentStatus);
+            _budgetGuard.Changed += (_, st) => UiContext.Run(() => RefreshBudgetBanner(st));
+        }
         _theme.DensityChanged += (_, _) =>
         {
             OnPropertyChanged(nameof(RailWidth));
@@ -83,9 +116,13 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
         };
         projects.Changed += (_, e) =>
         {
-            if (e.Kind == ProjectChangeKind.CurrentProject && _bots?.IsBotMode == true)
+            if (e.Kind == ProjectChangeKind.CurrentProject)
             {
-                _bots.SetBotMode(false);
+                PluginMarketplace?.SetActive(false);
+                if (_bots?.IsBotMode == true)
+                {
+                    _bots.SetBotMode(false);
+                }
             }
             if (e.Kind is ProjectChangeKind.Projects or ProjectChangeKind.CurrentProject or ProjectChangeKind.Active or ProjectChangeKind.Items or ProjectChangeKind.Workspaces or ProjectChangeKind.Device)
             {
@@ -94,6 +131,10 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
         };
         _bots?.Changed += (_, e) =>
         {
+            if (e.Kind == BotChangeKind.Mode && _bots.IsBotMode)
+            {
+                PluginMarketplace?.SetActive(false);
+            }
             if (e.Kind is BotChangeKind.Mode or BotChangeKind.CurrentBot or BotChangeKind.Bots)
             {
                 UiContext.Run(RefreshBotModeState);
@@ -134,14 +175,28 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
                 PluginPanelOpenRequested?.Invoke(this, panelId);
             };
         DeviceSwitcher = deviceSwitcher;
+        DeviceSwitcher.Changed += (_, _) =>
+        {
+            OnPropertyChanged(nameof(StatusDeviceName));
+            OnPropertyChanged(nameof(StatusModeText));
+        };
         Account = account;
         Rail = rail;
         Panel = panel;
         Workspace = workspace;
+        Workspace.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(WorkspaceViewModel.ShowDockLayout))
+            {
+                OnPropertyChanged(nameof(ShowWorkspaceToolbar));
+            }
+        };
         Launcher = launcher;
         UpdateCard = updateCard;
         StarPrompt = starPrompt;
-        LeftInset = chrome.LeftInset;
+        CoWorkPrompt = coWorkPrompt;
+        _baseLeftInset = chrome.LeftInset;
+        LeftInset = _baseLeftInset;
         ShowsCaptionButtons = chrome.ShowsCaptionButtons;
         IsSidebarCollapsed = settings.Current.Sidebar.IsCollapsed;
         PanelWidth = Math.Clamp(settings.Current.Sidebar.Width, MinPanelWidth, MaxPanelWidth);
@@ -150,11 +205,15 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
         WeakReferenceMessenger.Default.Register<OpenBotSettingsRequested>(this);
     }
 
+    public void Dispose() => WeakReferenceMessenger.Default.UnregisterAll(this);
+
     public DeviceSwitcherViewModel DeviceSwitcher { get; }
     /// <summary>Top-bar account capsule, centered sign-in dialog, and account menu (Scheme B).</summary>
     public Account.AccountViewModel Account { get; }
     public ProjectRailViewModel Rail { get; }
     public ProjectPanelViewModel Panel { get; }
+    public CodexSidebarViewModel? CodexSidebar { get; }
+    public PluginMarketplaceViewModel? PluginMarketplace { get; }
     public BotPanelViewModel? BotPanel { get; }
     public BotRightPanelViewModel? BotRightPanel { get; }
     public BotGroupRightPanelViewModel? BotGroupRightPanel { get; }
@@ -165,23 +224,70 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
     public Octopus.App.Updates.UpdateCardViewModel UpdateCard { get; }
     /// <summary>The non-intrusive GitHub Star floating pill at the bottom right (Scheme C).</summary>
     public Octopus.App.StarPrompt.StarPromptViewModel StarPrompt { get; }
+    /// <summary>The non-intrusive CoWork binding reminder pill at the bottom right.</summary>
+    public Octopus.App.CoWorkPrompt.CoWorkPromptViewModel CoWorkPrompt { get; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ShowSingleBotRightPanel), nameof(ShowGroupRightPanel), nameof(ShowLocalBotPanel))]
+    [NotifyPropertyChangedFor(nameof(ShowProjectSidebar), nameof(ShowClassicProjectSidebar), nameof(ShowCodexProjectSidebar), nameof(ShowPluginSidebarLayout), nameof(ShowBotSidebar), nameof(ShowLocalBotPanel), nameof(ShowSingleBotRightPanel), nameof(ShowGroupRightPanel), nameof(StatusContextName), nameof(HasStatusContext), nameof(HasCurrentWorkspaceBranch), nameof(StatusModeText))]
     public partial bool IsBotMode { get; private set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ShowSingleBotRightPanel), nameof(ShowGroupRightPanel), nameof(ShowLocalBotPanel))]
-    public partial bool IsSharedBotMode { get; private set; }
+    [NotifyPropertyChangedFor(nameof(ShowProjectSidebar), nameof(ShowClassicProjectSidebar), nameof(ShowCodexProjectSidebar), nameof(ShowPluginSidebarLayout), nameof(ShowBotSidebar), nameof(ShowWorkspaceToolbar), nameof(StatusContextName), nameof(HasStatusContext), nameof(HasCurrentWorkspaceBranch), nameof(StatusModeText))]
+    public partial bool IsPluginMarketplaceMode { get; private set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ShowSingleBotRightPanel), nameof(ShowGroupRightPanel))]
+    [NotifyPropertyChangedFor(nameof(ShowSingleBotRightPanel), nameof(ShowGroupRightPanel), nameof(StatusContextName), nameof(HasStatusContext), nameof(StatusModeText))]
     public partial bool IsBotGroupActive { get; private set; }
+
+    public bool ShowProjectSidebar => !IsBotMode && !IsPluginMarketplaceMode;
+    public bool IsCodexSidebarMode => CodexSidebar is not null && (_layout?.IsCodexSidebarMode ?? false);
+    public string? ActivePluginSidebarLayoutId => _layout?.ActivePluginSidebarLayoutId;
+    public bool IsPluginSidebarLayoutMode => !string.IsNullOrEmpty(ActivePluginSidebarLayoutId);
+    public bool ShowClassicProjectSidebar => ShowProjectSidebar && !IsCodexSidebarMode && !IsPluginSidebarLayoutMode;
+    public bool ShowCodexProjectSidebar => ShowProjectSidebar && IsCodexSidebarMode;
+    public bool ShowPluginSidebarLayout => ShowProjectSidebar && IsPluginSidebarLayoutMode;
+    public bool ShowBotSidebar => IsBotMode && !IsPluginMarketplaceMode;
+    public bool ShowActivityBar => _layout?.ShowActivityBar ?? true;
+    public bool ShowStatusBar => _layout?.ShowStatusBar ?? true;
+    public bool ShowStatusProjectContext => _layout?.IsStatusBarItemVisible(WorkbenchLayoutService.StatusItemProject) ?? true;
+    public bool ShowStatusModeText => _layout?.IsStatusBarItemVisible(WorkbenchLayoutService.StatusItemReady) ?? true;
+    public bool ShowStatusRightPanelButton => _layout?.IsStatusBarItemVisible(WorkbenchLayoutService.StatusItemRightPanel) ?? true;
+    public bool ShowStatusSettingsButton => _layout?.IsStatusBarItemVisible(WorkbenchLayoutService.StatusItemSettings) ?? true;
+    public bool ShowWorkspaceToolbar => Workspace.ShowDockLayout && !IsPluginMarketplaceMode;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowSingleBotRightPanel), nameof(ShowGroupRightPanel), nameof(ShowLocalBotPanel))]
+    public partial bool IsSharedBotMode { get; private set; }
 
     public bool ShowLocalBotPanel => IsBotMode && !IsSharedBotMode;
     public bool ShowSingleBotRightPanel => IsBotMode && !IsBotGroupActive;
     public bool ShowGroupRightPanel => IsBotMode && IsBotGroupActive;
     public BotGroupRightPanelViewModel? ActiveGroupRightPanel => IsSharedBotMode ? SharedBots?.NativeGroupRightPanel : BotGroupRightPanel;
+
+    private void SyncLayoutState()
+    {
+        if (IsSidebarCollapsed != _settings.Current.Sidebar.IsCollapsed)
+        {
+            IsSidebarCollapsed = _settings.Current.Sidebar.IsCollapsed;
+        }
+        if (IsRightPanelOpen != _settings.Current.RightPanel.IsOpen)
+        {
+            IsRightPanelOpen = _settings.Current.RightPanel.IsOpen;
+        }
+        OnPropertyChanged(nameof(ShowActivityBar));
+        OnPropertyChanged(nameof(EffectiveRailWidth));
+        OnPropertyChanged(nameof(LeftColumnWidth));
+        OnPropertyChanged(nameof(ShowStatusBar));
+        OnPropertyChanged(nameof(IsCodexSidebarMode));
+        OnPropertyChanged(nameof(ActivePluginSidebarLayoutId));
+        OnPropertyChanged(nameof(IsPluginSidebarLayoutMode));
+        OnPropertyChanged(nameof(ShowClassicProjectSidebar));
+        OnPropertyChanged(nameof(ShowCodexProjectSidebar));
+        OnPropertyChanged(nameof(ShowPluginSidebarLayout));
+        OnPropertyChanged(nameof(ShowStatusProjectContext));
+        OnPropertyChanged(nameof(ShowStatusModeText));
+        OnPropertyChanged(nameof(ShowStatusRightPanelButton));
+        OnPropertyChanged(nameof(ShowStatusSettingsButton));
+    }
 
     private void RefreshBotModeState()
     {
@@ -190,11 +296,25 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
         IsBotGroupActive = IsBotMode && (IsSharedBotMode ? SharedBots?.HasSelectedGroup == true
             : _botGroups?.CurrentGroup is not null && BotGroupRightPanel is not null);
         OnPropertyChanged(nameof(ActiveGroupRightPanel));
+        OnPropertyChanged(nameof(StatusContextName));
+        OnPropertyChanged(nameof(HasStatusContext));
+        OnPropertyChanged(nameof(HasCurrentWorkspaceBranch));
+        OnPropertyChanged(nameof(StatusModeText));
     }
 
-    /// <summary>Room kept free at the top left for the system's window buttons.</summary>
-    public double LeftInset { get; }
+    /// <summary>True while the host window is in fullscreen mode (macOS traffic lights hidden).</summary>
+    [ObservableProperty] public partial bool IsFullScreen { get; private set; }
+
+    /// <summary>Room kept free at the top left for the system's window buttons (0 in fullscreen).</summary>
+    [ObservableProperty] public partial double LeftInset { get; private set; }
     public bool ShowsCaptionButtons { get; }
+
+    /// <summary>Updates top-left traffic-light clearance when entering or leaving fullscreen.</summary>
+    public void SetFullScreen(bool isFullScreen)
+    {
+        IsFullScreen = isFullScreen;
+        LeftInset = isFullScreen ? 0 : _baseLeftInset;
+    }
 
     [ObservableProperty] public partial bool IsSidebarCollapsed { get; set; }
     [ObservableProperty] public partial double PanelWidth { get; set; }
@@ -206,14 +326,71 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
     /// <summary>The project's main root folder (always the project root even when viewing a worktree tab), used by the Sessions tab.</summary>
     [ObservableProperty] public partial string? CurrentProjectRootPath { get; private set; }
     /// <summary>The branch name of the active worktree workspace; null when on the project's default folder.</summary>
-    [ObservableProperty] public partial string? CurrentWorkspaceBranch { get; private set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasCurrentWorkspaceBranch))]
+    public partial string? CurrentWorkspaceBranch { get; private set; }
 
     /// <summary>The SSH host of the current project; null when its folder is on this computer.</summary>
-    [ObservableProperty] public partial string? CurrentProjectSshHost { get; private set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(StatusModeText))]
+    public partial string? CurrentProjectSshHost { get; private set; }
 
     /// <summary>The device id of the Octopus host the current project lives on; null otherwise.</summary>
-    [ObservableProperty] public partial string? CurrentProjectRemoteHost { get; private set; }
-    [ObservableProperty] public partial string? CurrentProjectName { get; private set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(StatusModeText))]
+    public partial string? CurrentProjectRemoteHost { get; private set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(StatusContextName), nameof(HasStatusContext))]
+    public partial string? CurrentProjectName { get; private set; }
+
+    /// <summary>Display name of the active device in the bottom status bar.</summary>
+    public string StatusDeviceName => DeviceSwitcher?.CurrentDevice?.Name ?? Environment.MachineName;
+
+    /// <summary>Active project, bot, or bot group name shown in the bottom status bar.</summary>
+    public string? StatusContextName => IsBotMode
+        ? (IsBotGroupActive ? _botGroups?.CurrentGroup?.Name : _bots?.CurrentBot?.Name)
+        : CurrentProjectName;
+
+    public bool HasStatusContext => !string.IsNullOrWhiteSpace(StatusContextName);
+
+    public bool HasCurrentWorkspaceBranch => !IsBotMode && !string.IsNullOrWhiteSpace(CurrentWorkspaceBranch);
+
+    /// <summary>Concise active mode or connection status shown on the right side of the bottom status bar.</summary>
+    public string StatusModeText
+    {
+        get
+        {
+            if (IsPluginMarketplaceMode) return AppLangResources.Get(AppLangResourceKind.PluginMarketplace);
+            if (IsBotGroupActive) return Octopus.App.Plugins.PluginText.Get("Bot 群组", "Bot Group");
+            if (IsBotMode) return Octopus.App.Plugins.PluginText.Get("Bot 模式", "Bot Mode");
+            if (!string.IsNullOrWhiteSpace(CurrentProjectSshHost)) return $"SSH · {CurrentProjectSshHost}";
+            if (!string.IsNullOrWhiteSpace(CurrentProjectRemoteHost)) return Octopus.App.Plugins.PluginText.Get("远程主机", "Remote");
+            return Octopus.App.Plugins.PluginText.Get("就绪", "Ready");
+        }
+    }
+
+    [ObservableProperty] public partial bool ShowBudgetTrippedBanner { get; private set; }
+    [ObservableProperty] public partial string BudgetBannerText { get; private set; } = "";
+    public string BudgetBypassOnceLabel => Octopus.App.Plugins.PluginText.Get("放行一次", "Allow once");
+    public string BudgetBypass30MinLabel => Octopus.App.Plugins.PluginText.Get("解除 30 分钟", "Bypass 30m");
+    public string BudgetSettingsLabel => Octopus.App.Plugins.PluginText.Get("预算设置", "Budget settings");
+
+    private void RefreshBudgetBanner(Octopus.Core.Usage.UsageBudgetStatus status)
+    {
+        ShowBudgetTrippedBanner = status.IsTripped && !status.IsBypassActive;
+        BudgetBannerText = ShowBudgetTrippedBanner
+            ? Octopus.App.Plugins.PluginText.Get($"用量预算熔断：{status.SummaryReason}", $"Budget circuit breaker tripped: {status.SummaryReason}")
+            : "";
+    }
+
+    [RelayCommand]
+    private void BypassBudgetOnce() => _budgetGuard?.GrantOneTimeBypass(1);
+
+    [RelayCommand]
+    private void BypassBudget30Min() => _budgetGuard?.GrantTemporaryBypass(TimeSpan.FromMinutes(30));
+
+    [RelayCommand]
+    private void OpenBudgetSettings() => _navigator.OpenSettings("budget");
 
     public GridLength RightColumnWidth => IsRightPanelOpen ? new GridLength(RightPanelWidth) : new GridLength(0);
     public string ToggleRightPanelHint => _keymap.Hint(AppCommand.ToggleRightPanel);
@@ -223,7 +400,7 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
         if (!value && SharedBots is { IsSettingsOpen: true }) SharedBots.IsSettingsOpen = false;
         OnPropertyChanged(nameof(RightColumnWidth));
         // The constructor sets the saved value: that is no change to write (or to announce) before the first frame.
-        if (_settings.Current.RightPanel.IsOpen != value) _settings.Update(s => s.RightPanel.IsOpen = value);
+        if (_settings.Current.RightPanel.IsOpen != value) _settings.UpdateQuiet(s => s.RightPanel.IsOpen = value);
     }
 
     partial void OnRightPanelWidthChanged(double value) => OnPropertyChanged(nameof(RightColumnWidth));
@@ -231,7 +408,7 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
     public void CommitRightPanelWidth(double width)
     {
         RightPanelWidth = Math.Clamp(width, MinRightPanelWidth, MaxRightPanelWidth);
-        _settings.Update(s => s.RightPanel.Width = RightPanelWidth);
+        _settings.UpdateQuiet(s => s.RightPanel.Width = RightPanelWidth);
     }
 
     /// <summary>The right panel asked for a file: open it as a tab (an open one is activated).</summary>
@@ -243,6 +420,9 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
     }
 
     public void OpenDiffFromPanel(Octopus.App.Files.DiffTabRequest request) => _workspaceCommands.OpenDiff(request);
+
+    /// <summary>Raised once after all current-project context properties have updated atomically.</summary>
+    public event EventHandler? ProjectContextChanged;
 
     /// <summary>Raised when a plugin asks to open one of its right-panel tabs (<c>panels.open</c>).</summary>
     public event EventHandler<string>? PluginPanelOpenRequested;
@@ -303,24 +483,48 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
             effectivePath = workspace.Path;
             activeBranch = workspace.DisplayName;
         }
+        var prevRootPath = CurrentProjectRootPath;
+        var prevBranch = CurrentWorkspaceBranch;
+        var prevPath = CurrentProjectPath;
+        var prevRemoteHost = CurrentProjectRemoteHost;
+        var prevName = CurrentProjectName;
+        var prevSshHost = CurrentProjectSshHost;
+
         CurrentProjectRootPath = project?.Path;
         CurrentWorkspaceBranch = activeBranch;
         CurrentProjectPath = effectivePath;
         CurrentProjectRemoteHost = project?.RemoteHost;
         CurrentProjectName = project?.Name;
         CurrentProjectSshHost = project?.SshHost;
+
+        if (!string.Equals(prevRootPath, CurrentProjectRootPath, StringComparison.Ordinal)
+            || !string.Equals(prevBranch, CurrentWorkspaceBranch, StringComparison.Ordinal)
+            || !string.Equals(prevPath, CurrentProjectPath, StringComparison.Ordinal)
+            || !string.Equals(prevRemoteHost, CurrentProjectRemoteHost, StringComparison.Ordinal)
+            || !string.Equals(prevName, CurrentProjectName, StringComparison.Ordinal)
+            || !string.Equals(prevSshHost, CurrentProjectSshHost, StringComparison.Ordinal))
+        {
+            ProjectContextChanged?.Invoke(this, EventArgs.Empty);
+        }
     }
 
     /// <summary>
     /// The window is closing: asks once when programs still run (design 06 section 5.6), then saves the projects and ends
     /// every terminal. False when the person decided to keep the app open.
     /// </summary>
-    public async Task<bool> ShutDownAsync()
+    public Task<bool> ShutDownAsync() => ShutDownAsync(onConfirmed: null);
+
+    /// <summary>
+    /// Runs the shutdown sequence, invoking <paramref name="onConfirmed"/> right after quit confirmation succeeds
+    /// so the host window can hide immediately before background teardown runs.
+    /// </summary>
+    public async Task<bool> ShutDownAsync(Action? onConfirmed)
     {
         if (!await Workspace.ConfirmQuitAsync())
         {
             return false;
         }
+        onConfirmed?.Invoke();
         try
         {
             await _projects.FlushAsync();
@@ -329,8 +533,24 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
         {
             // A failed save must not keep the app open: the next start reads the last good file.
         }
-        await Workspace.CloseAllAsync();
+        var pluginShutdown = DisposePluginsAsync();
+        await Task.WhenAll(Workspace.CloseAllAsync(), pluginShutdown);
         return true;
+    }
+
+    private static async Task DisposePluginsAsync()
+    {
+        try
+        {
+            if (Composition.AppHost.Services.GetService(typeof(Octopus.Plugins.Runtime.PluginManager)) is Octopus.Plugins.Runtime.PluginManager plugins)
+            {
+                await plugins.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+        catch (Exception)
+        {
+            // Best-effort async plugin shutdown; AppHost.Reset still runs on exit.
+        }
     }
 
     [RelayCommand]
@@ -341,8 +561,11 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
     /// <summary>Width of the project rail in the active layout style.</summary>
     public double RailWidth => _theme.Metrics.ProjectRailWidth;
 
+    /// <summary>Effective width taken by the left activity bar (zero when hidden in Codex / custom layouts).</summary>
+    public double EffectiveRailWidth => ShowActivityBar ? RailWidth : 0;
+
     /// <summary>Width of the whole left column; zero when the sidebar is collapsed, so it takes no room at all.</summary>
-    public GridLength LeftColumnWidth => IsSidebarCollapsed ? new GridLength(0) : new GridLength(RailWidth + PanelWidth);
+    public GridLength LeftColumnWidth => IsSidebarCollapsed ? new GridLength(0) : new GridLength(EffectiveRailWidth + PanelWidth);
 
     public string ToggleSidebarHint => _keymap.Hint(AppCommand.ToggleSidebar);
     public string NewTerminalHint => _keymap.Hint(AppCommand.NewTerminal);
@@ -355,7 +578,7 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
     {
         OnPropertyChanged(nameof(IsSidebarVisible));
         OnPropertyChanged(nameof(LeftColumnWidth));
-        if (_settings.Current.Sidebar.IsCollapsed != value) _settings.Update(s => s.Sidebar.IsCollapsed = value);
+        if (_settings.Current.Sidebar.IsCollapsed != value) _settings.UpdateQuiet(s => s.Sidebar.IsCollapsed = value);
     }
 
     partial void OnPanelWidthChanged(double value) => OnPropertyChanged(nameof(LeftColumnWidth));
@@ -364,7 +587,7 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
     public void CommitPanelWidth(double width)
     {
         PanelWidth = Math.Clamp(width, MinPanelWidth, MaxPanelWidth);
-        _settings.Update(s => s.Sidebar.Width = PanelWidth);
+        _settings.UpdateQuiet(s => s.Sidebar.Width = PanelWidth);
     }
 
     public void OpenSettings(string? section = null) => _navigator.OpenSettings(section);
@@ -422,6 +645,7 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
             case AppCommand.NextTab: _workspaceCommands.CycleTab(1); break;
             case AppCommand.SplitRight: _workspaceCommands.SplitRight(); break;
             case AppCommand.OpenSettings: OpenSettings(); break;
+            case AppCommand.TogglePluginMarketplace: PluginMarketplace?.Toggle(); break;
             default:
                 if (command >= AppCommand.Tab1 && command <= AppCommand.Tab9)
                 {

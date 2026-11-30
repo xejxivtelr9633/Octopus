@@ -11,8 +11,8 @@ namespace Octopus.App.Sidebar;
 /// <summary>A group a project can be moved into, as its menu lists it.</summary>
 public sealed record GroupChoice(string Id, string Name);
 
-/// <summary>One selectable subscription account for an agent in a project's right-click menu.</summary>
-public sealed record ProjectAgentAccountOption(string? AccountId, string Label, bool IsChecked);
+/// <summary>One selectable subscription account or managed provider for an agent in a project's right-click menu.</summary>
+public sealed record ProjectAgentAccountOption(string? AccountId, string Label, bool IsChecked, bool SeparatorBefore = false);
 
 /// <summary>An agent and its available subscription accounts for a project's right-click menu.</summary>
 public sealed record ProjectAgentAccountMenu(string AgentId, string AgentName, IReadOnlyList<ProjectAgentAccountOption> Options);
@@ -34,12 +34,15 @@ public sealed partial class ProjectChipViewModel(
     Action<ProjectChipViewModel, string?>? moveToGroup = null,
     Func<ProjectChipViewModel, Task>? newGroup = null,
     IReadOnlyList<ProjectAgentAccountMenu>? agentAccounts = null,
-    Action<ProjectChipViewModel, ProjectAgentAccountSelection>? setAgentAccount = null) : ObservableObject
+    Action<ProjectChipViewModel, ProjectAgentAccountSelection>? setAgentAccount = null,
+    Func<ProjectChipViewModel, Task>? configureSandbox = null,
+    Action<ProjectChipViewModel, bool>? setHidden = null) : ObservableObject
 {
     public string Id { get; } = project.Id;
     public string Name { get; } = project.Name;
     public string Path { get; } = project.Path;
     public string Initial { get; } = InitialOf(project.Name);
+    public bool IsHidden { get; } = project.IsHidden;
 
     /// <summary>
     /// The square's fill: the project's color behind an initial or icon, or transparent when the project uses a custom
@@ -109,6 +112,10 @@ public sealed partial class ProjectChipViewModel(
     [RelayCommand(CanExecute = nameof(CanReveal))] private void Reveal() => reveal(this);
     [RelayCommand] private Task RemoveAsync() => remove(this);
     [RelayCommand] private Task ChangeIconAsync() => changeIcon?.Invoke(this) ?? Task.CompletedTask;
+    [RelayCommand] private Task ConfigureSandboxAsync() => configureSandbox?.Invoke(this) ?? Task.CompletedTask;
+    public bool CanConfigureSandbox => configureSandbox is not null;
+    [RelayCommand] private void ToggleHidden() => setHidden?.Invoke(this, !IsHidden);
+    public bool CanToggleHidden => setHidden is not null;
     /// <summary>Moves the project into the group with this id; null takes it out of its group.</summary>
     [RelayCommand] private void MoveToGroup(string? groupId) => moveToGroup?.Invoke(this, groupId);
     /// <summary>Asks for a name and puts the project into a new group of that name.</summary>

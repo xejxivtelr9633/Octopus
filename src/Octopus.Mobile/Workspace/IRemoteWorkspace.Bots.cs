@@ -18,8 +18,12 @@ public partial interface IRemoteWorkspace
         bool? tidyUpMemoryEnabled = null,
         string? agentId = null,
         string? name = null,
-        CancellationToken cancellationToken = default) =>
+        CancellationToken cancellationToken = default,
+        string? defaultModelId = null) =>
         throw new IOException("Bots are not supported on this host.");
+
+    Task<IReadOnlyList<BotModelChoice>> ListBotDefaultModelsAsync(RemoteBot bot, string agentId, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<BotModelChoice>>([]);
 
     Task DeleteBotAsync(RemoteBot bot, CancellationToken cancellationToken = default) =>
         throw new IOException("Bots are not supported on this host.");

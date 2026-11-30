@@ -7,7 +7,10 @@
   "publisher": "acme",
   "category": "theme",
   "license": "MIT",
-  "engines": { "api": 0 },
+  "engines": {
+    "api": 0,
+    "engine": ">=2.0.0"
+  },
   "contributes": {
     "themes": [
       {
@@ -15,7 +18,11 @@
         "label": "Ocean Pixel Dark",
         "appearance": "dark",
         "path": "themes/dark.json",
-        "localized": { "zh-CN": { "label": "深海像素暗色" } }
+        "localized": {
+          "zh-CN": {
+            "label": "深海像素暗色"
+          }
+        }
       }
     ]
   },

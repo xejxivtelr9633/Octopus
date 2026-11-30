@@ -195,7 +195,11 @@ public sealed class ProjectDockController : IDisposable
         var key = request.Key;
         if (_panes.TryGetValue(key, out var existing))
         {
-            ((existing.Content as Control)?.DataContext as DiffTabViewModel)?.Refresh();
+            if (existing.Content is Control { DataContext: DiffTabViewModel diffVm })
+            {
+                diffVm.UpdateRequest(request);
+                diffVm.Refresh();
+            }
             FocusInLayout(existing, focusContent: _active);
             return;
         }
@@ -319,13 +323,18 @@ public sealed class ProjectDockController : IDisposable
         {
             return existing;
         }
+        var content = _registry.GetOrCreate(_project, item);
+        if (content is ITabContent tabContent)
+        {
+            tabContent.SetHostVisible(_active);
+        }
         var pane = new DockPane
         {
             Id = item.Id,
             Title = TitleOf(item, null),
             Icon = IconOf(item),
             CanFloat = false,
-            Content = _registry.GetOrCreate(_project, item),
+            Content = content,
         };
         _panes[item.Id] = pane;
         ShowUnsavedMark(pane, item);
@@ -393,6 +402,14 @@ public sealed class ProjectDockController : IDisposable
             foreach (var (id, pane) in _panes)
             {
                 if (IsWorking(id)) pane.Icon = SpinFrames[_spinFrame];
+                _registry.Find(id)?.SetHostVisible(true);
+            }
+        }
+        else
+        {
+            foreach (var id in _panes.Keys)
+            {
+                _registry.Find(id)?.SetHostVisible(false);
             }
         }
     }
