@@ -261,7 +261,9 @@ public sealed class MobilePerformanceTests(ITestOutputHelper output)
         Assert.True(expandSample.VisualNodes > windowedNodes, "Windowed initial mount should create significantly fewer visual nodes than full mount.");
     }
 
-    [AvaloniaFact]
+    // A profiler, not a test: it only prints timings and allocations and asserts nothing, so it can never fail.
+    // It stays out of normal runs; run it on purpose with: dotnet run --project tests/Octopus.Mobile.Tests -c Release -- -explicit only -method '*Profile_phase_breakdown*'
+    [AvaloniaFact(Explicit = true)]
     public void Profile_phase_breakdown_for_pages_and_tabs()
     {
         MobilePreferences.Current.ResetToDefaults();

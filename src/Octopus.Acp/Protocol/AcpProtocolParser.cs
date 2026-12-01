@@ -2045,6 +2045,11 @@ public static class AcpProtocolParser
                     {
                         extraRefs.Add(att.Path);
                     }
+
+                    if (!string.IsNullOrEmpty(att.TextContent))
+                    {
+                        AppendEmbeddedOrFallbackContext(att, blocks, extraRefs, agentSupportsEmbeddedContext);
+                    }
                 }
                 else if (att.Kind == "audio")
                 {
@@ -2069,11 +2074,7 @@ public static class AcpProtocolParser
                 {
                     if (agentSupportsEmbeddedContext && (!string.IsNullOrEmpty(att.TextContent) || !string.IsNullOrEmpty(att.Base64Data)))
                     {
-                        var uri = !string.IsNullOrEmpty(att.Path)
-                            ? (att.Path.StartsWith("file://", StringComparison.OrdinalIgnoreCase) || att.Path.Contains("://", StringComparison.Ordinal)
-                                ? att.Path
-                                : new Uri(Path.GetFullPath(att.Path)).AbsoluteUri)
-                            : $"file:///{Uri.EscapeDataString(string.IsNullOrEmpty(att.DisplayName) ? "context" : att.DisplayName)}";
+                        var uri = ResolveResourceUri(att);
                         var innerRes = new JsonObject { ["uri"] = uri };
                         if (!string.IsNullOrEmpty(att.MimeType)) innerRes["mimeType"] = att.MimeType;
                         if (!string.IsNullOrEmpty(att.TextContent)) innerRes["text"] = att.TextContent;
@@ -2085,6 +2086,10 @@ public static class AcpProtocolParser
                         };
                         AttachAnnotations(resBlock, att.Annotations);
                         blocks.Add((JsonNode)resBlock);
+                    }
+                    else if (!string.IsNullOrEmpty(att.TextContent))
+                    {
+                        AppendEmbeddedOrFallbackContext(att, blocks, extraRefs, agentSupportsEmbeddedContext: false);
                     }
                     else if (!string.IsNullOrEmpty(att.Path))
                     {
@@ -2136,6 +2141,56 @@ public static class AcpProtocolParser
         });
 
         return blocks;
+    }
+
+    private static string ResolveResourceUri(AcpPromptAttachment att)
+    {
+        if (!string.IsNullOrEmpty(att.Path))
+        {
+            return att.Path.StartsWith("file://", StringComparison.OrdinalIgnoreCase) || att.Path.Contains("://", StringComparison.Ordinal)
+                ? att.Path
+                : new Uri(Path.GetFullPath(att.Path)).AbsoluteUri;
+        }
+        if (!string.IsNullOrEmpty(att.ContextSource) && att.ContextSource.Contains("://", StringComparison.Ordinal))
+        {
+            return att.ContextSource;
+        }
+        return $"file:///{Uri.EscapeDataString(string.IsNullOrEmpty(att.DisplayName) ? "context" : att.DisplayName)}";
+    }
+
+    private static void AppendEmbeddedOrFallbackContext(
+        AcpPromptAttachment att,
+        JsonArray blocks,
+        List<string> extraRefs,
+        bool agentSupportsEmbeddedContext)
+    {
+        var text = att.TextContent;
+        if (string.IsNullOrEmpty(text)) return;
+
+        var label = string.IsNullOrWhiteSpace(att.DisplayName) ? "attachment" : att.DisplayName.Trim();
+        var source = string.IsNullOrWhiteSpace(att.ContextSource) ? null : att.ContextSource.Trim();
+
+        if (agentSupportsEmbeddedContext)
+        {
+            var body = source is null ? text : $"Source: {source}\n\n{text}";
+            var innerRes = new JsonObject
+            {
+                ["uri"] = ResolveResourceUri(att),
+                ["mimeType"] = att.Kind == "image" ? "text/plain" : (att.MimeType ?? "text/plain"),
+                ["text"] = body,
+            };
+            var resBlock = new JsonObject
+            {
+                ["type"] = "resource",
+                ["resource"] = innerRes,
+            };
+            AttachAnnotations(resBlock, att.Annotations);
+            blocks.Add((JsonNode)resBlock);
+            return;
+        }
+
+        var header = source is null ? $"[Context: {label}]" : $"[Context: {label} ({source})]";
+        extraRefs.Add($"{header}\n{text}");
     }
 
     private static string FormatFileReference(AcpPromptAttachment att)

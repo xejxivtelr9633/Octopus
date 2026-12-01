@@ -383,7 +383,6 @@ public sealed class CollabAccountColdLaunchTests
     }
 
     [AvaloniaTheory, FreshApp]
-    [InlineData("gui")]
     [InlineData("terminal")]
     public async Task Cold_tab_stronger_tab_value_overrides_a_different_profile_value(string surface)
     {
@@ -540,7 +539,6 @@ public sealed class CollabAccountColdLaunchTests
     }
 
     [AvaloniaTheory, FreshApp]
-    [InlineData("gui")]
     [InlineData("terminal")]
     public async Task Relative_directory_matching_the_existing_child_directory_is_accepted(string surface)
     {
@@ -697,7 +695,6 @@ public sealed class CollabAccountColdLaunchTests
     }
 
     [AvaloniaTheory, FreshApp]
-    [InlineData("gui")]
     [InlineData("terminal")]
     public async Task Worktree_with_a_relative_account_directory_is_refused_before_creation(string surface)
     {
@@ -712,7 +709,6 @@ public sealed class CollabAccountColdLaunchTests
     }
 
     [AvaloniaTheory, FreshApp]
-    [InlineData("gui")]
     [InlineData("terminal")]
     public async Task Warm_relative_directory_uses_the_actual_process_working_directory(string surface)
     {

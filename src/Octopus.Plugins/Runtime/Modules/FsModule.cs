@@ -187,6 +187,7 @@ public sealed class FsModule : IPluginApiModule
                 FromOffset = call.Long("fromOffset") ?? 0,
                 Where = where,
                 Select = call.Strings("select"),
+                DistinctBy = call.String("distinctBy"),
                 Limit = (int)Math.Clamp(call.Long("limit") ?? FileAccessLimits.DefaultLineLimit, 1, 100_000),
             }, ct);
             // The rows are already JSON copied from the file: pasted in, not parsed and written again.
@@ -246,10 +247,14 @@ public sealed class FsModule : IPluginApiModule
             }
             var root = Read(call, "root", isDirectory: true);
             var glob = call.RequiredString("glob");
+            // modifiedAfter (Unix ms): leave out files not modified since, so a plugin polling a large tree for changes
+            // gets back only what changed. Directories are still walked; it only trims the answer.
+            var modifiedAfter = call.Long("modifiedAfter");
             var listing = _files.StatMany(root, glob, descend: d => Decide(call, d, FileAccessKind.Read, isDirectory: true).Allowed, ct);
             var entries = new JsonArray();
             foreach (var entry in listing.Entries)
             {
+                if (modifiedAfter is { } after && !entry.IsDirectory && entry.Modified.ToUnixTimeMilliseconds() < after) continue;
                 if (Decide(call, entry.Path, FileAccessKind.Read, entry.IsDirectory).Allowed) entries.Add((JsonNode)Stat(entry));
             }
             return PluginReply.Of(new JsonObject { ["entries"] = entries, ["truncated"] = listing.Truncated });
@@ -524,11 +529,18 @@ public sealed class FsModule : IPluginApiModule
 
     private string Write(PluginCall call, string name, string operation, bool? isDirectory = null) => Checked(call, name, FileAccessKind.ReadWrite, operation, isDirectory);
 
-    private string Checked(PluginCall call, string name, FileAccessKind access, string operation, bool? isDirectory)
+    private string Checked(PluginCall call, string name, FileAccessKind access, string operation, bool? isDirectory) =>
+        CheckedPath(call.Plugin, call.RequiredString(name), access, operation, isDirectory);
+
+    /// <summary>Validates that <paramref name="plugin"/> may read <paramref name="path"/> and returns the resolved real path.</summary>
+    public string ResolveReadablePath(PluginHost plugin, string path, string operation = "read") =>
+        CheckedPath(plugin, path, FileAccessKind.Read, operation, isDirectory: false);
+
+    private string CheckedPath(PluginHost plugin, string path, FileAccessKind access, string operation, bool? isDirectory)
     {
-        var path = call.RequiredString(name);
-        var decision = Decide(call, path, access, isDirectory);
-        AuditOf(call.Plugin).RecordAccess(operation, access, decision, path);
+        var grants = GrantsOf(plugin);
+        var decision = _policy.Check(grants.Set, path, access, grants.Context, isDirectory);
+        AuditOf(plugin).RecordAccess(operation, access, decision, path);
         if (!decision.Allowed)
         {
             var canRequest = decision.Denial == AccessDenial.NotInScope;

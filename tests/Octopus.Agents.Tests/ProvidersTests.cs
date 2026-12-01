@@ -218,7 +218,15 @@ public sealed class ProvidersTests : IDisposable
         Assert.False(catalogBytes is [0xEF, 0xBB, 0xBF, ..], "catalog.json must be written without a UTF-8 BOM for Codex CLI serde_json.");
         var catalogJson = File.ReadAllText(catalogPath);
         using var doc = JsonDocument.Parse(catalogJson);
-        Assert.Equal("gpt-5.4", doc.RootElement.GetProperty("models")[0].GetProperty("slug").GetString());
+        var model = doc.RootElement.GetProperty("models")[0];
+        Assert.Equal("gpt-5.4", model.GetProperty("slug").GetString());
+
+        // Current Codex CLI rejects the whole catalog ("missing field `shell_type`") if any of these are absent.
+        foreach (var required in new[] { "shell_type", "supported_in_api", "support_verbosity", "truncation_policy", "experimental_supported_tools", "base_instructions" })
+        {
+            Assert.True(model.TryGetProperty(required, out _), $"catalog.json model entry must contain '{required}'.");
+        }
+        Assert.False(string.IsNullOrWhiteSpace(model.GetProperty("base_instructions").GetString()));
     }
 
     [Fact]

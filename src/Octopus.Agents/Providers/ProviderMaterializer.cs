@@ -919,6 +919,9 @@ public sealed class ProviderMaterializer
         return sb.ToString().TrimEnd();
     }
 
+    private const string CodexCatalogBaseInstructions =
+        "You are Codex, a coding agent running in the Codex CLI. Work in the user's workspace, use the available tools to read, edit and run code, and report results concisely.";
+
     private void WriteCodexCatalog(string catalogPath, ModelProviderRecord provider)
     {
         var modelsArr = new JsonArray();
@@ -940,6 +943,16 @@ public sealed class ProviderMaterializer
                 ["priority"] = priority++,
                 ["default_reasoning_level"] = efforts.Contains("high", StringComparer.OrdinalIgnoreCase) ? "high" : efforts[0],
                 ["supported_reasoning_levels"] = levels,
+                // Codex >= 0.1xx deserializes ModelInfo strictly: these fields have no serde default, and a missing
+                // one fails startup with "failed to parse model_catalog_json ... missing field `shell_type`".
+                // Older Codex builds ignore unknown fields, so writing them is safe for every version.
+                ["shell_type"] = "shell_command",
+                ["supported_in_api"] = true,
+                ["support_verbosity"] = false,
+                ["truncation_policy"] = new JsonObject { ["mode"] = "bytes", ["limit"] = 10000 },
+                ["experimental_supported_tools"] = new JsonArray(),
+                // Must be non-empty: Codex rejects a model with neither base_instructions nor model_messages.
+                ["base_instructions"] = CodexCatalogBaseInstructions,
             });
         }
 

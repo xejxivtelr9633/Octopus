@@ -110,7 +110,7 @@ public sealed class LineReadingTests : IDisposable
     private const string Session = """
         {"type":"user","timestamp":"t1","message":{"role":"user","content":"a very long text nobody wants"}}
         {"type":"assistant","timestamp":"t2","message":{"model":"opus","usage":{"input_tokens":10,"output_tokens":3}}}
-        not json at all
+        not json, though it says "assistant"
         {"type":"assistant","timestamp":"t3","message":{"model":"sonnet","usage":{"input_tokens":5}}}
 
         """;
@@ -219,6 +219,101 @@ public sealed class LineReadingTests : IDisposable
     {
         var path = Write("{\"s\":\"日本語\"}\n");
         Assert.Equal("[[\"日本語\"]]", _fs.ScanJsonLines(path, new JsonLinesQuery { Select = ["s"] }).RowsJson);
+    }
+
+    [Fact]
+    public void ScanJsonLines_passes_over_lines_without_the_wanted_value_even_when_they_span_chunks()
+    {
+        const int chunk = 64 * 1024;
+        var big = new string('u', 3 * chunk);
+        // An assistant line longer than a chunk, its "type" at the end as Claude writes it, read again when it ends.
+        var longAssistant = $"{{\"message\":{{\"text\":\"{new string('a', 2 * chunk)}\",\"usage\":7}},\"type\":\"assistant\"}}";
+        var head = $"{{\"type\":\"user\",\"text\":\"{big}\"}}\n" + "not json and no wanted value\n";
+        // Then a line whose "assistant" straddles a chunk boundary.
+        var prefix = $"{{\"message\":{{\"usage\":8}},\"pad\":\"";
+        var before = Encoding.UTF8.GetByteCount(head + longAssistant + "\n") % chunk;
+        var padLength = (chunk - before) - prefix.Length - "\",\"type\":\"assi".Length;
+        if (padLength < 0) padLength += chunk;
+        var straddling = prefix + new string('p', padLength) + "\",\"type\":\"assistant\"}";
+        var path = Write(head + longAssistant + "\n" + straddling + "\n");
+
+        var batch = _fs.ScanJsonLines(path, new JsonLinesQuery
+        {
+            Where = new Dictionary<string, JsonElement> { ["type"] = Json("\"assistant\"") },
+            Select = ["message.usage"],
+        });
+        Assert.Equal("[[7],[8]]", batch.RowsJson);
+        Assert.Equal(0, batch.Skipped); // the garbage line could never match: it is not parsed, so not counted
+        Assert.Equal(new FileInfo(path).Length, batch.NextOffset);
+        Assert.True(batch.Done);
+
+        // Paging stops right after a long line and resumes on the next one.
+        var first = _fs.ScanJsonLines(path, new JsonLinesQuery
+        {
+            Where = new Dictionary<string, JsonElement> { ["type"] = Json("\"assistant\"") },
+            Select = ["message.usage"],
+            Limit = 1,
+        });
+        Assert.Equal("[[7]]", first.RowsJson);
+        var second = _fs.ScanJsonLines(path, new JsonLinesQuery
+        {
+            FromOffset = first.NextOffset,
+            Where = new Dictionary<string, JsonElement> { ["type"] = Json("\"assistant\"") },
+            Select = ["message.usage"],
+        });
+        Assert.Equal("[[8]]", second.RowsJson);
+    }
+
+    [Fact]
+    public void ScanJsonLines_waits_for_a_long_half_written_line_without_the_value_yet()
+    {
+        var text = new string('x', 200 * 1024);
+        var path = Write($"{{\"type\":\"assistant\",\"n\":1}}\n{{\"text\":\"{text}\"");
+        var where = new Dictionary<string, JsonElement> { ["type"] = Json("\"assistant\"") };
+        var first = _fs.ScanJsonLines(path, new JsonLinesQuery { Where = where, Select = ["n"] });
+        Assert.Equal("[[1]]", first.RowsJson);
+        Assert.Equal(27, first.NextOffset); // the half line is left for later
+
+        File.AppendAllText(path, ",\"type\":\"assistant\",\"n\":2}\n");
+        var second = _fs.ScanJsonLines(path, new JsonLinesQuery { FromOffset = first.NextOffset, Where = where, Select = ["n"] });
+        Assert.Equal("[[2]]", second.RowsJson);
+    }
+
+    [Fact]
+    public void ScanJsonLines_does_not_prefilter_values_a_writer_may_escape()
+    {
+        // System.Text.Json writes '<' as <: such a value can't be searched for as bytes, so the line is parsed.
+        var path = Write("{\"s\":\"a\\u003Cb\",\"n\":1}\n{\"s\":\"ab\",\"n\":2}\n");
+        var batch = _fs.ScanJsonLines(path, new JsonLinesQuery
+        {
+            Where = new Dictionary<string, JsonElement> { ["s"] = Json("\"a<b\"") },
+            Select = ["n"],
+        });
+        Assert.Equal("[[1]]", batch.RowsJson);
+    }
+
+    [Fact]
+    public void ScanJsonLines_distinct_by_leaves_out_consecutive_repeats()
+    {
+        var path = Write("""
+            {"type":"assistant","id":"m1","block":1}
+            {"type":"assistant","id":"m1","block":2}
+            {"type":"user","id":"m1"}
+            {"type":"assistant","id":"m1","block":3}
+            {"type":"assistant","id":"m2","block":1}
+            {"type":"assistant","block":9}
+            {"type":"assistant","block":10}
+            {"type":"assistant","id":"m1","block":4}
+
+            """);
+        var batch = _fs.ScanJsonLines(path, new JsonLinesQuery
+        {
+            Where = new Dictionary<string, JsonElement> { ["type"] = Json("\"assistant\"") },
+            Select = ["id", "block"],
+            DistinctBy = "id",
+        });
+        // m1's next block repeats (also across a non-matching line); a missing id never counts as a repeat.
+        Assert.Equal("""[["m1",1],["m2",1],[null,9],[null,10],["m1",4]]""", batch.RowsJson);
     }
 
     [Fact]

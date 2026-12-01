@@ -146,6 +146,13 @@ public sealed record JsonLinesQuery
     /// <summary>At most this many rows.</summary>
     public int Limit { get; init; } = FileAccessLimits.DefaultLineLimit;
 
+    /// <summary>
+    /// A dotted path: a matching line whose value there equals the previous kept row's (byte for byte) is left out.
+    /// For records that repeat one item over consecutive lines, like a reply written once per content block. Only
+    /// neighbours within one call are compared; a missing value never counts as a repeat.
+    /// </summary>
+    public string? DistinctBy { get; init; }
+
     /// <summary>Lines longer than this many bytes are skipped without being parsed, and counted.</summary>
     public int MaxLineLength { get; init; } = FileAccessLimits.DefaultMaxLineLength;
 
@@ -165,7 +172,10 @@ public sealed record JsonLinesQuery
 /// </param>
 /// <param name="NextOffset">Where the next call starts. Always at the start of a line.</param>
 /// <param name="Done">The end of the file was reached.</param>
-/// <param name="Skipped">Lines that were not valid JSON or over the length limit.</param>
+/// <param name="Skipped">
+/// Lines that were not valid JSON or over the length limit, among those that could match: a line without the
+/// where-clauses' plain string values is passed over unparsed and not counted.
+/// </param>
 public sealed record JsonLinesBatch(string RowsJson, int RowCount, long NextOffset, bool Done, int Skipped)
 {
     /// <summary>The rows as elements that do not depend on any document (each is a clone).</summary>

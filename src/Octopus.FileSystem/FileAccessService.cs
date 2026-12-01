@@ -481,7 +481,9 @@ public sealed class FileAccessService(FileAccessLimits? limits = null) : IFileAc
         {
             throw new FileAccessException(FileErrorCode.InvalidArgument, "fromOffset must not be negative; limit, maxLineLength and maxResultBytes must be positive.", full);
         }
-        var projector = new JsonLineProjector(query.Select, query.Where);
+        var projector = new JsonLineProjector(query.Select, query.Where, query.DistinctBy);
+        // Lines without the where-clauses' string values are passed over unparsed (most bytes of a session record).
+        var required = JsonLineProjector.RequiredTextOf(query.Where);
         try
         {
             using var stream = OpenRead(full);
@@ -492,6 +494,8 @@ public sealed class FileAccessService(FileAccessLimits? limits = null) : IFileAc
             writer.WriteStartArray();
             var rows = 0;
             var skipped = 0;
+            var previousKey = new ArrayBufferWriter<byte>(64);
+            var hasPreviousKey = false;
             var result = LineScanner.Scan(stream, query.FromOffset, query.MaxLineLength, (line, terminated) =>
             {
                 if (line.IsEmpty || line.IndexOfAnyExcept((byte)' ', (byte)'\t', (byte)'\r') < 0)
@@ -506,14 +510,19 @@ public sealed class FileAccessService(FileAccessLimits? limits = null) : IFileAc
                     return LineAction.Continue;
                 }
                 if (!matches) return LineAction.Continue;
+                var hasKey = projector.TryGetDistinctKey(line, out var key);
+                if (hasKey && hasPreviousKey && key.SequenceEqual(previousKey.WrittenSpan)) return LineAction.Continue;
                 if (rows > 0 && writer.BytesCommitted + writer.BytesPending + projector.RowSize() > query.MaxResultBytes)
                 {
                     return LineAction.StopBefore;
                 }
                 projector.WriteRow(writer, line);
                 rows++;
+                previousKey.ResetWrittenCount();
+                if (hasKey) previousKey.Write(key);
+                hasPreviousKey = hasKey;
                 return rows >= query.Limit ? LineAction.Stop : LineAction.Continue;
-            }, cancellationToken);
+            }, cancellationToken, required);
             writer.WriteEndArray();
             writer.Flush();
             var json = TextCodec.Utf8NoBom.GetString(buffer.WrittenSpan);

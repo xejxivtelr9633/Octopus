@@ -7,6 +7,7 @@ using Avalonia.Input.Platform;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Microsoft.Extensions.DependencyInjection;
+using Octopus.Acp.Protocol;
 using Octopus.Agents;
 using Octopus.App.Activity;
 using Octopus.App.Plugins.Rendering;
@@ -173,6 +174,7 @@ public sealed class WorkbenchModule(IServiceProvider services) : IPluginApiModul
             // reading them from the plugin thread intermittently throws "Collection was modified".
             return OnUi(() => Task.FromResult(PluginReply.Of(PluginAgents?.ListSessionsJson() ?? new JsonArray())));
         });
+        router.Request("sessions.appendDraft", AppendSessionDraftAsync);
         router.Request("sessions.sendPrompt", (call, ct) =>
         {
             call.Plugin.Grants.Require("agents.sessions.control");
@@ -794,6 +796,208 @@ public sealed class WorkbenchModule(IServiceProvider services) : IPluginApiModul
             ?? throw new PluginApiException("NotFound", "The agent is not available or no project is open.");
         return PluginReply.Of(item.Id);
     }
+
+    // ---------------------------------------------------------------- session drafts
+
+    private async Task<PluginReply> AppendSessionDraftAsync(PluginCall call, CancellationToken ct)
+    {
+        call.Plugin.Grants.Require("agents.sessions.draft");
+
+        var itemId = call.String("itemId");
+        var targetPolicy = call.String("targetPolicy") ?? "active";
+        if (targetPolicy is not ("active" or "mostRecent"))
+        {
+            throw PluginApiException.Invalid($"\"targetPolicy\" must be \"active\" or \"mostRecent\", not \"{targetPolicy}\".");
+        }
+        var focus = call.Bool("focus");
+        var text = SessionDraftValidator.ValidateDraftText(call.String("text"));
+        var attachments = await ParseDraftAttachmentsAsync(call, ct).ConfigureAwait(false);
+
+        if (string.IsNullOrEmpty(text) && attachments.Count == 0)
+        {
+            throw PluginApiException.Invalid("sessions.appendDraft requires non-empty \"text\" or at least one attachment.");
+        }
+
+        return await OnUi(() =>
+        {
+            if (PluginAgents is null)
+            {
+                throw new PluginApiException("Unavailable", "Agent session bridge is not available.");
+            }
+            var result = PluginAgents.AppendDraft(itemId, targetPolicy, text, attachments, focus);
+            return Task.FromResult(PluginReply.Of(result));
+        }).ConfigureAwait(false);
+    }
+
+    private async Task<List<AcpPromptAttachment>> ParseDraftAttachmentsAsync(PluginCall call, CancellationToken ct)
+    {
+        var result = new List<AcpPromptAttachment>();
+        var rawAttachments = call["attachments"];
+        if (rawAttachments is null) return result;
+        if (rawAttachments is not JsonArray array)
+        {
+            throw PluginApiException.Invalid("\"attachments\" must be an array.");
+        }
+        if (array.Count > SessionDraftValidator.MaxAttachmentsPerCall)
+        {
+            throw new PluginApiException("LimitExceeded", $"At most {SessionDraftValidator.MaxAttachmentsPerCall} attachments can be appended per call.");
+        }
+
+        foreach (var node in array)
+        {
+            if (node is not JsonObject obj)
+            {
+                throw PluginApiException.Invalid("Each draft attachment must be an object.");
+            }
+            var kind = JsonString(obj, "kind");
+            switch (kind)
+            {
+                case "image":
+                    result.Add(await ParseDraftImageAsync(call.Plugin, obj, ct).ConfigureAwait(false));
+                    break;
+                case "context":
+                    result.Add(SessionDraftValidator.ValidateContextAttachment(
+                        JsonString(obj, "label"),
+                        JsonString(obj, "text"),
+                        JsonString(obj, "source"),
+                        JsonString(obj, "mimeType"),
+                        JsonString(obj, "badge")));
+                    break;
+                default:
+                    throw PluginApiException.Invalid($"Unsupported attachment kind \"{kind}\"; use \"image\" or \"context\".");
+            }
+        }
+        return result;
+    }
+
+    private async Task<AcpPromptAttachment> ParseDraftImageAsync(PluginHost plugin, JsonObject obj, CancellationToken ct)
+    {
+        var rawPath = JsonString(obj, "path");
+        var rawBase64 = JsonString(obj, "base64");
+        if (!string.IsNullOrWhiteSpace(rawPath) && !string.IsNullOrWhiteSpace(rawBase64))
+        {
+            throw PluginApiException.Invalid("Image attachment cannot specify both \"path\" and \"bytes\"/\"base64\".");
+        }
+
+        byte[] bytes;
+        if (!string.IsNullOrWhiteSpace(rawPath))
+        {
+            bytes = await ReadPluginImageFileAsync(plugin, rawPath, ct).ConfigureAwait(false);
+        }
+        else if (!string.IsNullOrWhiteSpace(rawBase64))
+        {
+            var estimatedBytes = (long)(rawBase64.Length / 4) * 3;
+            if (estimatedBytes > SessionDraftValidator.MaxImageBytes + 3)
+            {
+                throw new PluginApiException("TooLarge", $"Image attachment exceeds the {SessionDraftValidator.MaxImageBytes} byte limit.");
+            }
+            try
+            {
+                bytes = Convert.FromBase64String(rawBase64);
+            }
+            catch (FormatException)
+            {
+                throw PluginApiException.Invalid("Image attachment \"base64\" is not valid Base64.");
+            }
+        }
+        else
+        {
+            throw PluginApiException.Invalid("Image attachment requires either \"path\" or \"bytes\"/\"base64\".");
+        }
+
+        string? contextText = null;
+        string? contextSource = null;
+        string? contextBadge = null;
+        if (obj["context"] is { } contextNode)
+        {
+            if (contextNode is not JsonObject ctxObj)
+            {
+                throw PluginApiException.Invalid("Image attachment \"context\" must be an object.");
+            }
+            contextText = JsonString(ctxObj, "text");
+            contextSource = JsonString(ctxObj, "source");
+            contextBadge = JsonString(ctxObj, "badge");
+        }
+
+        return SessionDraftValidator.ValidateImageAttachment(
+            bytes,
+            JsonString(obj, "mimeType"),
+            JsonString(obj, "label"),
+            contextText,
+            contextSource,
+            contextBadge);
+    }
+
+    private async Task<byte[]> ReadPluginImageFileAsync(PluginHost plugin, string rawPath, CancellationToken ct)
+    {
+        string resolvedPath;
+        if (services.GetService<FsModule>() is { } fs)
+        {
+            resolvedPath = fs.ResolveReadablePath(plugin, rawPath, "sessions.appendDraft");
+        }
+        else
+        {
+            resolvedPath = ResolvePluginDataFileFallback(plugin, rawPath);
+        }
+
+        if (!File.Exists(resolvedPath))
+        {
+            throw new PluginApiException("NotFound", $"Image file \"{rawPath}\" does not exist.") { Path = rawPath };
+        }
+
+        var info = new FileInfo(resolvedPath);
+        if (info.Length > SessionDraftValidator.MaxImageBytes)
+        {
+            throw new PluginApiException("TooLarge", $"Image file ({info.Length} bytes) exceeds the {SessionDraftValidator.MaxImageBytes} byte limit.") { Path = rawPath };
+        }
+
+        await using var stream = new FileStream(resolvedPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var buffer = new MemoryStream((int)Math.Min(info.Length, SessionDraftValidator.MaxImageBytes));
+        var chunk = new byte[Math.Min(65536, SessionDraftValidator.MaxImageBytes)];
+        var total = 0;
+        while (true)
+        {
+            var read = await stream.ReadAsync(chunk, ct).ConfigureAwait(false);
+            if (read == 0) break;
+            total += read;
+            if (total > SessionDraftValidator.MaxImageBytes)
+            {
+                throw new PluginApiException("TooLarge", $"Image file exceeds the {SessionDraftValidator.MaxImageBytes} byte limit.") { Path = rawPath };
+            }
+            buffer.Write(chunk, 0, read);
+        }
+        return buffer.ToArray();
+    }
+
+    private static string ResolvePluginDataFileFallback(PluginHost plugin, string rawPath)
+    {
+        if (!Path.IsPathFullyQualified(rawPath))
+        {
+            throw PluginApiException.Invalid("Attachment \"path\" must be an absolute path.");
+        }
+        var dataRoot = Path.GetFullPath(Path.Combine(plugin.DataDirectory, "files"));
+        var normalized = Path.GetFullPath(rawPath);
+        var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        var rootWithSep = dataRoot.EndsWith(Path.DirectorySeparatorChar) ? dataRoot : dataRoot + Path.DirectorySeparatorChar;
+        if (!normalized.StartsWith(rootWithSep, comparison))
+        {
+            throw PluginApiException.Denied("fs", canRequest: true, path: rawPath);
+        }
+        if (File.Exists(normalized))
+        {
+            var finalTarget = new FileInfo(normalized).ResolveLinkTarget(returnFinalTarget: true)?.FullName;
+            if (finalTarget is not null && !Path.GetFullPath(finalTarget).StartsWith(rootWithSep, comparison))
+            {
+                throw PluginApiException.Denied("fs", canRequest: false, path: rawPath);
+            }
+        }
+        return normalized;
+    }
+
+    private static string? JsonString(JsonObject obj, string key) =>
+        obj.TryGetPropertyValue(key, out var node) && node is JsonValue value && value.TryGetValue<string>(out var s) ? s : null;
 
     // ---------------------------------------------------------------- links
 

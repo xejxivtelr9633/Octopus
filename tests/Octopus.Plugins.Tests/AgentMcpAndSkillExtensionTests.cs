@@ -32,7 +32,7 @@ public sealed class AgentMcpAndSkillExtensionTests : IDisposable
                   "launchHooks": true,
                   "context": true,
                   "approval": true,
-                  "sessions": ["read", "control"]
+                  "sessions": ["read", "draft", "control"]
                 }
               },
               "contributes": {
@@ -93,6 +93,7 @@ public sealed class AgentMcpAndSkillExtensionTests : IDisposable
         Assert.Equal(PermissionRisk.High, reqs["mcp.servers"].Risk);
         Assert.Equal(PermissionRisk.High, reqs["agents.launchHooks"].Risk);
         Assert.Equal(PermissionRisk.Medium, reqs["agents.sessions.read"].Risk);
+        Assert.Equal(PermissionRisk.Medium, reqs["agents.sessions.draft"].Risk);
         Assert.Equal(PermissionRisk.High, reqs["agents.sessions.control"].Risk);
         Assert.Equal(PermissionRisk.Medium, reqs["agents.context"].Risk);
         Assert.Equal(PermissionRisk.High, reqs["agents.approval"].Risk);
@@ -101,6 +102,7 @@ public sealed class AgentMcpAndSkillExtensionTests : IDisposable
         Assert.Equal(PermissionRisk.High, PermissionRiskCatalog.RiskOfDeclaredCapability("mcp.servers"));
         Assert.Equal(PermissionRisk.High, PermissionRiskCatalog.RiskOfDeclaredCapability("agents.launchHooks"));
         Assert.Equal(PermissionRisk.Medium, PermissionRiskCatalog.RiskOfDeclaredCapability("agents.sessions.read"));
+        Assert.Equal(PermissionRisk.Medium, PermissionRiskCatalog.RiskOfDeclaredCapability("agents.sessions.draft"));
         Assert.Equal(PermissionRisk.High, PermissionRiskCatalog.RiskOfDeclaredCapability("agents.sessions.control"));
         Assert.Equal(PermissionRisk.Medium, PermissionRiskCatalog.RiskOfDeclaredCapability("agents.context"));
         Assert.Equal(PermissionRisk.High, PermissionRiskCatalog.RiskOfDeclaredCapability("agents.approval"));
@@ -130,10 +132,12 @@ public sealed class AgentMcpAndSkillExtensionTests : IDisposable
         Assert.Contains("registerContextProvider", apiMd);
         Assert.Contains("registerApprovalHook", apiMd);
         Assert.Contains("sessions.sendPrompt", apiMd);
+        Assert.Contains("sessions.appendDraft", apiMd);
         Assert.Contains("statusBar.create", apiMd);
         Assert.Contains("terminal.selection", apiMd);
         Assert.Contains("contributes.skills", skillMd);
         Assert.Contains("mcp.tools", permMd);
+        Assert.Contains("agents.sessions.draft", permMd);
         Assert.Contains("agents.sessions.control", permMd);
 
         // Validate both updated templates parse cleanly as valid plugin packages (zero errors).

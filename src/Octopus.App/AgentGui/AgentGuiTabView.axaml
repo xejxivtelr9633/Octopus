@@ -2285,6 +2285,12 @@
                                         <StackPanel Orientation="Horizontal" Spacing="4">
                                             <lucide:LucideIcon Kind="{Binding Icon}" Size="11" VerticalAlignment="Center" />
                                             <TextBlock Classes="hint" Text="{Binding Label}" VerticalAlignment="Center" />
+                                            <Border IsVisible="{Binding HasContext}"
+                                                    Padding="4,0" CornerRadius="3"
+                                                    Background="{arc:ArcDesignTokenResource AccentSubtle}"
+                                                    VerticalAlignment="Center">
+                                                <TextBlock Classes="hint" FontSize="10" Text="{Binding ContextBadge}" VerticalAlignment="Center" />
+                                            </Border>
                                             <Button Classes="row" Width="14" Height="14" Command="{Binding RemoveChipCommand}">
                                                 <lucide:LucideIcon Kind="X" Size="10" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                             </Button>

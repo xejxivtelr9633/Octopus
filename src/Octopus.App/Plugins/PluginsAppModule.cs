@@ -91,7 +91,8 @@ internal static class PluginsAppModule
         services.AddSingleton<IPluginApiModule, AgentsListModule>();
         services.AddSingleton<IPluginApiModule, ProcessModule>();
         services.AddSingleton<IPluginApiModule, NetModule>();
-        services.AddSingleton<IPluginApiModule, FsModule>();
+        services.AddSingleton<FsModule>();
+        services.AddSingleton<IPluginApiModule>(p => p.GetRequiredService<FsModule>());
         services.AddSingleton<IPluginApiModule, AgentSignalsModule>();
         services.AddSingleton<IPickedPathGrants, PickedPathGrants>();
         services.AddSingleton<WorkbenchModule>();
@@ -403,6 +404,7 @@ internal static class PermissionText
             "agents.launch" => PluginText.Get("启动智能体", "Launch agents"),
             "agents.launchHooks" => PluginText.Get("在智能体启动前注入 MCP、环境变量或附加指令", "Augment agent launches with MCP servers, env vars, or instructions"),
             "agents.sessions.read" => PluginText.Get("读取智能体会话状态、轮次事件与工具调用摘要", "Read agent session status, turn lifecycle events, and tool summaries"),
+            "agents.sessions.draft" => PluginText.Get("向打开的智能体会话草稿追加文本、图片或上下文卡片（不会自动发送）", "Append text, images, or context cards to an open agent session draft without sending"),
             "agents.sessions.control" => PluginText.Get("向运行中的智能体会话发送提示词或取消执行", "Send prompts to or cancel running agent sessions"),
             "agents.context" => PluginText.Get("向对话输入框提供自定义 @上下文引用", "Provide custom @mention context items to the agent composer"),
             "agents.approval" => PluginText.Get("在智能体执行高风险工具前进行安全审核或拦截", "Audit or guard agent tool approval requests"),

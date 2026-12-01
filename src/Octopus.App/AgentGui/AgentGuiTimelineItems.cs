@@ -281,7 +281,26 @@ public sealed class AttachmentChipViewModel
             return raw;
         }
     }
-    public string? Tooltip => string.IsNullOrWhiteSpace(Attachment.Path) ? null : Attachment.Path;
+    public bool HasContext => !string.IsNullOrWhiteSpace(Attachment.TextContent);
+    public string? ContextBadge => !HasContext
+        ? null
+        : string.IsNullOrWhiteSpace(Attachment.ContextBadge) ? "ctx" : Attachment.ContextBadge.Trim();
+    public string? Tooltip
+    {
+        get
+        {
+            var parts = new List<string>();
+            if (!string.IsNullOrWhiteSpace(Attachment.Path)) parts.Add(Attachment.Path);
+            if (!string.IsNullOrWhiteSpace(Attachment.ContextSource)) parts.Add(Attachment.ContextSource.Trim());
+            if (!string.IsNullOrWhiteSpace(Attachment.TextContent))
+            {
+                var preview = Attachment.TextContent.Trim();
+                if (preview.Length > 400) preview = preview[..400] + "…";
+                parts.Add(preview);
+            }
+            return parts.Count == 0 ? null : string.Join("\n\n", parts);
+        }
+    }
     public LucideIconKind Icon => Attachment.Kind switch
     {
         "image" => LucideIconKind.Image,

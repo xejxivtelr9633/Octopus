@@ -337,15 +337,17 @@ internal static class PermissionReader
                 foreach (var cap in agents.Strings("sessions").Distinct(StringComparer.Ordinal))
                 {
                     if (cap == "read") requests.Add(new PermissionRequest("agents.sessions.read", PermissionRisk.Medium, false, []));
+                    else if (cap == "draft") requests.Add(new PermissionRequest("agents.sessions.draft", PermissionRisk.Medium, false, []));
                     else if (cap == "control") requests.Add(new PermissionRequest("agents.sessions.control", PermissionRisk.High, false, []));
-                    else agents.Log.Error(agents.At("sessions"), $"\"{cap}\" must be \"read\" or \"control\"");
+                    else agents.Log.Error(agents.At("sessions"), $"\"{cap}\" must be \"read\", \"draft\", or \"control\"");
                 }
             }
             else if (agents.Object("sessions") is { } sessObj)
             {
-                sessObj.WarnUnknown("read", "control", "optional");
+                sessObj.WarnUnknown("read", "draft", "control", "optional");
                 var opt = sessObj.Bool("optional");
                 if (sessObj.Bool("read")) requests.Add(new PermissionRequest("agents.sessions.read", PermissionRisk.Medium, opt, []));
+                if (sessObj.Bool("draft")) requests.Add(new PermissionRequest("agents.sessions.draft", PermissionRisk.Medium, opt, []));
                 if (sessObj.Bool("control")) requests.Add(new PermissionRequest("agents.sessions.control", PermissionRisk.High, opt, []));
             }
         }
@@ -465,7 +467,7 @@ public static class PermissionRiskCatalog
         }
 
         if (token is "git" or "git:read" or "git.read" or "workspace" or "workspace:write" or "workspace.write" or "shell.open" or "system.metrics"
-            or "mcp.tools" or "agents.sessions.read" or "agents.context"
+            or "mcp.tools" or "agents.sessions.read" or "agents.sessions.draft" or "agents.context"
             || token.StartsWith("shell.open:", StringComparison.Ordinal)
             || token.StartsWith("agents.signals", StringComparison.Ordinal)
             || token.StartsWith("agents.probes", StringComparison.Ordinal))

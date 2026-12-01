@@ -6,6 +6,17 @@
 // Files are scanned incrementally and historical scan/export snapshots preserve their price version (source, syncedAt,
 // estimatedAt, and snapshot cost) alongside token breakdowns so models.dev price updates never silently overwrite
 // historical amounts. Users can inspect the current-price delta and explicitly re-estimate at current prices.
+//
+// Cost of keeping it (every step is bounded by what changed, never by how much history there is):
+// - One row per day, directory, agent and model. Besides the token totals a row keeps only the part of its
+//   table-priced tokens that came from replies past the model's context tier, which is all re-estimating needs.
+// - Rows live per day in memory; summaries and views walk only the days they show.
+// - On disk each day is one segment file (`usage/<day>.<gen>.json`) holding that day's rows and the scan state of the
+//   session files that last changed that day; `usage/manifest.json` names the live generation of each segment and is
+//   written last, so a crash leaves either the old or the new state, never half of one. A save rewrites only the
+//   segments that changed (normally today's); segments older than MAX_DAYS are dropped whole.
+// - Scans list only files modified since the previous listing (a full listing every few hours notices deletions) and
+//   read session records in small pages, so no reply is big enough for the host's large-object heap.
 
 import { agents, env, fs, path as octopusPath, permissions, projects, ui } from 'octopus';
 import { costAtPrice, costOf, ensurePrices, priceOf, priceSource, samePrice } from './pricing.js';
@@ -16,19 +27,52 @@ const t = (zh, en) => ((env.language ?? '').startsWith('zh') ? zh : en);
 const DAY = 24 * 60 * 60_000;
 // The tab charts up to 30 days; the bill export reaches back as far as this (a quarter, or a month and a half more).
 const MAX_DAYS = 92;
-const SNAPSHOT_FILE = 'usage-snapshot.json';
+/** The single-file store of versions up to 2: read once to migrate, then left untouched for a rollback. */
+const LEGACY_SNAPSHOT_FILE = 'usage-snapshot.json';
+const STORE_DIR = 'usage';
+const MANIFEST_FILE = 'manifest.json';
+const STORE_VERSION = 3;
 const BILL_SNAPSHOTS_FILE = 'bill-snapshots.json';
 const MAX_EXPORT_SNAPSHOTS = 50;
+/** Rows per scanJsonLines page: small enough that a reply (~170 bytes a row) stays out of the large-object heap. */
+const SCAN_PAGE_ROWS = 200;
+/** How often a scan lists every session file (to notice deleted ones); in between it lists only modified ones. */
+const FULL_LISTING_EVERY = 6 * 60 * 60_000;
+/** Listings ask for files modified since the previous listing minus this, for coarse or skewed file clocks. */
+const LISTING_OVERLAP = 10 * 60_000;
+/** Views are told about scan progress at most this often. */
+const PROGRESS_NOTIFY_MS = 500;
+/** Files modified this recently are read first and at full speed: today's spend (and the budget guard) needs them. */
+const RECENT_WINDOW = 2 * DAY;
+/** Older backlog (a first scan, or after the store was lost) is read at most this fast, so it never hogs a core or the disk. */
+const BACKLOG_BYTES_PER_SECOND = 150 * 1024 * 1024;
+/** A long scan saves what it has read this often, so quitting part way doesn't lose it. */
+const SCAN_SAVE_EVERY = 30_000;
 const num0 = v => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
 // The project key of records with no working directory at all (some agents log none): it groups "we don't know" rows
 // without dropping them, and a budget can even be set on it. It is not a path, so it can never collide with one.
 const UNKNOWN_PROJECT = '?';
 
-/** path → per-file incremental cursor/state */
+/** path → per-file incremental cursor/state; `seg` is the day segment that stores it (the day it last changed). */
 const files = new Map();
-/** Rows retain their dimensions; the encoded tuple is only an index for incremental scans. */
-const totals = new Map();
-const totalKey = (day, cwd, agent, model) => JSON.stringify([day, cwd, agent, model]);
+/** day → paths of the file states stored in that day's segment. */
+const segFiles = new Map();
+/**
+ * day → (JSON [cwd, agent, model] → row). A row is { day, cwd, agent, model, requests, input, output, cache,
+ * cacheRead, cacheWrite5m, cacheWrite1h, total, cost, unpriced, directCost, nonDirect, tierPart, snapshotPrice,
+ * priceSource, priceSyncedAt, estimatedAt }: `nonDirect` holds the tokens priced from the table (not by the agent),
+ * `tierPart` the share of them from replies whose prompt passed the model's context tier.
+ */
+const days = new Map();
+/** Every model that has rows, kept up to date as rows are added. */
+const knownModels = new Set();
+/** Days whose segment changed since the last save. */
+const dirtyDays = new Set();
+/** Live segment generations as the manifest names them: day → gen; `gen` is the last generation used. */
+let manifest = { gen: 0, segs: new Map() };
+let manifestDirty = false;
+/** Price entries shared by every row estimated at the same price, so thousands of rows keep a handful of objects. */
+const internedPrices = new Map();
 /** { source, syncedAt?, count, estimatedAt, mixed } of the active historical snapshot. */
 let snapshotMeta = null;
 /** Locked bill export snapshots persisted without conversation text. */
@@ -36,6 +80,11 @@ let exportSnapshots = [];
 let snapshotLoaded = false;
 let loadPromise = null;
 let saveChain = Promise.resolve();
+/** When the last full and the last listing of session files started (ms). */
+let lastFullListing = 0;
+let lastListing = 0;
+/** Rows made since start: a scan compares it to tell whether it added any. */
+let rowsCreated = 0;
 
 /**
  * Local projects as `projects.all` last answered them: [{ key, name, roots }], where `key` is the normalized project
@@ -43,6 +92,8 @@ let saveChain = Promise.resolve();
  * host did not answer (no grant or an older host): recorded directories then stay as they were read.
  */
 let projectIndex = null;
+/** cwd → project key, valid for the current `projectIndex`. */
+const projectKeyCache = new Map();
 let scanning;
 let reestimating = false;
 let pricePollTimer;
@@ -57,18 +108,23 @@ const SOURCES = [
     agent: 'claude',
     glob: 'projects/**/*.jsonl',
     where: { type: 'assistant' },
+    // Claude writes one line per content block of a reply, consecutively, each with the reply's whole usage: the host
+    // drops the consecutive repeats and `add` catches any left at a page boundary.
+    distinctBy: 'message.id',
     modelsOf: (file, rows) => rows.map(row => row[2]),
     select: ['timestamp', 'requestId', 'message.model', 'message.usage.input_tokens', 'message.usage.output_tokens',
       'message.usage.cache_creation_input_tokens', 'message.usage.cache_read_input_tokens',
-      'message.usage.cache_creation.ephemeral_1h_input_tokens', 'cwd'],
-    add(file, [timestamp, requestId, model, input, output, cacheWrite, cacheRead, write1h, cwd]) {
-      // Claude writes one line per content block of a reply, consecutively in the same transcript file, all with the
-      // same request id and usage. Only a small per-file window is needed instead of retaining every id for 92 days.
-      if (requestId) {
+      'message.usage.cache_creation.ephemeral_1h_input_tokens', 'cwd', 'message.id'],
+    add(file, [timestamp, requestId, model, input, output, cacheWrite, cacheRead, write1h, cwd, messageId]) {
+      // Claude Code 2.1.3x no longer writes requestId: the reply's message id identifies it then (without it, every
+      // content block counted the reply's usage again). Only a small per-file window is needed instead of retaining
+      // every id for 92 days.
+      const replyId = requestId || messageId;
+      if (replyId) {
         file.seen ??= new Set();
-        if (file.seen.has(requestId)) return;
+        if (file.seen.has(replyId)) return;
         if (file.seen.size >= 64) file.seen.delete(file.seen.values().next().value);
-        file.seen.add(requestId);
+        file.seen.add(replyId);
       }
       // Cache writes cost more for the 1-hour cache than for the 5-minute one; without the split, all are 5-minute.
       const oneHour = Math.min(write1h ?? 0, cacheWrite ?? 0);
@@ -263,7 +319,7 @@ const SOURCES = [
       file.cursor ??= 0;
       let changedAny = false;
       for (;;) {
-        const page = await fs.scanUsageDb(path, { kind: 'devin', afterCursor: file.cursor, sinceMs: cutoff, limit: 5000 });
+        const page = await fs.scanUsageDb(path, { kind: 'devin', afterCursor: file.cursor, sinceMs: cutoff, limit: SCAN_PAGE_ROWS });
         const rows = Array.isArray(page?.rows) ? page.rows : [];
         if (rows.length > 0) {
           await ensurePrices(rows.map(r => r[2]));
@@ -299,7 +355,7 @@ const SOURCES = [
       let afterId;
       let changedAny = false;
       for (;;) {
-        const page = await fs.scanUsageDb(path, { kind: 'opencode', afterCursor: file.cursor, afterId, sinceMs: cutoff, limit: 5000 });
+        const page = await fs.scanUsageDb(path, { kind: 'opencode', afterCursor: file.cursor, afterId, sinceMs: cutoff, limit: SCAN_PAGE_ROWS });
         const rows = Array.isArray(page?.rows) ? page.rows : [];
         if (rows.length > 0) {
           await ensurePrices(rows.map(r => r[2]));
@@ -411,6 +467,7 @@ async function refreshProjects() {
       if (roots.length > 0) index.push({ key: normalizeDir(p.path), name: typeof p.name === 'string' && p.name.length > 0 ? p.name : undefined, roots });
     }
     projectIndex = index;
+    projectKeyCache.clear();
   } catch {
     // No projects permission or an older host: recorded directories stay as they were read.
   }
@@ -422,6 +479,14 @@ async function refreshProjects() {
  * the record names no directory at all.
  */
 function projectKeyOf(cwd) {
+  const cached = projectKeyCache.get(cwd);
+  if (cached !== undefined) return cached;
+  const key = resolveProjectKey(cwd);
+  projectKeyCache.set(cwd, key);
+  return key;
+}
+
+function resolveProjectKey(cwd) {
   const dir = normalizeDir(cwd);
   if (dir.length === 0) return UNKNOWN_PROJECT;
   if (projectIndex) {
@@ -455,10 +520,11 @@ function clonePrice(p) {
   };
 }
 
-function dataFile(name) {
+
+function dataFile(...parts) {
   try {
     const root = fs.scopes().find(s => s.kind === 'data')?.root;
-    return root ? octopusPath.join(root, name) : undefined;
+    return root ? octopusPath.join(root, ...parts) : undefined;
   } catch {
     return undefined;
   }
@@ -466,6 +532,7 @@ function dataFile(name) {
 
 function serializeFile(file) {
   const out = { ...file };
+  delete out.seg;
   if (file.seen instanceof Set) out.seen = [...file.seen];
   if (file.seenTurns instanceof Set) out.seenTurns = [...file.seenTurns];
   // Serialize dynamic-key Maps as entry arrays instead of plain objects so Jaunt does not spawn a unique Shape per dynamic key.
@@ -491,67 +558,286 @@ function deserializeFile(raw) {
   return file;
 }
 
-function serializeRow(row) {
-  const out = { ...row };
-  if (row.buckets instanceof Map) out.buckets = [...row.buckets.entries()];
-  return out;
+const TOKEN_FIELDS = ['input', 'output', 'cacheRead', 'cacheWrite5m', 'cacheWrite1h'];
+const zeroTokens = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 });
+const tokensToArray = tok => (tok ? TOKEN_FIELDS.map(f => tok[f] ?? 0) : 0);
+function tokensFromArray(a) {
+  if (!Array.isArray(a)) return null;
+  return { input: num0(a[0]), output: num0(a[1]), cacheRead: num0(a[2]), cacheWrite5m: num0(a[3]), cacheWrite1h: num0(a[4]) };
+}
+const tokenSum = tok => (tok ? tok.input + tok.output + tok.cacheRead + tok.cacheWrite5m + tok.cacheWrite1h : 0);
+
+/** One shared object per distinct price, so rows estimated at the same price don't each carry a copy. */
+function internPrice(p) {
+  const price = clonePrice(p);
+  if (!price) return price;
+  const key = JSON.stringify(price);
+  const known = internedPrices.get(key);
+  if (known) return known;
+  internedPrices.set(key, price);
+  return price;
 }
 
-function deserializeRow(raw) {
-  const row = { ...(raw ?? {}) };
-  if (Array.isArray(row.buckets)) {
-    row.buckets = new Map(row.buckets);
-  } else if (row.buckets && typeof row.buckets === 'object' && !(row.buckets instanceof Map)) {
-    row.buckets = new Map(Object.entries(row.buckets).map(([k, v]) => [Number(k), v]));
-  } else if (!(row.buckets instanceof Map)) {
-    row.buckets = new Map();
+function newRow(day, cwd, agent, model) {
+  const cur = priceSource();
+  return {
+    day, cwd, agent, model,
+    requests: 0, input: 0, output: 0, cache: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, total: 0,
+    cost: 0, unpriced: 0, directCost: 0,
+    nonDirect: null, tierPart: null,
+    snapshotPrice: internPrice(priceOf(model)),
+    priceSource: cur.source, priceSyncedAt: cur.syncedAt, estimatedAt: Date.now(),
+  };
+}
+
+/** The row of a day, directory, agent and model, made when missing. */
+function rowOf(day, cwd, agent, model) {
+  let byKey = days.get(day);
+  if (!byKey) {
+    byKey = new Map();
+    days.set(day, byKey);
+  }
+  // Encoded, not pipe-joined: directories and model names may contain '|' (a joined key could merge two rows).
+  const key = JSON.stringify([cwd, agent, model]);
+  let row = byKey.get(key);
+  if (!row) {
+    row = newRow(day, cwd, agent, model);
+    byKey.set(key, row);
+    knownModels.add(model);
+    rowsCreated += 1;
   }
   return row;
 }
 
-function restoreTotal(entry, cutoffDay) {
-  if (!Array.isArray(entry)) return;
-  const [key, row] = entry;
-  if (typeof key !== 'string' || !row || typeof row !== 'object') return;
-  if (typeof row.day !== 'string' || typeof row.cwd !== 'string' || typeof row.agent !== 'string' || typeof row.model !== 'string') {
-    // v1 objects and v2 entry arrays both used day|cwd|agent|model. If more than one agent fits,
-    // prefer the rightmost one: an old key that already combined two records cannot be disambiguated.
-    const parts = key.split('|');
-    if (parts.length < 4) return;
-    let i = parts.length - 2;
-    while (i > 2 && !SOURCES.some(source => source.agent === parts[i])) i--;
-    row.day = parts[0];
-    row.cwd = parts.slice(1, i).join('|');
-    row.agent = parts[i];
-    row.model = parts.slice(i + 1).join('|');
+function setTokens(row, input, output, cacheRead, cacheWrite5m, cacheWrite1h) {
+  row.input = num0(input);
+  row.output = num0(output);
+  row.cacheRead = num0(cacheRead);
+  row.cacheWrite5m = num0(cacheWrite5m);
+  row.cacheWrite1h = num0(cacheWrite1h);
+  row.cache = row.cacheRead + row.cacheWrite5m + row.cacheWrite1h;
+  row.total = row.input + row.output + row.cache;
+}
+
+/** Calls `fn(row)` for every row of the given days (all days when omitted), never touching the others. */
+function forEachRow(dayList, fn) {
+  if (!dayList) {
+    for (const byKey of days.values()) for (const row of byKey.values()) fn(row);
+    return;
   }
-  if (row.day < cutoffDay) return;
-  totals.set(totalKey(row.day, row.cwd, row.agent, row.model), deserializeRow(row));
+  for (const day of dayList) {
+    const byKey = days.get(day);
+    if (byKey) for (const row of byKey.values()) fn(row);
+  }
+}
+
+/** Records that a file's scan state changed today: it moves to today's segment, and both segments need saving. */
+function touchFile(path, file) {
+  const today = localDay(Date.now());
+  if (file.seg !== today) {
+    if (file.seg) {
+      segFiles.get(file.seg)?.delete(path);
+      dirtyDays.add(file.seg);
+    }
+    file.seg = today;
+    let set = segFiles.get(today);
+    if (!set) segFiles.set(today, set = new Set());
+    set.add(path);
+  }
+  dirtyDays.add(today);
+}
+
+function placeFile(path, file, day) {
+  file.seg = day;
+  files.set(path, file);
+  let set = segFiles.get(day);
+  if (!set) segFiles.set(day, set = new Set());
+  set.add(path);
+}
+
+function forgetFile(path) {
+  const file = files.get(path);
+  if (!file) return;
+  files.delete(path);
+  if (file.seg) {
+    segFiles.get(file.seg)?.delete(path);
+    dirtyDays.add(file.seg);
+  }
+}
+
+// Segment row layout: [cwd, agent, model, requests, input, output, cacheRead, cacheWrite5m, cacheWrite1h, cost,
+// unpriced, directCost, price index, estimatedAt, nonDirect tokens | 0, tierPart tokens | 0]; `prices` lists each
+// distinct [snapshotPrice, priceSource, priceSyncedAt] once.
+function serializeSegment(day) {
+  const prices = [];
+  const priceIndex = new Map();
+  const rows = [];
+  const byKey = days.get(day);
+  if (byKey) {
+    for (const row of byKey.values()) {
+      // undefined (a mixed price version, no single price) is stored as 0, null (no price for the model) as null.
+      const price = row.snapshotPrice === undefined ? 0 : row.snapshotPrice;
+      const pk = JSON.stringify([price, row.priceSource ?? null, row.priceSyncedAt ?? null]);
+      let pi = priceIndex.get(pk);
+      if (pi === undefined) {
+        pi = prices.length;
+        priceIndex.set(pk, pi);
+        prices.push([price, row.priceSource ?? null, row.priceSyncedAt ?? null]);
+      }
+      rows.push([row.cwd, row.agent, row.model, row.requests, row.input, row.output, row.cacheRead, row.cacheWrite5m,
+        row.cacheWrite1h, row.cost, row.unpriced, row.directCost, pi, row.estimatedAt,
+        tokensToArray(row.nonDirect), tokensToArray(row.tierPart)]);
+    }
+  }
+  const fileEntries = [];
+  for (const path of segFiles.get(day) ?? []) {
+    const file = files.get(path);
+    if (file) fileEntries.push([path, serializeFile(file)]);
+  }
+  if (rows.length === 0 && fileEntries.length === 0) return undefined;
+  return JSON.stringify({ v: STORE_VERSION, day, prices, rows, files: fileEntries });
+}
+
+function loadSegment(day, text) {
+  const seg = JSON.parse(text);
+  if (!seg || typeof seg !== 'object') return;
+  const prices = Array.isArray(seg.prices) ? seg.prices : [];
+  for (const r of Array.isArray(seg.rows) ? seg.rows : []) {
+    if (!Array.isArray(r) || r.length < 14) continue;
+    const [cwd, agent, model] = r;
+    if (typeof agent !== 'string' || typeof model !== 'string') continue;
+    const row = rowOf(day, typeof cwd === 'string' ? cwd : '', agent, model);
+    row.requests = num0(r[3]);
+    setTokens(row, r[4], r[5], r[6], r[7], r[8]);
+    row.cost = num0(r[9]);
+    row.unpriced = num0(r[10]);
+    row.directCost = num0(r[11]);
+    const price = prices[r[12]];
+    if (Array.isArray(price)) {
+      row.snapshotPrice = price[0] === null ? null : price[0] && typeof price[0] === 'object' ? internPrice(price[0]) : undefined;
+      row.priceSource = price[1] ?? undefined;
+      row.priceSyncedAt = price[2] ?? undefined;
+    }
+    row.estimatedAt = typeof r[13] === 'number' ? r[13] : row.estimatedAt;
+    row.nonDirect = tokensFromArray(r[14]);
+    row.tierPart = tokensFromArray(r[15]);
+  }
+  for (const entry of Array.isArray(seg.files) ? seg.files : []) {
+    if (Array.isArray(entry) && typeof entry[0] === 'string') placeFile(entry[0], deserializeFile(entry[1]), day);
+  }
+}
+
+/**
+ * Reads a version 1–2 snapshot (one file with every row and file state). Its per-prompt-size `buckets` fold into
+ * `tierPart` at the model's current context tier (the same split re-estimating at that tier would make).
+ */
+async function migrateLegacySnapshot(parsed, cutoffDay) {
+  const legacyRows = Array.isArray(parsed.totals) ? parsed.totals
+    : parsed.totals && typeof parsed.totals === 'object' ? Object.entries(parsed.totals) : [];
+  const models = new Set();
+  for (const entry of legacyRows) {
+    if (Array.isArray(entry) && typeof entry[0] === 'string') models.add(entry[0].split('|').pop());
+  }
+  try {
+    await ensurePrices([...models]);
+  } catch {
+    // Without current prices the old snapshot price's tier splits the buckets.
+  }
+  for (const entry of legacyRows) {
+    if (!Array.isArray(entry) || entry.length < 2 || typeof entry[0] !== 'string') continue;
+    const [key, raw] = entry;
+    if (!raw || typeof raw !== 'object') continue;
+    let { day, cwd, agent, model } = raw;
+    if (typeof day !== 'string' || typeof cwd !== 'string' || typeof agent !== 'string' || typeof model !== 'string') {
+      // v1 objects and v2 entry arrays used day|cwd|agent|model. If more than one agent fits, take the rightmost one:
+      // an old key that already combined two records cannot be told apart.
+      const parts = key.split('|');
+      if (parts.length < 4) continue;
+      let i = parts.length - 2;
+      while (i > 2 && !SOURCES.some(source => source.agent === parts[i])) i--;
+      day = parts[0];
+      cwd = parts.slice(1, i).join('|');
+      agent = parts[i];
+      model = parts.slice(i + 1).join('|');
+    }
+    if (!day || day < cutoffDay) continue;
+    const row = rowOf(day, cwd, agent, model);
+    row.requests = num0(raw.requests);
+    setTokens(row, raw.input, raw.output, raw.cacheRead, raw.cacheWrite5m, raw.cacheWrite1h);
+    row.cost = num0(raw.cost);
+    row.unpriced = num0(raw.unpriced);
+    row.directCost = num0(raw.directCost);
+    row.snapshotPrice = raw.snapshotPrice ? internPrice(raw.snapshotPrice) : raw.snapshotPrice;
+    row.priceSource = raw.priceSource;
+    row.priceSyncedAt = raw.priceSyncedAt;
+    if (typeof raw.estimatedAt === 'number') row.estimatedAt = raw.estimatedAt;
+    if (raw.nonDirect && typeof raw.nonDirect === 'object') {
+      row.nonDirect = { ...zeroTokens() };
+      for (const f of TOKEN_FIELDS) row.nonDirect[f] = num0(raw.nonDirect[f]);
+      const tierSize = priceOf(model)?.tier?.size ?? raw.snapshotPrice?.tier?.size;
+      const buckets = Array.isArray(raw.buckets) ? raw.buckets
+        : raw.buckets && typeof raw.buckets === 'object' ? Object.entries(raw.buckets) : [];
+      if (tierSize) {
+        for (const [bucketKey, tok] of buckets) {
+          if (!(Number(bucketKey) > tierSize) || !tok || typeof tok !== 'object') continue;
+          row.tierPart ??= zeroTokens();
+          for (const f of TOKEN_FIELDS) row.tierPart[f] += num0(tok[f]);
+        }
+      }
+    }
+    dirtyDays.add(day);
+  }
+  const fileEntries = Array.isArray(parsed.files) ? parsed.files
+    : parsed.files && typeof parsed.files === 'object' ? Object.entries(parsed.files) : [];
+  const today = localDay(Date.now());
+  for (const entry of fileEntries) {
+    if (!Array.isArray(entry) || typeof entry[0] !== 'string') continue;
+    const file = deserializeFile(entry[1]);
+    // The day the file last changed stands in for the day its state did.
+    const day = typeof file.mtime === 'number' && Number.isFinite(file.mtime) ? localDay(Math.min(file.mtime, Date.now())) : today;
+    placeFile(entry[0], file, day < cutoffDay ? today : day);
+    dirtyDays.add(file.seg);
+  }
+  if (parsed.snapshotMeta && typeof parsed.snapshotMeta === 'object') snapshotMeta = parsed.snapshotMeta;
+  if (typeof parsed.skipped === 'number' && Number.isFinite(parsed.skipped)) skipped = parsed.skipped;
+  manifestDirty = true;
 }
 
 async function ensureLoaded() {
   if (snapshotLoaded) return;
   if (!loadPromise) {
     loadPromise = (async () => {
+      const cutoffDay = localDay(Date.now() - MAX_DAYS * DAY);
+      let migrated = false;
       try {
-        const snapPath = dataFile(SNAPSHOT_FILE);
-        if (snapPath && await fs.exists(snapPath)) {
-          const parsed = JSON.parse(await fs.readText(snapPath));
-          if (parsed && typeof parsed === 'object') {
-            if (Array.isArray(parsed.files)) {
-              for (const entry of parsed.files) {
-                if (Array.isArray(entry) && entry.length >= 2) files.set(entry[0], deserializeFile(entry[1]));
-              }
-            } else if (parsed.files && typeof parsed.files === 'object') {
-              for (const [p, f] of Object.entries(parsed.files)) files.set(p, deserializeFile(f));
+        const manifestPath = dataFile(STORE_DIR, MANIFEST_FILE);
+        if (manifestPath && await fs.exists(manifestPath)) {
+          const parsed = JSON.parse(await fs.readText(manifestPath));
+          manifest = { gen: num0(parsed?.gen), segs: new Map() };
+          if (parsed?.meta && typeof parsed.meta === 'object') snapshotMeta = parsed.meta;
+          if (typeof parsed?.skipped === 'number' && Number.isFinite(parsed.skipped)) skipped = parsed.skipped;
+          if (typeof parsed?.lastFullListing === 'number') lastFullListing = parsed.lastFullListing;
+          for (const entry of Array.isArray(parsed?.segs) ? parsed.segs : []) {
+            if (!Array.isArray(entry) || typeof entry[0] !== 'string' || typeof entry[1] !== 'number') continue;
+            const [day, gen] = entry;
+            manifest.segs.set(day, gen);
+            // Segments past retention are dropped (their file goes at the next save); the rest load.
+            if (day < cutoffDay) {
+              manifestDirty = true;
+              continue;
             }
-            const cutoffDay = localDay(Date.now() - MAX_DAYS * DAY);
-            const entries = Array.isArray(parsed.totals) ? parsed.totals : Object.entries(parsed.totals ?? {});
-            for (const entry of entries) restoreTotal(entry, cutoffDay);
-            if (parsed.snapshotMeta && typeof parsed.snapshotMeta === 'object') {
-              snapshotMeta = parsed.snapshotMeta;
+            try {
+              loadSegment(day, await fs.readText(dataFile(STORE_DIR, `${day}.${gen}.json`)));
+            } catch {
+              // A segment that can't be read loses only its own day.
             }
-            if (typeof parsed.skipped === 'number' && Number.isFinite(parsed.skipped)) skipped = parsed.skipped;
+          }
+        } else {
+          const legacyPath = dataFile(LEGACY_SNAPSHOT_FILE);
+          if (legacyPath && await fs.exists(legacyPath)) {
+            const parsed = JSON.parse(await fs.readText(legacyPath));
+            if (parsed && typeof parsed === 'object') await migrateLegacySnapshot(parsed, cutoffDay);
+            migrated = true;
           }
         }
       } catch {
@@ -567,9 +853,34 @@ async function ensureLoaded() {
         exportSnapshots = [];
       }
       snapshotLoaded = true;
+      // The old single file stays as it was (never read again while the manifest exists): a rollback to a version
+      // that only knows it resumes from a consistent state instead of counting everything again.
+      if (migrated) await saveSnapshot();
+      await removeStraySegments();
     })();
   }
   await loadPromise;
+}
+
+/** Deletes segment files the manifest no longer names (an interrupted save, or a superseded generation). */
+async function removeStraySegments() {
+  const dir = dataFile(STORE_DIR);
+  if (!dir) return;
+  try {
+    if (!await fs.exists(dir)) return;
+    const listing = await fs.list(dir);
+    for (const entry of listing?.entries ?? []) {
+      const m = /^(\d{4}-\d{2}-\d{2})\.(\d+)\.json$/.exec(entry.name ?? '');
+      if (!m || manifest.segs.get(m[1]) === Number(m[2])) continue;
+      try {
+        await fs.delete(entry.path, { permanent: true });
+      } catch {
+        // Tried again next start.
+      }
+    }
+  } catch {
+    // Listing failed: stray files only cost disk space.
+  }
 }
 
 function enqueueWrite(fn) {
@@ -577,31 +888,75 @@ function enqueueWrite(fn) {
   return saveChain;
 }
 
-async function saveSnapshot() {
-  const path = dataFile(SNAPSHOT_FILE);
-  if (!path) return;
-  // Keep v2 entry arrays so older readers retain both file cursors and their corresponding totals.
-  const serializedFiles = [];
-  for (const [p, f] of files) serializedFiles.push([p, serializeFile(f)]);
-  const serializedTotals = new Map();
-  for (const row of totals.values()) {
-    let key = `${row.day}|${row.cwd}|${row.agent}|${row.model}`;
-    // Old readers use this key as a Map index. Preserve both amounts if two distinct tuples would collide.
-    while (serializedTotals.has(key)) key += '|';
-    serializedTotals.set(key, serializeRow(row));
+/** Drops every day before the retention window: its rows and the file states its segment stored. */
+function pruneExpiredDays() {
+  const cutoffDay = localDay(Date.now() - MAX_DAYS * DAY);
+  for (const day of [...days.keys()]) {
+    if (day < cutoffDay) {
+      days.delete(day);
+      dirtyDays.add(day);
+    }
   }
-  const payload = JSON.stringify({
-    version: 2,
-    snapshotMeta,
-    skipped,
-    files: serializedFiles,
-    totals: [...serializedTotals],
-  });
-  await enqueueWrite(async () => {
+  for (const [day, paths] of [...segFiles]) {
+    if (day >= cutoffDay) continue;
+    for (const path of paths) files.delete(path);
+    segFiles.delete(day);
+    dirtyDays.add(day);
+  }
+  for (const day of manifest.segs.keys()) {
+    if (day < cutoffDay) dirtyDays.add(day);
+  }
+}
+
+/**
+ * Writes the segments that changed since the last save, then the manifest naming them. Cost follows the changed days
+ * (normally only today), not the whole history.
+ */
+async function saveSnapshot() {
+  if (!dataFile(STORE_DIR)) return;
+  return enqueueWrite(async () => {
+    pruneExpiredDays();
+    if (dirtyDays.size === 0 && !manifestDirty) return;
+    const changedDays = [...dirtyDays];
+    dirtyDays.clear();
+    manifestDirty = false;
+    const gen = manifest.gen + 1;
+    const superseded = [];
+    const nextSegs = new Map(manifest.segs);
     try {
-      await fs.writeText(path, payload);
+      await fs.createDirectory(dataFile(STORE_DIR), { recursive: true });
+      for (const day of changedDays) {
+        const oldGen = manifest.segs.get(day);
+        const text = serializeSegment(day);
+        if (text === undefined) {
+          nextSegs.delete(day);
+        } else {
+          await fs.writeText(dataFile(STORE_DIR, `${day}.${gen}.json`), text);
+          nextSegs.set(day, gen);
+        }
+        if (oldGen !== undefined) superseded.push(`${day}.${oldGen}.json`);
+      }
+      await fs.writeText(dataFile(STORE_DIR, MANIFEST_FILE), JSON.stringify({
+        version: STORE_VERSION,
+        gen,
+        meta: snapshotMeta,
+        skipped,
+        lastFullListing,
+        segs: [...nextSegs].sort((a, b) => (a[0] < b[0] ? -1 : 1)),
+      }));
+      manifest = { gen, segs: nextSegs };
     } catch {
-      // Ignore persistence failures when data directory is unavailable.
+      // Not saved: keep the days dirty for the next attempt (files written so far are strays the next start removes).
+      for (const day of changedDays) dirtyDays.add(day);
+      manifestDirty = true;
+      return;
+    }
+    for (const name of superseded) {
+      try {
+        await fs.delete(dataFile(STORE_DIR, name), { permanent: true });
+      } catch {
+        // Removed as a stray on the next start.
+      }
     }
   });
 }
@@ -631,6 +986,69 @@ async function addExportSnapshot(record) {
   return [...exportSnapshots];
 }
 
+function record(timestamp, agent, model, tokens, { requests = 1, directCost, cwd } = {}) {
+  const ms = typeof timestamp === 'number' ? timestamp : Date.parse(timestamp);
+  if (!Number.isFinite(ms) || ms < Date.now() - MAX_DAYS * DAY) return;
+  const day = localDay(ms);
+  const row = rowOf(day, normalizeDir(cwd), agent, String(model));
+  const { input = 0, output = 0, cacheRead = 0, cacheWrite5m = 0, cacheWrite1h = 0 } = tokens;
+  const cache = cacheRead + cacheWrite5m + cacheWrite1h;
+  row.requests += Math.max(0, requests);
+  row.input += input;
+  row.output += output;
+  row.cache += cache;
+  row.cacheRead += cacheRead;
+  row.cacheWrite5m += cacheWrite5m;
+  row.cacheWrite1h += cacheWrite1h;
+  row.total += input + output + cache;
+
+  const hasDirect = typeof directCost === 'number' && Number.isFinite(directCost);
+  if (hasDirect) {
+    row.directCost += directCost;
+    row.cost += directCost;
+  } else {
+    if (input + output + cache > 0) {
+      const cur = priceSource();
+      if (hasNonDirectTokens(row)) {
+        mergePriceVersion(row, cur.source, cur.syncedAt);
+        if (row.priceSource === 'mixed') row.snapshotPrice = undefined;
+      } else {
+        row.priceSource = cur.source;
+        row.priceSyncedAt = cur.syncedAt;
+        row.snapshotPrice = internPrice(priceOf(model));
+      }
+      if (!snapshotMeta) {
+        snapshotMeta = { source: cur.source, syncedAt: cur.syncedAt, count: cur.count, estimatedAt: row.estimatedAt, mixed: false };
+        manifestDirty = true;
+      } else if (!snapshotMeta.mixed && (cur.source !== snapshotMeta.source || cur.syncedAt !== snapshotMeta.syncedAt)) {
+        snapshotMeta.mixed = true;
+        manifestDirty = true;
+      }
+    }
+    const nd = row.nonDirect ??= zeroTokens();
+    nd.input += input;
+    nd.output += output;
+    nd.cacheRead += cacheRead;
+    nd.cacheWrite5m += cacheWrite5m;
+    nd.cacheWrite1h += cacheWrite1h;
+    // Only the share past the model's context tier is kept apart: re-estimating needs nothing finer.
+    const tierSize = priceOf(model)?.tier?.size;
+    if (tierSize && input + cache > tierSize) {
+      const tp = row.tierPart ??= zeroTokens();
+      tp.input += input;
+      tp.output += output;
+      tp.cacheRead += cacheRead;
+      tp.cacheWrite5m += cacheWrite5m;
+      tp.cacheWrite1h += cacheWrite1h;
+    }
+
+    const cost = costOf(model, tokens);
+    if (cost === undefined) row.unpriced += input + output + cache;
+    else row.cost += cost;
+  }
+  dirtyDays.add(day);
+}
+
 /** A mixed row has no single catalog timestamp, even if both prices came from models.dev. */
 function mergePriceVersion(row, source, syncedAt) {
   if (row.priceSource !== source || row.priceSyncedAt !== syncedAt) {
@@ -639,110 +1057,41 @@ function mergePriceVersion(row, source, syncedAt) {
   }
 }
 
-function record(timestamp, agent, model, tokens, { requests = 1, directCost, cwd } = {}) {
-  const ms = typeof timestamp === 'number' ? timestamp : Date.parse(timestamp);
-  if (!Number.isFinite(ms) || ms < Date.now() - MAX_DAYS * DAY) return;
-  const day = localDay(ms);
-  const dir = normalizeDir(cwd);
-  const modelId = String(model);
-  const key = totalKey(day, dir, agent, modelId);
-  const curInfo = priceSource();
-  const curPrice = priceOf(model);
-  const row = totals.get(key) ?? {
-    day, cwd: dir, agent, model: modelId,
-    requests: 0, input: 0, output: 0, cache: 0,
-    cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0,
-    total: 0, cost: 0, unpriced: 0,
-    directCost: 0,
-    nonDirect: { input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 },
-    buckets: new Map(),
-    snapshotPrice: clonePrice(curPrice),
-    priceSource: curInfo.source,
-    priceSyncedAt: curInfo.syncedAt,
-    estimatedAt: Date.now(),
-  };
-  const { input = 0, output = 0, cacheRead = 0, cacheWrite5m = 0, cacheWrite1h = 0 } = tokens;
-  const cache = cacheRead + cacheWrite5m + cacheWrite1h;
-  row.requests += Math.max(0, requests);
-  row.input += input;
-  row.output += output;
-  row.cache += cache;
-  row.cacheRead = (row.cacheRead ?? 0) + cacheRead;
-  row.cacheWrite5m = (row.cacheWrite5m ?? 0) + cacheWrite5m;
-  row.cacheWrite1h = (row.cacheWrite1h ?? 0) + cacheWrite1h;
-  row.total += input + output + cache;
-
-  const hasDirect = typeof directCost === 'number' && Number.isFinite(directCost);
-  if (hasDirect) {
-    row.directCost = (row.directCost ?? 0) + directCost;
-    row.cost += directCost;
-  } else {
-    if (input + output + cache > 0) {
-      if (hasNonDirectTokens(row)) {
-        mergePriceVersion(row, curInfo.source, curInfo.syncedAt);
-        if (row.priceSource === 'mixed') row.snapshotPrice = undefined;
-      } else {
-        row.priceSource = curInfo.source;
-        row.priceSyncedAt = curInfo.syncedAt;
-        row.snapshotPrice = clonePrice(curPrice);
-      }
-      if (!snapshotMeta) {
-        snapshotMeta = { source: curInfo.source, syncedAt: curInfo.syncedAt, count: curInfo.count, estimatedAt: row.estimatedAt, mixed: false };
-      } else if (curInfo.source !== snapshotMeta.source || curInfo.syncedAt !== snapshotMeta.syncedAt) {
-        snapshotMeta.mixed = true;
-      }
-    }
-    row.nonDirect ??= { input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 };
-    row.nonDirect.input += input;
-    row.nonDirect.output += output;
-    row.nonDirect.cacheRead += cacheRead;
-    row.nonDirect.cacheWrite5m += cacheWrite5m;
-    row.nonDirect.cacheWrite1h += cacheWrite1h;
-
-    const promptSize = input + cacheRead + cacheWrite5m + cacheWrite1h;
-    const bucketKey = promptSize <= 50_000 ? 0 : Math.ceil(promptSize / 1000) * 1000;
-    if (!(row.buckets instanceof Map)) row.buckets = new Map();
-    let b = row.buckets.get(bucketKey);
-    if (!b) {
-      b = { input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 };
-      row.buckets.set(bucketKey, b);
-    }
-    b.input += input; b.output += output; b.cacheRead += cacheRead; b.cacheWrite5m += cacheWrite5m; b.cacheWrite1h += cacheWrite1h;
-
-    const cost = costOf(model, tokens);
-    if (cost === undefined) row.unpriced += input + output + cache;
-    else row.cost += cost;
-  }
-  totals.set(key, row);
-}
-
 function hasNonDirectTokens(row) {
-  const nd = row.nonDirect;
-  if (!nd) return false;
-  return (nd.input ?? 0) + (nd.output ?? 0) + (nd.cacheRead ?? 0) + (nd.cacheWrite5m ?? 0) + (nd.cacheWrite1h ?? 0) > 0;
+  return tokenSum(row.nonDirect) > 0;
 }
 
-/** Computes what `row` would cost at current cached prices, preserving exact `directCost` turns. */
-function currentCostOfRow(row, model) {
+/** Prices one token group at `price`, as if every reply in it had a prompt of `promptSize`; adds to `acc`. */
+function addCostAt(price, tok, promptSize, acc) {
+  const c = costAtPrice(price, { input: tok.input, output: tok.output, cacheRead: tok.cacheRead, cacheWrite5m: tok.cacheWrite5m, cacheWrite1h: tok.cacheWrite1h, promptSize });
+  if (c === undefined) acc.unpriced += tokenSum(tok);
+  else acc.cost += c;
+}
+
+/**
+ * Computes what `row` would cost at current cached prices, preserving exact `directCost` turns. Replies past the
+ * context tier were kept apart when recorded (at the tier size the model had then), so they price at the tier rate.
+ */
+function currentCostOfRow(row) {
   if (!hasNonDirectTokens(row)) return { cost: row.cost, unpriced: row.unpriced };
-  const price = priceOf(model);
+  const price = priceOf(row.model);
   // Before the host has answered for this model in the current session, keep the snapshot cost rather than flashing $0.
   if (price === undefined) return { cost: row.cost, unpriced: row.unpriced };
-  let cost = row.directCost ?? 0;
-  let unpriced = 0;
-  const bucketEntries = row.buckets instanceof Map && row.buckets.size > 0
-    ? row.buckets.entries()
-    : [[0, row.nonDirect]];
-  for (const [bucketKey, tok] of bucketEntries) {
-    const promptSize = Number(bucketKey);
-    const c = costAtPrice(price, { ...tok, promptSize });
-    if (c === undefined) {
-      unpriced += (tok.input ?? 0) + (tok.output ?? 0) + (tok.cacheRead ?? 0) + (tok.cacheWrite5m ?? 0) + (tok.cacheWrite1h ?? 0);
-    } else {
-      cost += c;
-    }
+  const acc = { cost: row.directCost ?? 0, unpriced: 0 };
+  const nd = row.nonDirect;
+  const tp = row.tierPart;
+  if (tp && tokenSum(tp) > 0) {
+    const base = {
+      input: Math.max(0, nd.input - tp.input), output: Math.max(0, nd.output - tp.output),
+      cacheRead: Math.max(0, nd.cacheRead - tp.cacheRead), cacheWrite5m: Math.max(0, nd.cacheWrite5m - tp.cacheWrite5m),
+      cacheWrite1h: Math.max(0, nd.cacheWrite1h - tp.cacheWrite1h),
+    };
+    addCostAt(price, base, 0, acc);
+    addCostAt(price, tp, Number.MAX_SAFE_INTEGER, acc);
+  } else {
+    addCostAt(price, nd, 0, acc);
   }
-  return { cost, unpriced };
+  return acc;
 }
 
 /** The day of a moment on this machine's calendar ("2026-11-15"): a reply at 08:00 in Sydney belongs to that day, not to UTC's day before. */
@@ -762,7 +1111,7 @@ function lastDays(count, offsetDays = 0) {
 /** Every day, agent and model counted so far, as the bill export reads them (see bill.js). Project paths stay out: the per-directory rows are merged back into one row per day, agent and model. */
 export function usageRows() {
   const merged = new Map();
-  for (const row of totals.values()) {
+  forEachRow(undefined, row => {
     const { day, agent, model } = row;
     const id = `${day}|${agent}|${model}`;
     const m = merged.get(id) ?? {
@@ -780,7 +1129,7 @@ export function usageRows() {
       m.estimatedAt = typeof m.estimatedAt === 'number' ? Math.max(m.estimatedAt, row.estimatedAt) : row.estimatedAt;
     }
     merged.set(id, m);
-  }
+  });
   return [...merged.values()];
 }
 
@@ -798,17 +1147,15 @@ export function usageSnapshot() {
  * starts one when the last is older than five minutes.
  */
 export function costSummary() {
-  const days = lastDays(7);
-  const today = days[days.length - 1];
+  const week = lastDays(7);
+  const today = week[week.length - 1];
   const result = new Map();
-  for (const row of totals.values()) {
-    const { day, agent } = row;
-    if (!days.includes(day)) continue;
-    const entry = result.get(agent) ?? { today: 0, week: 0 };
+  forEachRow(week, row => {
+    const entry = result.get(row.agent) ?? { today: 0, week: 0 };
     entry.week += row.cost;
-    if (day === today) entry.today += row.cost;
-    result.set(agent, entry);
-  }
+    if (row.day === today) entry.today += row.cost;
+    result.set(row.agent, entry);
+  });
   return result;
 }
 
@@ -820,33 +1167,25 @@ export function costSummary() {
 export function budgetSpendSummary() {
   const monthDays = lastDays(30);
   const weekSet = new Set(monthDays.slice(-7));
-  const monthSet = new Set(monthDays);
   const todayDay = monthDays[monthDays.length - 1];
   let today = 0;
   let week = 0;
   let month = 0;
   const perAgentToday = {};
   const perProjectToday = {};
-  for (const row of totals.values()) {
-    const { day, cwd, agent } = row;
-    if (!monthSet.has(day)) continue;
+  forEachRow(monthDays, row => {
+    const { day } = row;
     const c = Number.isFinite(row.cost) ? row.cost : 0;
     month += c;
     if (weekSet.has(day)) week += c;
     if (day === todayDay) {
       today += c;
-      perAgentToday[agent] = (perAgentToday[agent] ?? 0) + c;
-      const project = projectKeyOf(cwd);
+      perAgentToday[row.agent] = (perAgentToday[row.agent] ?? 0) + c;
+      const project = projectKeyOf(row.cwd);
       perProjectToday[project] = (perProjectToday[project] ?? 0) + c;
     }
-  }
+  });
   return { today, week, month, perAgentToday, perProjectToday };
-}
-
-function recordedModels() {
-  const models = new Set();
-  for (const { model } of totals.values()) if (model) models.add(model);
-  return [...models];
 }
 
 /** Explicitly re-estimates all historical rows at current cached/host prices and locks a new snapshot version. */
@@ -856,20 +1195,21 @@ export async function reestimateAtCurrentPrices() {
   changed();
   try {
     await ensureLoaded();
-    await ensurePrices(recordedModels(), { check: true });
+    await ensurePrices([...knownModels], { check: true });
     const cur = priceSource();
     const now = Date.now();
-    for (const row of totals.values()) {
-      const { model } = row;
-      const { cost, unpriced } = currentCostOfRow(row, model);
+    forEachRow(undefined, row => {
+      const { cost, unpriced } = currentCostOfRow(row);
       row.cost = cost;
       row.unpriced = unpriced;
-      row.snapshotPrice = clonePrice(priceOf(model));
+      row.snapshotPrice = internPrice(priceOf(row.model));
       row.priceSource = cur.source;
       row.priceSyncedAt = cur.syncedAt;
       row.estimatedAt = now;
-    }
+      dirtyDays.add(row.day);
+    });
     snapshotMeta = { source: cur.source, syncedAt: cur.syncedAt, count: cur.count, estimatedAt: now, mixed: false };
+    manifestDirty = true;
     await saveSnapshot();
   } finally {
     reestimating = false;
@@ -891,8 +1231,17 @@ function roots(agent) {
   return fs.scopes().filter(s => s.kind === 'agentdata' && s.agent === agent).map(s => s.root);
 }
 
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
 function changed() {
+  lastNotify = Date.now();
   for (const listener of listeners) listener();
+}
+
+let lastNotify = 0;
+/** `changed()` for scan progress: at most every PROGRESS_NOTIFY_MS, since each one re-renders views and reports spend. */
+function progressChanged() {
+  if (Date.now() - lastNotify >= PROGRESS_NOTIFY_MS) changed();
 }
 
 function schedulePriceSyncCheck() {
@@ -900,28 +1249,34 @@ function schedulePriceSyncCheck() {
   pricePollTimer = setTimeout(async () => {
     pricePollTimer = undefined;
     pricePollAttempts += 1;
-    const updated = await ensurePrices(recordedModels(), { check: true });
+    const updated = await ensurePrices([...knownModels], { check: true });
     if (updated) changed();
     if (priceSource().syncing) schedulePriceSyncCheck();
     else pricePollAttempts = 0;
   }, 150);
 }
 
-/** Reads what is new in the session records; `refreshPrices` also asks the host to sync current prices without overwriting preserved snapshots. */
+/**
+ * Reads what is new in the session records; `refreshPrices` also asks the host to sync current prices without
+ * overwriting preserved snapshots. Between full listings (the first scan, every FULL_LISTING_EVERY and each manual
+ * rescan) only files modified since the previous listing are listed, so a scan costs what changed.
+ */
 export function scan({ refreshPrices = false } = {}) {
   scanning ??= (async () => {
-    let dirty = false;
     try {
       await ensureLoaded();
-      if (totals.size > 0) changed();
-      await ensurePrices(recordedModels(), { check: true, refresh: refreshPrices });
+      if (days.size > 0) changed();
+      await ensurePrices([...knownModels], { check: true, refresh: refreshPrices });
       if (priceSource().syncing) {
         pricePollAttempts = 0;
         schedulePriceSyncCheck();
       }
       await refreshProjects();
       const work = [];
-      const cutoff = Date.now() - MAX_DAYS * DAY;
+      const listingStarted = Date.now();
+      const cutoff = listingStarted - MAX_DAYS * DAY;
+      const full = refreshPrices || lastListing === 0 || listingStarted - lastFullListing > FULL_LISTING_EVERY;
+      const modifiedAfter = full ? cutoff : Math.max(cutoff, lastListing - LISTING_OVERLAP);
       const scannedRoots = [];
       const livePaths = new Set();
       for (const source of SOURCES) {
@@ -929,16 +1284,21 @@ export function scan({ refreshPrices = false } = {}) {
         for (const root of roots(source.agent)) {
           let listing;
           try {
-            listing = await fs.statMany({ root, glob: source.glob });
+            // SQLite databases in WAL mode write new rows to the sidecar -wal file before checkpointing, so the main
+            // .db file's mtime/size can lag behind live sessions: they are always listed and always queried (fast,
+            // indexed and incremental).
+            listing = await fs.statMany(source.kind === 'sqlite' ? { root, glob: source.glob } : { root, glob: source.glob, modifiedAfter });
           } catch {
             continue;
           }
-          scannedRoots.push(root);
+          if (listing.truncated) {
+            // A partial listing can't tell deleted files from unlisted ones.
+          } else {
+            scannedRoots.push(root);
+          }
           for (const entry of listing.entries) {
             if (entry.type !== 'file') continue;
-            // SQLite databases in WAL mode write new rows to the sidecar -wal file before checkpointing, so the main
-            // .db file's mtime/size can lag behind live sessions. Always run their fast indexed incremental query.
-            if (source.kind !== 'sqlite' && entry.mtime < cutoff) continue;
+            if (source.kind !== 'sqlite' && entry.mtime < modifiedAfter) continue;
             livePaths.add(entry.path);
             const known = files.get(entry.path);
             if (source.kind !== 'sqlite' && known && known.size === entry.size && known.mtime === entry.mtime) continue;
@@ -946,23 +1306,42 @@ export function scan({ refreshPrices = false } = {}) {
           }
         }
       }
-      // Prune stale file-state entries older than retention or removed under successfully scanned roots
-      // so usage-snapshot.json stays bounded over long-term use. Also release per-file streaming dedup
-      // windows (`seen`) on files untouched for > 24h so thousands of old transcripts don't hold Sets in RAM.
-      const seenCutoff = Date.now() - DAY;
-      for (const [path, meta] of files) {
-        if ((!livePaths.has(path) && scannedRoots.some(r => path.startsWith(r)))
-            || (!livePaths.has(path) && typeof meta?.mtime === 'number' && meta.mtime < cutoff)) {
-          files.delete(path);
-          dirty = true;
-        } else if (meta?.seen && typeof meta.mtime === 'number' && meta.mtime < seenCutoff) {
-          delete meta.seen;
-          dirty = true;
+      lastListing = listingStarted;
+      if (full) {
+        lastFullListing = listingStarted;
+        manifestDirty = true;
+        // Forget files deleted under roots that were listed whole, or untouched since before retention. Release the
+        // per-file streaming dedup windows (`seen`) of files untouched for more than a day so thousands of old
+        // transcripts don't hold Sets in RAM.
+        const seenCutoff = listingStarted - DAY;
+        for (const [path, meta] of [...files]) {
+          const live = livePaths.has(path);
+          if ((!live && scannedRoots.some(r => path.startsWith(r)))
+            || (!live && typeof meta?.mtime === 'number' && meta.mtime < cutoff)) {
+            forgetFile(path);
+          } else if (meta?.seen && typeof meta.mtime === 'number' && meta.mtime < seenCutoff) {
+            delete meta.seen;
+            if (meta.seg) dirtyDays.add(meta.seg);
+          }
         }
       }
+      // Recent files first: they carry today's spend. The rest is backlog, read at a capped rate.
+      const recentSince = listingStarted - RECENT_WINDOW;
+      work.sort((a, b) => b.entry.mtime - a.entry.mtime);
       progress = { done: 0, total: work.length };
       changed();
+      let paceStarted = 0;
+      let paceBytes = 0;
+      let lastSave = Date.now();
+      let reportedRecent = false;
       for (const { source, entry } of work) {
+        const backlog = entry.mtime < recentSince;
+        if (backlog && !reportedRecent) {
+          // Recent files are in: show them (and report today's spend) before the long tail.
+          reportedRecent = true;
+          changed();
+        }
+        if (backlog && paceStarted === 0) paceStarted = Date.now();
         let file = files.get(entry.path);
         if (source.kind === 'json' || source.kind === 'sqlite') {
           if (!file) {
@@ -971,49 +1350,64 @@ export function scan({ refreshPrices = false } = {}) {
           }
         } else if (!file || entry.size < file.size) {
           // A file that shrank was replaced: start over (its earlier rows stay counted; good enough for a chart).
+          if (file) forgetFile(entry.path);
           file = { offset: 0 };
           files.set(entry.path, file);
         }
+        // Only files that changed are listed in `work`, so their state is saved with the rows read from them (a
+        // database only when its query moved on). A failure part way saves what was read so far, which is consistent.
+        let touched = source.kind !== 'sqlite';
         try {
           if (source.kind === 'sqlite') {
             const dbChanged = await source.scanFile(file, entry.path, cutoff);
             if (dbChanged || file.size !== entry.size || file.mtime !== entry.mtime) {
               file.size = entry.size;
               file.mtime = entry.mtime;
-              dirty = true;
+              touched = true;
             }
           } else if (source.kind === 'json') {
             await source.scanFile(file, entry.path);
             file.size = entry.size;
             file.mtime = entry.mtime;
-            dirty = true;
           } else {
             await source.prepare?.(file, entry.path);
             for (;;) {
-              const page = await fs.scanJsonLines(entry.path, { fromOffset: file.offset, where: source.where, select: source.select, limit: 5000 });
+              const from = file.offset;
+              const page = await fs.scanJsonLines(entry.path, { fromOffset: from, where: source.where, select: source.select, distinctBy: source.distinctBy, limit: SCAN_PAGE_ROWS });
               // Ensure current prices are loaded for the models on this page before recording new rows.
               await ensurePrices(source.modelsOf(file, page.rows));
               for (const row of page.rows) source.add(file, row);
               skipped += page.skipped;
+              if (page.skipped > 0) manifestDirty = true;
               file.offset = page.nextOffset;
+              if (backlog) {
+                paceBytes += Math.max(0, page.nextOffset - from);
+                const wait = paceStarted + (paceBytes / BACKLOG_BYTES_PER_SECOND) * 1000 - Date.now();
+                if (wait > 20) await sleep(wait);
+              }
               if (page.done || page.rows.length === 0) break;
             }
             file.size = entry.size;
             file.mtime = entry.mtime;
-            dirty = true;
           }
         } catch {
           // A file being written or removed while we read it: try again on the next scan.
+          touched = true;
         }
+        if (touched) touchFile(entry.path, file);
         progress = { done: progress.done + 1, total: progress.total };
-        if (progress.done % 10 === 0) changed();
+        progressChanged();
+        if (Date.now() - lastSave > SCAN_SAVE_EVERY) {
+          await saveSnapshot();
+          lastSave = Date.now();
+        }
       }
-      if (!snapshotMeta && totals.size > 0) {
+      if (!snapshotMeta && days.size > 0) {
         const cur = priceSource();
         snapshotMeta = { source: cur.source, syncedAt: cur.syncedAt, count: cur.count, estimatedAt: Date.now(), mixed: false };
-        dirty = true;
+        manifestDirty = true;
       }
-      if (dirty) await saveSnapshot();
+      await saveSnapshot();
       lastScan = Date.now();
     } finally {
       scanning = undefined;
@@ -1124,7 +1518,8 @@ export class HistoryView {
     let prevSum = 0;
     let prevCost = 0;
     const byProjectSeries = this.groupBy === 'project';
-    for (const row of totals.values()) {
+    // Only the shown period and the one before it are walked, however much history is kept.
+    forEachRow(hasPrevPeriod ? [...prevDays, ...days] : days, row => {
       const { day, cwd, agent, model } = row;
       const pIdx = hasPrevPeriod ? prevIndex.get(day) : undefined;
       if (pIdx !== undefined) {
@@ -1133,7 +1528,7 @@ export class HistoryView {
         prevCostPerDay[pIdx] += row.cost;
       }
       const index = dayIndex.get(day);
-      if (index === undefined) continue;
+      if (index === undefined) return;
       tokensPerDay[index] += row.total;
       costPerDay[index] += row.cost;
       const seriesKey = byProjectSeries ? projectKeyOf(cwd) : agent;
@@ -1155,7 +1550,7 @@ export class HistoryView {
       sb.totalCost += row.cost;
       sb.totalTokens += row.total;
 
-      const curRow = currentCostOfRow(row, model);
+      const curRow = currentCostOfRow(row);
       const curModelPrice = priceOf(model);
       if (curModelPrice !== undefined && hasNonDirectTokens(row) && !samePrice(row.snapshotPrice, curModelPrice)) {
         anyPriceDiff = true;
@@ -1177,7 +1572,7 @@ export class HistoryView {
       currentCost += curRow.cost;
       currentUnpriced += curRow.unpriced;
       if (row.unpriced > 0) unpricedModels.add(model);
-    }
+    });
 
     const delta = currentCost - cost;
     const hasPriceChange = sum > 0 && (anyPriceDiff || Math.abs(delta) > 1e-7 || currentUnpriced !== unpriced);
@@ -1357,7 +1752,7 @@ export class HistoryView {
     const notes = [];
     if (unpricedModels.size > 0) notes.push(t(`没有价格、未计入费用的模型：${[...unpricedModels].join('、')}。`, `Models without a price, left out of the cost: ${[...unpricedModels].join(', ')}.`));
     notes.push(t('API 价格估算，非供应商实付金额；订阅套餐不按 token 计费，以上金额为同样的用量按 API 公开价格推算的等效估算。', 'API price estimate, not actual vendor billing; subscription plans are not billed per token, so amounts shown are API-equivalent estimates for the same usage.'));
-    if (snapshotMeta && totals.size > 0) notes.push(snapshotNote(snapshotMeta));
+    if (snapshotMeta && rowsCreated > 0) notes.push(snapshotNote(snapshotMeta));
     notes.push(priceNote());
     if (skipped > 0) notes.push(t(`有 ${skipped} 行格式无法识别，已跳过。`, `${skipped} lines in an unknown format were skipped.`));
     for (const note of notes) body.push(ui.text(note, { variant: 'caption', color: 'muted' }));

@@ -891,14 +891,14 @@ public sealed class AgentUsagePluginTests
         await manager.ReloadAsync(Id);
         Assert.True(JsonNode.DeepEquals(first, await ScanProjectHistoryAsync(manager)));
 
-        // A v2 reader restores these pairs into a map by key. Duplicate keys would silently drop an amount on rollback.
-        var path = Path.Combine(harness.Paths.FilesDirectoryOf(Id), "usage-snapshot.json");
-        var saved = JsonNode.Parse(File.ReadAllText(path))!;
-        Assert.Equal(2, saved["version"]!.GetValue<int>());
-        var legacy = saved["totals"]!.AsArray().ToDictionary(e => e![0]!.GetValue<string>(), e => e![1]!["cost"]!.GetValue<double>());
-        Assert.Equal(4, legacy.Count);
-        Assert.Equal(8, legacy.Values.Sum());
-        Assert.Equal(1, legacy[$"{now:yyyy-MM-dd}|/projects/core-mobile|claude|fixture-model"]);
+        // The store keeps each tuple's directory, agent and model apart: no joined key can merge two of them.
+        var (rows, _) = StoredDay(harness, now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture));
+        var stored = rows.ToDictionary(r => string.Join(" / ", r!.AsArray().Take(3).Select(v => v!.GetValue<string>())), r => r![9]!.GetValue<double>());
+        Assert.Equal(4, stored.Count);
+        Assert.Equal(8, stored.Values.Sum());
+        Assert.Equal(1, stored["/projects/core-mobile / claude / fixture-model"]);
+        Assert.Equal(2, stored["/other/core|mobile / claude / branch|codex|fixture-model"]);
+        Assert.Equal(4, stored["/other/core|mobile|claude|branch / codex / fixture-model"]);
     }
 
     [Theory]
@@ -914,10 +914,12 @@ public sealed class AgentUsagePluginTests
         File.WriteAllLines(log, [ClaudeLine(now, cwd, model, 100_000), ClaudeLine(now, cwd, model, 100_000, "seen")]);
         await ScanProjectHistoryAsync(manager);
 
-        // Keep the host's canonical filename and byte cursor, but supply historical v1/v2 keys and a locked $7 estimate.
+        // Keep the host's canonical filename and byte cursor, but supply historical v1/v2 keys and a locked $7 estimate,
+        // as a version 1/2 single-file snapshot that the per-day store migrates from.
+        var day = now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        var file = Assert.Single(StoredDay(harness, day).Files)!.AsArray();
         var path = Path.Combine(harness.Paths.FilesDirectoryOf(Id), "usage-snapshot.json");
-        var snapshot = JsonNode.Parse(File.ReadAllText(path))!;
-        var file = Assert.Single(snapshot["files"]!.AsArray())!.AsArray();
+        var snapshot = new JsonObject { ["skipped"] = 0, ["files"] = new JsonArray(file.DeepClone()) };
         var key = $"{now:yyyy-MM-dd}|{cwd}|claude|{model}";
         var otherKey = $"{now:yyyy-MM-dd}|/projects/core-mobile|claude|archived|model";
         var row = JsonNode.Parse("""
@@ -933,6 +935,7 @@ public sealed class AgentUsagePluginTests
             : new JsonArray(new JsonArray(key, row), new JsonArray(otherKey, row.DeepClone()));
         if (version == 1) snapshot["files"] = new JsonObject { [file[0]!.GetValue<string>()] = file[1]!.DeepClone() };
         File.WriteAllText(path, snapshot.ToJsonString());
+        Directory.Delete(Path.Combine(harness.Paths.FilesDirectoryOf(Id), "usage"), recursive: true);
 
         // A late duplicate across the cursor boundary and one new $0.50 request; the original unkeyed request must not be scanned again.
         File.AppendAllLines(log, [ClaudeLine(now, cwd, model, 100_000, "seen"), ClaudeLine(now, cwd, model, 50_000, "new")]);
@@ -943,7 +946,7 @@ public sealed class AgentUsagePluginTests
             "claude,fixture-model,3,250000,0,0,250000,7.500000",
         ], BillColumns(restored));
         Assert.Equal(7.5, restored["projects"]![cwd]!.GetValue<double>());
-        Assert.Equal(2, JsonNode.Parse(File.ReadAllText(path))!["totals"]!.AsArray().Count);
+        Assert.Equal(2, StoredDay(harness, day).Rows.Count);
         await manager.ReloadAsync(Id);
         Assert.True(JsonNode.DeepEquals(restored, await ScanProjectHistoryAsync(manager)));
     }
@@ -998,6 +1001,159 @@ public sealed class AgentUsagePluginTests
 
     private static async Task<JsonNode> ScanProjectHistoryAsync(PluginManager manager) =>
         (await manager.ExecuteCommandAsync("octopus.agent-usage.refresh", cancellationToken: TestContext.Current.CancellationToken))!;
+
+    [Fact]
+    public async Task History_Store_MigratesTheLegacySnapshot_KeepsDailySegments_AndRewritesOnlyWhatChanged()
+    {
+        var home = Directory.CreateTempSubdirectory("octopus-usage-home-").FullName;
+        try
+        {
+            var now = DateTimeOffset.Now;
+            var today = now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+            var yesterday = now.AddDays(-1).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+
+            // Today: one reply whose prompt (10000 input + 250000 cache read) passes the 200K context tier, written as Claude
+            // Code 2.1.3x does: one line per content block, each with the whole usage and no requestId.
+            var claudeLog = Path.Combine(home, ".claude", "projects", "repo-app", "sess-1.jsonl");
+            Directory.CreateDirectory(Path.GetDirectoryName(claudeLog)!);
+            string Reply(string id, int input, int output, int cacheRead) =>
+                $$$$"""{"type":"assistant","timestamp":"{{{{now.ToUniversalTime():O}}}}","cwd":"/repo/app","message":{"id":"{{{{id}}}}","model":"claude-sonnet-9","usage":{"input_tokens":{{{{input}}}},"output_tokens":{{{{output}}}},"cache_creation_input_tokens":0,"cache_read_input_tokens":{{{{cacheRead}}}}}}}""";
+            File.WriteAllLines(claudeLog, [Reply("msg_1", 10000, 1000, 250000), Reply("msg_1", 10000, 1000, 250000)]);
+
+            const string priceJson = """
+                {
+                  "anthropic": { "models": { "claude-sonnet-9": { "cost": { "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75,
+                    "tiers": [{ "input": 6, "output": 22.5, "cache_read": 0.6, "cache_write": 7.5, "tier": { "type": "context", "size": 200000 } }] } } } }
+                }
+                """;
+
+            await using var harness = new Harness
+            {
+                PriceCatalog = _ => Task.FromResult<Stream>(new MemoryStream(Encoding.UTF8.GetBytes(priceJson))),
+            };
+
+            // Yesterday, as a version 2 snapshot stored it: per-prompt-size buckets, one of them (250K) past the tier,
+            // estimated at an older price ($1.00).
+            var store = harness.Paths.FilesDirectoryOf(Id);
+            Directory.CreateDirectory(store);
+            var legacy = Path.Combine(store, "usage-snapshot.json");
+            File.WriteAllText(legacy, $$"""
+                {
+                  "version": 2, "skipped": 0,
+                  "snapshotMeta": { "source": "builtin", "count": 1, "estimatedAt": 1, "mixed": false },
+                  "files": [],
+                  "totals": [["{{yesterday}}|/repo/old|codex|claude-sonnet-9", {
+                    "requests": 2, "input": 300000, "output": 1000, "cache": 0, "cacheRead": 0, "cacheWrite5m": 0, "cacheWrite1h": 0,
+                    "total": 301000, "cost": 1.0, "unpriced": 0, "directCost": 0,
+                    "nonDirect": { "input": 300000, "output": 1000, "cacheRead": 0, "cacheWrite5m": 0, "cacheWrite1h": 0 },
+                    "buckets": [[0, { "input": 50000, "output": 500, "cacheRead": 0, "cacheWrite5m": 0, "cacheWrite1h": 0 }],
+                                [250000, { "input": 250000, "output": 500, "cacheRead": 0, "cacheWrite5m": 0, "cacheWrite1h": 0 }]],
+                    "snapshotPrice": { "input": 1, "output": 5, "cacheRead": 0.1, "cacheWrite": 1.25 },
+                    "priceSource": "builtin", "estimatedAt": 1 }]]
+                }
+                """);
+            var legacyText = File.ReadAllText(legacy);
+
+            CopyDirectory(PackageSource(), Path.Combine(harness.BuiltinRoot, Id));
+            var pluginCatalog = new PluginCatalog(harness.Paths, harness.State, PluginHostInfo.Current(new SemanticVersion(1, 0, 0)),
+                new PluginCatalogOptions { BuiltinRoots = [harness.BuiltinRoot] });
+            var agentCatalog = new AgentCatalog(harness);
+            harness.ExtraModules.Add(new FakeAgents(includeFsScopes: false));
+            harness.ExtraModules.Add(new FsModule(
+                new FileAccessService(), new PluginAccessPolicy(), new NoTrashService(), harness.Paths, harness,
+                new EmptyProjectContext(), agentCatalog, pluginCatalog, home: new UserHome(home)));
+
+            var manager = await harness.StartAsync();
+            await manager.FireAsync("onAgentInstalled:claude");
+            await Harness.WaitUntil(() => manager.Find(Id)?.State is PluginHostState.Running or PluginHostState.Failed);
+            var plugin = manager.Find(Id)!;
+            Assert.True(plugin.State == PluginHostState.Running, plugin.LastError);
+
+            const string instanceId = "tab:history";
+            var context = new JsonObject { ["instanceId"] = instanceId, ["visible"] = true };
+            var opened = JsonNode.Parse(await plugin.InvokeAsync("view.open", ["view", "octopus.agent-usage.history", context], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken))!;
+            JsonNode? LatestTree()
+            {
+                var update = harness.Captured.Notifications.LastOrDefault(n =>
+                    n.Plugin == Id && n.Method == "view.update" && n.Args?["instanceId"]?.GetValue<string>() == instanceId);
+                return update.Args?["tree"] ?? opened["tree"];
+            }
+
+            var usageDir = Path.Combine(store, "usage");
+            string[] Segments() => Directory.Exists(usageDir)
+                ? [.. Directory.GetFiles(usageDir, "????-??-??.*.json").Select(Path.GetFileName).Order(StringComparer.Ordinal)!]
+                : [];
+            JsonArray? claudeCells = null;
+            JsonArray? codexCells = null;
+            JsonNode? rescan = null;
+            JsonArray? Cells(JsonNode? tree, string id) => Find(tree, "Table")?["p"]?["rows"]?.AsArray()
+                .FirstOrDefault(r => r?["id"]?.GetValue<string>() == id)?["cells"]?.AsArray();
+            await Harness.WaitUntil(() =>
+            {
+                var tree = LatestTree();
+                rescan = FindButtonByIcon(tree, "lucide:refresh-cw");
+                claudeCells = Cells(tree, "claude|claude-sonnet-9");
+                codexCells = Cells(tree, "codex|claude-sonnet-9");
+                return rescan?["p"]?["loading"]?.GetValue<bool>() == false && claudeCells is { Count: >= 10 } && codexCells is { Count: >= 10 }
+                    && Segments().Length == 2;
+            }, 15_000, () => $"segments: {string.Join(", ", Segments())}; claude: {claudeCells?.ToJsonString()}; codex: {codexCells?.ToJsonString()}");
+
+            // Claude: today's reply, once although written twice, at the tier rate
+            // (10000*6 + 1000*22.5 + 250000*0.6)/1e6 = $0.2325.
+            Assert.Equal(0.23, claudeCells![2]!.GetValue<double>());
+            Assert.Equal(10000, claudeCells[4]!.GetValue<long>());
+            Assert.Equal(0.23, claudeCells[8]!.GetValue<double>());
+            // The migrated row keeps its $1.00 estimate; at current prices its buckets keep their split:
+            // (50000*3 + 500*15)/1e6 = $0.1575 below the tier and (250000*6 + 500*22.5)/1e6 = $1.51125 past it.
+            Assert.Equal(1.0, codexCells![2]!.GetValue<double>());
+            Assert.Equal(1.67, codexCells[8]!.GetValue<double>());
+
+            // One segment per day and a manifest replace the single file, which stays as it was for a rollback.
+            Assert.Equal(legacyText, File.ReadAllText(legacy));
+            Assert.True(File.Exists(Path.Combine(usageDir, "manifest.json")));
+            var first = Segments();
+            Assert.Contains(first, n => n.StartsWith(yesterday + ".", StringComparison.Ordinal));
+            Assert.Contains(first, n => n.StartsWith(today + ".", StringComparison.Ordinal));
+            var yesterdaySegment = first.Single(n => n.StartsWith(yesterday + ".", StringComparison.Ordinal));
+            var yesterdayText = File.ReadAllText(Path.Combine(usageDir, yesterdaySegment));
+            Assert.DoesNotContain("buckets", yesterdayText, StringComparison.Ordinal);
+
+            async Task Rescan()
+            {
+                var onClick = rescan!["p"]!["onClick"]!["$h"]!.GetValue<string>();
+                await plugin.InvokeAsync("view.event", [instanceId, onClick, new JsonArray()], TimeSpan.FromSeconds(10), cancellationToken: TestContext.Current.CancellationToken);
+            }
+
+            // Nothing changed: no segment is written again.
+            await Rescan();
+            Assert.Equal(first, Segments());
+
+            // A new reply today rewrites today's segment only.
+            File.AppendAllLines(claudeLog, [Reply("msg_2", 1000, 100, 0)]);
+            await Rescan();
+            var second = Segments();
+            Assert.Contains(yesterdaySegment, second);
+            Assert.Equal(yesterdayText, File.ReadAllText(Path.Combine(usageDir, yesterdaySegment)));
+            Assert.DoesNotContain(first.Single(n => n.StartsWith(today + ".", StringComparison.Ordinal)), second);
+            Assert.Equal(2, second.Length);
+
+            await plugin.InvokeAsync("view.close", [instanceId], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken);
+        }
+        finally
+        {
+            try { Directory.Delete(home, true); } catch (IOException) { }
+        }
+    }
+
+    /// <summary>The rows and file states the per-day store keeps for <paramref name="day"/> (via its manifest).</summary>
+    private static (JsonArray Rows, JsonArray Files) StoredDay(Harness harness, string day)
+    {
+        var dir = Path.Combine(harness.Paths.FilesDirectoryOf(Id), "usage");
+        var manifest = JsonNode.Parse(File.ReadAllText(Path.Combine(dir, "manifest.json")))!;
+        var gen = manifest["segs"]!.AsArray().Single(e => e![0]!.GetValue<string>() == day)![1]!.GetValue<int>();
+        var segment = JsonNode.Parse(File.ReadAllText(Path.Combine(dir, $"{day}.{gen}.json")))!;
+        return (segment["rows"]!.AsArray(), segment["files"]!.AsArray());
+    }
 
     private static JsonNode? FindButtonByIcon(JsonNode? node, string icon)
     {

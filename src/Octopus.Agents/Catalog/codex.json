@@ -139,6 +139,16 @@
       "npxPackage": "@agentclientprotocol/codex-acp",
       "nativeExecutableEnvVar": "CODEX_PATH",
       "resolveWindowsBatchShim": false
+    },
+    // codex-acp 2.12 reports read-only / workspace-write / agent / agent-full-access, each an approval + sandbox
+    // preset, i.e. the same thing as the Permission picker. read-only asks before edits ("on-request"),
+    // workspace-write edits the workspace freely, agent is "Auto review". There is no plan or dontAsk mode.
+    "permissionStrategy": "agentMode",
+    "permissionModes": {
+      "default": "read-only",
+      "acceptEdits": "workspace-write",
+      "auto": "agent",
+      "full": "agent-full-access"
     }
   }
 }

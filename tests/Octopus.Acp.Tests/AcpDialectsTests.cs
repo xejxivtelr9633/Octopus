@@ -630,4 +630,65 @@ public class AcpDialectsTests
             img.Uri == "https://pay.lkcoffee.example/qr.png"
             && img.AltText == "微信支付二维码");
     }
+
+    [Fact]
+    public void BuildPromptBlocks_emits_bound_context_for_image_and_context_attachments()
+    {
+        var generic = _registry.Resolve("generic");
+        var attachments = new List<AcpPromptAttachment>
+        {
+            new()
+            {
+                Kind = "image",
+                DisplayName = "Browser Capture",
+                MimeType = "image/png",
+                Base64Data = "iVBORw0KGgo=",
+                TextContent = "Error: Uncaught TypeError at app.tsx:42",
+                ContextSource = "https://localhost:5173/dashboard",
+                ContextBadge = "OCR",
+            },
+            new()
+            {
+                Kind = "resource",
+                DisplayName = "Console Log",
+                MimeType = "text/plain",
+                TextContent = "GET /api/orders 500",
+                ContextSource = "DevTools",
+            },
+        };
+
+        var embedded = AcpProtocolParser.BuildPromptBlocks(
+            "Please fix this",
+            attachments,
+            generic,
+            agentSupportsImages: true,
+            agentSupportsEmbeddedContext: true);
+
+        Assert.Equal(4, embedded.Count);
+        Assert.Equal("text", embedded[0]!["type"]!.GetValue<string>());
+        Assert.Equal("Please fix this", embedded[0]!["text"]!.GetValue<string>());
+        Assert.Equal("image", embedded[1]!["type"]!.GetValue<string>());
+        Assert.Equal("resource", embedded[2]!["type"]!.GetValue<string>());
+        Assert.Equal("https://localhost:5173/dashboard", embedded[2]!["resource"]!["uri"]!.GetValue<string>());
+        Assert.Contains("Uncaught TypeError", embedded[2]!["resource"]!["text"]!.GetValue<string>());
+        Assert.Equal("resource", embedded[3]!["type"]!.GetValue<string>());
+        Assert.Equal("GET /api/orders 500", embedded[3]!["resource"]!["text"]!.GetValue<string>());
+
+        // When the agent does not advertise embeddedContext, bound contexts degrade into prompt text instead of dropping.
+        var fallback = AcpProtocolParser.BuildPromptBlocks(
+            "Please fix this",
+            attachments,
+            generic,
+            agentSupportsImages: true,
+            agentSupportsEmbeddedContext: false);
+
+        Assert.Equal(2, fallback.Count);
+        var promptText = fallback[0]!["text"]!.GetValue<string>();
+        Assert.Contains("Browser Capture", promptText);
+        Assert.Contains("https://localhost:5173/dashboard", promptText);
+        Assert.Contains("Uncaught TypeError", promptText);
+        Assert.Contains("Console Log", promptText);
+        Assert.Contains("GET /api/orders 500", promptText);
+        Assert.Equal("image", fallback[1]!["type"]!.GetValue<string>());
+    }
 }

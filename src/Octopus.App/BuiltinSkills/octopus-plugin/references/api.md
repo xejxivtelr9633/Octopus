@@ -197,10 +197,15 @@ ctx.subscriptions.push(
   - `sessions.activeTelemetry` — snapshot `{ itemId, agentId, agentName, modelId, isStreaming, currentTps, averageTps, isTpsEstimated, cacheHitRate, sessionCacheHitRate, lastInputTokens, lastOutputTokens, lastThoughtTokens, lastCachedReadTokens, lastCachedWriteTokens, totalTokens, turnCount, contextUsed, contextSize, costAmount, costCurrency }`
   - `sessions.onDidChangeTelemetry(snapshot => ...)`
 - **Session Inspection & Lifecycle Events** (requires `agents.sessions.read`):
-  - `await sessions.list()` / `sessions.active`
+  - `await sessions.list()` / `sessions.active` (each session includes `supportsImageAttachments`, `supportsDraft`, and `lastActiveAt`)
   - `sessions.onDidStartSession(cb)`, `sessions.onDidEndSession(cb)`
   - `sessions.onDidStartTurn(cb)`, `sessions.onDidFinishTurn(cb)`
   - `sessions.onDidToolCall(cb)`
+- **Session Draft Attachments & Context** (requires `agents.sessions.draft`, **Medium** risk — never auto-sends):
+  - `await sessions.appendDraft({ itemId?, targetPolicy?, text?, attachments?, focus? })` -> `{ itemId, attachmentIds, preservedExistingDraft }`
+  - `targetPolicy`: `"active"` (default, active local GUI session) or `"mostRecent"` (most recently active open local GUI session matching attachment requirements)
+  - `attachments`: array of `{ kind: "image", path? | bytes?, mimeType?, label?, context?: { text, source?, badge? } }` or `{ kind: "context", label, text, source?, mimeType?, badge? }`
+  - Existing draft text and attachments are preserved; removing an attachment chip removes its bound context atomically; images are validated (PNG/JPEG/WebP magic bytes, <= 10 MB, <= 24M pixels, <= 8 attachments / 32 MB per draft)
 - **Session Control** (requires `agents.sessions.control`):
   - `await sessions.sendPrompt(itemId, prompt)`
   - `await sessions.cancel(itemId)`

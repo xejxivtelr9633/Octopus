@@ -167,6 +167,17 @@
       "npxPackage": "@agentclientprotocol/claude-agent-acp",
       "npxOmitOptionalWhenInstalled": true,
       "nativeExecutableEnvVar": "CLAUDE_CODE_EXECUTABLE"
+    },
+    // claude-agent-acp 0.113 offers default/acceptEdits/plan plus auto and bypassPermissions when allowed
+    // (dist/session-mode.js buildAvailableModes). Mapping all of them lets Claude enforce the mode itself and folds
+    // its own "Mode" picker into Octopus's Permission picker instead of showing both. dontAsk is not offered.
+    "permissionStrategy": "agentMode",
+    "permissionModes": {
+      "default": "default",
+      "acceptEdits": "acceptEdits",
+      "plan": "plan",
+      "auto": "auto",
+      "full": "bypassPermissions"
     }
   }
 }

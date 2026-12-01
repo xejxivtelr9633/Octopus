@@ -341,7 +341,7 @@ export const fs = Object.freeze({
   },
   readLines: (path, options = {}) => request('fs.readLines', { path, ...options }),
   tail: (path, options) => request('fs.tail', { path, ...options }),
-  scanJsonLines: (path, options) => cancellable('fs.scanJsonLines', { path, fromOffset: options.fromOffset, where: options.where, select: options.select, limit: options.limit }, options.signal),
+  scanJsonLines: (path, options) => cancellable('fs.scanJsonLines', { path, fromOffset: options.fromOffset, where: options.where, select: options.select, distinctBy: options.distinctBy, limit: options.limit }, options.signal),
   scanUsageDb: (path, options = {}) => cancellable('fs.scanUsageDb', { path, kind: options.kind, afterCursor: options.afterCursor, afterId: options.afterId, sinceMs: options.sinceMs, limit: options.limit }, options.signal),
   statMany: target => request('fs.statMany', Array.isArray(target) ? { paths: target } : target),
   async open(path, mode) {
@@ -739,9 +739,29 @@ export const layout = Object.freeze({
   applyPreset: presetId => request('layout.applyPreset', { presetId }),
 });
 
+function serializeDraftAttachment(att) {
+  if (!att || typeof att !== 'object') return att;
+  const out = { ...att };
+  if (out.bytes !== undefined && out.bytes !== null) {
+    out.base64 = bytesOut(out.bytes);
+    delete out.bytes;
+  }
+  return out;
+}
+
 export const sessions = Object.freeze({
   list: () => request('sessions.list'),
   get active() { return sync('sessions.active') ?? undefined; },
+  appendDraft(input = {}) {
+    if (!input || typeof input !== 'object') {
+      throw new OctopusError('InvalidArg', 'sessions.appendDraft requires an input object.');
+    }
+    const payload = { ...input };
+    if (Array.isArray(input.attachments)) {
+      payload.attachments = input.attachments.map(serializeDraftAttachment);
+    }
+    return request('sessions.appendDraft', payload);
+  },
   sendPrompt: (itemId, prompt, options = {}) => request('sessions.sendPrompt', { itemId, prompt, ...options }),
   cancel: itemId => request('sessions.cancel', { itemId }),
   onDidStartSession: onHost('sessions.started'),

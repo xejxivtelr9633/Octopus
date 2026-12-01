@@ -433,6 +433,10 @@ public sealed class AcpPromptAttachment
     public string? Base64Data { get; set; }
     /// <summary>Optional inline text payload used when emitting ACP <c>type: "resource"</c> embedded context blocks.</summary>
     public string? TextContent { get; set; }
+    /// <summary>Optional human-readable origin (e.g. app window title or page URL) for attached context.</summary>
+    public string? ContextSource { get; set; }
+    /// <summary>Optional short badge shown on the composer chip when context is attached (e.g. "OCR").</summary>
+    public string? ContextBadge { get; set; }
     public AcpContentAnnotations? Annotations { get; set; }
 }
 

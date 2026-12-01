@@ -15,6 +15,7 @@ Every capability must be declared in `plugin.json` under `"permissions"` and gra
 | `"clipboard": ["write"]` | `clipboard.write` | **Low** | Write text to system clipboard. |
 | `"mcp": { "tools": true }` | `mcp.tools` | **Medium** | Host JS MCP tools in Octopus's `octopus-plugins` gateway (tools remain bound by the plugin's own permissions). |
 | `"agents": { "sessions": ["read"] }` | `agents.sessions.read` | **Medium** | List open agent sessions and subscribe to session/turn/tool lifecycle events. |
+| `"agents": { "sessions": ["draft"] }` | `agents.sessions.draft` | **Medium** | Append text, images, or context cards to an open local GUI agent session draft without auto-sending. |
 | `"agents": { "context": true }` | `agents.context` | **Medium** | Provide custom `@mention` context items in the agent composer. |
 | `"agents": { "signals": { ... }, "probes": { ... } }` | `agents.signals.*` / `agents.probes.*` | **Medium** (High for sensitive channels) | Structured agent telemetry (`prompt-submit`, `permission-request`, `pre-tool-use`, `post-tool-use` are **High** risk). |
 | `"fs": { "project": { "access": "read" } }` | `fs.project` | **Medium** | Read files inside the active project (sensitive files like `.env`, `*.pem` blocked by default). |

@@ -21,14 +21,16 @@ internal static class PlatformRegistration
         if (OperatingSystem.IsMacOS()) services.AddMacOSPlatform();
         else if (OperatingSystem.IsWindows()) services.AddWindowsPlatform();
         else services.AddLinuxPlatform();
+        WrapSecretStoreWithFallback(services);
         // OCTOPUS_DATA_DIR: projects, settings and cache in a folder of its own, so a second instance can run beside
         // the person's own without sharing its files.
         if (FixedAppPaths.FromEnvironment() is { } paths)
         {
             services.Replace(ServiceDescriptor.Singleton<IAppPaths>(paths));
-            // An isolated instance must not overwrite the primary install's OS login item or share its OS keychain secrets.
+            // An isolated instance must not overwrite the primary install's OS login item or share its OS keychain secrets;
+            // its own secrets (provider API keys, ...) stay in a file in its data folder, so saving them still works.
             services.Replace(ServiceDescriptor.Singleton<IAutoStartService, NoAutoStartService>());
-            services.Replace(ServiceDescriptor.Singleton<ISecretStore, NoSecretStore>());
+            services.Replace(ServiceDescriptor.Singleton<ISecretStore>(new FileSecretStore(paths)));
         }
 #if DEBUG
         // Development runs (`dotnet run`) must not register bin/Debug apphosts into OS login items unless opted in.
@@ -38,5 +40,17 @@ internal static class PlatformRegistration
         }
 #endif
         return services;
+    }
+
+    /// <summary>
+    /// The OS keystore stays the first choice; when it is missing or a call fails (no secret-tool, Credential Manager
+    /// error, ...) secrets go to a file in the data folder instead of failing the save.
+    /// </summary>
+    private static void WrapSecretStoreWithFallback(IServiceCollection services)
+    {
+        var os = services.LastOrDefault(d => d.ServiceType == typeof(ISecretStore));
+        if (os?.ImplementationFactory is not { } create) return;
+        services.Replace(ServiceDescriptor.Singleton<ISecretStore>(sp =>
+            new FallbackSecretStore((ISecretStore)create(sp), new FileSecretStore(sp.GetRequiredService<IAppPaths>()))));
     }
 }

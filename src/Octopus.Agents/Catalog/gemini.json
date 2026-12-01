@@ -67,6 +67,15 @@
       "default"
     ],
     "dialect": "gemini",
-    "minVersion": "0.68.0"
+    "minVersion": "0.68.0",
+    // gemini-cli reports default / autoEdit / yolo / plan as session modes (ApprovalMode); mapping them folds its
+    // "Mode" picker into Permission instead of showing two pickers for the same thing.
+    "permissionStrategy": "agentMode",
+    "permissionModes": {
+      "default": "default",
+      "acceptEdits": "autoEdit",
+      "plan": "plan",
+      "full": "yolo"
+    }
   }
 }

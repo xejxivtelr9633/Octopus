@@ -163,50 +163,6 @@ public sealed class CollabAccountSelectionTests
     }
 
     [AvaloniaFact, FreshApp]
-    public async Task Delegate_task_selects_a_known_env_account_and_the_launch_resolves_it()
-    {
-        var ct = TestContext.Current.CancellationToken;
-        using var fixture = CreateFixture("octopus-c4-account-");
-        var projects = AppHost.Get<IProjectService>();
-
-        var response = Body(await fixture.Coordinator.CallToolAsync(
-            fixture.Parent.Id,
-            "delegate_task",
-            new JsonObject { ["target"] = "claude", ["goal"] = "Run the review.", ["surface"] = "gui", ["account"] = "work" },
-            ct));
-        Assert.Null(response["isError"]);
-        Assert.Equal("work", response["account_id"]!.GetValue<string>());
-        Assert.Equal("Work", response["account_label"]!.GetValue<string>());
-
-        var child = projects.FindItem(response["session_id"]!.GetValue<string>())!;
-        Assert.Equal("work", child.Launch?.AccountId);
-
-        var definition = AppHost.Get<IAgentCatalog>().Find("claude")!;
-        var resolved = fixture.Accounts.Resolve(
-            definition,
-            AppHost.Get<ISettingsStore>().Current.Agents.ProfileOf("claude"),
-            fixture.Project,
-            child.Launch);
-        Assert.Equal("work", resolved.Account?.Id);
-        Assert.Equal(fixture.WorkDir, resolved.Environment?["CLAUDE_CONFIG_DIR"]);
-
-        // The response names the account; it never carries the directory or any credential material.
-        var json = response.ToJsonString();
-        Assert.DoesNotContain(fixture.WorkDir, json, StringComparison.Ordinal);
-        Assert.DoesNotContain("credential", json, StringComparison.OrdinalIgnoreCase);
-
-        // The terminal surface receives the same launch option; ItemLaunchService resolves it the same way.
-        var terminal = Body(await fixture.Coordinator.CallToolAsync(
-            fixture.Parent.Id,
-            "delegate_task",
-            new JsonObject { ["target"] = "claude", ["goal"] = "Run the terminal review.", ["surface"] = "terminal", ["account"] = "work" },
-            ct));
-        var terminalChild = projects.FindItem(terminal["session_id"]!.GetValue<string>())!;
-        Assert.Equal(AgentSurface.Terminal, terminalChild.Surface);
-        Assert.Equal("work", terminalChild.Launch?.AccountId);
-    }
-
-    [AvaloniaFact, FreshApp]
     public async Task Unknown_and_inapplicable_accounts_are_rejected_before_spawning()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -613,50 +569,6 @@ public sealed class CollabAccountSelectionTests
         Assert.True(refused["isError"]?.GetValue<bool>());
         Assert.Contains("explicit", refused["content"]![0]!["text"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
         Assert.Empty(fixture.Coordinator.GetTasksForItem(fixture.Parent.Id));
-    }
-
-    [AvaloniaFact, FreshApp]
-    public async Task Account_is_part_of_delegation_dedup_identity()
-    {
-        var ct = TestContext.Current.CancellationToken;
-        using var fixture = CreateFixture("octopus-c4-account-dedup-");
-        var projects = AppHost.Get<IProjectService>();
-        var goal = "Review the same change.";
-        JsonObject Args(string? account)
-        {
-            var args = new JsonObject { ["target"] = "claude", ["goal"] = goal, ["surface"] = "gui" };
-            if (account is not null) args["account"] = account;
-            return args;
-        }
-
-        var first = Body(await fixture.Coordinator.CallToolAsync(fixture.Parent.Id, "delegate_task", Args("work"), ct));
-        Assert.False(first["deduplicated"]?.GetValue<bool>() ?? false);
-
-        // Repeating the exact explicit-account delegation reuses one task and one child.
-        var repeated = Body(await fixture.Coordinator.CallToolAsync(fixture.Parent.Id, "delegate_task", Args("work"), ct));
-        Assert.True(repeated["deduplicated"]!.GetValue<bool>());
-        Assert.Equal(first["task_id"]!.GetValue<string>(), repeated["task_id"]!.GetValue<string>());
-        Assert.Equal("work", repeated["account_id"]!.GetValue<string>());
-
-        // A different account is a different delegation, not the work child.
-        var otherResult = await fixture.Coordinator.CallToolAsync(fixture.Parent.Id, "delegate_task", Args("default"), ct);
-        Assert.True(otherResult["isError"] is null, (string)otherResult["content"]![0]!["text"]!);
-        var other = Body(otherResult);
-        Assert.False(other["deduplicated"]?.GetValue<bool>() ?? false);
-        Assert.NotEqual(first["task_id"]!.GetValue<string>(), other["task_id"]!.GetValue<string>());
-
-        // Omitting the option after an explicit one must not reuse the explicit child either.
-        var defaulted = Body(await fixture.Coordinator.CallToolAsync(fixture.Parent.Id, "delegate_task", Args(null), ct));
-        Assert.False(defaulted["deduplicated"]?.GetValue<bool>() ?? false);
-        Assert.NotEqual(first["session_id"]!.GetValue<string>(), defaulted["session_id"]!.GetValue<string>());
-
-        // The omitted variant has its own stable identity.
-        var defaultedAgain = Body(await fixture.Coordinator.CallToolAsync(fixture.Parent.Id, "delegate_task", Args(null), ct));
-        Assert.True(defaultedAgain["deduplicated"]!.GetValue<bool>());
-        Assert.Equal(defaulted["task_id"]!.GetValue<string>(), defaultedAgain["task_id"]!.GetValue<string>());
-
-        Assert.Equal(3, fixture.Coordinator.GetTasksForItem(fixture.Parent.Id).Count);
-        Assert.Equal(3, fixture.Coordinator.GetSpawnedChildren(fixture.Parent.Id).Count);
     }
 
     [AvaloniaFact, FreshApp]

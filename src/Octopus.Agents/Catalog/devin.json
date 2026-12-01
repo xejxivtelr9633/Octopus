@@ -51,6 +51,7 @@
     "permissionModes": {
       "default": "ask",
       "acceptEdits": "accept-edits",
+      "plan": "plan",
       "auto": "smart",
       "full": "bypass"
     },

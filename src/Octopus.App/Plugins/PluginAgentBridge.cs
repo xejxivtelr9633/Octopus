@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Octopus.Acp.Protocol;
 using Octopus.App.AgentGui;
 using Octopus.App.Collab;
 using Octopus.App.Services;
@@ -189,6 +190,84 @@ public sealed class PluginAgentBridge(
         return true;
     }
 
+    public JsonObject AppendDraft(
+        string? itemId,
+        string targetPolicy,
+        string? text,
+        IReadOnlyList<AcpPromptAttachment> attachments,
+        bool focus)
+    {
+        if (tabs is null)
+        {
+            throw new PluginApiException("Unavailable", "Agent tabs are not available.");
+        }
+
+        var openGuis = tabs.GetOpenAgentGuis();
+        var needsImages = attachments.Any(static a => a.Kind == "image");
+        AgentGuiTabViewModel? target = null;
+
+        if (!string.IsNullOrWhiteSpace(itemId))
+        {
+            target = openGuis.FirstOrDefault(v => string.Equals(((ICollabSessionBridge)v).ItemId, itemId, StringComparison.Ordinal))
+                ?? throw new PluginApiException("NotFound", $"Agent session \"{itemId}\" is not an open local GUI session.");
+        }
+        else if (string.Equals(targetPolicy, "mostRecent", StringComparison.Ordinal))
+        {
+            var localGuis = openGuis.Where(static v => v.SupportsPluginDraft).ToList();
+            if (localGuis.Count == 0)
+            {
+                throw new PluginApiException("NotFound", "No open local GUI agent session is available to receive the draft.");
+            }
+
+            var activeId = projects?.Current?.ActiveItemId;
+            var eligible = needsImages
+                ? localGuis.Where(static v => v.Composer.SupportsImageAttachments).ToList()
+                : localGuis;
+            if (eligible.Count == 0)
+            {
+                throw new PluginApiException("Unsupported", "No open local GUI agent session supports image attachments.");
+            }
+
+            target = (!string.IsNullOrEmpty(activeId)
+                    ? eligible.FirstOrDefault(v => string.Equals(((ICollabSessionBridge)v).ItemId, activeId, StringComparison.Ordinal))
+                    : null)
+                ?? eligible.OrderByDescending(static v => v.LastInteractionAt).First();
+        }
+        else
+        {
+            var activeId = projects?.Current?.ActiveItemId;
+            if (!string.IsNullOrEmpty(activeId))
+            {
+                target = openGuis.FirstOrDefault(v => string.Equals(((ICollabSessionBridge)v).ItemId, activeId, StringComparison.Ordinal));
+            }
+            if (target is null)
+            {
+                throw new PluginApiException("NotFound", "The active tab is not an open local GUI agent session.");
+            }
+        }
+
+        var (ok, errorCode, errorMessage, attachmentIds) = target.TryAppendPluginDraft(text, attachments);
+        if (!ok)
+        {
+            throw new PluginApiException(errorCode ?? "InvalidArgument", errorMessage ?? "Could not append to the target draft.");
+        }
+
+        var targetItemId = ((ICollabSessionBridge)target).ItemId;
+        if (focus)
+        {
+            projects?.ActivateItem(targetItemId);
+        }
+
+        var idArray = new JsonArray();
+        foreach (var id in attachmentIds) idArray.Add((JsonNode)JsonValue.Create(id));
+        return new JsonObject
+        {
+            ["itemId"] = targetItemId,
+            ["attachmentIds"] = idArray,
+            ["preservedExistingDraft"] = true,
+        };
+    }
+
     private static JsonObject SessionJson(AgentGuiTabViewModel vm, bool isActive)
     {
         var bridge = (ICollabSessionBridge)vm;
@@ -208,6 +287,9 @@ public sealed class PluginAgentBridge(
             ["workingDirectory"] = vm.WorkingDirectory,
             ["isActive"] = isActive,
             ["isTurnActive"] = vm.IsTurnActive,
+            ["supportsImageAttachments"] = vm.Composer.SupportsImageAttachments,
+            ["supportsDraft"] = vm.SupportsPluginDraft,
+            ["lastActiveAt"] = vm.LastInteractionAt.ToUnixTimeMilliseconds(),
             ["projectId"] = vm.DashboardProjectId,
             ["projectName"] = vm.DashboardProjectName,
             ["branch"] = vm.DashboardBranch,

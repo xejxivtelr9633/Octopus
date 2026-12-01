@@ -651,6 +651,62 @@ public class AgentGuiTests
             Assert.Equal(3, claudeComposer.EffortOptions.Count);
             Assert.Equal("low", claudeComposer.SelectedEffortId);
 
+            // Claude's adapter modes are its permission modes: one Permission picker, no duplicate "Mode" picker.
+            var claudeModesComposer = new AgentComposerCapabilities(
+                catalog.Find("claude")!,
+                dialects.Resolve("claude-acp"),
+                PermissionModes.Full,
+                "opus", null, null);
+            claudeModesComposer.UpdateFromSession(
+                new AcpInitializeResult(),
+                modes: new AcpSessionModeState
+                {
+                    CurrentModeId = "default",
+                    AvailableModes =
+                    [
+                        new AcpSessionMode { Id = "default", Name = "Manual" },
+                        new AcpSessionMode { Id = "acceptEdits", Name = "Accept edits" },
+                        new AcpSessionMode { Id = "plan", Name = "Plan" },
+                        new AcpSessionMode { Id = "auto", Name = "Auto" },
+                        new AcpSessionMode { Id = "bypassPermissions", Name = "Bypass permissions" },
+                    ],
+                },
+                models: null,
+                configOptions: [],
+                commands: [],
+                preserveConfiguredPermission: true);
+            Assert.False(claudeModesComposer.ShowModeSelector);
+            Assert.True(claudeModesComposer.ShowPermissionSelector);
+            Assert.Equal(PermissionModes.Full, claudeModesComposer.SelectedPermissionId);
+
+            // Same for every agent whose session modes are only permission presets. Mode lists are what each
+            // agent really reports (devin 3000.15, gemini-cli, codex-acp 2.12); a mode missing from the catalog's
+            // permissionModes map brings the redundant "Mode" picker back.
+            foreach (var (agentId, dialectId, modeIds) in new[]
+            {
+                ("devin", "devin", new[] { "accept-edits", "smart", "ask", "plan", "bypass" }),
+                ("gemini", "gemini", new[] { "default", "autoEdit", "yolo", "plan" }),
+                ("codex", "codex-acp", new[] { "read-only", "workspace-write", "agent", "agent-full-access" }),
+            })
+            {
+                var composer = new AgentComposerCapabilities(
+                    catalog.Find(agentId)!, dialects.Resolve(dialectId), PermissionModes.Full, null, null, null);
+                composer.UpdateFromSession(
+                    new AcpInitializeResult(),
+                    modes: new AcpSessionModeState
+                    {
+                        CurrentModeId = modeIds[0],
+                        AvailableModes = [.. modeIds.Select(id => new AcpSessionMode { Id = id, Name = id })],
+                    },
+                    models: null,
+                    configOptions: [],
+                    commands: [],
+                    preserveConfiguredPermission: true);
+                Assert.False(composer.ShowModeSelector, $"{agentId} still shows a separate Mode picker");
+                Assert.True(composer.ShowPermissionSelector, agentId);
+                Assert.Equal(PermissionModes.Full, composer.SelectedPermissionId);
+            }
+
             // 4) Antigravity live ACP session: models embed effort (High/XHigh/Low), no live thought_level configOption
             // -> dead Effort selector MUST be hidden, model search enabled & filtering works!
             var agyComposer = new AgentComposerCapabilities(

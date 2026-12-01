@@ -16,11 +16,14 @@ internal sealed class JsonLineProjector
     private readonly WhereClause[] _where;
     private readonly Capture[] _captures;
 
-    public JsonLineProjector(IReadOnlyList<string> select, IReadOnlyDictionary<string, JsonElement>? where)
+    private readonly int _distinctSlot = -1;
+
+    public JsonLineProjector(IReadOnlyList<string> select, IReadOnlyDictionary<string, JsonElement>? where, string? distinctBy = null)
     {
         var slots = 0;
         _selectSlots = new int[select.Count];
         for (var i = 0; i < select.Count; i++) _selectSlots[i] = SlotOf(select[i], ref slots);
+        if (!string.IsNullOrWhiteSpace(distinctBy)) _distinctSlot = SlotOf(distinctBy, ref slots);
         var clauses = new List<WhereClause>();
         foreach (var (path, value) in where ?? new Dictionary<string, JsonElement>())
         {
@@ -58,6 +61,38 @@ internal sealed class JsonLineProjector
         }
         matches = true;
         return true;
+    }
+
+    /// <summary>The raw value at the distinct-by path of the line last read; false when there is none (or no such path).</summary>
+    public bool TryGetDistinctKey(ReadOnlySpan<byte> line, out ReadOnlySpan<byte> key)
+    {
+        key = default;
+        if (_distinctSlot < 0) return false;
+        var capture = _captures[_distinctSlot];
+        if (capture.Start < 0 || capture.Type == JsonTokenType.Null) return false;
+        key = line.Slice(capture.Start, capture.Length);
+        return true;
+    }
+
+    /// <summary>
+    /// Byte strings every line matching the where-clauses contains: each string value, quoted, as JSON writers put it.
+    /// Only plain printable ASCII values qualify (no quote, backslash or characters some writers escape, such as
+    /// <c>&lt; &gt; &amp; ' +</c>), so a line can be passed over unread when one is missing without changing what matches.
+    /// </summary>
+    public static IReadOnlyList<byte[]> RequiredTextOf(IReadOnlyDictionary<string, JsonElement>? where)
+    {
+        if (where is null) return [];
+        var needles = new List<byte[]>();
+        foreach (var value in where.Values)
+        {
+            if (value.ValueKind != JsonValueKind.String) continue;
+            var text = value.GetString();
+            if (string.IsNullOrEmpty(text) || !text.All(IsPlain)) continue;
+            needles.Add(Encoding.ASCII.GetBytes("\"" + text + "\""));
+        }
+        return needles;
+
+        static bool IsPlain(char c) => c is >= ' ' and <= '~' and not ('"' or '\\' or '<' or '>' or '&' or '\'' or '+' or '`');
     }
 
     /// <summary>The bytes <see cref="WriteRow"/> will add for this line, give or take the separators.</summary>

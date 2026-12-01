@@ -4045,12 +4045,86 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         PublishMentionTokens();
     }
 
+    /// <summary>Last moment the user or a plugin interacted with this GUI session, used by <c>targetPolicy: "mostRecent"</c>.</summary>
+    public DateTimeOffset LastInteractionAt { get; private set; } = DateTimeOffset.UtcNow;
+
+    /// <summary>True when this session is a local GUI tab that can accept plugin draft attachments.</summary>
+    public bool SupportsPluginDraft => !ProjectLocation.IsOnRemoteHost(_project);
+
+    public void TouchInteraction() => LastInteractionAt = DateTimeOffset.UtcNow;
+
     public void AddAttachment(AcpPromptAttachment attachment)
     {
         Attachments.Add(AttachmentChipViewModel.Removable(attachment, RemoveAttachment));
+        LastInteractionAt = DateTimeOffset.UtcNow;
         OnPropertyChanged(nameof(HasAttachments));
         OnPropertyChanged(nameof(HasSessionMention));
         NotifyComposerActionStateChanged();
+    }
+
+    /// <summary>
+    /// Appends plugin-supplied draft text and attachments without sending or discarding existing composer input.
+    /// Validates all limits up front so a rejected call leaves the composer untouched.
+    /// </summary>
+    public (bool Ok, string? ErrorCode, string? ErrorMessage, IReadOnlyList<string> AttachmentIds) TryAppendPluginDraft(
+        string? text,
+        IReadOnlyList<AcpPromptAttachment>? attachments)
+    {
+        if (!SupportsPluginDraft)
+        {
+            return (false, "Unsupported", "Draft injection is only supported for local GUI agent sessions.", []);
+        }
+
+        var list = attachments ?? [];
+        var hasImages = list.Any(static a => a.Kind == "image");
+        if (hasImages && !Composer.SupportsImageAttachments)
+        {
+            return (false, "Unsupported", "The target agent session does not support image attachments.", []);
+        }
+
+        var existingNonMentions = Attachments.Count(static c => !c.IsCollabMention);
+        if (existingNonMentions + list.Count > Plugins.SessionDraftValidator.MaxAttachmentsPerDraft)
+        {
+            return (
+                false,
+                "LimitExceeded",
+                $"Adding {list.Count} attachment(s) would exceed the draft limit of {Plugins.SessionDraftValidator.MaxAttachmentsPerDraft} attachments.",
+                []);
+        }
+
+        var totalImageBytes = Attachments.Sum(static c => (long)Plugins.SessionDraftValidator.EstimateDecodedImageBytes(c.Attachment));
+        foreach (var att in list)
+        {
+            totalImageBytes += Plugins.SessionDraftValidator.EstimateDecodedImageBytes(att);
+        }
+        if (totalImageBytes > Plugins.SessionDraftValidator.MaxTotalDraftImageBytes)
+        {
+            return (
+                false,
+                "LimitExceeded",
+                $"Total image attachments in the draft would exceed the {Plugins.SessionDraftValidator.MaxTotalDraftImageBytes} byte limit.",
+                []);
+        }
+
+        if (!string.IsNullOrEmpty(text))
+        {
+            var current = InputText ?? "";
+            InputText = current.Length == 0
+                ? text
+                : current.EndsWith('\n')
+                    ? current + text
+                    : $"{current}\n{text}";
+        }
+
+        var ids = new List<string>(list.Count);
+        foreach (var att in list)
+        {
+            AddAttachment(att);
+            ids.Add($"att_{Guid.NewGuid():N}");
+        }
+
+        LastInteractionAt = DateTimeOffset.UtcNow;
+        return (true, null, null, ids);
     }
 
     private void RemoveAttachment(AttachmentChipViewModel chip)
