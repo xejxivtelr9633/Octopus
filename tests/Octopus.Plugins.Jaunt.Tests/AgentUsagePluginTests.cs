@@ -687,6 +687,76 @@ public sealed class AgentUsagePluginTests
         }
     }
 
+    [Theory]
+    [InlineData("/demo")]
+    [InlineData("/other")]
+    public async Task History_BillPreservesMixedPriceVersionsUntilReestimated(string secondDirectory)
+    {
+        await using var harness = new Harness();
+        var rate = 10;
+        harness.PriceCatalog = _ => Task.FromResult<Stream>(new MemoryStream(Encoding.UTF8.GetBytes(
+            $$$$"""{"anthropic":{"models":{"fixture-model":{"cost":{"input":{{{{rate}}}},"output":0} } } } }""")));
+        var home = Path.Combine(Path.GetDirectoryName(harness.DataDirectory)!, "home");
+        var log = Path.Combine(home, ".claude", "projects", "demo", "session.jsonl");
+        Directory.CreateDirectory(Path.GetDirectoryName(log)!);
+        var iso = DateTimeOffset.UtcNow.ToString("O");
+        void Append(string id, string cwd) => File.AppendAllLines(log, [
+            $$$$"""{"type":"assistant","timestamp":"{{{{iso}}}}","requestId":"{{{{id}}}}","cwd":"{{{{cwd}}}}","message":{"model":"fixture-model","usage":{"input_tokens":100000}}}""",
+        ]);
+
+        // Drive the shipped scanner and bill renderers directly, without background scans from the usage indicator.
+        var package = Path.Combine(harness.BuiltinRoot, Id);
+        CopyDirectory(PackageSource(), package);
+        File.WriteAllText(Path.Combine(package, "main.js"), """
+            import { commands } from "octopus";
+            import { scan, usageSnapshot, reestimateAtCurrentPrices } from "./history.js";
+            import { buildBill, renderCsv, renderHtml } from "./bill.js";
+            export function activate() {
+              commands.register("octopus.agent-usage.refresh", async (reestimate) => {
+                if (reestimate) await reestimateAtCurrentPrices(); else await scan();
+                const { rows, meta } = usageSnapshot();
+                const bill = buildBill(rows, { pricing: meta });
+                return { meta, total: bill.total, csv: renderCsv(rows, { pricing: bill.pricing }), html: renderHtml(bill) };
+              });
+            }
+            """);
+        var catalog = new PluginCatalog(harness.Paths, harness.State, PluginHostInfo.Current(new SemanticVersion(1, 0, 0)),
+            new PluginCatalogOptions { BuiltinRoots = [harness.BuiltinRoot] });
+        harness.ExtraModules.Add(new FsModule(new FileAccessService(), new PluginAccessPolicy(), new NoTrashService(),
+            harness.Paths, harness, new EmptyProjectContext(), new AgentCatalog(harness), catalog, home: new UserHome(home)));
+        var manager = await harness.StartAsync();
+        async Task<JsonNode> Bill(bool reestimate = false) => (await manager.ExecuteCommandAsync(Id + ".refresh", [reestimate], TestContext.Current.CancellationToken))!;
+        static string Stamp(JsonNode bill) => DateTimeOffset.FromUnixTimeMilliseconds(bill["meta"]!["syncedAt"]!.GetValue<long>()).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+        static void AssertMixed(JsonNode bill)
+        {
+            Assert.Equal(2, bill["total"]!["requests"]!.GetValue<int>());
+            Assert.Equal(200000, bill["total"]!["input"]!.GetValue<int>());
+            Assert.Equal(4, bill["total"]!["cost"]!.GetValue<double>());
+            Assert.True(bill["meta"]!["mixed"]!.GetValue<bool>());
+            Assert.Contains(",4.000000,0,mixed,,", bill["csv"]!.GetValue<string>());
+            Assert.Contains("Multi-version snapshot", bill["html"]!.GetValue<string>());
+        }
+
+        Append("one", "/demo");
+        var first = await Bill();
+        Assert.Equal(1, first["total"]!["cost"]!.GetValue<double>());
+        Assert.Contains($",1.000000,0,models.dev,{Stamp(first)},", first["csv"]!.GetValue<string>());
+        rate = 30;
+        await harness.Prices.EnsureFreshAsync(force: true);
+        var unchanged = await Bill();
+        Assert.False(unchanged["meta"]!["mixed"]!.GetValue<bool>());
+        Assert.Equal(first["csv"]!.GetValue<string>(), unchanged["csv"]!.GetValue<string>());
+
+        Append("two", secondDirectory);
+        AssertMixed(await Bill());
+        await manager.ReloadAsync(Id);
+        AssertMixed(await Bill());
+        var updated = await Bill(reestimate: true);
+        Assert.False(updated["meta"]!["mixed"]!.GetValue<bool>());
+        Assert.NotEqual(Stamp(first), Stamp(updated));
+        Assert.Contains($",6.000000,0,models.dev,{Stamp(updated)},", updated["csv"]!.GetValue<string>());
+    }
+
     [Fact]
     public async Task History_SpendReport_CarriesPerProjectTotals_AndFeedsTheBudgetGuard()
     {
@@ -782,6 +852,152 @@ public sealed class AgentUsagePluginTests
             try { Directory.Delete(home, true); } catch (IOException) { }
         }
     }
+
+    [Fact]
+    public async Task History_ProjectKeys_KeepProjectsAgentsAndModelsDistinctInTheBillAfterReload()
+    {
+        await using var harness = new Harness();
+        var (manager, home, claudeLog) = await StartProjectHistoryAsync(harness);
+        var now = DateTimeOffset.Now;
+        File.WriteAllLines(claudeLog, [
+            ClaudeLine(now, "/projects/core-mobile", "fixture-model", 100_000),
+            ClaudeLine(now, "/projects/core|mobile", "fixture-model", 100_000),
+            ClaudeLine(now, "/other/core|mobile", "branch|codex|fixture-model", 200_000),
+        ]);
+        // This fourth tuple has exactly the same pipe-joined key as the third, but a different project, agent and model.
+        var codexLog = Path.Combine(home, ".codex", "sessions", "rollout-test.jsonl");
+        Directory.CreateDirectory(Path.GetDirectoryName(codexLog)!);
+        File.WriteAllLines(codexLog, [
+            """{"type":"turn_context","payload":{"cwd":"/other/core|mobile|claude|branch","model":"fixture-model"}}""",
+            $$"""{"timestamp":"{{now:O}}","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":400000,"total_tokens":400000} } } }""",
+        ]);
+
+        var first = await ScanProjectHistoryAsync(manager);
+        Assert.Equal([
+            "claude,branch|codex|fixture-model,1,200000,0,0,200000,2.000000",
+            "claude,fixture-model,2,200000,0,0,200000,2.000000",
+            "codex,fixture-model,1,400000,0,0,400000,4.000000",
+        ], BillColumns(first));
+        var projects = first["projects"]!.AsObject();
+        Assert.Equal(4, projects.Count);
+        Assert.Equal(1, projects["/projects/core-mobile"]!.GetValue<double>());
+        Assert.Equal(1, projects["/projects/core|mobile"]!.GetValue<double>());
+        Assert.Equal(2, projects["/other/core|mobile"]!.GetValue<double>());
+        Assert.Equal(4, projects["/other/core|mobile|claude|branch"]!.GetValue<double>());
+
+        // No transcripts left to rebuild from: the new plugin instance must read the saved snapshot.
+        File.Delete(claudeLog);
+        File.Delete(codexLog);
+        await manager.ReloadAsync(Id);
+        Assert.True(JsonNode.DeepEquals(first, await ScanProjectHistoryAsync(manager)));
+
+        // A v2 reader restores these pairs into a map by key. Duplicate keys would silently drop an amount on rollback.
+        var path = Path.Combine(harness.Paths.FilesDirectoryOf(Id), "usage-snapshot.json");
+        var saved = JsonNode.Parse(File.ReadAllText(path))!;
+        Assert.Equal(2, saved["version"]!.GetValue<int>());
+        var legacy = saved["totals"]!.AsArray().ToDictionary(e => e![0]!.GetValue<string>(), e => e![1]!["cost"]!.GetValue<double>());
+        Assert.Equal(4, legacy.Count);
+        Assert.Equal(8, legacy.Values.Sum());
+        Assert.Equal(1, legacy[$"{now:yyyy-MM-dd}|/projects/core-mobile|claude|fixture-model"]);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task History_ProjectKeys_ResumeLegacySnapshotsWithoutRecountingOrRepricing(int version)
+    {
+        await using var harness = new Harness();
+        var (manager, _, log) = await StartProjectHistoryAsync(harness);
+        var now = DateTimeOffset.Now;
+        const string cwd = "/projects/core|mobile";
+        const string model = "fixture-model";
+        File.WriteAllLines(log, [ClaudeLine(now, cwd, model, 100_000), ClaudeLine(now, cwd, model, 100_000, "seen")]);
+        await ScanProjectHistoryAsync(manager);
+
+        // Keep the host's canonical filename and byte cursor, but supply historical v1/v2 keys and a locked $7 estimate.
+        var path = Path.Combine(harness.Paths.FilesDirectoryOf(Id), "usage-snapshot.json");
+        var snapshot = JsonNode.Parse(File.ReadAllText(path))!;
+        var file = Assert.Single(snapshot["files"]!.AsArray())!.AsArray();
+        var key = $"{now:yyyy-MM-dd}|{cwd}|claude|{model}";
+        var otherKey = $"{now:yyyy-MM-dd}|/projects/core-mobile|claude|archived|model";
+        var row = JsonNode.Parse("""
+            {"requests":2,"input":200000,"output":0,"cache":0,"total":200000,"cost":7,"unpriced":0,
+             "nonDirect":{"input":200000,"output":0,"cacheRead":0,"cacheWrite5m":0,"cacheWrite1h":0},
+             "snapshotPrice":{"input":35,"output":0,"cacheRead":0,"cacheWrite":0}}
+            """)!;
+        var tokens = row["nonDirect"]!.DeepClone();
+        row["buckets"] = version == 1 ? new JsonObject { ["100000"] = tokens } : new JsonArray(new JsonArray(100000, tokens));
+        snapshot["version"] = version;
+        snapshot["totals"] = version == 1
+            ? new JsonObject { [key] = row, [otherKey] = row.DeepClone() }
+            : new JsonArray(new JsonArray(key, row), new JsonArray(otherKey, row.DeepClone()));
+        if (version == 1) snapshot["files"] = new JsonObject { [file[0]!.GetValue<string>()] = file[1]!.DeepClone() };
+        File.WriteAllText(path, snapshot.ToJsonString());
+
+        // A late duplicate across the cursor boundary and one new $0.50 request; the original unkeyed request must not be scanned again.
+        File.AppendAllLines(log, [ClaudeLine(now, cwd, model, 100_000, "seen"), ClaudeLine(now, cwd, model, 50_000, "new")]);
+        await manager.ReloadAsync(Id);
+        var restored = await ScanProjectHistoryAsync(manager);
+        Assert.Equal([
+            "claude,archived|model,2,200000,0,0,200000,7.000000",
+            "claude,fixture-model,3,250000,0,0,250000,7.500000",
+        ], BillColumns(restored));
+        Assert.Equal(7.5, restored["projects"]![cwd]!.GetValue<double>());
+        Assert.Equal(2, JsonNode.Parse(File.ReadAllText(path))!["totals"]!.AsArray().Count);
+        await manager.ReloadAsync(Id);
+        Assert.True(JsonNode.DeepEquals(restored, await ScanProjectHistoryAsync(manager)));
+    }
+
+    // Only the fixture's columns from agent through cost; the later CSV disclaimer is a quoted field containing a comma.
+    private static string[] BillColumns(JsonNode result) => result["csv"]!.GetValue<string>().Split("\r\n", StringSplitOptions.RemoveEmptyEntries)
+        .Skip(1).Select(line => string.Join(',', line.Split(',')[1..9])).ToArray();
+
+    private static string ClaudeLine(DateTimeOffset at, string cwd, string model, int input, string? requestId = null) => new JsonObject
+    {
+        ["type"] = "assistant",
+        ["timestamp"] = at.ToString("O"),
+        ["cwd"] = cwd,
+        ["requestId"] = requestId,
+        ["message"] = new JsonObject { ["model"] = model, ["usage"] = new JsonObject { ["input_tokens"] = input } },
+    }.ToJsonString();
+
+    private static async Task<(PluginManager Manager, string Home, string Log)> StartProjectHistoryAsync(Harness harness)
+    {
+        var home = Path.Combine(Path.GetDirectoryName(harness.DataDirectory)!, "home");
+        var log = Path.Combine(home, ".claude", "projects", "test", "session.jsonl");
+        Directory.CreateDirectory(Path.GetDirectoryName(log)!);
+        var package = Path.Combine(harness.BuiltinRoot, Id);
+        CopyDirectory(PackageSource(), package);
+        // Drive the shipped scanner and exporter without the UI or its background timers.
+        File.WriteAllText(Path.Combine(package, "main.js"), """
+            import { commands } from 'octopus';
+            import { scan, usageSnapshot, budgetSpendSummary } from './history.js';
+            import { renderCsv } from './bill.js';
+            export function activate(ctx) {
+              ctx.subscriptions.push(commands.register('octopus.agent-usage.refresh', async () => {
+                await scan();
+                const { rows, meta } = usageSnapshot();
+                return { csv: renderCsv(rows, { pricing: meta }), projects: budgetSpendSummary().perProjectToday };
+              }));
+            }
+            """);
+        harness.PriceCatalog = _ => Task.FromResult<Stream>(new MemoryStream("""
+            {"anthropic":{"models":{"fixture-model":{"cost":{"input":10,"output":0}},"branch|codex|fixture-model":{"cost":{"input":10,"output":0}}}}}
+            """u8.ToArray()));
+        var catalog = new PluginCatalog(harness.Paths, harness.State, PluginHostInfo.Current(new SemanticVersion(1, 0, 0)),
+            new PluginCatalogOptions { BuiltinRoots = [harness.BuiltinRoot] });
+        var projects = new EmptyProjectContext([
+            new PluginProjectInfo("one", "Core", "/projects/core|mobile", null),
+            new PluginProjectInfo("two", "Core", "/other/core|mobile", null),
+        ]);
+        harness.ExtraModules.Add(new ProjectsModule(projects));
+        harness.ExtraModules.Add(new FsModule(new FileAccessService(), new PluginAccessPolicy(), new NoTrashService(), harness.Paths, harness,
+            projects, new AgentCatalog(harness), catalog, home: new UserHome(home)));
+        return (await harness.StartAsync(), home, log);
+    }
+
+    private static async Task<JsonNode> ScanProjectHistoryAsync(PluginManager manager) =>
+        (await manager.ExecuteCommandAsync("octopus.agent-usage.refresh", cancellationToken: TestContext.Current.CancellationToken))!;
 
     private static JsonNode? FindButtonByIcon(JsonNode? node, string icon)
     {

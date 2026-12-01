@@ -26,8 +26,9 @@ const UNKNOWN_PROJECT = '?';
 
 /** path → per-file incremental cursor/state */
 const files = new Map();
-/** `${day}|${cwd}|${agent}|${model}` → { requests, input, output, cache, cacheRead, cacheWrite5m, cacheWrite1h, total, cost, unpriced, directCost, nonDirect, buckets, snapshotPrice, priceSource, priceSyncedAt, estimatedAt } */
+/** Rows retain their dimensions; the encoded tuple is only an index for incremental scans. */
 const totals = new Map();
+const totalKey = (day, cwd, agent, model) => JSON.stringify([day, cwd, agent, model]);
 /** { source, syncedAt?, count, estimatedAt, mixed } of the active historical snapshot. */
 let snapshotMeta = null;
 /** Locked bill export snapshots persisted without conversation text. */
@@ -508,6 +509,26 @@ function deserializeRow(raw) {
   return row;
 }
 
+function restoreTotal(entry, cutoffDay) {
+  if (!Array.isArray(entry)) return;
+  const [key, row] = entry;
+  if (typeof key !== 'string' || !row || typeof row !== 'object') return;
+  if (typeof row.day !== 'string' || typeof row.cwd !== 'string' || typeof row.agent !== 'string' || typeof row.model !== 'string') {
+    // v1 objects and v2 entry arrays both used day|cwd|agent|model. If more than one agent fits,
+    // prefer the rightmost one: an old key that already combined two records cannot be disambiguated.
+    const parts = key.split('|');
+    if (parts.length < 4) return;
+    let i = parts.length - 2;
+    while (i > 2 && !SOURCES.some(source => source.agent === parts[i])) i--;
+    row.day = parts[0];
+    row.cwd = parts.slice(1, i).join('|');
+    row.agent = parts[i];
+    row.model = parts.slice(i + 1).join('|');
+  }
+  if (row.day < cutoffDay) return;
+  totals.set(totalKey(row.day, row.cwd, row.agent, row.model), deserializeRow(row));
+}
+
 async function ensureLoaded() {
   if (snapshotLoaded) return;
   if (!loadPromise) {
@@ -525,21 +546,8 @@ async function ensureLoaded() {
               for (const [p, f] of Object.entries(parsed.files)) files.set(p, deserializeFile(f));
             }
             const cutoffDay = localDay(Date.now() - MAX_DAYS * DAY);
-            if (Array.isArray(parsed.totals)) {
-              for (const entry of parsed.totals) {
-                if (!Array.isArray(entry) || entry.length < 2) continue;
-                const [k, row] = entry;
-                const day = typeof k === 'string' ? k.split('|')[0] : '';
-                if (day && day < cutoffDay) continue;
-                if (row && typeof row === 'object') totals.set(k, deserializeRow(row));
-              }
-            } else if (parsed.totals && typeof parsed.totals === 'object') {
-              for (const [k, row] of Object.entries(parsed.totals)) {
-                const day = k.split('|')[0];
-                if (day && day < cutoffDay) continue;
-                if (row && typeof row === 'object') totals.set(k, deserializeRow(row));
-              }
-            }
+            const entries = Array.isArray(parsed.totals) ? parsed.totals : Object.entries(parsed.totals ?? {});
+            for (const entry of entries) restoreTotal(entry, cutoffDay);
             if (parsed.snapshotMeta && typeof parsed.snapshotMeta === 'object') {
               snapshotMeta = parsed.snapshotMeta;
             }
@@ -572,17 +580,22 @@ function enqueueWrite(fn) {
 async function saveSnapshot() {
   const path = dataFile(SNAPSHOT_FILE);
   if (!path) return;
-  // v2 stores dynamic Maps as [key, value] arrays so serializing and re-parsing never builds dynamic-key object Shapes in Jaunt.
+  // Keep v2 entry arrays so older readers retain both file cursors and their corresponding totals.
   const serializedFiles = [];
   for (const [p, f] of files) serializedFiles.push([p, serializeFile(f)]);
-  const serializedTotals = [];
-  for (const [k, row] of totals) serializedTotals.push([k, serializeRow(row)]);
+  const serializedTotals = new Map();
+  for (const row of totals.values()) {
+    let key = `${row.day}|${row.cwd}|${row.agent}|${row.model}`;
+    // Old readers use this key as a Map index. Preserve both amounts if two distinct tuples would collide.
+    while (serializedTotals.has(key)) key += '|';
+    serializedTotals.set(key, serializeRow(row));
+  }
   const payload = JSON.stringify({
     version: 2,
     snapshotMeta,
     skipped,
     files: serializedFiles,
-    totals: serializedTotals,
+    totals: [...serializedTotals],
   });
   await enqueueWrite(async () => {
     try {
@@ -618,13 +631,25 @@ async function addExportSnapshot(record) {
   return [...exportSnapshots];
 }
 
+/** A mixed row has no single catalog timestamp, even if both prices came from models.dev. */
+function mergePriceVersion(row, source, syncedAt) {
+  if (row.priceSource !== source || row.priceSyncedAt !== syncedAt) {
+    row.priceSource = 'mixed';
+    row.priceSyncedAt = undefined;
+  }
+}
+
 function record(timestamp, agent, model, tokens, { requests = 1, directCost, cwd } = {}) {
   const ms = typeof timestamp === 'number' ? timestamp : Date.parse(timestamp);
   if (!Number.isFinite(ms) || ms < Date.now() - MAX_DAYS * DAY) return;
-  const key = `${localDay(ms)}|${normalizeDir(cwd)}|${agent}|${model}`;
+  const day = localDay(ms);
+  const dir = normalizeDir(cwd);
+  const modelId = String(model);
+  const key = totalKey(day, dir, agent, modelId);
   const curInfo = priceSource();
   const curPrice = priceOf(model);
   const row = totals.get(key) ?? {
+    day, cwd: dir, agent, model: modelId,
     requests: 0, input: 0, output: 0, cache: 0,
     cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0,
     total: 0, cost: 0, unpriced: 0,
@@ -652,6 +677,21 @@ function record(timestamp, agent, model, tokens, { requests = 1, directCost, cwd
     row.directCost = (row.directCost ?? 0) + directCost;
     row.cost += directCost;
   } else {
+    if (input + output + cache > 0) {
+      if (hasNonDirectTokens(row)) {
+        mergePriceVersion(row, curInfo.source, curInfo.syncedAt);
+        if (row.priceSource === 'mixed') row.snapshotPrice = undefined;
+      } else {
+        row.priceSource = curInfo.source;
+        row.priceSyncedAt = curInfo.syncedAt;
+        row.snapshotPrice = clonePrice(curPrice);
+      }
+      if (!snapshotMeta) {
+        snapshotMeta = { source: curInfo.source, syncedAt: curInfo.syncedAt, count: curInfo.count, estimatedAt: row.estimatedAt, mixed: false };
+      } else if (curInfo.source !== snapshotMeta.source || curInfo.syncedAt !== snapshotMeta.syncedAt) {
+        snapshotMeta.mixed = true;
+      }
+    }
     row.nonDirect ??= { input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 };
     row.nonDirect.input += input;
     row.nonDirect.output += output;
@@ -672,9 +712,6 @@ function record(timestamp, agent, model, tokens, { requests = 1, directCost, cwd
     const cost = costOf(model, tokens);
     if (cost === undefined) row.unpriced += input + output + cache;
     else row.cost += cost;
-    if (snapshotMeta && (row.priceSyncedAt !== snapshotMeta.syncedAt || row.priceSource !== snapshotMeta.source)) {
-      snapshotMeta.mixed = true;
-    }
   }
   totals.set(key, row);
 }
@@ -725,8 +762,8 @@ function lastDays(count, offsetDays = 0) {
 /** Every day, agent and model counted so far, as the bill export reads them (see bill.js). Project paths stay out: the per-directory rows are merged back into one row per day, agent and model. */
 export function usageRows() {
   const merged = new Map();
-  for (const [key, row] of totals) {
-    const [day, , agent, model] = key.split('|');
+  for (const row of totals.values()) {
+    const { day, agent, model } = row;
     const id = `${day}|${agent}|${model}`;
     const m = merged.get(id) ?? {
       day, agent, model, requests: 0, input: 0, output: 0, cache: 0, cost: 0, unpriced: 0,
@@ -738,8 +775,7 @@ export function usageRows() {
     m.cache += row.cache;
     m.cost += row.cost;
     m.unpriced += row.unpriced;
-    if (row.priceSource && m.priceSource && row.priceSource !== m.priceSource) m.priceSource = 'mixed';
-    if (row.priceSyncedAt !== m.priceSyncedAt) m.priceSyncedAt = undefined;
+    mergePriceVersion(m, row.priceSource, row.priceSyncedAt);
     if (typeof row.estimatedAt === 'number') {
       m.estimatedAt = typeof m.estimatedAt === 'number' ? Math.max(m.estimatedAt, row.estimatedAt) : row.estimatedAt;
     }
@@ -765,8 +801,8 @@ export function costSummary() {
   const days = lastDays(7);
   const today = days[days.length - 1];
   const result = new Map();
-  for (const [key, row] of totals) {
-    const [day, , agent] = key.split('|');
+  for (const row of totals.values()) {
+    const { day, agent } = row;
     if (!days.includes(day)) continue;
     const entry = result.get(agent) ?? { today: 0, week: 0 };
     entry.week += row.cost;
@@ -791,8 +827,8 @@ export function budgetSpendSummary() {
   let month = 0;
   const perAgentToday = {};
   const perProjectToday = {};
-  for (const [key, row] of totals) {
-    const [day, cwd, agent] = key.split('|');
+  for (const row of totals.values()) {
+    const { day, cwd, agent } = row;
     if (!monthSet.has(day)) continue;
     const c = Number.isFinite(row.cost) ? row.cost : 0;
     month += c;
@@ -807,6 +843,12 @@ export function budgetSpendSummary() {
   return { today, week, month, perAgentToday, perProjectToday };
 }
 
+function recordedModels() {
+  const models = new Set();
+  for (const { model } of totals.values()) if (model) models.add(model);
+  return [...models];
+}
+
 /** Explicitly re-estimates all historical rows at current cached/host prices and locks a new snapshot version. */
 export async function reestimateAtCurrentPrices() {
   if (scanning || reestimating) return;
@@ -814,12 +856,11 @@ export async function reestimateAtCurrentPrices() {
   changed();
   try {
     await ensureLoaded();
-    const models = [...new Set([...totals.keys()].map(k => k.split('|')[3]).filter(Boolean))];
-    await ensurePrices(models, { check: true });
+    await ensurePrices(recordedModels(), { check: true });
     const cur = priceSource();
     const now = Date.now();
-    for (const [key, row] of totals) {
-      const model = key.split('|')[3];
+    for (const row of totals.values()) {
+      const { model } = row;
       const { cost, unpriced } = currentCostOfRow(row, model);
       row.cost = cost;
       row.unpriced = unpriced;
@@ -859,8 +900,7 @@ function schedulePriceSyncCheck() {
   pricePollTimer = setTimeout(async () => {
     pricePollTimer = undefined;
     pricePollAttempts += 1;
-    const knownModels = [...new Set([...totals.keys()].map(k => k.split('|')[3]).filter(Boolean))];
-    const updated = await ensurePrices(knownModels, { check: true });
+    const updated = await ensurePrices(recordedModels(), { check: true });
     if (updated) changed();
     if (priceSource().syncing) schedulePriceSyncCheck();
     else pricePollAttempts = 0;
@@ -874,8 +914,7 @@ export function scan({ refreshPrices = false } = {}) {
     try {
       await ensureLoaded();
       if (totals.size > 0) changed();
-      const knownModels = [...new Set([...totals.keys()].map(k => k.split('|')[3]).filter(Boolean))];
-      await ensurePrices(knownModels, { check: true, refresh: refreshPrices });
+      await ensurePrices(recordedModels(), { check: true, refresh: refreshPrices });
       if (priceSource().syncing) {
         pricePollAttempts = 0;
         schedulePriceSyncCheck();
@@ -923,7 +962,6 @@ export function scan({ refreshPrices = false } = {}) {
       }
       progress = { done: 0, total: work.length };
       changed();
-      const sizeBefore = totals.size;
       for (const { source, entry } of work) {
         let file = files.get(entry.path);
         if (source.kind === 'json' || source.kind === 'sqlite') {
@@ -974,12 +1012,6 @@ export function scan({ refreshPrices = false } = {}) {
         const cur = priceSource();
         snapshotMeta = { source: cur.source, syncedAt: cur.syncedAt, count: cur.count, estimatedAt: Date.now(), mixed: false };
         dirty = true;
-      } else if (totals.size > sizeBefore && snapshotMeta) {
-        const cur = priceSource();
-        if (cur.syncedAt !== snapshotMeta.syncedAt || cur.source !== snapshotMeta.source) {
-          snapshotMeta.mixed = true;
-          dirty = true;
-        }
       }
       if (dirty) await saveSnapshot();
       lastScan = Date.now();
@@ -1092,8 +1124,8 @@ export class HistoryView {
     let prevSum = 0;
     let prevCost = 0;
     const byProjectSeries = this.groupBy === 'project';
-    for (const [key, row] of totals) {
-      const [day, cwd, agent, model] = key.split('|');
+    for (const row of totals.values()) {
+      const { day, cwd, agent, model } = row;
       const pIdx = hasPrevPeriod ? prevIndex.get(day) : undefined;
       if (pIdx !== undefined) {
         prevSum += row.total;

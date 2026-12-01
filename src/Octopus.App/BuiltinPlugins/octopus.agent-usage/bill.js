@@ -48,23 +48,27 @@ function isoStamp(value) {
 export function summarizePricing(rows = [], pricing = undefined, estimatedAt = undefined) {
   const sources = new Set();
   const syncedAts = new Set();
+  let needsFallback = rows.length === 0;
   let rowEstimatedAt;
   for (const r of rows) {
     if (r?.priceSource) sources.add(r.priceSource);
+    if (!r?.priceSource || (r.priceSource === 'models.dev' && r.priceSyncedAt == null)) needsFallback = true;
     if (typeof r?.priceSyncedAt === 'number' && Number.isFinite(r.priceSyncedAt)) syncedAts.add(r.priceSyncedAt);
     if (typeof r?.estimatedAt === 'number' && Number.isFinite(r.estimatedAt)) {
       rowEstimatedAt = rowEstimatedAt === undefined ? r.estimatedAt : Math.max(rowEstimatedAt, r.estimatedAt);
     }
   }
-  const source = pricing?.source ?? (sources.size > 1 ? 'mixed' : ([...sources][0] ?? 'builtin'));
-  const syncedAt = pricing?.syncedAt !== undefined ? pricing.syncedAt : (syncedAts.size === 1 ? [...syncedAts][0] : undefined);
+  // Use the selected rows' versions. Older exports may only have a snapshot-wide version.
+  const mixed = sources.has('mixed') || sources.size > 1 || syncedAts.size > 1 || (needsFallback && !!pricing?.mixed);
+  const source = mixed ? 'mixed' : ([...sources][0] ?? pricing?.source ?? 'builtin');
+  const syncedAt = mixed ? undefined : ([...syncedAts][0] ?? (needsFallback ? pricing?.syncedAt : undefined));
   const resolvedEstimatedAt = estimatedAt ?? pricing?.estimatedAt ?? rowEstimatedAt;
   return {
     source,
     syncedAt,
     count: pricing?.count ?? 0,
     estimatedAt: resolvedEstimatedAt,
-    mixed: !!pricing?.mixed || syncedAts.size > 1 || sources.size > 1,
+    mixed,
   };
 }
 
@@ -147,7 +151,7 @@ const LABELS = {
     note: 'API 价格估算，非供应商实付金额 · 仅供参考',
     subNote: '订阅套餐不按 token 计费，以上金额为 API 等效估算',
     builtinPrice: '内置价格表 (builtin)',
-    mixedPrice: 'models.dev（多版本快照）',
+    mixedPrice: '多版本价格快照',
     modelsCount: n => ` (${n} 个模型)`,
     unpriced: n => `另有 ${compact(n)} tokens 的模型没有价格，未计入`,
     thanks: '* 感谢使用 OCTOPUS *', empty: '这段时间没有用量', title: 'Octopus 用量账单',
@@ -161,7 +165,7 @@ const LABELS = {
     note: 'API price estimate, not actual vendor billing · for reference only',
     subNote: 'Subscription plans are not billed per token; amounts are API-equivalent estimates',
     builtinPrice: 'Built-in table (builtin)',
-    mixedPrice: 'models.dev (multi-version snapshot)',
+    mixedPrice: 'Multi-version snapshot',
     modelsCount: n => ` (${n} models)`,
     unpriced: n => `${compact(n)} more tokens are of models without a price and not counted`,
     thanks: '* THANK YOU FOR USING OCTOPUS *', empty: 'No usage in this period', title: 'Octopus usage bill',
@@ -171,9 +175,7 @@ const LABELS = {
 export function formatPriceVersion(pricing, language = 'en') {
   const L = String(language).startsWith('zh') ? LABELS.zh : LABELS.en;
   const meta = pricing ?? {};
-  if (meta.mixed) {
-    return meta.syncedAt ? `${meta.source ?? 'models.dev'} · ${formatStamp(meta.syncedAt)} (${L.mixedPrice})` : L.mixedPrice;
-  }
+  if (meta.mixed) return L.mixedPrice;
   if (meta.syncedAt) {
     const countPart = meta.count ? L.modelsCount(meta.count) : '';
     return `${meta.source ?? 'models.dev'} · ${formatStamp(meta.syncedAt)}${countPart}`;
@@ -291,7 +293,7 @@ export function renderCsv(rows, { from, to, models, pricing, estimatedAt, langua
     : 'API price estimate, not actual vendor billing; subscription plans are API-equivalent estimates';
   for (const r of picked) {
     const src = r.priceSource ?? meta.source ?? 'builtin';
-    const synced = isoStamp(r.priceSyncedAt ?? meta.syncedAt);
+    const synced = src === 'mixed' ? '' : isoStamp(r.priceSyncedAt ?? meta.syncedAt);
     const est = isoStamp(r.estimatedAt ?? meta.estimatedAt);
     lines.push([
       r.day, r.agent, r.model, r.requests, r.input, r.output, r.cache, r.input + r.output + r.cache,
