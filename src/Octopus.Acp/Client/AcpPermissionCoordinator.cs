@@ -59,9 +59,13 @@ public static class AcpPermissionCoordinator
         },
     };
 
-    private static string? FindAllowOptionId(IReadOnlyList<AcpPermissionOption> options) =>
+    /// <summary>The option that approves this request once if possible, else the standing approval, else null.</summary>
+    public static string? SelectAllowOptionId(IReadOnlyList<AcpPermissionOption> options) =>
         options.FirstOrDefault(o => o.Kind == "allow_once")?.OptionId
         ?? options.FirstOrDefault(o => o.Kind == "allow_always")?.OptionId;
+
+    private static string? FindAllowOptionId(IReadOnlyList<AcpPermissionOption> options) =>
+        SelectAllowOptionId(options);
 
     private static string? FindRejectOptionId(IReadOnlyList<AcpPermissionOption> options) =>
         options.FirstOrDefault(o => o.Kind == "reject_once")?.OptionId

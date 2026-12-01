@@ -5,6 +5,7 @@ using CommunityToolkit.Mvvm.Input;
 using Octopus.Agents;
 using Octopus.Agents.Sessions;
 using Octopus.Agents.Signals;
+using Octopus.App.AgentGui;
 using Octopus.App.Common;
 using Octopus.App.Localization;
 using Octopus.App.Services;
@@ -59,6 +60,8 @@ public sealed partial class SessionsPanelViewModel : ObservableObject
     private readonly ISignalHub? _hub;
     private readonly ILoginEnvironment? _login;
     private readonly IWorkspaceManager? _workspaces;
+    private readonly IPickerService? _pickers;
+    private readonly ISessionStatsStore? _sessionStats;
     private readonly TimeProvider _time;
     private readonly Dictionary<(string AgentId, string AccountDirectory, string SessionId), SessionWorkspaceScope> _sessionScopes = [];
     private List<SessionWorkspaceScope> _scopes = [];
@@ -82,7 +85,9 @@ public sealed partial class SessionsPanelViewModel : ObservableObject
         ISignalHub? hub = null,
         ILoginEnvironment? login = null,
         TimeProvider? time = null,
-        IWorkspaceManager? workspaces = null)
+        IWorkspaceManager? workspaces = null,
+        IPickerService? pickers = null,
+        ISessionStatsStore? sessionStats = null)
     {
         _sessions = sessions;
         _catalog = catalog;
@@ -97,6 +102,8 @@ public sealed partial class SessionsPanelViewModel : ObservableObject
         _login = login;
         _time = time ?? TimeProvider.System;
         _workspaces = workspaces;
+        _pickers = pickers;
+        _sessionStats = sessionStats;
         _projects.Changed += (_, e) =>
         {
             if (e.Kind == ProjectChangeKind.Workspaces && _isActive && _projectPath is not null)
@@ -459,6 +466,8 @@ public sealed partial class SessionsPanelViewModel : ObservableObject
             var filter = Filter.Trim();
             var showBadges = _scopes.Count > 1;
             var defaultScope = _scopes.FirstOrDefault(s => s.IsDefault);
+            var statsBySession = _sessionStats?.GetBySessionIds(
+                agent.Group.Accounts.SelectMany(static a => a.Sessions).Select(static s => s.SessionId));
             foreach (var account in agent.Group.Accounts)
             {
                 var rows = new List<SessionRowViewModel>();
@@ -488,7 +497,9 @@ public sealed partial class SessionsPanelViewModel : ObservableObject
                         showWorkspaceBadge: showBadges,
                         supportsAcp: supportsAcp,
                         defaultSurface: defaultSurface,
-                        resumeWithSurface: ContinueWithSurfaceAsync));
+                        resumeWithSurface: ContinueWithSurfaceAsync,
+                        export: (r, fmt) => ExportSessionAsync(r, fmt),
+                        stats: statsBySession?.GetValueOrDefault(s.SessionId)));
                 }
                 if (rows.Count > 0) Groups.Add(new SessionAccountGroupViewModel(account, rows));
             }
@@ -678,6 +689,57 @@ public sealed partial class SessionsPanelViewModel : ObservableObject
         }
         foreach (var (key, value) in _settings.Current.Agents.ProfileOf(agent.Id).Env) environment[key] = value;
         return environment;
+    }
+
+    /// <summary>Exports a saved session's transcript to Markdown, JSON, or self-contained HTML.</summary>
+    public async Task<string?> ExportSessionAsync(
+        SessionRowViewModel row,
+        SessionExportFormat format,
+        string? targetPath = null,
+        SessionExportOptions? optionsOverride = null)
+    {
+        try
+        {
+            var transcript = await _sessions.ReadAsync(row.Info);
+            var workingDir = !string.IsNullOrWhiteSpace(row.WorkspacePath) ? row.WorkspacePath : _projectPath;
+            var projectName = _projects.Current?.Name
+                ?? (!string.IsNullOrWhiteSpace(workingDir) ? Path.GetFileName(workingDir.TrimEnd('/', '\\')) : null);
+            var agentName = _catalog.Find(row.Info.AgentId)?.Name ?? row.Info.AgentId;
+            var doc = SessionTranscriptExporter.FromTranscript(transcript, projectName, workingDir, agentName);
+            var options = optionsOverride ?? new SessionExportOptions(Format: format, RedactSecrets: true, MaskHomeDirectory: true, ToolOutputMode: SessionExportToolOutputMode.Summary, IncludeDiffs: true);
+            var content = SessionTranscriptExporter.Export(doc, options);
+
+            var (ext, filterName) = options.Format switch
+            {
+                SessionExportFormat.Json => ("json", "JSON"),
+                SessionExportFormat.Html => ("html", "HTML"),
+                _ => ("md", "Markdown"),
+            };
+
+            if (string.IsNullOrWhiteSpace(targetPath))
+            {
+                if (_pickers is null) return null;
+                var baseName = AgentGuiTabViewModel.SanitizeExportFileName(
+                    string.IsNullOrWhiteSpace(row.Info.Title) ? row.Info.SessionId : row.Info.Title);
+                targetPath = await _pickers.SaveFileAsync(
+                    $"{baseName}.{ext}",
+                    AgentGuiLabels.ExportSession,
+                    ext,
+                    [(filterName, [$"*.{ext}"])]);
+                if (string.IsNullOrWhiteSpace(targetPath)) return null;
+            }
+
+            await AgentGuiTabViewModel.WriteExportFileAsync(targetPath, content);
+            return targetPath;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException)
+        {
+            await _dialogs.ConfirmAsync(
+                AgentGuiLabels.ExportSession,
+                e.Message,
+                AgentGuiLabels.Close);
+            return null;
+        }
     }
 
     private static bool SamePath(string a, string b) =>

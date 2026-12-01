@@ -102,6 +102,10 @@ public sealed class TerminalControl : Decorator
         Focusable = false,
     };
     private bool _updatingScrollBar;
+    private double _lastScrollMax = double.NaN;
+    private double _lastScrollViewport = double.NaN;
+    private double _lastScrollValue = double.NaN;
+    private bool _lastScrollVisible;
     private readonly SelectionOverlay _overlay;
     private readonly Border _background = new();
     private readonly Border _dropOverlay = new()
@@ -926,17 +930,40 @@ public sealed class TerminalControl : Decorator
         _view.Snapshot = frame;
         _frame = frame;
         _overlay.Update(frame);
-        _updatingScrollBar = true;
-        try
+        var scroll = frame.Scrollbar;
+        var nextMax = (double)Math.Max(0, scroll.Total - scroll.Length);
+        var nextViewport = (double)scroll.Length;
+        var nextValue = (double)scroll.Offset;
+        var nextVisible = nextMax > 0 && _session?.CachedInputModes.AlternateScreen != true;
+        if (nextMax != _lastScrollMax || nextViewport != _lastScrollViewport || nextValue != _lastScrollValue || nextVisible != _lastScrollVisible)
         {
-            var scroll = frame.Scrollbar;
-            _scrollBar.Maximum = Math.Max(0, scroll.Total - scroll.Length);
-            _scrollBar.ViewportSize = scroll.Length;
-            _scrollBar.LargeChange = Math.Max(1, scroll.Length - 1);
-            _scrollBar.Value = scroll.Offset;
-            _scrollBar.IsVisible = _scrollBar.Maximum > 0 && _session?.CachedInputModes.AlternateScreen != true;
+            _updatingScrollBar = true;
+            try
+            {
+                if (nextMax != _lastScrollMax)
+                {
+                    _scrollBar.Maximum = nextMax;
+                    _lastScrollMax = nextMax;
+                }
+                if (nextViewport != _lastScrollViewport)
+                {
+                    _scrollBar.ViewportSize = nextViewport;
+                    _scrollBar.LargeChange = Math.Max(1, scroll.Length - 1);
+                    _lastScrollViewport = nextViewport;
+                }
+                if (nextValue != _lastScrollValue)
+                {
+                    _scrollBar.Value = nextValue;
+                    _lastScrollValue = nextValue;
+                }
+                if (nextVisible != _lastScrollVisible)
+                {
+                    _scrollBar.IsVisible = nextVisible;
+                    _lastScrollVisible = nextVisible;
+                }
+            }
+            finally { _updatingScrollBar = false; }
         }
-        finally { _updatingScrollBar = false; }
         if (_hoverLink is not null) SetHover(FindLink(_hoverCell));
         if (_searchOpen)
         {

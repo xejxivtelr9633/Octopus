@@ -220,4 +220,35 @@ public class ScannerTests
         Assert.Equal(shim, installed.Path);
         Assert.Equal("2.1.322", installed.Version);
     }
+
+    [Fact]
+    public async Task Unchanged_binary_reuses_cached_version_without_reprobing_and_changed_binary_reprobes()
+    {
+        using var dir = new TempDir();
+        var binary = Path.Combine(dir.Path, "agent-bin");
+        await File.WriteAllTextAsync(binary, "v1");
+        var version = "1.0.0";
+        var runner = new FakeRunner((_, _, _) => new ProcessResult(0, version, "", false));
+        var catalog = new FixedCatalog(Def("a", ["a"]));
+        var locator = new FakeLocator(new() { ["a"] = [binary] });
+
+        var first = Make(dir, catalog, locator, runner);
+        var r1 = await first.ScanAsync();
+        Assert.Single(runner.Calls);
+        Assert.Equal("1.0.0", Assert.Single(r1.Installations).Version);
+
+        // Reload cache on a fresh scanner: unchanged file stamp skips spawning --version.
+        var second = Make(dir, catalog, locator, runner);
+        await second.LoadCacheAsync();
+        version = "2.0.0";
+        var r2 = await second.ScanAsync();
+        Assert.Single(runner.Calls);
+        Assert.Equal("1.0.0", Assert.Single(r2.Installations).Version);
+
+        // Updating the binary changes size/mtime and forces a fresh probe.
+        await File.WriteAllTextAsync(binary, "v2-upgraded-binary");
+        var r3 = await second.ScanAsync();
+        Assert.Equal(2, runner.Calls.Count);
+        Assert.Equal("2.0.0", Assert.Single(r3.Installations).Version);
+    }
 }

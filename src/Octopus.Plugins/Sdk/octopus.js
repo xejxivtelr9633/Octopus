@@ -342,6 +342,7 @@ export const fs = Object.freeze({
   readLines: (path, options = {}) => request('fs.readLines', { path, ...options }),
   tail: (path, options) => request('fs.tail', { path, ...options }),
   scanJsonLines: (path, options) => cancellable('fs.scanJsonLines', { path, fromOffset: options.fromOffset, where: options.where, select: options.select, limit: options.limit }, options.signal),
+  scanUsageDb: (path, options = {}) => cancellable('fs.scanUsageDb', { path, kind: options.kind, afterCursor: options.afterCursor, afterId: options.afterId, sinceMs: options.sinceMs, limit: options.limit }, options.signal),
   statMany: target => request('fs.statMany', Array.isArray(target) ? { paths: target } : target),
   async open(path, mode) {
     const { handle: h } = await request('fs.open', { path, mode });
@@ -470,7 +471,7 @@ export const ui = Object.freeze({
   alert: leaf('Alert'), emptyState: leaf('EmptyState'), kbd: (keys, props) => node('Kbd', { ...props, keys }),
   link: leaf('Link'), tooltip: (props, c) => node('Tooltip', props, [c]),
   meter: leaf('Meter'), ring: leaf('Ring'), countdown: leaf('Countdown'), relativeTime: leaf('RelativeTime'), stat: leaf('Stat'),
-  barChart: leaf('BarChart'), sparkline: leaf('Sparkline'), jsonView: leaf('JsonView'),
+  barChart: leaf('BarChart'), lineChart: leaf('LineChart'), sparkline: leaf('Sparkline'), jsonView: leaf('JsonView'),
   // input
   button: leaf('Button'), iconButton: leaf('IconButton'), input: leaf('Input'), textarea: leaf('Textarea'),
   password: leaf('Password'), search: leaf('Search'), numberField: leaf('NumberField'), select: leaf('Select'),
@@ -745,6 +746,7 @@ export const sessions = Object.freeze({
   cancel: itemId => request('sessions.cancel', { itemId }),
   onDidStartSession: onHost('sessions.started'),
   onDidEndSession: onHost('sessions.ended'),
+  onDidChangeState: onHost('sessions.stateChanged'),
   onDidStartTurn: onHost('sessions.turnStarted'),
   onDidFinishTurn: onHost('sessions.turnFinished'),
   onDidToolCall: onHost('sessions.toolCalled'),
@@ -831,6 +833,11 @@ export const indicators = Object.freeze({
 export const agents = Object.freeze({
   list: () => request('agents.list'),
   launch: (agentId, options) => request('agents.launch', { agentId, ...options }),
+  /**
+   * Launches an agent on an explicit local surface: 'gui' or 'terminal'. Feature-detect this function before use;
+   * older SDKs do not have it, and agents.launch silently ignores a surface option there.
+   */
+  launchOnSurface: (agentId, options = {}) => request('agents.launchOnSurface', { agentId, ...options }),
   onSignal: (agentId, channel, listener) => onHost('agents.signal', { agentId, channel })(listener),
   lastSignal: (agentId, channel, itemId) => sync('agents.lastSignal', { agentId, channel, itemId }) ?? undefined,
   runProbe: (agentId, probe, options = {}) => request('agents.runProbe', { agentId, probe, ...options }),
@@ -852,6 +859,9 @@ export const agents = Object.freeze({
   modelPrices: (models, options = {}) => request('usage.prices', { models: [...models], refresh: !!options.refresh }),
   /** Reports estimated USD spend totals ({ today, week, month, perAgentToday }) to the host hard-budget guard. */
   reportSpend: snapshot => notify('usage.reportSpend', snapshot ?? {}),
+  /** Reads the configured host usage budget limits and current status, if available. */
+  budget: () => sync('usage.budget') ?? undefined,
+  onDidChangeBudget: onHost('usage.budgetChanged'),
   onDidChangeUsage: onHost('usage.changed'),
   registerStatusProvider(agentId, impl) {
     const key = `status:${agentId}`;

@@ -209,24 +209,27 @@ public sealed partial class GitService(IProcessRunner runner, IExecutableLocator
         if (commit is not null)
         {
             if (!IsHash(commit)) return null;
-            var orig = await ReadGitObjectTextAsync(repositoryRoot, $"{commit}^:{oldPath}", cancellationToken).ConfigureAwait(false);
-            if (orig is null) return null;
-            var mod = await ReadGitObjectTextAsync(repositoryRoot, $"{commit}:{path}", cancellationToken).ConfigureAwait(false);
-            return mod is null ? null : new GitFileDiffPair(orig, mod, CanEditModified: false);
+            var origTask = ReadGitObjectTextAsync(repositoryRoot, $"{commit}^:{oldPath}", cancellationToken);
+            var modTask = ReadGitObjectTextAsync(repositoryRoot, $"{commit}:{path}", cancellationToken);
+            var orig = await origTask.ConfigureAwait(false);
+            var mod = await modTask.ConfigureAwait(false);
+            return orig is null || mod is null ? null : new GitFileDiffPair(orig, mod, CanEditModified: false);
         }
         if (staged)
         {
-            var orig = await ReadGitObjectTextAsync(repositoryRoot, $"HEAD:{oldPath}", cancellationToken).ConfigureAwait(false);
-            if (orig is null) return null;
-            var mod = await ReadGitObjectTextAsync(repositoryRoot, $":0:{path}", cancellationToken).ConfigureAwait(false);
-            return mod is null ? null : new GitFileDiffPair(orig, mod, CanEditModified: false);
+            var origTask = ReadGitObjectTextAsync(repositoryRoot, $"HEAD:{oldPath}", cancellationToken);
+            var modTask = ReadGitObjectTextAsync(repositoryRoot, $":0:{path}", cancellationToken);
+            var orig = await origTask.ConfigureAwait(false);
+            var mod = await modTask.ConfigureAwait(false);
+            return orig is null || mod is null ? null : new GitFileDiffPair(orig, mod, CanEditModified: false);
         }
         else
         {
-            var orig = await ReadGitObjectTextAsync(repositoryRoot, $":0:{oldPath}", cancellationToken).ConfigureAwait(false);
-            if (orig is null) return null;
-            var worktree = await ReadWorktreeTextAsync(repositoryRoot, path, cancellationToken).ConfigureAwait(false);
-            return worktree is null ? null : new GitFileDiffPair(orig, worktree.Value.Text, worktree.Value.CanEdit);
+            var origTask = ReadGitObjectTextAsync(repositoryRoot, $":0:{oldPath}", cancellationToken);
+            var worktreeTask = ReadWorktreeTextAsync(repositoryRoot, path, cancellationToken);
+            var orig = await origTask.ConfigureAwait(false);
+            var worktree = await worktreeTask.ConfigureAwait(false);
+            return orig is null || worktree is null ? null : new GitFileDiffPair(orig, worktree.Value.Text, worktree.Value.CanEdit);
         }
     }
 

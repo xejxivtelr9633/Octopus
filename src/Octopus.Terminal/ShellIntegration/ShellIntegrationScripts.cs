@@ -89,16 +89,6 @@ if [ -z "${OCTOPUS_SHELL_INTEGRATION_LOADED:-}" ]; then
     *) __octopus_prev_debug_trap="" ;;
   esac
 
-  # Keep the user's PROMPT_COMMAND (string or bash >= 5.1 array). It runs inside
-  # __octopus_prompt_cmd so it still sees the last command's exit status in $?.
-  __octopus_prompt_command=()
-  case "$(declare -p PROMPT_COMMAND 2>/dev/null)" in
-    "declare -a"*) __octopus_prompt_command=("${PROMPT_COMMAND[@]}") ;;
-    *) if [ -n "${PROMPT_COMMAND:-}" ]; then
-         __octopus_prompt_command=("$PROMPT_COMMAND")
-       fi ;;
-  esac
-
   __octopus_debug_trap() {
     if [ "$__octopus_in_cmd" -eq 0 ] && [ "${BASH_COMMAND:-}" != "__octopus_prompt_cmd" ]; then
       __octopus_in_cmd=1
@@ -111,6 +101,8 @@ if [ -z "${OCTOPUS_SHELL_INTEGRATION_LOADED:-}" ]; then
     fi
   }
 
+  __octopus_restore_status() { return "$1"; }
+
   __octopus_prompt_cmd() {
     local __ec=$?
     if [ "$__octopus_in_cmd" -eq 1 ]; then
@@ -120,14 +112,23 @@ if [ -z "${OCTOPUS_SHELL_INTEGRATION_LOADED:-}" ]; then
     printf '\033]7;file://%s%s\007' "${HOSTNAME:-localhost}" "$PWD"
     printf '\033]133;A\007'
     local __pc
-    (exit "$__ec")
     for __pc in ${__octopus_prompt_command+"${__octopus_prompt_command[@]}"}; do
+      # Bash gives each PROMPT_COMMAND array element the command's status, not the previous hook's.
+      __octopus_restore_status "$__ec"
       eval "$__pc"
     done
     return "$__ec"
   }
 
-  PROMPT_COMMAND="__octopus_prompt_cmd"
+  __octopus_prompt_command=()
+  case "$(declare -p PROMPT_COMMAND 2>/dev/null)" in
+    "declare -a"*)
+      __octopus_prompt_command=("${PROMPT_COMMAND[@]}")
+      PROMPT_COMMAND=(__octopus_prompt_cmd) ;;
+    *)
+      if [ -n "${PROMPT_COMMAND:-}" ]; then __octopus_prompt_command=("$PROMPT_COMMAND"); fi
+      PROMPT_COMMAND=__octopus_prompt_cmd ;;
+  esac
   PS1="\[\033]133;A\007\]${PS1}\[\033]133;B\007\]"
   trap '__octopus_debug_trap' DEBUG
 fi

@@ -13,6 +13,7 @@ public sealed class StorageModule : IPluginApiModule
     public const int MaxStoreBytes = 1024 * 1024;
 
     private readonly ConcurrentDictionary<string, JsonObject> _stores = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _lastPersistedJson = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.Ordinal);
 
     public void Register(PluginApiRouter router)
@@ -24,16 +25,8 @@ public sealed class StorageModule : IPluginApiModule
             foreach (var (key, _) in store) keys.Add((JsonNode)JsonValue.Create(key));
             return PluginReply.Of(keys);
         }, write: false));
-        router.Request("storage.set", (call, _) => WithStore(call, store =>
-        {
-            store[call.RequiredString("key")] = call["value"]?.DeepClone();
-            return PluginReply.Empty;
-        }, write: true));
-        router.Request("storage.delete", (call, _) => WithStore(call, store =>
-        {
-            store.Remove(call.RequiredString("key"));
-            return PluginReply.Empty;
-        }, write: true));
+        router.Request("storage.set", (call, _) => MutateKeyAsync(call, call.RequiredString("key"), call["value"]?.DeepClone(), remove: false));
+        router.Request("storage.delete", (call, _) => MutateKeyAsync(call, call.RequiredString("key"), null, remove: true));
     }
 
     public void Reset(PluginHost plugin)
@@ -41,6 +34,7 @@ public sealed class StorageModule : IPluginApiModule
         foreach (var key in _stores.Keys.Where(k => k.StartsWith(plugin.DataDirectory, StringComparison.Ordinal)).ToList())
         {
             _stores.TryRemove(key, out _);
+            _lastPersistedJson.TryRemove(key, out _);
         }
     }
 
@@ -52,20 +46,54 @@ public sealed class StorageModule : IPluginApiModule
         try
         {
             var store = _stores.GetOrAdd(file, Load);
-            if (!write) return action(store);
-            var backup = (JsonObject)store.DeepClone();
-            var reply = action(store);
+            return action(store);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task<PluginReply> MutateKeyAsync(PluginCall call, string key, JsonNode? value, bool remove)
+    {
+        var file = FileOf(call);
+        var gate = _locks.GetOrAdd(file, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var store = _stores.GetOrAdd(file, Load);
+            var hadPrevious = store.TryGetPropertyValue(key, out var previous);
+            if (remove)
+            {
+                if (!hadPrevious) return PluginReply.Empty;
+                store.Remove(key);
+            }
+            else
+            {
+                // Detach previous node cleanly before overwriting; avoids deep-cloning the entire store on every write.
+                store.Remove(key);
+                store[key] = value;
+            }
+
             var text = store.ToJsonString();
             if (System.Text.Encoding.UTF8.GetByteCount(text) > MaxStoreBytes)
             {
-                _stores[file] = backup;
+                store.Remove(key);
+                if (hadPrevious) store[key] = previous;
                 throw new PluginApiException("TooLarge", $"A plugin store is limited to {MaxStoreBytes / 1024} KB; keep large data in the data directory instead.");
+            }
+            if (_lastPersistedJson.TryGetValue(file, out var persisted)
+                && string.Equals(persisted, text, StringComparison.Ordinal)
+                && File.Exists(file))
+            {
+                return PluginReply.Empty;
             }
             Directory.CreateDirectory(Path.GetDirectoryName(file)!);
             var temp = $"{file}.{Guid.NewGuid():N}.tmp";
             await File.WriteAllTextAsync(temp, text).ConfigureAwait(false);
             File.Move(temp, file, overwrite: true);
-            return reply;
+            _lastPersistedJson[file] = text;
+            return PluginReply.Empty;
         }
         finally
         {

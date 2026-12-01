@@ -20,8 +20,11 @@ public sealed class AgentCatalog : IAgentCatalog
         "agoragentic", "oz", "forge", "openclaw"
     ];
 
+    private static readonly Lazy<(IReadOnlyList<AgentDefinition> Definitions, IReadOnlyList<string> Errors)> CachedBuiltIns =
+        new(LoadBuiltInOnce, LazyThreadSafetyMode.ExecutionAndPublication);
+
     private readonly IAppPaths _paths;
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private IReadOnlyList<AgentDefinition> _definitions = [];
     private Dictionary<string, AgentDefinition> _byId = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, AgentDefinition> _builtIns = new(StringComparer.OrdinalIgnoreCase);
@@ -52,16 +55,16 @@ public sealed class AgentCatalog : IAgentCatalog
 
     public void Reload()
     {
-        var errors = new List<string>();
-        var list = new List<AgentDefinition>();
-        var builtIns = new Dictionary<string, AgentDefinition>(StringComparer.OrdinalIgnoreCase);
+        var (builtInList, builtInErrors) = CachedBuiltIns.Value;
+        var errors = new List<string>(builtInErrors);
+        var list = new List<AgentDefinition>(builtInList.Count + 8);
+        var builtIns = new Dictionary<string, AgentDefinition>(builtInList.Count, StringComparer.OrdinalIgnoreCase);
 
-        foreach (var def in LoadBuiltIn(errors))
+        foreach (var def in builtInList)
         {
             list.Add(def);
             builtIns[def.Id] = def;
         }
-        list.Sort((a, b) => OrderOf(a.Id).CompareTo(OrderOf(b.Id)));
 
         // Plugins add agents; one with an id that is already taken is left out (it would change what a person chose).
         foreach (var def in LoadFromSources(errors))
@@ -118,8 +121,10 @@ public sealed class AgentCatalog : IAgentCatalog
         return i < 0 ? int.MaxValue : i;
     }
 
-    private static IEnumerable<AgentDefinition> LoadBuiltIn(List<string> errors)
+    private static (IReadOnlyList<AgentDefinition> Definitions, IReadOnlyList<string> Errors) LoadBuiltInOnce()
     {
+        var errors = new List<string>();
+        var list = new List<AgentDefinition>(BuiltInOrder.Length);
         var assembly = typeof(AgentCatalog).Assembly;
         foreach (var name in assembly.GetManifestResourceNames().Order(StringComparer.Ordinal))
         {
@@ -139,9 +144,11 @@ public sealed class AgentCatalog : IAgentCatalog
             }
             if (def is not null && Validate(def, name, errors))
             {
-                yield return def;
+                list.Add(def);
             }
         }
+        list.Sort((a, b) => OrderOf(a.Id).CompareTo(OrderOf(b.Id)));
+        return (list, errors);
     }
 
     private IEnumerable<AgentDefinition> LoadFromSources(List<string> errors)

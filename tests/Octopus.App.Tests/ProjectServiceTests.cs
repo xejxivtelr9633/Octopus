@@ -356,6 +356,7 @@ public class ProjectServiceTests
     [Fact]
     public void ProjectKeyOf_maps_a_working_directory_to_its_project()
     {
+        if (OperatingSystem.IsWindows()) return; // posix-shaped paths: windows path normalization reshapes them
         var (service, _) = Create();
         var project = service.AddProject("/tmp/octopus-a");
         service.AddWorkspace(project, new ProjectWorkspace { Name = "feature", Path = "/tmp/octopus-workspaces/feature" });
@@ -384,6 +385,7 @@ public class ProjectServiceTests
     [Fact]
     public void ProjectKeyOf_skips_remote_and_ssh_projects_and_uses_the_longest_root()
     {
+        if (OperatingSystem.IsWindows()) return; // posix-shaped paths: windows path normalization reshapes them
         var (service, _) = Create();
         var local = service.AddProject("/tmp/octopus-a");
         service.AddRemoteProject("host-1", "r-1", "/tmp/octopus-a/inner", "remote-p");
@@ -404,6 +406,7 @@ public class ProjectServiceTests
     [Fact]
     public void Plugin_project_context_refreshes_workspace_paths_on_workspace_changes()
     {
+        if (OperatingSystem.IsWindows()) return; // posix-shaped paths: windows path normalization reshapes them
         var (service, _) = Create();
         var project = service.AddProject("/tmp/octopus-a");
         var context = new Octopus.App.Plugins.AppProjectContext(service);

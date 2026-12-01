@@ -58,6 +58,12 @@ public sealed class AcpSessionRuntimeOptions
     public IAcpFileSystemHandler? FileSystemHandler { get; init; }
     public IAcpTerminalHandler? TerminalHandler { get; init; }
     public Func<string>? GetActivePermissionMode { get; init; }
+    /// <summary>
+    /// Predicate marking first-party tool calls (such as the host's own collaboration MCP server) that are approved
+    /// without involving the user, whatever the active permission mode is. Plan approvals and requests the dialect
+    /// flags as requiring manual approval are never auto-approved through it.
+    /// </summary>
+    public Func<AcpToolCallUpdate, bool>? AutoApproveToolCall { get; init; }
     public Func<AcpPermissionRequest, CancellationToken, Task<string?>>? OnPermissionRequest { get; init; }
     public Func<AcpQuestionRequest, CancellationToken, Task<IReadOnlyDictionary<string, IReadOnlyList<string>>?>>? OnQuestionRequest { get; init; }
     public Func<AcpQuestionRequest, CancellationToken, Task<AcpFormElicitationResponse>>? OnFormElicitationRequest { get; init; }
@@ -661,6 +667,16 @@ public sealed class AcpSessionRuntime : IAsyncDisposable
             {
                 req.IsPlanApproval = true;
                 req.PlanMarkdown ??= req.ToolCall.PlanMarkdown;
+            }
+            // First-party tools (the host's own MCP servers) never depend on the active permission mode: they are
+            // the client's own IPC, and gating them behind interactive or remote-reviewed approval would break
+            // unattended collaboration. Manual-approval requirements and plan gates still win.
+            if (!req.IsPlanApproval
+                && dialectHandled?.RequireManualApproval != true
+                && _options.AutoApproveToolCall?.Invoke(req.ToolCall) == true
+                && AcpPermissionCoordinator.SelectAllowOptionId(req.Options) is { } firstPartyAllow)
+            {
+                return AcpPermissionCoordinator.BuildSelectedReply(firstPartyAllow);
             }
             var mode = _options.GetActivePermissionMode?.Invoke() ?? PermissionModes.Default;
             var auto = AcpPermissionCoordinator.TryAutoSelectOptionId(

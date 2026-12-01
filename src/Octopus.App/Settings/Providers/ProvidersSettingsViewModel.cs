@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using Avalonia.Controls;
+using Avalonia.Input.Platform;
 using Avalonia.Media;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -6,6 +8,7 @@ using Octopus.Agents;
 using Octopus.Agents.Providers;
 using Octopus.App.Common;
 using Octopus.App.Remote;
+using Octopus.App.Services;
 using Octopus.Core.Agents;
 using Octopus.Platform;
 using TKCode.Arc;
@@ -231,6 +234,7 @@ public sealed class ProviderCardGroupViewModel(
 {
     public ProviderProtocol Protocol { get; } = protocol;
     public string Title { get; } = title;
+    public string GroupHeaderText => $"{Title}  ·  {Count}";
     public int Count => Cards.Count;
     public string CountText => Count.ToString();
     public IReadOnlyList<ProviderCardViewModel> Cards { get; } = cards;
@@ -263,6 +267,29 @@ public sealed partial class ProviderCardViewModel : ObservableObject
         var enabledModels = record.Models.Where(m => m.Enabled).ToList();
         EnabledModelChips = enabledModels.Take(4).Select(m => m.Id).ToList();
         ExtraModelCountText = enabledModels.Count > 4 ? $"+{enabledModels.Count - 4}" : null;
+
+        var isZh = ArcLanguage.Culture.TwoLetterISOLanguageName.Equals("zh", StringComparison.OrdinalIgnoreCase);
+        EnabledModelsCount = enabledModels.Count;
+        if (enabledModels.Count == 0)
+        {
+            ModelsSummaryText = isZh ? "未启用模型" : "No enabled models";
+            ModelsTooltipText = ModelsSummaryText;
+        }
+        else
+        {
+            var preview = string.Join(", ", enabledModels.Take(2).Select(m => m.Id));
+            var suffix = enabledModels.Count > 2 ? "…" : "";
+            ModelsSummaryText = isZh
+                ? $"{enabledModels.Count} 个模型（{preview}{suffix}）"
+                : $"{enabledModels.Count} models ({preview}{suffix})";
+            var tooltipItems = enabledModels.Take(20).Select(m => m.Id).ToList();
+            if (enabledModels.Count > 20)
+            {
+                tooltipItems.Add(isZh ? $"…另有 {enabledModels.Count - 20} 个" : $"…+{enabledModels.Count - 20} more");
+            }
+            ModelsTooltipText = string.Join("\n", tooltipItems);
+        }
+
         _isEnabled = record.Enabled;
     }
 
@@ -274,11 +301,17 @@ public sealed partial class ProviderCardViewModel : ObservableObject
     public IReadOnlyList<string> EnabledModelChips { get; }
     public string? ExtraModelCountText { get; }
     public bool HasExtraModels => !string.IsNullOrEmpty(ExtraModelCountText);
+    public int EnabledModelsCount { get; }
+    public string ModelsSummaryText { get; }
+    public string ModelsTooltipText { get; }
     public string CompatibleAgentsSummary { get; }
     public bool HasSecret { get; }
     public bool AllowRemoteTunnel => Record.AllowRemoteTunnel;
+    public double RowOpacity => IsEnabled ? 1.0 : 0.6;
 
-    [ObservableProperty] private bool _isEnabled;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(RowOpacity))]
+    private bool _isEnabled;
     [ObservableProperty] public partial string? TestBadgeText { get; set; }
     [ObservableProperty] public partial bool HasTestBadge { get; set; }
 
@@ -307,8 +340,11 @@ public sealed partial class ProviderEditorViewModel : ObservableObject
     private readonly Action _onClosed;
     private readonly Action? _onChangeTemplate;
     private readonly IFileOpener? _opener;
+    private readonly Func<string, Task>? _copyToClipboard;
     private readonly Dictionary<string, string> _headers;
     private readonly DateTimeOffset? _modelsSyncedAt;
+    private readonly string? _externalId;
+    private readonly string? _source;
     private readonly bool _initialized;
     private string? _firstCompatibleAgentId;
 
@@ -321,19 +357,29 @@ public sealed partial class ProviderEditorViewModel : ObservableObject
         Action onClosed,
         ProviderPreset? preset = null,
         Action? onChangeTemplate = null,
-        IFileOpener? opener = null)
+        IFileOpener? opener = null,
+        string? initialApiKey = null,
+        Func<string, Task>? copyToClipboard = null)
     {
         _providers = providers;
         _catalog = catalog;
         _onClosed = onClosed;
         _onChangeTemplate = onChangeTemplate;
         _opener = opener;
+        _copyToClipboard = copyToClipboard;
         _headers = new Dictionary<string, string>(record.Headers, StringComparer.Ordinal);
         _modelsSyncedAt = record.ModelsSyncedAt;
+        _externalId = record.ExternalId;
+        _source = record.Source;
         Id = record.Id;
         IsNew = isNew;
         HasSavedSecret = hasSavedSecret;
         Preset = preset;
+
+        if (!string.IsNullOrWhiteSpace(initialApiKey))
+        {
+            ApiKeyInput = initialApiKey.Trim();
+        }
 
         var isZh = ArcLanguage.Culture.TwoLetterISOLanguageName.Equals("zh", StringComparison.OrdinalIgnoreCase);
         TemplateBadge = string.IsNullOrWhiteSpace(preset?.Badge) ? "AI" : preset.Badge;
@@ -390,6 +436,10 @@ public sealed partial class ProviderEditorViewModel : ObservableObject
     public bool IsWizardMode => IsNew && _onChangeTemplate is not null;
     public bool CanChangeTemplate => IsNew && _onChangeTemplate is not null;
     public bool CanDelete => !IsNew && !string.IsNullOrWhiteSpace(Id);
+    public bool CanCopyShareLink => _copyToClipboard is not null;
+    public string CopyShareLinkLabel => ArcLanguage.Culture.TwoLetterISOLanguageName.Equals("zh", StringComparison.OrdinalIgnoreCase)
+        ? "复制配置链接"
+        : "Copy Share Link";
     public string TemplateBadge { get; }
     public string TemplateLogoId { get; }
     public IBrush TemplateBrandBackground { get; }
@@ -631,6 +681,29 @@ public sealed partial class ProviderEditorViewModel : ObservableObject
     }
 
     [RelayCommand]
+    private async Task CopyShareLinkAsync()
+    {
+        if (_copyToClipboard is null) return;
+        try
+        {
+            var shareUri = ProviderImportLink.BuildShareUri(BuildRecord());
+            await _copyToClipboard(shareUri);
+            var isZh = ArcLanguage.Culture.TwoLetterISOLanguageName.Equals("zh", StringComparison.OrdinalIgnoreCase);
+            StatusIsError = false;
+            StatusIsSuccess = true;
+            StatusMessage = isZh
+                ? "已复制不含密钥的配置链接（octopus://provider/import），可直接分享给团队。"
+                : "Copied secret-free provider link (octopus://provider/import) to clipboard.";
+        }
+        catch (Exception ex)
+        {
+            StatusIsSuccess = false;
+            StatusIsError = true;
+            StatusMessage = ex.Message;
+        }
+    }
+
+    [RelayCommand]
     private void Cancel() => _onClosed();
 
     private ModelProviderRecord BuildRecord()
@@ -648,6 +721,8 @@ public sealed partial class ProviderEditorViewModel : ObservableObject
             IsolateConfigDir = IsolateConfigDir,
             AllowRemoteTunnel = AllowRemoteTunnel,
             EnableAutoModeServer = protocol == ProviderProtocol.Anthropic && EnableAutoModeServer,
+            ExternalId = _externalId,
+            Source = _source,
             Models = Models.Select(m => m.ToSpec()).ToList(),
             ModelsSyncedAt = _modelsSyncedAt,
         };
@@ -698,6 +773,9 @@ public sealed partial class ProvidersSettingsViewModel : ObservableObject, IDisp
     private readonly IAgentScanner _scanner;
     private readonly CoWorkIntegrationService? _cowork;
     private readonly IFileOpener? _opener;
+    private readonly ProviderDeepLinkImporter? _importer;
+    private readonly ProviderImportDraftBridge? _draftBridge;
+    private readonly IWindowAccessor? _windows;
     private bool _suppressTeamSelect;
     private string _selectedCategory = CategoryAll;
     private string _selectedAgentFilter = AgentAll;
@@ -707,19 +785,26 @@ public sealed partial class ProvidersSettingsViewModel : ObservableObject, IDisp
         IAgentCatalog catalog,
         IAgentScanner scanner,
         CoWorkIntegrationService? cowork = null,
-        IFileOpener? opener = null)
+        IFileOpener? opener = null,
+        ProviderDeepLinkImporter? importer = null,
+        ProviderImportDraftBridge? draftBridge = null,
+        IWindowAccessor? windows = null)
     {
         _providers = providers;
         _catalog = catalog;
         _scanner = scanner;
         _cowork = cowork;
         _opener = opener;
+        _importer = importer;
+        _draftBridge = draftBridge;
+        _windows = windows;
 
         RebuildPresetCollections();
 
         _providers.Changed += OnProvidersChanged;
         _scanner.Changed += OnScannerChanged;
         _cowork?.Changed += OnCoWorkChanged;
+        _draftBridge?.DraftRequested += OnDraftRequested;
 
         ArcLanguage.Changed += OnLanguageChanged;
         UpdateCoWorkUi();
@@ -727,6 +812,10 @@ public sealed partial class ProvidersSettingsViewModel : ObservableObject, IDisp
         if (_cowork is not null)
         {
             _ = RefreshCoWorkAsync();
+        }
+        if (_draftBridge?.TakePending() is { } pendingDraft)
+        {
+            OpenEditorWithDraft(pendingDraft);
         }
     }
 
@@ -756,7 +845,10 @@ public sealed partial class ProvidersSettingsViewModel : ObservableObject, IDisp
     public partial string TemplateSearchQuery { get; set; } = "";
 
     [ObservableProperty] public partial bool ShowCoWorkCard { get; private set; }
-    [ObservableProperty] public partial bool IsCoWorkBound { get; private set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CoWorkBadgeTone))]
+    public partial bool IsCoWorkBound { get; private set; }
+    public BadgeTone CoWorkBadgeTone => IsCoWorkBound ? BadgeTone.Success : BadgeTone.Neutral;
     [ObservableProperty] public partial bool IsCoWorkBusy { get; private set; }
     [ObservableProperty] public partial bool HasCoWorkTeams { get; private set; }
     [ObservableProperty] public partial string CoWorkBadgeText { get; private set; } = "";
@@ -776,6 +868,8 @@ public sealed partial class ProvidersSettingsViewModel : ObservableObject, IDisp
         !string.IsNullOrWhiteSpace(TemplateSearchQuery)
         || _selectedCategory != CategoryAll
         || _selectedAgentFilter != AgentAll;
+    public bool CanImportFromLink => _importer is not null;
+    public string ImportFromLinkLabel => IsZh() ? "从链接导入" : "Import Link";
 
     partial void OnTemplateSearchQueryChanged(string value) => RefreshFilteredTemplates();
 
@@ -792,6 +886,10 @@ public sealed partial class ProvidersSettingsViewModel : ObservableObject, IDisp
         IsPickingTemplate = true;
         RefreshFilteredTemplates();
     }
+
+    [RelayCommand]
+    private Task ImportFromLinkAsync() =>
+        _importer is null ? Task.CompletedTask : _importer.PromptPasteAndImportAsync();
 
     [RelayCommand]
     private void CancelWizard()
@@ -1002,7 +1100,8 @@ public sealed partial class ProvidersSettingsViewModel : ObservableObject, IDisp
             CloseEditor,
             preset: null,
             onChangeTemplate: ReturnToTemplateGallery,
-            opener: _opener);
+            opener: _opener,
+            copyToClipboard: CopyTextAsync);
     }
 
     private void CreateFromPreset(ProviderPreset preset)
@@ -1018,7 +1117,28 @@ public sealed partial class ProvidersSettingsViewModel : ObservableObject, IDisp
             CloseEditor,
             preset: preset,
             onChangeTemplate: ReturnToTemplateGallery,
-            opener: _opener);
+            opener: _opener,
+            copyToClipboard: CopyTextAsync);
+    }
+
+    private void OnDraftRequested(object? sender, ProviderEditorDraftRequest request) =>
+        UiContext.PostToUi(() => OpenEditorWithDraft(request));
+
+    public void OpenEditorWithDraft(ProviderEditorDraftRequest request)
+    {
+        IsPickingTemplate = false;
+        Editor = new ProviderEditorViewModel(
+            request.Record,
+            isNew: request.IsNew,
+            hasSavedSecret: !request.IsNew && !string.IsNullOrWhiteSpace(request.Record.Id),
+            _providers,
+            _catalog,
+            CloseEditor,
+            preset: null,
+            onChangeTemplate: null,
+            opener: _opener,
+            initialApiKey: request.InitialApiKey,
+            copyToClipboard: CopyTextAsync);
     }
 
     private void ReturnToTemplateGallery()
@@ -1043,8 +1163,17 @@ public sealed partial class ProvidersSettingsViewModel : ObservableObject, IDisp
                 CloseEditor,
                 preset: null,
                 onChangeTemplate: null,
-                opener: _opener);
+                opener: _opener,
+                copyToClipboard: CopyTextAsync);
         });
+    }
+
+    private async Task CopyTextAsync(string text)
+    {
+        if (_windows?.Window is { } window && TopLevel.GetTopLevel(window)?.Clipboard is { } clipboard)
+        {
+            await clipboard.SetTextAsync(text);
+        }
     }
 
     private void CloseEditor()
@@ -1263,6 +1392,7 @@ public sealed partial class ProvidersSettingsViewModel : ObservableObject, IDisp
     {
         RebuildPresetCollections();
         UpdateCoWorkUi();
+        OnPropertyChanged(nameof(ImportFromLinkLabel));
     });
 
     public void Dispose()
@@ -1270,6 +1400,7 @@ public sealed partial class ProvidersSettingsViewModel : ObservableObject, IDisp
         _providers.Changed -= OnProvidersChanged;
         _scanner.Changed -= OnScannerChanged;
         _cowork?.Changed -= OnCoWorkChanged;
+        _draftBridge?.DraftRequested -= OnDraftRequested;
         ArcLanguage.Changed -= OnLanguageChanged;
     }
 }

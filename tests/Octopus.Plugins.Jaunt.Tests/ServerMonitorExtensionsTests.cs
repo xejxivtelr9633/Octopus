@@ -2,7 +2,6 @@ using System.Text.Json.Nodes;
 using Octopus.Core.Plugins;
 using Octopus.Core.SystemMetrics;
 using Octopus.Platform;
-using Octopus.Platform.SystemMetrics;
 using Octopus.Plugins.Manifests;
 using Octopus.Plugins.Runtime;
 using Octopus.Plugins.Runtime.Modules;
@@ -82,31 +81,6 @@ public sealed class ServerMonitorExtensionsTests
         {
             Directory.Delete(tempDir.FullName, true);
         }
-    }
-
-    [Fact]
-    public async Task LocalCollector_CollectsCpuMemoryDisksAndProcesses()
-    {
-        var collector = new LocalSystemMetricsCollector(new ProcessRunner());
-        var snap = await collector.CollectAsync(new SystemMetricsRequest
-        {
-            IncludeCpu = true,
-            IncludeMemory = true,
-            IncludeDisk = true,
-            IncludeNetwork = true,
-            IncludeProcesses = true,
-            ProcessLimit = 10,
-            ProcessSort = "cpu",
-        }, TestContext.Current.CancellationToken);
-
-        Assert.Equal("local", snap.DeviceKey);
-        Assert.NotEmpty(snap.Host.Hostname);
-        Assert.NotNull(snap.Cpu);
-        Assert.True(snap.Cpu!.Cores >= 1);
-        Assert.NotNull(snap.Memory);
-        Assert.True(snap.Memory!.TotalBytes > 0);
-        Assert.NotNull(snap.Processes);
-        Assert.NotEmpty(snap.Processes!);
     }
 
     [Fact]

@@ -2,5 +2,8 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:arc="https://github.com/AIDotNet/TKCode.Arc"
              x:Class="Octopus.App.Dialogs.NameInputView">
-    <arc:Input x:Name="NameInput" Size="Small" />
+    <StackPanel Spacing="6">
+        <arc:Input x:Name="NameInput" Size="Small" />
+        <TextBlock x:Name="ErrorText" Classes="hint" Foreground="{arc:ArcDesignTokenResource Danger}" TextWrapping="Wrap" />
+    </StackPanel>
 </UserControl>

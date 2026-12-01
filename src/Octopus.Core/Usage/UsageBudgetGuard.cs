@@ -111,6 +111,7 @@ public sealed record UsageBudgetDecision(
 /// </summary>
 public interface IUsageBudgetGuard
 {
+    UsageBudgetSettings CurrentSettings { get; }
     UsageBudgetStatus CurrentStatus { get; }
     UsageSpendSnapshot CurrentSpend { get; }
 
@@ -157,6 +158,28 @@ public sealed class UsageBudgetGuard : IUsageBudgetGuard
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _projectKeyResolver = projectKeyResolver;
         _status = EvaluateLocked(_clock());
+    }
+
+    public UsageBudgetSettings CurrentSettings
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return new UsageBudgetSettings
+                {
+                    Enabled = _settings.Enabled,
+                    DailyLimitUsd = _settings.DailyLimitUsd,
+                    WeeklyLimitUsd = _settings.WeeklyLimitUsd,
+                    MonthlyLimitUsd = _settings.MonthlyLimitUsd,
+                    Action = _settings.Action,
+                    FallbackModelId = _settings.FallbackModelId,
+                    PerAgentDailyLimits = new Dictionary<string, double>(_settings.PerAgentDailyLimits, StringComparer.OrdinalIgnoreCase),
+                    PerProjectDailyLimits = new Dictionary<string, double>(_settings.PerProjectDailyLimits, StringComparer.OrdinalIgnoreCase),
+                    SingleTurnSpikeMultiplier = _settings.SingleTurnSpikeMultiplier,
+                };
+            }
+        }
     }
 
     public UsageBudgetStatus CurrentStatus { get { lock (_gate) return _status; } }

@@ -130,11 +130,12 @@ public sealed class ThemeGlassRimOverlay : Control
     }
 
     /// <summary>
-    /// Draws Apple Liquid Glass double-rim geometry:
-    /// 1) 0.75px outer dark silhouette hairline (keeps pills legible on pure-white wallpapers),
-    /// 2) 1.25px directional Fresnel bright white specular edge (top-left + bottom-right refraction),
-    /// 3) Subtle inner top sheen,
-    /// 4) Optional cursor-tracking specular glint.
+    /// Draws Apple Liquid Glass concentric double-rim geometry strictly inside <paramref name="rect"/> so parent
+    /// <c>ClipToBounds="True"</c> never clips or inverts the contour:
+    /// 1) 0.85px outer cool-slate/obsidian silhouette hairline at <c>Deflate(0.45)</c>,
+    /// 2) 1.0px concentric directional Fresnel specular edge at <c>Deflate(1.25)</c> (top-left catch + bottom-right bounce),
+    /// 3) Subtle curved top lip bevel (keeps header text &amp; icons crisp instead of washing them out),
+    /// 4) Optional aspect-aware cursor-tracking specular glint aligned with the inner Fresnel rim.
     /// </summary>
     internal static void DrawDoubleRim(
         DrawingContext context,
@@ -147,36 +148,53 @@ public sealed class ThemeGlassRimOverlay : Control
     {
         if (intensity <= 0.01) return;
 
-        // 1. Outer hairline contour for crisp separation against bright or busy desktop wallpapers.
-        var outerAlpha = (byte)Math.Clamp((int)Math.Round((isDark ? 92 : 34) * Math.Max(0.45, intensity)), 12, 130);
-        var outerPen = new Pen(new SolidColorBrush(Color.FromArgb(outerAlpha, 0, 0, 0)), 0.85);
-        context.DrawRectangle(null, outerPen, new RoundedRect(rect.Inflate(0.35), radius + 0.35));
-
-        // 2. Inner top specular sheen (subtle curved glass overhead reflection).
-        var sheenAlpha = (byte)Math.Clamp((int)Math.Round((isDark ? 26 : 96) * intensity), 4, 130);
-        var sheenRect = new Rect(rect.X + 1, rect.Y + 1, Math.Max(0, rect.Width - 2), Math.Max(0, rect.Height * 0.42));
-        if (sheenRect.Width > 4 && sheenRect.Height > 3)
+        // 1. Concentric outer hairline contour strictly inside rect (never clipped, crisp against any wallpaper).
+        var outerInset = 0.45;
+        var outerRect = rect.Deflate(outerInset);
+        var outerRadius = Math.Max(0, radius - outerInset);
+        if (!boosted)
         {
-            var sheenBrush = new LinearGradientBrush
+            var outerAlpha = (byte)Math.Clamp((int)Math.Round((isDark ? 112 : 30) * Math.Max(0.55, intensity)), 12, 140);
+            var outerColor = isDark
+                ? Color.FromArgb(outerAlpha, 0, 0, 0)
+                : Color.FromArgb(outerAlpha, 15, 23, 42);
+            var outerPen = new Pen(new SolidColorBrush(outerColor), isDark ? 0.9 : 0.85);
+            context.DrawRectangle(null, outerPen, new RoundedRect(outerRect, outerRadius));
+        }
+
+        // 2. Delicate curved top glass lip bevel (narrow overhead light catch; leaves header typography crisp).
+        var bevelAlpha = (byte)Math.Clamp((int)Math.Round((isDark ? 16 : 44) * intensity), 3, 64);
+        var bevelHeight = Math.Min(18.0, rect.Height * 0.12);
+        var bevelRect = new Rect(rect.X + 1.0, rect.Y + 1.0, Math.Max(0, rect.Width - 2.0), Math.Max(0, bevelHeight));
+        if (bevelRect.Width > 4 && bevelRect.Height > 2)
+        {
+            var bevelBrush = new LinearGradientBrush
             {
                 StartPoint = new RelativePoint(0.5, 0.0, RelativeUnit.Relative),
                 EndPoint = new RelativePoint(0.5, 1.0, RelativeUnit.Relative),
                 GradientStops =
                 [
-                    new GradientStop(Color.FromArgb(sheenAlpha, 255, 255, 255), 0.0),
+                    new GradientStop(Color.FromArgb(bevelAlpha, 255, 255, 255), 0.0),
                     new GradientStop(Color.FromArgb(0, 255, 255, 255), 1.0),
                 ],
             };
-            using (context.PushClip(new RoundedRect(rect.Deflate(0.75), Math.Max(0, radius - 0.75))))
+            using (context.PushClip(new RoundedRect(rect.Deflate(1.0), Math.Max(0, radius - 1.0))))
             {
-                context.FillRectangle(sheenBrush, sheenRect);
+                context.FillRectangle(bevelBrush, bevelRect);
             }
         }
 
-        // 3. Directional Fresnel white specular rim (bright top-left & bottom-right glass catch).
-        var peakAlpha = (byte)Math.Clamp((int)Math.Round((isDark ? 168 : 235) * intensity * (boosted ? 1.15 : 1.0)), 18, 250);
-        var midAlpha = (byte)Math.Clamp((int)Math.Round((isDark ? 34 : 90) * intensity), 8, 120);
-        var tailAlpha = (byte)Math.Clamp((int)Math.Round((isDark ? 110 : 185) * intensity), 14, 220);
+        // 3. Concentric inner directional Fresnel specular rim (sits cleanly inside outer hairline).
+        //    When boosted (focused input card with an accent focus ring), step back slightly so the accent border stays crisp.
+        var rimInset = 1.25;
+        var rimRect = rect.Deflate(rimInset);
+        var rimRadius = Math.Max(0, radius - rimInset);
+        var focusScale = boosted ? 0.65 : 1.0;
+
+        var peakAlpha = (byte)Math.Clamp((int)Math.Round((isDark ? 108 : 215) * intensity * focusScale), 12, 235);
+        var upperMidAlpha = (byte)Math.Clamp((int)Math.Round((isDark ? 28 : 96) * intensity * focusScale), 5, 115);
+        var lowerMidAlpha = (byte)Math.Clamp((int)Math.Round((isDark ? 18 : 62) * intensity * focusScale), 4, 80);
+        var tailAlpha = (byte)Math.Clamp((int)Math.Round((isDark ? 66 : 162) * intensity * focusScale), 10, 190);
 
         var fresnelBrush = new LinearGradientBrush
         {
@@ -185,34 +203,36 @@ public sealed class ThemeGlassRimOverlay : Control
             GradientStops =
             [
                 new GradientStop(Color.FromArgb(peakAlpha, 255, 255, 255), 0.00),
-                new GradientStop(Color.FromArgb(midAlpha, 255, 255, 255), 0.34),
-                new GradientStop(Color.FromArgb((byte)(midAlpha / 2), 255, 255, 255), 0.64),
+                new GradientStop(Color.FromArgb(upperMidAlpha, 255, 255, 255), 0.30),
+                new GradientStop(Color.FromArgb(lowerMidAlpha, 255, 255, 255), 0.66),
                 new GradientStop(Color.FromArgb(tailAlpha, 255, 255, 255), 1.00),
             ],
         };
-        var rimThickness = boosted ? 1.5 : 1.2;
-        var fresnelPen = new Pen(fresnelBrush, rimThickness);
-        context.DrawRectangle(null, fresnelPen, new RoundedRect(rect.Deflate(0.5), Math.Max(0, radius - 0.5)));
+        var fresnelPen = new Pen(fresnelBrush, 1.0);
+        context.DrawRectangle(null, fresnelPen, new RoundedRect(rimRect, rimRadius));
 
-        // 4. Optional cursor-following specular glint along the glass rim (event-driven, zero timer).
+        // 4. Optional aspect-aware cursor-following specular glint along the inner Fresnel rim (event-driven, zero timer).
         if (pointerNorm is { } pt)
         {
-            var glintAlpha = (byte)Math.Clamp((int)Math.Round((isDark ? 215 : 255) * intensity), 24, 255);
+            var glintAlpha = (byte)Math.Clamp((int)Math.Round((isDark ? 150 : 235) * intensity * focusScale), 16, 245);
+            const double targetRadiusPx = 150.0;
+            var rx = Math.Clamp(targetRadiusPx / Math.Max(1.0, rect.Width), 0.14, 0.55);
+            var ry = Math.Clamp(targetRadiusPx / Math.Max(1.0, rect.Height), 0.14, 0.55);
             var glintBrush = new RadialGradientBrush
             {
                 Center = new RelativePoint(pt.X, pt.Y, RelativeUnit.Relative),
                 GradientOrigin = new RelativePoint(pt.X, pt.Y, RelativeUnit.Relative),
-                RadiusX = new RelativeScalar(0.42, RelativeUnit.Relative),
-                RadiusY = new RelativeScalar(0.85, RelativeUnit.Relative),
+                RadiusX = new RelativeScalar(rx, RelativeUnit.Relative),
+                RadiusY = new RelativeScalar(ry, RelativeUnit.Relative),
                 GradientStops =
                 [
                     new GradientStop(Color.FromArgb(glintAlpha, 255, 255, 255), 0.0),
-                    new GradientStop(Color.FromArgb((byte)(glintAlpha / 4), 255, 255, 255), 0.52),
+                    new GradientStop(Color.FromArgb((byte)(glintAlpha / 4), 255, 255, 255), 0.48),
                     new GradientStop(Color.FromArgb(0, 255, 255, 255), 1.0),
                 ],
             };
-            var glintPen = new Pen(glintBrush, boosted ? 1.75 : 1.45);
-            context.DrawRectangle(null, glintPen, new RoundedRect(rect.Deflate(0.5), Math.Max(0, radius - 0.5)));
+            var glintPen = new Pen(glintBrush, 1.25);
+            context.DrawRectangle(null, glintPen, new RoundedRect(rimRect, rimRadius));
         }
     }
 }

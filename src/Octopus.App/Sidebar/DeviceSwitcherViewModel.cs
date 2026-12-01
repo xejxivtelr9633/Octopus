@@ -9,6 +9,8 @@ using Octopus.App.Services;
 using Octopus.App.Shell;
 using Octopus.Core.Projects;
 using Octopus.Remote.Client;
+using Octopus.Remote.Relay;
+using Octopus.Remote.Security;
 using Octopus.Ssh;
 using Octopus.Storage;
 using TKCode.Arc.Icons.Lucide;
@@ -32,7 +34,14 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
     private readonly RemoteProjects? _remoteProjects;
     private readonly ISshHostCatalog? _sshCatalog;
     private readonly ISettingsStore? _settings;
+    private readonly RelayAccess? _relay;
     private readonly CloudAutoStartService? _cloud;
+    private static readonly TimeSpan AccountDevicesCacheLifetime = TimeSpan.FromSeconds(15);
+    private IReadOnlyList<RelayDevice> _accountDevices = [];
+    private string? _accountDevicesAccountId;
+    private DateTimeOffset _accountDevicesFetchedAt;
+    private bool _accountDevicesLoading;
+    private int _accountDevicesGeneration;
 
     public DeviceSwitcherViewModel(
         IProjectService projects,
@@ -44,7 +53,8 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
         RemoteProjects? remoteProjects = null,
         ISshHostCatalog? sshCatalog = null,
         ISettingsStore? settings = null,
-        CloudAutoStartService? cloud = null)
+        CloudAutoStartService? cloud = null,
+        RelayAccess? relay = null)
     {
         _projects = projects;
         _dialogs = dialogs;
@@ -56,6 +66,7 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
         _sshCatalog = sshCatalog;
         _settings = settings;
         _cloud = cloud;
+        _relay = relay;
 
         _projects.Changed += OnProjectsChanged;
         _activity?.Changed += OnActivityChanged;
@@ -65,6 +76,7 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
             _remoteRuntime.Hosts.Changed += OnRemoteHostsChanged;
         }
         _cloud?.Changed += OnCloudChanged;
+        _relay?.Changed += OnRelayChanged;
         _sshCatalog?.Changed += OnSshCatalogChanged;
         _lastDeviceName = _settings?.Current.Remote.DeviceName ?? "";
         _settings?.Changed += OnSettingsChanged;
@@ -93,6 +105,13 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
 
     private void OnCloudChanged() => UiContext.Run(Rebuild);
 
+    private void OnRelayChanged() => UiContext.Run(() =>
+    {
+        _accountDevicesFetchedAt = default;
+        _accountDevicesGeneration++;
+        Rebuild();
+    });
+
     private void OnLanguageChanged(object? sender, LanguageChangedEventArgs e) => UiContext.Run(Rebuild);
 
     public void Dispose()
@@ -105,9 +124,11 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
             _remoteRuntime.Hosts.Changed -= OnRemoteHostsChanged;
         }
         _sshCatalog?.Changed -= OnSshCatalogChanged;
+        _relay?.Changed -= OnRelayChanged;
         _settings?.Changed -= OnSettingsChanged;
         ArcLanguage.Changed -= OnLanguageChanged;
         _cloud?.Changed -= OnCloudChanged;
+        OwnerAccount = null;
     }
 
     public ObservableCollection<DeviceEntryViewModel> LocalDevices { get; } = [];
@@ -116,8 +137,69 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
     public ObservableCollection<DeviceEntryViewModel> AllDevices { get; } = [];
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CurrentBadgeTip), nameof(ShowDeviceHeader), nameof(ShowOfflineBanner), nameof(OfflineBannerTitle))]
+    [NotifyPropertyChangedFor(nameof(CurrentBadgeTip), nameof(ShowDeviceHeader), nameof(ShowOfflineBanner), nameof(OfflineBannerTitle),
+        nameof(BadgeOffline), nameof(BadgeConnecting), nameof(BadgeSsh), nameof(BadgeOnline))]
     public partial DeviceEntryViewModel CurrentDevice { get; private set; } = null!;
+
+    private Octopus.App.Account.AccountViewModel? _account;
+
+    /// <summary>
+    /// The signed-in account that owns this device list. The rail badge folds the account into the device avatar
+    /// (a corner avatar plus one merged status dot), so the shell hands the account over after construction.
+    /// </summary>
+    public Octopus.App.Account.AccountViewModel? OwnerAccount
+    {
+        get => _account;
+        set
+        {
+            if (ReferenceEquals(_account, value)) return;
+            _account?.PropertyChanged -= OnAccountPropertyChanged;
+            _account = value;
+            _account?.PropertyChanged += OnAccountPropertyChanged;
+            NotifyBadgeStatus();
+        }
+    }
+
+    private void OnAccountPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is null
+            or nameof(Octopus.App.Account.AccountViewModel.IsSignedIn)
+            or nameof(Octopus.App.Account.AccountViewModel.IsRelayConnecting)
+            or nameof(Octopus.App.Account.AccountViewModel.IsRelayOnline)
+            or nameof(Octopus.App.Account.AccountViewModel.SignInEnded)
+            or nameof(Octopus.App.Account.AccountViewModel.AccountInitial)
+            or nameof(Octopus.App.Account.AccountViewModel.AccountName))
+        {
+            NotifyBadgeStatus();
+        }
+    }
+
+    private void NotifyBadgeStatus()
+    {
+        OnPropertyChanged(nameof(BadgeOffline));
+        OnPropertyChanged(nameof(BadgeConnecting));
+        OnPropertyChanged(nameof(BadgeSsh));
+        OnPropertyChanged(nameof(BadgeOnline));
+        OnPropertyChanged(nameof(ShowAccountCorner));
+        OnPropertyChanged(nameof(ShowAccountEndedCorner));
+        OnPropertyChanged(nameof(ShowChevronCorner));
+        OnPropertyChanged(nameof(CurrentBadgeTip));
+    }
+
+    // One merged dot for the rail badge: the worst of the current device's connection and the account's relay link.
+    // A relay that is simply switched off is a choice, not a fault, so it never downgrades the dot. The relay is this computer's
+    // own host link, so it only colours the dot while the local device is the current one.
+    private bool AccountRelayConnecting =>
+        _account is { IsSignedIn: true, IsRelayConnecting: true } && CurrentDevice is { IsLocal: true };
+    public bool BadgeOffline => CurrentDevice is { IsOffline: true };
+    public bool BadgeConnecting => !BadgeOffline && (CurrentDevice is { IsConnecting: true } || AccountRelayConnecting);
+    public bool BadgeSsh => !BadgeOffline && !BadgeConnecting && CurrentDevice is { IsSshStatus: true };
+    public bool BadgeOnline => !BadgeOffline && !BadgeConnecting && !BadgeSsh;
+
+    /// <summary>The signed-in account's initial rides on the badge's lower-left corner.</summary>
+    public bool ShowAccountCorner => _account is { IsSignedIn: true };
+    public bool ShowAccountEndedCorner => _account is { ShowEndedCapsule: true };
+    public bool ShowChevronCorner => !ShowAccountCorner && !ShowAccountEndedCorner;
 
     [ObservableProperty] public partial bool HasRemoteDevices { get; private set; }
     [ObservableProperty] public partial bool HasSshDevices { get; private set; }
@@ -178,6 +260,10 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
                 CurrentDevice.Name,
                 CurrentDevice.StatusText,
                 CurrentDevice.ProjectCountText);
+            if (_account is { IsSignedIn: true } account)
+            {
+                tip += "\n" + account.CapsuleTooltip;
+            }
             if (HasOtherWaiting)
             {
                 tip += "\n" + AppLangResources.Format(AppLangResourceKind.DeviceOtherWaitingTip, OtherWaitingCount);
@@ -219,6 +305,13 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
         RemoteDevices.Clear();
         SshDevices.Clear();
         AllDevices.Clear();
+        var accountId = _relay?.Account?.Id;
+        if ((accountId is null || accountId != _accountDevicesAccountId) && _accountDevices.Count != 0)
+        {
+            _accountDevices = [];
+            _accountDevicesAccountId = null;
+        }
+        RefreshAccountDevices();
 
         // 1. This computer (Local)
         var localEntry = BuildLocalDevice(activeKey);
@@ -230,6 +323,9 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
         // 2. Paired remote Octopus hosts + account's Cloud computer (even when hibernated or before initial pairing)
         var cloudMachine = _cloud?.Machine;
         var cloudDeviceId = cloudMachine?.DeviceId;
+        var accountDevicesById = _accountDevices
+            .Where(device => !device.Current && device.Kind is not ("phone" or "cloud"))
+            .ToDictionary(device => device.Id, StringComparer.Ordinal);
         var remoteIds = new Dictionary<string, string>(StringComparer.Ordinal);
         if (!string.IsNullOrWhiteSpace(cloudDeviceId))
         {
@@ -256,12 +352,30 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
         {
             remoteIds[activeRemote] = _remoteRuntime?.HostName(activeRemote) ?? activeRemote;
         }
+        var renderedRemoteIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var (hostId, name) in remoteIds
             .OrderByDescending(kv => string.Equals(kv.Key, cloudDeviceId, StringComparison.Ordinal))
             .ThenBy(kv => kv.Value, StringComparer.CurrentCultureIgnoreCase))
         {
             var isCloud = string.Equals(hostId, cloudDeviceId, StringComparison.Ordinal);
+            var isPaired = _remoteRuntime?.Hosts.Peers.Any(peer => peer.Id == hostId) == true;
+            if (!isCloud && !isPaired && accountDevicesById.ContainsKey(hostId))
+            {
+                continue;
+            }
             var entry = BuildRemoteDevice(hostId, name, activeKey, isCloud ? cloudMachine : null);
+            renderedRemoteIds.Add(hostId);
+            RemoteDevices.Add(entry);
+            AllDevices.Add(entry);
+        }
+
+        // Same-account computers that are not paired yet. Phones cannot be switched to; Cloud is already first-class above.
+        foreach (var device in accountDevicesById.Values
+            .Where(device => !renderedRemoteIds.Contains(device.Id))
+            .OrderByDescending(device => device.Online)
+            .ThenBy(device => device.Name, StringComparer.CurrentCultureIgnoreCase))
+        {
+            var entry = BuildAccountDevice(device, activeKey);
             RemoteDevices.Add(entry);
             AllDevices.Add(entry);
         }
@@ -331,6 +445,119 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
         }
         OtherWaitingCount = otherWaiting;
         HasOtherWorking = otherWorking;
+    }
+
+    private void RefreshAccountDevices(bool force = false)
+    {
+        if (_relay?.Account is null || _accountDevicesLoading)
+        {
+            return;
+        }
+        if (!force && _accountDevicesFetchedAt != default && DateTimeOffset.UtcNow - _accountDevicesFetchedAt < AccountDevicesCacheLifetime)
+        {
+            return;
+        }
+
+        _accountDevicesLoading = true;
+        var generation = ++_accountDevicesGeneration;
+        _ = LoadAccountDevicesAsync(generation);
+    }
+
+    private async Task LoadAccountDevicesAsync(int generation)
+    {
+        IReadOnlyList<RelayDevice>? devices = null;
+        try
+        {
+            var endpoint = await _relay!.GetAsync().ConfigureAwait(false);
+            if (endpoint is not null)
+            {
+                try
+                {
+                    devices = await RelayAccountClient.ListDevicesAsync(endpoint).ConfigureAwait(false);
+                }
+                catch (RelayException e) when (e.Failure == RelayFailure.Unauthorized)
+                {
+                    endpoint = await _relay.GetAsync(fresh: true).ConfigureAwait(false);
+                    if (endpoint is not null)
+                    {
+                        devices = await RelayAccountClient.ListDevicesAsync(endpoint).ConfigureAwait(false);
+                    }
+                }
+            }
+        }
+        catch (Exception e) when (e is RelayException or IOException or OperationCanceledException)
+        {
+            // The cached list stays; the next opening of the switcher tries again after the short cache lifetime.
+        }
+
+        UiContext.Run(() =>
+        {
+            if (generation != _accountDevicesGeneration)
+            {
+                _accountDevicesLoading = false;
+                Rebuild();
+                return;
+            }
+            _accountDevicesLoading = false;
+            _accountDevicesFetchedAt = DateTimeOffset.UtcNow;
+            if (devices is not null)
+            {
+                _accountDevices = devices;
+                _accountDevicesAccountId = _relay?.Account?.Id;
+            }
+            Rebuild();
+        });
+    }
+
+    private DeviceEntryViewModel BuildAccountDevice(RelayDevice device, string activeKey)
+    {
+        var key = DeviceKeys.Remote(device.Id);
+        var custom = _projects.GetDeviceAppearance(key);
+        var (waiting, working, done) = ActivityOf(key);
+        var count = _projects.Projects.Count(p => DeviceKeys.Matches(p, key));
+        var isCloud = device.Kind == "cloud";
+        var colorIndex = isCloud ? 2 : Math.Abs(StringComparer.Ordinal.GetHashCode(device.Id)) % (ProjectService.Palette.Length - 1) + 1;
+        var statusText = !device.Online
+            ? AppLangResources.Get(AppLangResourceKind.DeviceStatusOffline)
+            : device.PasswordAccess
+                ? AppLangResources.Get(AppLangResourceKind.AccountDevicesEnterPassword)
+                : AppLangResources.Get(AppLangResourceKind.SettingsRemoteHostsPair);
+        var subtitleParts = new List<string>();
+        if (device.Platform is { Length: > 0 } platform)
+        {
+            subtitleParts.Add(platform);
+        }
+        subtitleParts.Add(AppLangResources.Get(AppLangResourceKind.SettingsRemoteHostsViaRelay));
+        if (!device.Online)
+        {
+            subtitleParts.Add(string.Format(
+                AppLangResources.Get(AppLangResourceKind.AccountDevicesLastActive),
+                device.LastSeenAt.LocalDateTime.ToString("yyyy-MM-dd HH:mm")));
+        }
+
+        return new DeviceEntryViewModel(
+            key: key,
+            kind: ProjectLocationKind.Remote,
+            targetId: device.Id,
+            name: device.Name,
+            subtitle: string.Join(" · ", subtitleParts),
+            statusText: statusText,
+            status: device.Online ? DeviceConnectionStatus.Online : DeviceConnectionStatus.Offline,
+            isCurrent: string.Equals(activeKey, key, StringComparison.Ordinal),
+            customAppearance: custom,
+            defaultColor: ProjectService.Palette[colorIndex],
+            defaultIcon: isCloud ? LucideIconKind.Cloud : LucideIconKind.Monitor,
+            image: _icons?.Load(custom?.Image),
+            projectCount: count,
+            waitingCount: waiting,
+            isWorking: working,
+            isDone: done,
+            select: SelectDevice,
+            changeIcon: ChangeDeviceIconAsync,
+            isCloud: isCloud,
+            requiresPassword: device.Online && device.PasswordAccess,
+            needsPairing: device.Online && !device.PasswordAccess,
+            isAccountDevice: true);
     }
 
     private DeviceEntryViewModel BuildLocalDevice(string activeKey)
@@ -503,6 +730,21 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
 
     public void SelectDevice(DeviceEntryViewModel device)
     {
+        if (device.IsAccountDevice)
+        {
+            if (device.RequiresPassword)
+            {
+                CloseRequested?.Invoke(this, EventArgs.Empty);
+                _ = AccessAccountDeviceAsync(device);
+            }
+            else if (device.NeedsPairing)
+            {
+                CloseRequested?.Invoke(this, EventArgs.Empty);
+                _navigator.OpenSettings("remote-hosts");
+            }
+            return;
+        }
+
         CloseRequested?.Invoke(this, EventArgs.Empty);
         _projects.SetActiveDevice(device.Key);
         if (device is { IsCloud: true, TargetId: { } cloudHostId })
@@ -520,6 +762,55 @@ public sealed partial class DeviceSwitcherViewModel : ObservableObject, IDisposa
         if (device is { IsRemote: true, IsOffline: true, TargetId: { } hostId } && _remoteProjects is not null)
         {
             _ = _remoteProjects.ConnectQuietlyAsync(hostId);
+        }
+    }
+
+    private async Task AccessAccountDeviceAsync(DeviceEntryViewModel device)
+    {
+        if (_remoteRuntime is null || device.TargetId is not { } hostId)
+        {
+            return;
+        }
+
+        string? error = null;
+        while (true)
+        {
+            var password = await _dialogs.AskAccessPasswordAsync(device.Name, error);
+            if (password is null)
+            {
+                return;
+            }
+            try
+            {
+                await _remoteRuntime.AccessWithPasswordAsync(hostId, password);
+                if (_remoteProjects is not null)
+                {
+                    await _remoteProjects.ImportHostProjectsAsync(hostId);
+                }
+                _projects.SetActiveDevice(device.Key);
+                _accountDevicesFetchedAt = default;
+                Rebuild();
+                return;
+            }
+            catch (HandshakeException e)
+            {
+                error = AppLangResources.Get(e.Status switch
+                {
+                    HandshakeStatus.WrongPassword => AppLangResourceKind.AccountDevicesWrongPassword,
+                    HandshakeStatus.PasswordLocked => AppLangResourceKind.AccountDevicesLocked,
+                    HandshakeStatus.PairingClosed => AppLangResourceKind.AccountDevicesPasswordOff,
+                    _ when e.Failure == HandshakeFailure.WrongPeer => AppLangResourceKind.AccountDevicesNotVerified,
+                    _ => AppLangResourceKind.AccountDevicesRefused,
+                });
+            }
+            catch (ArgumentException)
+            {
+                error = AppLangResources.Get(AppLangResourceKind.AccountDevicesPasswordInvalid);
+            }
+            catch (IOException e)
+            {
+                error = string.Format(AppLangResources.Get(AppLangResourceKind.AccountDevicesUnreachable), e.Message);
+            }
         }
     }
 

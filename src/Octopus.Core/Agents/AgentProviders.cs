@@ -149,6 +149,10 @@ public sealed class ModelProviderRecord
     public bool AllowRemoteTunnel { get; set; } = true;
     /// <summary>When false (default), injects <c>CLAUDE_CODE_AUTO_MODE_SERVER=0</c> for Claude Code to suppress incompatible gateway warnings in Auto Mode; enable only if the provider supports Anthropic server-side safeguards pass-through.</summary>
     public bool EnableAutoModeServer { get; set; }
+    /// <summary>Optional external identifier supplied by a third-party platform (e.g. New API) to match re-imports.</summary>
+    public string? ExternalId { get; set; }
+    /// <summary>Optional import source tag (e.g. <c>new-api</c>, <c>deep-link</c>) for display and conflict hints.</summary>
+    public string? Source { get; set; }
     public List<ManagedModelSpec> Models { get; set; } = [];
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? ModelsSyncedAt { get; set; }

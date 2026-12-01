@@ -26,8 +26,9 @@ internal static class PlatformRegistration
         if (FixedAppPaths.FromEnvironment() is { } paths)
         {
             services.Replace(ServiceDescriptor.Singleton<IAppPaths>(paths));
-            // An isolated instance must not overwrite the primary install's OS login item.
+            // An isolated instance must not overwrite the primary install's OS login item or share its OS keychain secrets.
             services.Replace(ServiceDescriptor.Singleton<IAutoStartService, NoAutoStartService>());
+            services.Replace(ServiceDescriptor.Singleton<ISecretStore, NoSecretStore>());
         }
 #if DEBUG
         // Development runs (`dotnet run`) must not register bin/Debug apphosts into OS login items unless opted in.

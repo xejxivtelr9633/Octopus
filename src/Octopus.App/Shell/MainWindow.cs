@@ -38,6 +38,7 @@ public class MainWindow : ArcWindow
     private bool _shutDown;
     private bool _userCloseRequested;
     private bool _updatingGlass;
+    private (bool Native, bool Active, bool ReduceTransparency, bool ReduceMotion)? _pushedGlassRuntime;
 
     public MainWindow()
     {
@@ -66,8 +67,11 @@ public class MainWindow : ArcWindow
         PluginThemes.ActiveEffectsChanged += OnThemeEffectsChanged;
         Closed += (_, _) =>
         {
+            StartupTrace.Log("window:closed");
             _theme.DensityChanged -= OnDensityChanged;
             PluginThemes.ActiveEffectsChanged -= OnThemeEffectsChanged;
+            Workspace.ProjectDockController.SetWindowSpinState(visible: true, active: true);
+            Common.CalmActivityIndicator.SetWindowState(visible: true, active: true);
         };
 
         AppHost.Get<IWindowAccessor>().Window = this;
@@ -80,18 +84,27 @@ public class MainWindow : ArcWindow
         AddHandler(PointerPressedEvent, OnAnyPointerPressed, Avalonia.Interactivity.RoutingStrategies.Tunnel);
         // A press in the top row that no tab, button or field took moves the window.
         AddHandler(PointerPressedEvent, OnTopRowPressed, Avalonia.Interactivity.RoutingStrategies.Bubble);
-        Opened += (_, _) => ApplyWindowGlass();
+        Opened += (_, _) =>
+        {
+            StartupTrace.Log("window:opened");
+            ApplyWindowGlass();
+            SyncWindowSpinState();
+        };
         Activated += (_, _) =>
         {
+            CrashBreadcrumbs.Record("window:activated");
             _shell.StarPrompt.SetWindowState(true, Bounds.Width);
             _shell.CoWorkPrompt.SetWindowState(true, Bounds.Width);
             ApplyWindowGlass();
+            SyncWindowSpinState();
         };
         Deactivated += (_, _) =>
         {
+            CrashBreadcrumbs.Record("window:deactivated");
             _shell.StarPrompt.SetWindowState(false, Bounds.Width);
             _shell.CoWorkPrompt.SetWindowState(false, Bounds.Width);
             ApplyWindowGlass();
+            SyncWindowSpinState();
         };
         SizeChanged += (_, e) =>
         {
@@ -144,10 +157,12 @@ public class MainWindow : ArcWindow
             }
 
             var chrome = PluginThemes.CurrentChrome;
+            var hasSpecularRim = glass?.SpecularRim is { Enabled: true, Intensity: > 0.001 };
             Classes.Set("glass-theme", glass is not null);
             Classes.Set("glass-dark", glass is not null && isDark);
             Classes.Set("glass-light", glass is not null && !isDark);
             Classes.Set("glass-inactive", glass is not null && !IsActive);
+            Classes.Set("glass-specular-rim", hasSpecularRim);
             Classes.Set("chrome-floating-islands", chrome?.Layout == ThemeChromeLayout.FloatingIslands);
             Classes.Set("chrome-tab-pill", chrome?.TabStyle == ThemeTabStyle.Pill);
             Classes.Set("chrome-input-pill", chrome?.InputStyle == ThemeInputStyle.Pill);
@@ -157,7 +172,13 @@ public class MainWindow : ArcWindow
             var nativeMaterial = actualNative ? ToWindowGlassMaterial(glass!.Material) : WindowGlassMaterial.None;
             _windowGlass.Apply(handle, nativeMaterial, isDark);
 
-            PluginThemes.UpdateWindowGlassRuntime(actualNative, IsActive, a11y.ReduceTransparency, a11y.ReduceMotion);
+            var runtime = (actualNative, IsActive, a11y.ReduceTransparency, a11y.ReduceMotion);
+            if (_pushedGlassRuntime != runtime)
+            {
+                _pushedGlassRuntime = runtime;
+                CrashBreadcrumbs.Record("window:glass", $"native={actualNative} active={IsActive} dark={isDark}");
+                PluginThemes.UpdateWindowGlassRuntime(actualNative, IsActive, a11y.ReduceTransparency, a11y.ReduceMotion);
+            }
         }
         finally
         {
@@ -181,9 +202,16 @@ public class MainWindow : ArcWindow
             ApplyWindowGlass();
             return;
         }
+        if (e.Property == IsVisibleProperty)
+        {
+            SyncWindowSpinState();
+            return;
+        }
         if (e.Property == WindowStateProperty)
         {
+            StartupTrace.Log("window:state", WindowState.ToString());
             _shell.SetFullScreen(WindowState == WindowState.FullScreen);
+            SyncWindowSpinState();
             if (WindowState == WindowState.Minimized)
             {
                 TrimGraphicsCaches();
@@ -191,13 +219,22 @@ public class MainWindow : ArcWindow
         }
     }
 
+    private void SyncWindowSpinState()
+    {
+        var visible = IsVisible && WindowState != WindowState.Minimized;
+        Workspace.ProjectDockController.SetWindowSpinState(visible: visible, active: IsActive);
+        Common.CalmActivityIndicator.SetWindowState(visible: visible, active: IsActive);
+    }
+
     private static void TrimGraphicsCaches()
     {
         try
         {
+            StartupTrace.Log("skia:purge-resource-cache:begin");
             // Release GPU/bitmap resource cache while hidden/minimized, but preserve the Skia font cache
             // so restoring the window never hitches re-rasterizing every UI/terminal glyph.
             SKGraphics.PurgeResourceCache();
+            StartupTrace.Log("skia:purge-resource-cache:end");
         }
         catch (Exception)
         {
@@ -214,13 +251,20 @@ public class MainWindow : ArcWindow
     private void OnKeyDown(object? sender, KeyEventArgs e)
     {
         _shell.StarPrompt.NotifyUserInput();
+        if (e.Key == Key.Escape && _shell.QuickJump.IsOpen)
+        {
+            _shell.QuickJump.Close();
+            _shell.Workspace.FocusActive();
+            e.Handled = true;
+            return;
+        }
         if (e.Key == Key.Escape && _shell.Account.IsSignInDialogOpen)
         {
             _shell.Account.CloseSignInDialogCommand.Execute(null);
             e.Handled = true;
             return;
         }
-        if (_keymap.Match(e) is { } command)
+        if (!_keymap.IsCaptureSuspended && _keymap.Match(e) is { } command)
         {
             e.Handled = true;
             _shell.Execute(command);
@@ -264,6 +308,7 @@ public class MainWindow : ArcWindow
     protected override async void OnClosing(WindowClosingEventArgs e)
     {
         base.OnClosing(e);
+        StartupTrace.Log("window:closing", $"reason={e.CloseReason} programmatic={e.IsProgrammatic}");
         if (_shutDown)
         {
             return;

@@ -78,6 +78,7 @@ public static class PluginStrings
     public static string MarketEmpty => PluginText.Get("没有找到匹配的插件。", "No matching plugins found in the marketplace.");
     public static string MarketEmptyHint => PluginText.Get("试试更换关键词、清空筛选条件，或刷新插件市场。", "Try another keyword, reset filters, or refresh the marketplace.");
     public static string MarketResetFilters => PluginText.Get("重置筛选条件", "Reset filters");
+    public static string MarketLoadMore => PluginText.Get("加载更多", "Load more");
     public static string MarketFeaturedHeading => PluginText.Get("编辑精选", "Featured");
     public static string MarketFeaturedHint => PluginText.Get("高频装机推荐", "Recommended picks");
     public static string MarketAllHeading => PluginText.Get("全部插件", "All plugins");

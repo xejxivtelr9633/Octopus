@@ -28,23 +28,24 @@ public sealed class ProjectDockController : IDisposable
     private readonly HashSet<string> _diffKeys = [];
     /// <summary>The items whose tab was closed while they keep running (<see cref="ProjectItem.TabClosed"/>): no pane.</summary>
     private readonly HashSet<string> _hidden = [];
+    /// <summary>Background tabs whose heavy control/ViewModel creation is deferred until the tab becomes visible.</summary>
+    private readonly HashSet<string> _deferredPaneIds = new(StringComparer.Ordinal);
+    /// <summary>Hidden <see cref="AgentGui.AgentGuiTabView"/> tabs kept warm for instant switching (oldest first).</summary>
+    private readonly List<string> _warmHiddenAgentIds = [];
+    private const int MaxWarmHiddenAgentViews = 2;
+    private static readonly TimeSpan InactiveProjectDetachDelay = TimeSpan.FromSeconds(5);
+    private DispatcherTimer? _inactiveDetachTimer;
     private bool _syncing;
     private bool _disposed;
     private int _activateVersion;
     private readonly Activity.IItemActivityService? _activity;
-    /// <summary>
-    /// Turns the loading ring of the tabs whose agent is working; runs only while there is one. It ticks at display rate
-    /// and takes the angle from the clock, not from a tick count: a tick that comes late (an agent printing fast keeps
-    /// the UI thread busy) then skips ahead instead of slowing the ring down. At Render priority, so output being drawn
-    /// does not starve it.
-    /// </summary>
-    private readonly DispatcherTimer _spin = new(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(1000.0 / 30) };
-    private readonly System.Diagnostics.Stopwatch _spinClock = new();
-    /// <summary>One turn, as long as Arc's spinner in the sidebar takes, so the two rings turn alike.</summary>
-    private const double SpinTurnMs = 700;
-    private const int SpinFrameCount = 120;
-    private int _spinFrame;
     private readonly bool _loading;
+
+    internal static void SetWindowSpinState(bool visible, bool active)
+    {
+        _ = active;
+        TabSpinnerMotion.SetWindowState(visible);
+    }
 
     public ProjectDockController(
         Project project,
@@ -57,7 +58,6 @@ public sealed class ProjectDockController : IDisposable
     {
         _activity = activity;
         _activity?.Changed += OnActivityChanged;
-        _spin.Tick += OnSpinTick;
         _project = project;
         _projects = projects;
         _registry = registry;
@@ -70,7 +70,7 @@ public sealed class ProjectDockController : IDisposable
             FloatingMode = DockFloatingMode.Disabled,
             EmptyDocumentContent = emptyContent,
             Workspace = new DockWorkspace { Root = new DockDocumentArea() },
-            PaneResolver = id => _project.Items.FirstOrDefault(i => i.Id == id) is { TabClosed: false } item ? PaneOf(item) : null,
+            PaneResolver = id => _project.Items.FirstOrDefault(i => i.Id == id) is { TabClosed: false } item ? PaneOf(item, deferContent: _loading) : null,
         };
 
         _loading = true;
@@ -81,7 +81,7 @@ public sealed class ProjectDockController : IDisposable
                 _hidden.Add(item.Id);
                 continue;
             }
-            PaneOf(item);
+            PaneOf(item, deferContent: true);
         }
         if (project.DockLayout is { Length: > 0 } json)
         {
@@ -95,6 +95,7 @@ public sealed class ProjectDockController : IDisposable
         {
             Layout.ActivePane = activePane;
         }
+        HydrateVisiblePanes();
         _loading = false;
 
         Layout.LayoutChanged += OnLayoutChanged;
@@ -103,8 +104,6 @@ public sealed class ProjectDockController : IDisposable
         Layout.PaneClosed += OnPaneClosed;
         _projects.Changed += OnProjectsChanged;
     }
-
-    private void OnSpinTick(object? sender, EventArgs e) => Spin();
 
     private void OnLayoutChanged(object? sender, EventArgs e)
     {
@@ -208,7 +207,6 @@ public sealed class ProjectDockController : IDisposable
         {
             Id = key,
             Title = (control.DataContext as DiffTabViewModel)?.Title ?? System.IO.Path.GetFileName(request.Path),
-            Icon = ArcIcons.FileText,
             CanFloat = false,
             Content = control,
         };
@@ -251,8 +249,7 @@ public sealed class ProjectDockController : IDisposable
         _disposed = true;
         _active = false;
         ++_activateVersion;
-        _spin.Stop();
-        _spin.Tick -= OnSpinTick;
+        StopInactiveDetachTimer();
         Layout.LayoutChanged -= OnLayoutChanged;
         Layout.ActivePaneChanged -= OnActivePaneChanged;
         Layout.PaneClosing -= OnPaneClosing;
@@ -274,6 +271,8 @@ public sealed class ProjectDockController : IDisposable
         }
         _panes.Clear();
         _hidden.Clear();
+        _deferredPaneIds.Clear();
+        _warmHiddenAgentIds.Clear();
         _pendingRelease.Clear();
         _paneCleanups.Clear();
     }
@@ -308,68 +307,189 @@ public sealed class ProjectDockController : IDisposable
 
     private void FocusInLayout(DockPane pane, bool focusContent)
     {
+        EnsurePaneContent(pane);
         _syncing = true;
         try { Layout.Activate(pane); }
         finally { _syncing = false; }
+        SyncGroupVisibility(pane.Group);
         if (focusContent && !_disposed)
         {
             _registry.Find(pane.Id)?.FocusContent();
         }
     }
 
-    private DockPane PaneOf(ProjectItem item)
+    private static bool IsPaneVisibleInGroup(DockPane pane) =>
+        pane.Group is null || ReferenceEquals(pane.Group.ActivePane, pane);
+
+    private void HydrateVisiblePanes()
     {
-        if (_panes.TryGetValue(item.Id, out var existing))
+        foreach (var pane in _panes.Values)
         {
-            return existing;
+            if (IsPaneVisibleInGroup(pane) || ReferenceEquals(pane, Layout.ActivePane))
+            {
+                EnsurePaneContent(pane);
+            }
+        }
+    }
+
+    private void EnsurePaneContent(DockPane pane)
+    {
+        _warmHiddenAgentIds.Remove(pane.Id);
+        if (!_deferredPaneIds.Remove(pane.Id))
+        {
+            return;
+        }
+        var item = _project.Items.FirstOrDefault(i => i.Id == pane.Id);
+        if (item is null)
+        {
+            return;
         }
         var content = _registry.GetOrCreate(_project, item);
         if (content is ITabContent tabContent)
         {
-            tabContent.SetHostVisible(_active);
+            tabContent.SetHostVisible(_active && IsPaneVisibleInGroup(pane));
+        }
+        pane.Content = content;
+        ShowUnsavedMark(pane, item);
+    }
+
+    private void SyncGroupVisibility(DockGroup? group)
+    {
+        if (group is null || _disposed)
+        {
+            return;
+        }
+        var front = group.ActivePane;
+        for (var i = 0; i < group.Panes.Count; i++)
+        {
+            var member = group.Panes[i];
+            if (ReferenceEquals(member, front))
+            {
+                EnsurePaneContent(member);
+                if (_active)
+                {
+                    _registry.Find(member.Id)?.SetHostVisible(true);
+                }
+            }
+            else if (!_deferredPaneIds.Contains(member.Id))
+            {
+                _registry.Find(member.Id)?.SetHostVisible(false);
+                if (member.Content is AgentGui.AgentGuiTabView)
+                {
+                    TrackHiddenAgentView(member.Id);
+                }
+            }
+        }
+        EvictOverflowHiddenAgentViews();
+    }
+
+    private void TrackHiddenAgentView(string id)
+    {
+        _warmHiddenAgentIds.Remove(id);
+        _warmHiddenAgentIds.Add(id);
+    }
+
+    private void EvictOverflowHiddenAgentViews()
+    {
+        while (_warmHiddenAgentIds.Count > MaxWarmHiddenAgentViews)
+        {
+            var oldestId = _warmHiddenAgentIds[0];
+            _warmHiddenAgentIds.RemoveAt(0);
+            DetachAgentView(oldestId);
+        }
+    }
+
+    private void DetachAgentView(string id)
+    {
+        if (!_panes.TryGetValue(id, out var pane) || pane.Content is not AgentGui.AgentGuiTabView)
+        {
+            return;
+        }
+        if (_active && (IsPaneVisibleInGroup(pane) || ReferenceEquals(pane, Layout.ActivePane)))
+        {
+            return;
+        }
+        if (_paneCleanups.Remove(id, out var unsubscribe))
+        {
+            unsubscribe();
+        }
+        pane.Content = null;
+        _deferredPaneIds.Add(id);
+        _registry.Detach(id);
+    }
+
+    private void ScheduleInactiveProjectDetach()
+    {
+        if (_disposed) return;
+        if (_inactiveDetachTimer is null)
+        {
+            _inactiveDetachTimer = new DispatcherTimer { Interval = InactiveProjectDetachDelay };
+            _inactiveDetachTimer.Tick += OnInactiveDetachTick;
+        }
+        _inactiveDetachTimer.Stop();
+        _inactiveDetachTimer.Start();
+    }
+
+    private void StopInactiveDetachTimer()
+    {
+        if (_inactiveDetachTimer is null) return;
+        _inactiveDetachTimer.Stop();
+        _inactiveDetachTimer.Tick -= OnInactiveDetachTick;
+        _inactiveDetachTimer = null;
+    }
+
+    private void OnInactiveDetachTick(object? sender, EventArgs e)
+    {
+        StopInactiveDetachTimer();
+        if (_active || _disposed) return;
+        _warmHiddenAgentIds.Clear();
+        foreach (var id in _panes.Keys.ToList())
+        {
+            DetachAgentView(id);
+        }
+    }
+
+    private DockPane PaneOf(ProjectItem item, bool deferContent = false)
+    {
+        if (_panes.TryGetValue(item.Id, out var existing))
+        {
+            if (!deferContent)
+            {
+                EnsurePaneContent(existing);
+            }
+            return existing;
+        }
+        Control? content = null;
+        if (deferContent)
+        {
+            _deferredPaneIds.Add(item.Id);
+        }
+        else
+        {
+            content = _registry.GetOrCreate(_project, item);
+            if (content is ITabContent tabContent)
+            {
+                tabContent.SetHostVisible(_active);
+            }
         }
         var pane = new DockPane
         {
             Id = item.Id,
             Title = TitleOf(item, null),
-            Icon = IconOf(item),
+            Icon = CurrentIconOf(item),
             CanFloat = false,
             Content = content,
         };
         _panes[item.Id] = pane;
-        ShowUnsavedMark(pane, item);
+        if (!deferContent)
+        {
+            ShowUnsavedMark(pane, item);
+        }
         return pane;
     }
 
-    private static Geometry IconOf(ProjectItem item) => item.Kind switch
-    {
-        ProjectItemKind.Terminal => ArcIcons.Terminal,
-        // DockPane.Icon is drawn by Arc as a 1.75-unit outline: a filled brand logo turns into a blob at 14 px, so
-        // the tab keeps the generic mark (the sidebar row shows the real logo).
-        ProjectItemKind.Agent => ArcIcons.Sparkles,
-        ProjectItemKind.Plugin => ArcIcons.LayoutGrid,
-        _ => ArcIcons.FileText,
-    };
-
-    /// <summary>
-    /// The loading ring at 120 angles, 3° apart: fine enough that a turn reads as smooth, like Arc's spinner in the
-    /// sidebar. DockPane.Icon is a geometry, not a control, so the tab cannot host that spinner: the ring is turned by
-    /// swapping the icon. ArcGlyph draws an icon in a fixed 24-unit box, not by its bounds, so a frame may sit at any
-    /// angle. Like Arc's spinner, the ring is open for a quarter.
-    /// </summary>
-    private static readonly Geometry[] SpinFrames = Enumerable.Range(0, SpinFrameCount).Select(SpinFrame).ToArray();
-
-    private static Geometry SpinFrame(int index)
-    {
-        const double center = 12, radius = 9;
-        static string Point(double degrees)
-        {
-            var radians = degrees * Math.PI / 180;
-            return FormattableString.Invariant($"{center + radius * Math.Cos(radians):0.###} {center + radius * Math.Sin(radians):0.###}");
-        }
-        var gap = index * 360.0 / SpinFrameCount;
-        return Geometry.Parse($"M{Point(gap + 90)} A{radius} {radius} 0 1 1 {Point(gap)}");
-    }
+    private Geometry? CurrentIconOf(ProjectItem item) =>
+        IsWorking(item.Id) ? TabSpinnerMotion.Icon : IsDone(item.Id) ? ArcIcons.Check : null;
 
     private bool IsDone(string itemId) => _activity?.Of(itemId) == Activity.ItemActivity.Done;
 
@@ -381,13 +501,12 @@ public sealed class ProjectDockController : IDisposable
         {
             return;
         }
-        pane.Icon = IsWorking(itemId) ? SpinFrames[_spinFrame] : IsDone(itemId) ? ArcIcons.Check : IconOf(item);
-        SetSpinning(_panes.Keys.Any(IsWorking));
+        pane.Icon = CurrentIconOf(item);
     }
 
     private bool _active = true;
 
-    /// <summary>Only the project on screen spins its tab rings: a hidden project's tabs are not drawn.</summary>
+    /// <summary>Updates tab content host visibility when switching projects (tab spinners pause automatically when hidden).</summary>
     public void SetActive(bool active)
     {
         if (_active == active) return;
@@ -396,49 +515,41 @@ public sealed class ProjectDockController : IDisposable
         {
             ++_activateVersion;
         }
-        SetSpinning(active && _panes.Keys.Any(IsWorking));
         if (active)
         {
+            StopInactiveDetachTimer();
             foreach (var (id, pane) in _panes)
             {
-                if (IsWorking(id)) pane.Icon = SpinFrames[_spinFrame];
-                _registry.Find(id)?.SetHostVisible(true);
+                if (IsPaneVisibleInGroup(pane) || ReferenceEquals(pane, Layout.ActivePane))
+                {
+                    EnsurePaneContent(pane);
+                    _registry.Find(id)?.SetHostVisible(true);
+                }
+                else if (!_deferredPaneIds.Contains(id))
+                {
+                    _registry.Find(id)?.SetHostVisible(false);
+                }
             }
         }
         else
         {
-            foreach (var id in _panes.Keys)
+            var hasAgentViews = false;
+            foreach (var (id, pane) in _panes)
             {
-                _registry.Find(id)?.SetHostVisible(false);
+                if (!_deferredPaneIds.Contains(id))
+                {
+                    _registry.Find(id)?.SetHostVisible(false);
+                    if (pane.Content is AgentGui.AgentGuiTabView)
+                    {
+                        hasAgentViews = true;
+                    }
+                }
+            }
+            if (hasAgentViews)
+            {
+                ScheduleInactiveProjectDetach();
             }
         }
-    }
-
-    private void SetSpinning(bool on)
-    {
-        on &= _active;
-        if (on == _spin.IsEnabled) return;
-        if (on) _spinClock.Restart();
-        else _spinClock.Stop();
-        _spin.IsEnabled = on;
-    }
-
-    private void Spin()
-    {
-        var frame = (int)(_spinClock.Elapsed.TotalMilliseconds % SpinTurnMs / SpinTurnMs * SpinFrameCount);
-        var turned = frame != _spinFrame;
-        _spinFrame = frame;
-        var any = false;
-        foreach (var (id, pane) in _panes)
-        {
-            if (IsWorking(id))
-            {
-                // A pane that just started working shows the current frame at once; the others change only when the frame does.
-                if (turned || !ReferenceEquals(pane.Icon, SpinFrames[frame])) pane.Icon = SpinFrames[frame];
-                any = true;
-            }
-        }
-        SetSpinning(any);
     }
 
     /// <summary>A file tab with edits that are not saved shows a dot before its title.</summary>
@@ -488,6 +599,11 @@ public sealed class ProjectDockController : IDisposable
 
     private void OnActivePaneChanged(object? sender, DockPaneEventArgs e)
     {
+        if (!_disposed && e.Pane is { } changedPane)
+        {
+            EnsurePaneContent(changedPane);
+            SyncGroupVisibility(changedPane.Group);
+        }
         if (_syncing || _loading || _disposed || !_active || e.Pane is not { } pane)
         {
             return;
@@ -571,6 +687,8 @@ public sealed class ProjectDockController : IDisposable
             return;
         }
         _panes.Remove(pane.Id);
+        _deferredPaneIds.Remove(pane.Id);
+        _warmHiddenAgentIds.Remove(pane.Id);
         CleanupPane(pane.Id, pane);
         if (HidesOnClose(pane.Id))
         {
@@ -587,16 +705,19 @@ public sealed class ProjectDockController : IDisposable
                 }
             }
             finally { _syncing = false; }
+            HydrateVisiblePanes();
             return;
         }
         ScheduleRelease(pane.Id);
         if (_diffKeys.Remove(pane.Id))
         {
+            HydrateVisiblePanes();
             return;
         }
         _syncing = true;
         try { _projects.RemoveItem(pane.Id); }
         finally { _syncing = false; }
+        HydrateVisiblePanes();
     }
 
     private void OnProjectsChanged(object? sender, ProjectChangedEventArgs e)
@@ -653,6 +774,8 @@ public sealed class ProjectDockController : IDisposable
             finally { _syncing = false; }
             if (_panes.Remove(gone))
             {
+                _deferredPaneIds.Remove(gone);
+                _warmHiddenAgentIds.Remove(gone);
                 CleanupPane(gone, pane);
                 if (_project.Items.Any(i => i.Id == gone))
                 {
@@ -684,7 +807,7 @@ public sealed class ProjectDockController : IDisposable
                 _syncing = true;
                 try
                 {
-                    Layout.Open(PaneOf(item), NewTabGroup is { Panes.Count: > 0 } target ? DockTarget.Into(target) : null);
+                    Layout.Open(PaneOf(item, deferContent: false), NewTabGroup is { Panes.Count: > 0 } target ? DockTarget.Into(target) : null);
                 }
                 finally { _syncing = false; }
                 continue;
@@ -692,10 +815,11 @@ public sealed class ProjectDockController : IDisposable
             _syncing = true;
             try
             {
-                Layout.Open(PaneOf(item), NewTabGroup is { Panes.Count: > 0 } group ? DockTarget.Into(group) : null);
+                Layout.Open(PaneOf(item, deferContent: true), NewTabGroup is { Panes.Count: > 0 } group ? DockTarget.Into(group) : null);
                 Layout.Activate(behind);
             }
             finally { _syncing = false; }
         }
+        HydrateVisiblePanes();
     }
 }

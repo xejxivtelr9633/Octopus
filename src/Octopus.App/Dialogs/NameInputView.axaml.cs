@@ -10,12 +10,15 @@ public partial class NameInputView : UserControl
     {
     }
 
-    public NameInputView(string label, string? initial)
+    public NameInputView(string label, string? initial, bool password = false, string? errorText = null)
     {
         InitializeComponent();
         // The label is set here, not in markup, so that nothing rebinds it to another text later.
         NameInput.Label = label;
         NameInput.Text = initial ?? "";
+        if (password) NameInput.PasswordChar = '•';
+        ErrorText.Text = errorText ?? "";
+        ErrorText.IsVisible = !string.IsNullOrEmpty(errorText);
     }
 
     /// <summary>What was typed, trimmed.</summary>

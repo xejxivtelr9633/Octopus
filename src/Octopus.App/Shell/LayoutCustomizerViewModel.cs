@@ -246,7 +246,6 @@ public sealed partial class LayoutCustomizerViewModel : ObservableObject, IDispo
         StatusBarItems.Clear();
         AddStatusBarToggle(WorkbenchLayoutService.StatusItemProject, PluginText.Get("设备与项目上下文", "Device & Project Context"));
         AddStatusBarToggle(WorkbenchLayoutService.StatusItemReady, PluginText.Get("当前模式状态文字", "Status Mode Label"));
-        AddStatusBarToggle(WorkbenchLayoutService.StatusItemRightPanel, PluginText.Get("右侧面板按钮", "Right Panel Button"));
         AddStatusBarToggle(WorkbenchLayoutService.StatusItemSettings, PluginText.Get("设置按钮", "Settings Button"));
         if (_pluginStatusBar is not null)
         {

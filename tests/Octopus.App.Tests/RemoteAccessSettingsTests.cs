@@ -253,6 +253,31 @@ public class RemoteAccessSettingsTests
         Assert.Equal(["ws://192.168.1.50:47600", "ws://10.0.0.8:47600"], selected);
     }
 
+    [Fact]
+    public void Lan_address_selection_preserves_tailscale_alongside_physical_lan_and_filters_other_virtual_adapters()
+    {
+        var candidates = new RemoteHostRuntime.LanCandidate[]
+        {
+            new(IPAddress.Parse("172.17.0.1"), "docker0", "Docker Bridge", NetworkInterfaceType.Ethernet, false),
+            new(IPAddress.Parse("192.168.56.1"), "vboxnet0", "VirtualBox Host-Only", NetworkInterfaceType.Ethernet, false),
+            new(IPAddress.Parse("169.254.10.2"), "en5", "Link Local", NetworkInterfaceType.Ethernet, false),
+            new(IPAddress.Parse("10.8.0.5"), "utun5", "Corporate VPN", NetworkInterfaceType.Tunnel, false),
+            new(IPAddress.Parse("100.100.1.2"), "utun4", "utun4", NetworkInterfaceType.Tunnel, false),
+            new(IPAddress.Parse("192.168.1.50"), "en0", "Wi-Fi", NetworkInterfaceType.Wireless80211, true),
+            new(IPAddress.Parse("10.0.0.8"), "en1", "Ethernet", NetworkInterfaceType.Ethernet, false),
+        };
+
+        var selected = RemoteHostRuntime.SelectLanAddresses(candidates, 47600);
+        Assert.Equal(["ws://192.168.1.50:47600", "ws://10.0.0.8:47600", "ws://100.100.1.2:47600"], selected);
+
+        var tailscaleOnly = RemoteHostRuntime.SelectLanAddresses(
+        [
+            new(IPAddress.Parse("172.17.0.1"), "docker0", "Docker Bridge", NetworkInterfaceType.Ethernet, false),
+            new(IPAddress.Parse("100.64.12.34"), "tailscale0", "Tailscale Tunnel", NetworkInterfaceType.Tunnel, false),
+        ], 47600);
+        Assert.Equal(["ws://100.64.12.34:47600"], tailscaleOnly);
+    }
+
     [AvaloniaFact]
     public async Task Starting_pairing_while_lan_is_off_auto_enables_lan_so_pairing_link_has_addresses()
     {

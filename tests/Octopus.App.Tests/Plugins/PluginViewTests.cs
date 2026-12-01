@@ -358,7 +358,11 @@ public sealed class PluginViewTests
               "colors": { "Background": "#F8FAFED9", "Surface": "#FFFFFFCC", "Foreground": "#1D1D1F" },
               "workbench": {
                 "window.background": "#00000000",
-                "sideBar.background": "#FFFFFF54"
+                "sideBar.background": "#FFFFFF54",
+                "workspace.background": "#FFFFFF66",
+                "capsule.background": "#FFFFFF24",
+                "input.background": "#FFFFFF20",
+                "settings.background": "#FFFFFF70"
               },
               "chrome": {
                 "layout": "floating-islands",
@@ -370,6 +374,8 @@ public sealed class PluginViewTests
                 "glass": {
                   "backdrop": "vibrancy",
                   "material": "liquid",
+                  "tintOpacity": 0.58,
+                  "workspaceOpacity": 0.80,
                   "terminalOpacity": 0.90,
                   "specularRim": { "enabled": true, "intensity": 0.78, "pointerFollow": true }
                 }
@@ -380,17 +386,35 @@ public sealed class PluginViewTests
         var themes = AppHost.Get<PluginThemes>();
         ArcTheme.Apply(b => b.Appearance(ArcAppearance.Light));
 
+        PluginThemes.UpdateWindowGlassRuntime(nativeBackdropActive: true, windowActive: true, reduceTransparency: false, reduceMotion: false);
         themes.Choose(ThemeAppearance.Light, "test.glass/test.glass.light");
         themes.Apply();
+        PluginThemes.UpdateWindowGlassRuntime(nativeBackdropActive: false, windowActive: true, reduceTransparency: false, reduceMotion: false);
+        PluginThemes.UpdateWindowGlassRuntime(nativeBackdropActive: true, windowActive: true, reduceTransparency: false, reduceMotion: false);
         Assert.Null(themes.Problem);
         Assert.Equal(Avalonia.Media.Color.FromArgb(0xD9, 0xF8, 0xFA, 0xFE), Token(ArcDesignTokenKind.Background));
         Assert.NotNull(PluginThemes.CurrentGlass);
         Assert.Equal(0.90, Octopus.Terminal.Avalonia.TerminalPalettes.BackgroundOpacityFor(dark: false), 3);
-        Assert.Equal(Avalonia.Media.Color.FromArgb(0, 0, 0, 0), ((Avalonia.Media.ISolidColorBrush)Avalonia.Application.Current!.Resources["OctopusThemeWindowBackground"]!).Color);
-        Assert.Equal(Avalonia.Media.Color.FromArgb(0x54, 0xFF, 0xFF, 0xFF), ((Avalonia.Media.ISolidColorBrush)Avalonia.Application.Current!.Resources["OctopusThemeSideBarBackground"]!).Color);
+        Assert.Equal(Avalonia.Media.Color.FromArgb(0, 0, 0, 0), ThemeResource("OctopusThemeWindowBackground"));
+        Assert.Equal(Avalonia.Media.Color.FromArgb(0x54, 0xFF, 0xFF, 0xFF), ThemeResource("OctopusThemeSideBarBackground"));
+        Assert.Equal(Avalonia.Media.Color.FromArgb(0x66, 0xFF, 0xFF, 0xFF), ThemeResource("OctopusThemeWorkspaceBackground"));
+        Assert.Equal(Avalonia.Media.Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF), ThemeResource("OctopusThemeCapsuleBackground"));
         Assert.Equal(new Avalonia.CornerRadius(16), Avalonia.Application.Current!.Resources["OctopusThemeIslandCornerRadius"]);
         Assert.Equal(new Avalonia.CornerRadius(20), Avalonia.Application.Current!.Resources["OctopusThemeComposerCornerRadius"]);
+        var expectedTopInset = OperatingSystem.IsMacOS() ? 0 : 8;
+        Assert.Equal(new Avalonia.Thickness(0, expectedTopInset, 14, 0), Avalonia.Application.Current!.Resources["OctopusThemeTopRightMargin"]);
+        Assert.Equal(new Avalonia.Thickness(8, expectedTopInset, 0, 0), Avalonia.Application.Current!.Resources["OctopusThemeCollapsedLeadMargin"]);
 
+        PluginThemes.UpdateWindowGlassRuntime(nativeBackdropActive: false, windowActive: true, reduceTransparency: false, reduceMotion: false);
+        Assert.Equal(Avalonia.Media.Color.FromArgb(0x94, 0xFF, 0xFF, 0xFF), ThemeResource("OctopusThemeSideBarBackground"));
+        Assert.Equal(Avalonia.Media.Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF), ThemeResource("OctopusThemeWorkspaceBackground"));
+        Assert.Equal(Avalonia.Media.Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF), ThemeResource("OctopusThemeCapsuleBackground"));
+
+        PluginThemes.UpdateWindowGlassRuntime(nativeBackdropActive: false, windowActive: true, reduceTransparency: true, reduceMotion: false);
+        Assert.Equal(Avalonia.Media.Color.FromArgb(0xE6, 0xFF, 0xFF, 0xFF), ThemeResource("OctopusThemeInputBackground"));
+        Assert.Equal(Avalonia.Media.Color.FromArgb(0xE6, 0xFF, 0xFF, 0xFF), ThemeResource("OctopusThemeSettingsBackground"));
+
+        PluginThemes.UpdateWindowGlassRuntime(nativeBackdropActive: false, windowActive: true, reduceTransparency: false, reduceMotion: false);
         themes.Choose(ThemeAppearance.Light, null);
         themes.Apply();
         Assert.Null(PluginThemes.CurrentGlass);
@@ -588,6 +612,94 @@ public sealed class PluginViewTests
         await Task.CompletedTask;
     }
 
+    [AvaloniaTheory]
+    [InlineData(ArcAppearance.Light)]
+    [InlineData(ArcAppearance.Dark)]
+    public void MarketplaceSidebar_IconContainer_UsesSurfaceInsteadOfControlFill(ArcAppearance appearance)
+    {
+        ArcTheme.Apply(b => b.Appearance(appearance).Accent(ArcAccentPreset.Neutral));
+        Octopus.App.Appearance.WorkbenchThemeResources.Apply(Application.Current, null);
+        Frames.Pump();
+
+        Assert.Equal(Token(ArcDesignTokenKind.Surface), ThemeResource("OctopusThemeInputBackground"));
+        Assert.NotEqual(Token(ArcDesignTokenKind.ControlFill), ThemeResource("OctopusThemeInputBackground"));
+
+        var marketplace = AppHost.Get<Octopus.App.Plugins.Marketplace.PluginMarketplaceViewModel>();
+        var dummyEntry = new Octopus.Plugins.Marketplace.MarketplaceCatalogEntry(
+            new Octopus.Plugins.Marketplace.MarketplacePluginSummary(
+                Id: "test.sidebar.icon",
+                PublisherSlug: "octopus",
+                PublisherName: "Octopus",
+                PublisherVerified: true,
+                Name: "Sidebar Icon Test",
+                LocalizedNameZh: null,
+                Description: "Verifies icon container contrast",
+                LocalizedDescriptionZh: null,
+                Category: "utility",
+                Tags: [],
+                Icon: "zap",
+                Homepage: null,
+                License: "MIT",
+                Downloads: 10,
+                Featured: false,
+                LatestVersion: "1.0.0",
+                UpdatedAt: DateTime.UtcNow),
+            new Octopus.Plugins.Marketplace.MarketplacePluginVersion(
+                PluginId: "test.sidebar.icon",
+                Version: "1.0.0",
+                ApiVersion: 0,
+                OctopusRange: null,
+                Permissions: [],
+                RiskLevel: "low",
+                PackageSize: 1024,
+                Sha256: new string('a', 64),
+                DownloadUrl: "https://octoterm.si/plugins/test.sidebar.icon.zip",
+                ReviewStatus: "approved",
+                Changelog: null,
+                SubmissionNotes: null,
+                SubmittedAt: DateTime.UtcNow,
+                PublishedAt: DateTime.UtcNow));
+        var marketRow = new Octopus.App.Plugins.Settings.MarketplacePluginRowViewModel(dummyEntry, installedVersion: null, localIconBitmap: null);
+        marketplace.Plugins.MarketItems.Add(marketRow);
+        var sidebar = new Octopus.App.Plugins.Marketplace.PluginMarketplaceSidebarView { DataContext = marketplace };
+        var window = new Window { Width = 320, Height = 640, Content = sidebar };
+        window.Show();
+        Frames.Pump();
+        try
+        {
+            var iconContainers = sidebar.GetVisualDescendants()
+                .OfType<Avalonia.Controls.Button>()
+                .Where(b => b.Classes.Contains("ext-sidebar-row"))
+                .Select(row => row.GetVisualDescendants().OfType<Border>()
+                    .First(b => Math.Abs(b.Width - 28) < 0.1 && Math.Abs(b.Height - 28) < 0.1))
+                .ToList();
+
+            Assert.NotEmpty(iconContainers);
+            var expectedBg = Token(ArcDesignTokenKind.Surface);
+            var expectedBorder = Token(ArcDesignTokenKind.BorderSubtle);
+            var expectedIconFg = Token(ArcDesignTokenKind.AccentStrong);
+            Assert.NotEqual(expectedBg, expectedIconFg);
+
+            foreach (var box in iconContainers)
+            {
+                var bg = Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(box.Background).Color;
+                var border = Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(box.BorderBrush).Color;
+                var icon = box.GetVisualDescendants().OfType<TKCode.Arc.Icons.Lucide.LucideIcon>().Single();
+                var fg = Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(icon.Foreground).Color;
+                Assert.Equal(expectedBg, bg);
+                Assert.Equal(expectedBorder, border);
+                Assert.Equal(expectedIconFg, fg);
+                Assert.NotEqual(bg, fg);
+            }
+        }
+        finally
+        {
+            window.Close();
+            marketplace.Plugins.MarketItems.Remove(marketRow);
+            Octopus.App.Appearance.WorkbenchThemeResources.Apply(Application.Current, null);
+        }
+    }
+
     private sealed class StubMarketHandler(string json) : System.Net.Http.HttpMessageHandler
     {
         protected override Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request, CancellationToken cancellationToken) =>
@@ -607,4 +719,7 @@ public sealed class PluginViewTests
             _ => null,
         };
     }
+
+    private static Avalonia.Media.Color? ThemeResource(string key) =>
+        ((Avalonia.Media.ISolidColorBrush)Application.Current!.Resources[key]!).Color;
 }

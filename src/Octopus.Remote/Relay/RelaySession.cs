@@ -13,6 +13,7 @@ internal sealed class RelaySessionData
     public string AccountId { get; set; } = "";
     public string AccountName { get; set; } = "";
     public string? AccountEmail { get; set; }
+    public string? AccountAvatarUrl { get; set; }
 }
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
@@ -84,13 +85,33 @@ public sealed class RelaySession(Func<string?> url, IRelaySessionStore store, Fu
     public string Url => url() ?? "";
 
     /// <summary>Who this device is signed in as at the relay; null when it is not (known only after <see cref="LoadAsync"/>).</summary>
-    public RelayAccountInfo? Account => _session is { } session ? new RelayAccountInfo(session.AccountId, session.AccountName, session.AccountEmail) : null;
+    public RelayAccountInfo? Account => _session is { } session ? new RelayAccountInfo(session.AccountId, session.AccountName, session.AccountEmail, session.AccountAvatarUrl) : null;
 
     /// <summary>
     /// True when the relay ended this device's sign-in (it was removed from the account, signed out everywhere, its
     /// account is gone, or an old refresh token of it was used again) and nobody has signed in again since.
     /// </summary>
     public bool SignInEnded { get; private set; }
+
+    /// <summary>
+    /// The picture of the signed-in account changed (the person set or removed it from this device): keeps the new address
+    /// so that it shows at once instead of with the next token refresh. Nothing happens when nobody is signed in as that account.
+    /// </summary>
+    public async Task AdoptAvatarAsync(string accountId, string? avatarUrl)
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_session is not { } session || session.AccountId != accountId || session.AccountAvatarUrl == avatarUrl) return;
+            session.AccountAvatarUrl = avatarUrl;
+            await KeepAsync(session).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+        Changed?.Invoke();
+    }
 
     /// <summary>Reads the kept sign-in, once.</summary>
     public async Task LoadAsync()
@@ -367,6 +388,7 @@ public sealed class RelaySession(Func<string?> url, IRelaySessionStore store, Fu
             AccountId = tokens.Account.Id,
             AccountName = tokens.Account.Name,
             AccountEmail = tokens.Account.Email,
+            AccountAvatarUrl = tokens.Account.AvatarUrl,
         };
         (_session, _accessToken, _accessExpiresAt) = (session, tokens.AccessToken, tokens.AccessExpiresAt);
         await KeepAsync(session).ConfigureAwait(false);

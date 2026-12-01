@@ -72,17 +72,29 @@ public sealed partial class ModelDiscovery : IModelDiscovery
             {
                 return cached.Options;
             }
+            var created = false;
             var shared = _inflight.GetOrAdd(
                 cacheKey,
-                _ => RunDiscoverAsync(definition, executable, discover, kind, cacheKey, environmentOverrides, CancellationToken.None));
-            try
+                _ =>
+                {
+                    created = true;
+                    return RunDiscoverAsync(definition, executable, discover, kind, cacheKey, environmentOverrides, CancellationToken.None);
+                });
+            if (created)
             {
-                return await shared.WaitAsync(cancellationToken).ConfigureAwait(false);
+                // Always evict on completion even if every waiting caller cancelled before the task finished.
+                _ = shared.ContinueWith(
+                    static (task, state) =>
+                    {
+                        var (inflight, key) = ((ConcurrentDictionary<string, Task<IReadOnlyList<AgentOption>>>, string))state!;
+                        inflight.TryRemove(KeyValuePair.Create(key, task));
+                    },
+                    (_inflight, cacheKey),
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
             }
-            finally
-            {
-                if (shared.IsCompleted) _inflight.TryRemove(KeyValuePair.Create(cacheKey, shared));
-            }
+            return await shared.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
         return await RunDiscoverAsync(definition, executable, discover, kind, cacheKey, environmentOverrides, cancellationToken).ConfigureAwait(false);
     }
@@ -138,7 +150,19 @@ public sealed partial class ModelDiscovery : IModelDiscovery
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
-                    return [];
+                    options = [];
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException && definition.Id == "hermes")
+                {
+                    options = [];
+                }
+
+                // Older Hermes adapters can omit the ACP catalog. Honor this profile's configured
+                // provider in that case, keeping ACP model IDs authoritative when available.
+                if (options.Count == 0 && definition.Id == "hermes")
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    options = await HermesModelDiscovery.DiscoverAsync(merged, _httpClient, cancellationToken, _runner, executable).ConfigureAwait(false);
                 }
             }
             else if (string.Equals(kind, "anthropic", StringComparison.OrdinalIgnoreCase))

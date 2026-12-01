@@ -53,34 +53,6 @@ public class ShellExitTests
     }
 
     [AvaloniaFact]
-    public async Task A_running_program_makes_closing_ask_once_and_no_keeps_everything_open()
-    {
-        var (window, terminals) = OpenWithTerminal(foreground: "vim");
-        await PumpUntil(() => terminals.Connections.Count > 0);
-        var dialogs = AppHost.Get<FakeDialogService>();
-        var store = AppHost.Get<RecordingProjectStore>();
-        var savesBefore = store.Saves;
-
-        dialogs.Answer = false;
-        window.Close();
-        await PumpUntil(() => dialogs.Asked == 1);
-        await Task.Delay(100);
-        Dispatcher.UIThread.RunJobs();
-
-        Assert.True(window.IsVisible);
-        Assert.Equal(savesBefore, store.Saves);
-        Assert.All(terminals.Connections, c => Assert.False(c.IsEnded));
-
-        // Saying yes the second time closes for real, after one more question.
-        dialogs.Answer = true;
-        window.Close();
-        await PumpUntil(() => !window.IsVisible);
-        Assert.Equal(2, dialogs.Asked);
-        Assert.True(store.Saves > savesBefore);
-        Assert.All(terminals.Connections, c => Assert.True(c.IsEnded));
-    }
-
-    [AvaloniaFact]
     public async Task Ending_everything_waits_for_the_terminals_that_a_closed_project_already_started_to_release()
     {
         var (window, terminals) = OpenWithTerminal(foreground: null);

@@ -130,6 +130,10 @@ public sealed class WorkbenchAndTelemetryExtensionTests : IDisposable
 
         var statusItem = Assert.Single(result.Manifest.Contributes.StatusBar);
         Assert.Equal("octopus.session-telemetry.metrics", statusItem.Id);
+
+        // Regression: ui.badge takes the text as its first argument; passing an object renders "[object Object]".
+        var mainJs = File.ReadAllText(Path.Combine(pluginDir, "main.js"));
+        Assert.DoesNotContain("ui.badge({", mainJs, StringComparison.Ordinal);
         Assert.Equal(StatusBarAlignment.Left, statusItem.Alignment);
         Assert.Equal(10, statusItem.Order);
         Assert.Equal(3, result.Manifest.Contributes.Configuration.Count);

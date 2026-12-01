@@ -989,6 +989,8 @@ public sealed partial class BotGroupService : IBotGroupService, IDisposable
                             updatedAt);
                     }
 
+                    // Only a local live tab can contribute additional changes to its persisted totals.
+                    if (BotGroupMemberIdentity.TryParse(turn.BotId, out _, out _)) continue;
                     var key = (turn.ChatId, path);
                     if (persistedByChatPath.TryGetValue(key, out var prev))
                     {
@@ -1006,7 +1008,7 @@ public sealed partial class BotGroupService : IBotGroupService, IDisposable
         var roomMembers = group.GetRoomMembers(normalizedThread);
         foreach (var member in roomMembers)
         {
-            var liveVm = TryGetLiveAgentTab(member.ChatId);
+            var liveVm = TryGetLiveMemberTab(member.BotId, member.ChatId);
             if (liveVm is null)
             {
                 continue;
@@ -1162,6 +1164,184 @@ public sealed partial class BotGroupService : IBotGroupService, IDisposable
         }
     }
 
+    public BotGroupMemberLiveActivity? GetMemberLiveActivity(string groupId, string? threadId, string botId)
+    {
+        EnsureLoaded();
+        var group = FindGroup(groupId);
+        if (group is null)
+        {
+            return null;
+        }
+        var member = group.GetRoomMembers(threadId)
+            .FirstOrDefault(m => string.Equals(m.BotId, botId, StringComparison.Ordinal));
+        if (member is null)
+        {
+            return null;
+        }
+
+        var hasPending = GetPendingApprovals(groupId, threadId)
+            .Any(a => a.ThreadId == threadId && a.BotId == botId && a.ChatId == member.ChatId);
+        var isRunning = false;
+        string? currentTool = null;
+        var toolCount = 0;
+
+        try
+        {
+            var room = _store.ReadRoom(groupId);
+            isRunning = room.Messages.Any(m =>
+                string.Equals(m.ThreadId ?? "", threadId ?? "", StringComparison.Ordinal)
+                && m.Turns.Any(t =>
+                    string.Equals(t.BotId, botId, StringComparison.Ordinal) && t.ChatId == member.ChatId
+                    && t.Status is BotGroupTurnStatus.Queued or BotGroupTurnStatus.Running));
+
+            if (TryGetLiveMemberTab(member.BotId, member.ChatId) is { } liveVm)
+            {
+                var lastTurn = liveVm.Timeline.ToArray().OfType<AssistantTurnItem>().LastOrDefault();
+                if (lastTurn is not null)
+                {
+                    if (lastTurn.IsStreaming)
+                    {
+                        isRunning = true;
+                    }
+                    var tools = lastTurn.ToolCalls.ToArray();
+                    toolCount = tools.Length;
+                    var activeTool = tools.LastOrDefault(t => t.IsRunning) ?? tools.LastOrDefault();
+                    if (activeTool is not null && (isRunning || hasPending))
+                    {
+                        currentTool = !string.IsNullOrWhiteSpace(activeTool.DisplayTitle)
+                            ? activeTool.DisplayTitle
+                            : activeTool.PrimaryPath;
+                    }
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // Defensive: live timeline may mutate concurrently.
+        }
+
+        return new BotGroupMemberLiveActivity(
+            botId,
+            member.ChatId,
+            isRunning,
+            currentTool,
+            toolCount,
+            hasPending);
+    }
+
+    public IReadOnlyList<BotGroupTraceStep> GetMemberTraceSteps(string groupId, string? threadId, string botId)
+    {
+        EnsureLoaded();
+        var group = FindGroup(groupId);
+        if (group is null)
+        {
+            return [];
+        }
+        var member = group.GetRoomMembers(threadId)
+            .FirstOrDefault(m => string.Equals(m.BotId, botId, StringComparison.Ordinal));
+        if (member is null)
+        {
+            return [];
+        }
+
+        var steps = new List<BotGroupTraceStep>();
+        try
+        {
+            if (TryGetLiveMemberTab(member.BotId, member.ChatId) is { } liveVm)
+            {
+                var turns = liveVm.Timeline.ToArray().OfType<AssistantTurnItem>().TakeLast(2).ToList();
+                var seq = 0;
+                foreach (var turn in turns)
+                {
+                    var workSteps = turn.WorkSteps.ToArray();
+                    foreach (var ws in workSteps)
+                    {
+                        seq++;
+                        if (ws.IsThought && !string.IsNullOrWhiteSpace(ws.ThoughtText))
+                        {
+                            var text = ws.ThoughtText.Trim();
+                            if (text.Length > 1200)
+                            {
+                                text = text[..1200] + "…";
+                            }
+                            steps.Add(new BotGroupTraceStep(
+                                $"thought-{seq}",
+                                IsThought: true,
+                                Title: Plugins.PluginText.Get("思考过程", "Thinking"),
+                                StatusLabel: ws.IsRunning
+                                    ? Plugins.PluginText.Get("进行中", "Running")
+                                    : Plugins.PluginText.Get("已完成", "Done"),
+                                Body: text,
+                                IsRunning: ws.IsRunning,
+                                IsFailed: false));
+                        }
+                        else if (ws.IsTool && ws.Tool is { } tool)
+                        {
+                            var body = FormatTraceToolBody(tool);
+                            var statusLabel = tool.IsRunning
+                                ? Plugins.PluginText.Get("进行中", "Running")
+                                : tool.IsFailed
+                                    ? Plugins.PluginText.Get("失败", "Failed")
+                                    : Plugins.PluginText.Get("已完成", "Done");
+                            steps.Add(new BotGroupTraceStep(
+                                $"tool-{seq}",
+                                IsThought: false,
+                                Title: string.IsNullOrWhiteSpace(tool.DisplayTitle) ? tool.Kind : tool.DisplayTitle,
+                                StatusLabel: statusLabel,
+                                Body: body,
+                                IsRunning: tool.IsRunning,
+                                IsFailed: tool.IsFailed));
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // Defensive: live timeline may mutate concurrently.
+        }
+
+        return steps;
+    }
+
+    private static string FormatTraceToolBody(ToolCallItemViewModel tool)
+    {
+        var parts = new List<string>(3);
+        if (!string.IsNullOrWhiteSpace(tool.CommandText))
+        {
+            parts.Add(tool.CommandText!.Trim());
+        }
+        else if (!string.IsNullOrWhiteSpace(tool.InputSummary))
+        {
+            parts.Add(tool.InputSummary!.Trim());
+        }
+        else if (!string.IsNullOrWhiteSpace(tool.PrimaryPath))
+        {
+            parts.Add(tool.PrimaryPath!.Trim());
+        }
+
+        if (tool.HasDiff && (tool.AddedLines > 0 || tool.RemovedLines > 0))
+        {
+            parts.Add($"+{tool.AddedLines} / -{tool.RemovedLines}");
+        }
+
+        var output = !string.IsNullOrWhiteSpace(tool.Stderr)
+            ? tool.Stderr!
+            : !string.IsNullOrWhiteSpace(tool.Stdout)
+                ? tool.Stdout!
+                : tool.OutputText;
+        if (!string.IsNullOrWhiteSpace(output))
+        {
+            var trimmed = output.Trim();
+            if (trimmed.Length > 600)
+            {
+                trimmed = trimmed[..600] + "…";
+            }
+            parts.Add(trimmed);
+        }
+        return parts.Count > 0 ? string.Join("\n", parts) : "";
+    }
+
     public string? ResolveHandoffContent(string groupId, BotGroupMessage message)
     {
         if (!message.IsMentionHandoff)
@@ -1226,7 +1406,8 @@ public sealed partial class BotGroupService : IBotGroupService, IDisposable
         if (string.IsNullOrWhiteSpace(resolvedOpId))
         {
             resolvedOpId = _activeOperations
-                .FirstOrDefault(kv => string.Equals(kv.Value.ChatId, chatId, StringComparison.Ordinal))
+                .FirstOrDefault(kv => string.Equals(kv.Value.ChatId, chatId, StringComparison.Ordinal)
+                    && !BotGroupMemberIdentity.TryParse(kv.Value.BotId, out _, out _))
                 .Key;
         }
         if (string.IsNullOrWhiteSpace(resolvedOpId)) return;
@@ -1236,7 +1417,7 @@ public sealed partial class BotGroupService : IBotGroupService, IDisposable
 
         var resolvedFileChanges = impactedFiles is { Count: > 0 }
             ? NormalizeFileChanges(impactedFiles)
-            : ExtractLiveFileChangesForChat(meta.ChatId, latestTurnOnly: true);
+            : ExtractLiveFileChangesForChat(meta.BotId, meta.ChatId, latestTurnOnly: true);
 
         var clippedReply = BotGroupContextBuilder.ClipReplyForHistory(finalMarkdown);
         var mayHaveMentions = !cancelled
@@ -1763,6 +1944,10 @@ public sealed partial class BotGroupService : IBotGroupService, IDisposable
         ?? options.FirstOrDefault(o => string.Equals(o.Kind, "allow_always", StringComparison.OrdinalIgnoreCase))?.OptionId
         ?? options.FirstOrDefault(o => string.Equals(o.Kind, "allow", StringComparison.OrdinalIgnoreCase))?.OptionId;
 
+    // A remote member's logical chat ID is scoped to its source and must never resolve against local tabs.
+    private AgentGuiTabViewModel? TryGetLiveMemberTab(string botId, string chatId) =>
+        BotGroupMemberIdentity.TryParse(botId, out _, out _) ? null : TryGetLiveAgentTab(chatId);
+
     private AgentGuiTabViewModel? TryGetLiveAgentTab(string chatId)
     {
         if (string.IsNullOrWhiteSpace(chatId))
@@ -1786,9 +1971,9 @@ public sealed partial class BotGroupService : IBotGroupService, IDisposable
             .FirstOrDefault(vm => string.Equals(vm.Item.Id, chatId, StringComparison.Ordinal));
     }
 
-    private List<BotGroupFileChange>? ExtractLiveFileChangesForChat(string chatId, bool latestTurnOnly)
+    private List<BotGroupFileChange>? ExtractLiveFileChangesForChat(string botId, string chatId, bool latestTurnOnly)
     {
-        var liveVm = TryGetLiveAgentTab(chatId);
+        var liveVm = TryGetLiveMemberTab(botId, chatId);
         if (liveVm is null)
         {
             return null;

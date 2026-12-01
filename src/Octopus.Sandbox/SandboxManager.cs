@@ -537,6 +537,26 @@ public sealed class SandboxManager : ISandboxManager, IDisposable
             throw new InvalidOperationException("The detected .devcontainer configuration does not specify a Dockerfile.");
         }
 
+        if (!string.IsNullOrWhiteSpace(project.Path))
+        {
+            if (!SandboxSecurityBuilder.IsPathWithinDirectory(spec.BuildContextPath, project.Path))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to build devcontainer: build context '{spec.BuildContextPath}' escapes project root '{project.Path}'.");
+            }
+            if (!string.IsNullOrWhiteSpace(spec.DockerfilePath)
+                && !SandboxSecurityBuilder.IsPathWithinDirectory(spec.DockerfilePath, project.Path))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to build devcontainer: Dockerfile '{spec.DockerfilePath}' escapes project root '{project.Path}'.");
+            }
+        }
+        if (SandboxSecurityBuilder.IsSensitiveHostPath(spec.BuildContextPath, _homeDirectoryOverride))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to build devcontainer from sensitive host directory '{spec.BuildContextPath}'.");
+        }
+
         var profile = !string.IsNullOrWhiteSpace(profileIdOverride)
             ? _store.Current.Profiles.FirstOrDefault(p => string.Equals(p.Id, profileIdOverride, StringComparison.Ordinal))
             : ResolveProfile(project, null);

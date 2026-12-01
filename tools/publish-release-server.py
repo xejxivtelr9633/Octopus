@@ -6,9 +6,16 @@
 Leaves --dist untouched (so GitHub Releases keeps its exact original files). In a temporary staging folder it:
   1. Copies all release artifacts (excluding GitHub's update.json / update.json.sig).
   2. Compresses Windows (-setup.exe) and Linux (.run) installers into -update.zip archives (macOS is already a ditto .zip).
-  3. Runs tools/make-update-manifest.py with --prefer-zip and --download-base-url <server>/releases/download/<tag> to
-     produce and ECDSA-sign the server's update.json and update.json.sig.
-  4. Uploads to Octopus Server via PUT /v1/ci/releases/{tag} -> PUT .../assets/{name} -> POST .../publish.
+  3. Uploads them via PUT /v1/ci/releases/{tag} -> PUT .../assets/{name}.
+  4. Runs tools/make-update-manifest.py with --prefer-zip and --download-base-url <server>/releases/download/<tag> to
+     produce and ECDSA-sign the server's update.json and update.json.sig, merged into the manifest the server already has,
+     and replaces it with PUT .../assets/update.json (the signature and the digest of the manifest it was merged into
+     travel as headers, so the server swaps both at once and refuses a merge made from a stale manifest).
+  5. POST .../publish.
+
+Every platform's CI job runs this with only its own files in --dist, in any order and at the same time: the first one creates and
+publishes the release, the others add their files to it. A manifest lost to a concurrent merge is detected (HTTP 409
+manifest_conflict) and merged again.
 """
 import argparse
 import hashlib
@@ -59,22 +66,6 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="octopus-server-release-") as staging:
         prepare_staging(args.dist, staging, version)
 
-        manifest_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "make-update-manifest.py")
-        cmd = [
-            sys.executable,
-            manifest_script,
-            "--tag", args.tag,
-            "--dist", staging,
-            "--repo", args.repo,
-            "--download-base-url", f"{server}/releases/download/{args.tag}",
-            "--prefer-zip",
-        ]
-        if args.key:
-            cmd.extend(["--key", args.key])
-        result = subprocess.run(cmd, check=False)
-        if result.returncode != 0:
-            print("warning: update manifest was not generated (no desktop update packages?)", file=sys.stderr)
-
         # 1. Create or update draft release.
         draft_body = json.dumps({"notes": notes, "notesUrl": notes_url}).encode("utf-8")
         request_with_retry(
@@ -87,14 +78,9 @@ def main() -> int:
         )
         print(f"draft ready: {args.tag}")
 
-        # 2. Upload all staged files (upload update.json / update.json.sig last so asset verification is clean).
+        # 2. Upload this job's files. The manifest comes after them: it may only list files the server already has.
         files = sorted(f for f in os.listdir(staging) if os.path.isfile(os.path.join(staging, f)))
-        ordered = [f for f in files if f not in ("update.json", "update.json.sig")]
-        for special in ("update.json", "update.json.sig"):
-            if special in files:
-                ordered.append(special)
-
-        for name in ordered:
+        for name in files:
             path = os.path.join(staging, name)
             digest = sha256_file(path)
             size = os.path.getsize(path)
@@ -111,7 +97,13 @@ def main() -> int:
                 },
             )
 
-        # 3. Publish atomically.
+        # 3. Merge this job's packages into the server's manifest.
+        if args.key:
+            merge_manifest(server, args.tag, args.repo, staging, args.key, args.token)
+        else:
+            print("warning: no signing key, so no update manifest; installed copies will not update to this release.", file=sys.stderr)
+
+        # 4. Publish. The first job's publish makes the release live; for the others it is a no-op.
         published = request_with_retry(
             server,
             "POST",
@@ -123,6 +115,93 @@ def main() -> int:
         print(f"published to {server}: {published}")
 
     return 0
+
+
+MANIFEST_ATTEMPTS = 8
+
+
+def merge_manifest(server: str, tag: str, repo: str, staging: str, key: str, token: str) -> None:
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "make-update-manifest.py")
+    quoted_tag = urllib.parse.quote(tag, safe="")
+    with tempfile.TemporaryDirectory(prefix="octopus-server-manifest-") as tmp:
+        for attempt in range(1, MANIFEST_ATTEMPTS + 1):
+            current = fetch_manifest(server, tag)
+            expected = hashlib.sha256(current).hexdigest() if current else "none"
+            out_dir = os.path.join(tmp, f"out{attempt}")
+            cmd = [
+                sys.executable, script,
+                "--tag", tag,
+                "--dist", staging,
+                "--out", out_dir,
+                "--repo", repo,
+                "--download-base-url", f"{server}/releases/download/{tag}",
+                "--prefer-zip",
+                "--key", key,
+            ]
+            if current:
+                current_path = os.path.join(tmp, f"current{attempt}.json")
+                with open(current_path, "wb") as f:
+                    f.write(current)
+                cmd += ["--merge-with", current_path]
+            subprocess.run(cmd, check=True)
+
+            manifest_path = os.path.join(out_dir, "update.json")
+            with open(os.path.join(out_dir, "update.json.sig"), encoding="ascii") as f:
+                signature = f.read().strip()
+            try:
+                print(f"uploading update.json (merging into {expected[:12]})...")
+                request_with_retry(
+                    server,
+                    "PUT",
+                    f"/v1/ci/releases/{quoted_tag}/assets/update.json",
+                    token=token,
+                    file_path=manifest_path,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Content-Sha256": sha256_file(manifest_path),
+                        "X-Manifest-Signature": signature,
+                        "X-Expected-Manifest-Sha256": expected,
+                    },
+                )
+                return
+            except RuntimeError as exc:
+                if "manifest_conflict" not in str(exc) or attempt == MANIFEST_ATTEMPTS:
+                    raise
+                print(f"update.json changed on the server meanwhile; merging again ({attempt})", file=sys.stderr)
+                # The other job's manifest may still be in a draft that nobody has published yet, and a draft
+                # cannot be downloaded: publishing makes it readable (a no-op when it is live already).
+                try:
+                    request_with_retry(server, "POST", f"/v1/ci/releases/{quoted_tag}/publish", token=token,
+                                       body_bytes=b"{}", headers={"Content-Type": "application/json"})
+                except RuntimeError:
+                    pass
+                time.sleep(attempt)
+
+
+def fetch_manifest(server: str, tag: str) -> bytes | None:
+    """The live update.json of the release, or None when it has none (yet). Other failures are errors."""
+    parsed = urllib.parse.urlsplit(server)
+    path = f"{parsed.path.rstrip('/')}/releases/download/{urllib.parse.quote(tag, safe='')}/update.json?nocache={time.time_ns()}"
+    for attempt in range(1, 4):
+        conn = (http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection)(
+            parsed.hostname or "", parsed.port or (443 if parsed.scheme == "https" else 80), timeout=60)
+        try:
+            conn.request("GET", path, headers={"User-Agent": "Octopus-Release-CI", "Cache-Control": "no-cache"})
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status == 200:
+                return body
+            if resp.status == 404:
+                return None
+            error = RuntimeError(f"GET update.json failed with HTTP {resp.status}")
+        except (OSError, http.client.HTTPException) as exc:
+            error = exc
+        finally:
+            conn.close()
+        if attempt == 3:
+            raise RuntimeError(f"giving up on GET update.json: {error}")
+        time.sleep(attempt * 3)
+    return None
 
 
 def prepare_staging(dist_dir: str, staging_dir: str, version: str) -> None:

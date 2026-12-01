@@ -246,6 +246,7 @@ public sealed class TabContentRegistry(
         {
             _controls[item.Id] = new ControlEntry(control, createdAgentModel);
         }
+        StartupTrace.Log("tab:create", $"{item.Kind}/{control.GetType().Name}");
         return control;
     }
 
@@ -265,6 +266,96 @@ public sealed class TabContentRegistry(
         return new RemoteAgentGuiTabView { DataContext = vm };
     }
 
+    public bool TryEnsureAgentGuiStartedHeadless(Project project, ProjectItem item)
+    {
+        if (ProjectLocation.IsOnRemoteHost(project))
+        {
+            return false;
+        }
+
+        AgentGuiTabView? existingView = null;
+        AgentGuiTabViewModel? existingDetached = null;
+        lock (_gate)
+        {
+            if (_controls.TryGetValue(item.Id, out var existing))
+            {
+                if (existing.Control is AgentGuiTabView guiView)
+                {
+                    existingView = guiView;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            else if (_detached.TryGetValue(item.Id, out var detached))
+            {
+                existingDetached = detached;
+            }
+        }
+
+        if (existingView is not null)
+        {
+            existingView.EnsureStarted();
+            return true;
+        }
+        if (existingDetached is not null)
+        {
+            existingDetached.EnsureStarted();
+            return true;
+        }
+
+        var sandboxes = services.GetService<ISandboxManager>();
+        var workspace = !string.IsNullOrEmpty(item.WorkspaceId)
+            ? project.Workspaces.FirstOrDefault(w => w.Id == item.WorkspaceId)
+            : null;
+        var isSandboxed = sandboxes?.IsSandboxed(project, workspace) == true;
+        var canUseSandboxGui = isSandboxed && sandboxes is not null && sandboxes.SupportsAcpStdio(project, workspace);
+        var sandboxAllowsGui = !isSandboxed || canUseSandboxGui;
+        var agentDefinition = item.AgentId is null ? null : services.GetService<IAgentCatalog>()?.Find(item.AgentId);
+        if (AgentTabSurface.Resolve(project, item, agentDefinition, sandboxAllowsGui) != AgentSurface.Gui)
+        {
+            return false;
+        }
+        if (TryCreateAgentGuiModel(project, item, workspace, canUseSandboxGui ? sandboxes : null) is not { } model)
+        {
+            return false;
+        }
+
+        AgentGuiTabView? raceView = null;
+        AgentGuiTabViewModel winner;
+        lock (_gate)
+        {
+            if (_controls.TryGetValue(item.Id, out var racedControl))
+            {
+                raceView = racedControl.Control as AgentGuiTabView;
+                winner = racedControl.AgentModel ?? model;
+            }
+            else if (_detached.TryGetValue(item.Id, out var racedDetached))
+            {
+                winner = racedDetached;
+            }
+            else
+            {
+                _detached[item.Id] = model;
+                winner = model;
+            }
+        }
+
+        if (!ReferenceEquals(winner, model))
+        {
+            model.Dispose();
+        }
+        if (raceView is not null)
+        {
+            raceView.EnsureStarted();
+            return true;
+        }
+        winner.SetViewVisible(false);
+        winner.EnsureStarted();
+        return true;
+    }
+
     private Control? TryCreateAgentGui(
         Project project,
         ProjectItem item,
@@ -272,7 +363,16 @@ public sealed class TabContentRegistry(
         ISandboxManager? sandboxForAcp,
         out AgentGuiTabViewModel? createdModel)
     {
-        createdModel = null;
+        createdModel = TryCreateAgentGuiModel(project, item, workspace, sandboxForAcp);
+        return createdModel is null ? null : new AgentGuiTabView { DataContext = createdModel };
+    }
+
+    private AgentGuiTabViewModel? TryCreateAgentGuiModel(
+        Project project,
+        ProjectItem item,
+        ProjectWorkspace? workspace,
+        ISandboxManager? sandboxForAcp)
+    {
         if (item.Surface != AgentSurface.Gui || string.IsNullOrWhiteSpace(item.AgentId))
         {
             return null;
@@ -294,7 +394,7 @@ public sealed class TabContentRegistry(
         var sessionFactory = sandboxForAcp is not null
             ? new SandboxAcpSessionFactory(sandboxForAcp, project, workspace, dialects)
             : hostSessionFactory;
-        var vm = new AgentGuiTabViewModel(
+        return new AgentGuiTabViewModel(
             project,
             item,
             definition,
@@ -322,9 +422,8 @@ public sealed class TabContentRegistry(
             services.GetService<Octopus.Platform.IAppPaths>(),
             services.GetService<ISessionTelemetryService>(),
             services.GetService<PluginMcpServer>(),
-            services.GetService<PluginAgentBridge>());
-        createdModel = vm;
-        return new AgentGuiTabView { DataContext = vm };
+            services.GetService<PluginAgentBridge>(),
+            services.GetService<ISessionStatsStore>());
     }
 
     public Control GetOrCreateDiff(DiffTabRequest request)
@@ -395,6 +494,7 @@ public sealed class TabContentRegistry(
         // Only an agent conversation can live without its view. A terminal's control is what reads its session
         // (title, exit, activity), so it is kept as it is: off screen, nothing of it is laid out or drawn.
         AgentGuiTabView? view;
+        AgentGuiTabViewModel? detachedModel;
         lock (_gate)
         {
             if (!_controls.TryGetValue(itemId, out var entry)
@@ -406,7 +506,9 @@ public sealed class TabContentRegistry(
             _controls.Remove(itemId);
             _detached[itemId] = model;
             view = agentView;
+            detachedModel = model;
         }
+        detachedModel.SetViewVisible(false);
         view.DataContext = null;
     }
 
@@ -732,6 +834,8 @@ public sealed class TabContentRegistry(
         Control control,
         Octopus.Terminal.Avalonia.TerminalSession? retiredSession)
     {
+        var controlKind = control.GetType().Name;
+        StartupTrace.Log("tab:close:begin", controlKind);
         try
         {
             if (control is ITabContent content)
@@ -755,6 +859,7 @@ public sealed class TabContentRegistry(
                 return Task.CompletedTask;
             }).ConfigureAwait(false);
             ReleaseCredentialLease(itemId);
+            StartupTrace.Log("tab:close:end", controlKind);
         }
     }
 

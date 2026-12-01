@@ -67,7 +67,8 @@
                         Command="{Binding NewProjectCommand}" />
         </StackPanel>
 
-        <Grid Grid.Row="2" IsVisible="{Binding HasProject}" RowDefinitions="Auto,Auto,Auto,Auto,*">
+        <Panel Grid.Row="2" ClipToBounds="True">
+        <Grid x:Name="ProjectContentRoot" IsVisible="{Binding HasProject}" RowDefinitions="Auto,Auto,Auto,Auto,*">
             <!-- The group the project is in: the rail shows a group's name only in its tooltip. -->
             <StackPanel Orientation="Horizontal" Spacing="5" Margin="{DynamicResource OctopusPanelGroupMargin}" IsVisible="{Binding HasGroup}">
                 <TextBlock Classes="caption" Text="{Binding GroupName}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
@@ -127,18 +128,33 @@
                            FontSize="{arc:ArcDesignTokenResource TypeXS}" Foreground="{arc:ArcDesignTokenResource TextMuted}"
                            Text="{Binding ProjectPath}" TextTrimming="PathSegmentEllipsis"
                            arc:Tooltip.Tip="{Binding ProjectPath}" />
-                <Button Classes="row" HorizontalAlignment="Left" Padding="6,2"
-                        IsVisible="{Binding HasProjectSandbox}"
-                        Command="{Binding ConfigureProjectSandboxCommand}"
-                        arc:Tooltip.Tip="{Binding ProjectSandboxTip}">
-                    <StackPanel Orientation="Horizontal" Spacing="5">
-                        <lucide:LucideIcon Kind="Box" Size="11" VerticalAlignment="Center"
-                                           Foreground="{arc:ArcDesignTokenResource AccentStrong}" />
-                        <TextBlock FontSize="{arc:ArcDesignTokenResource TypeXS}" FontWeight="Medium"
-                                   Foreground="{arc:ArcDesignTokenResource AccentStrong}"
-                                   Text="{Binding ProjectSandboxBadge}" VerticalAlignment="Center" />
-                    </StackPanel>
-                </Button>
+                <WrapPanel Orientation="Horizontal" ItemSpacing="6" LineSpacing="4" IsVisible="{Binding ShowProjectPills}">
+                    <Button x:Name="RunConfigsButton" Classes="row" HorizontalAlignment="Left" Padding="6,2"
+                            IsVisible="{Binding CanManageRunConfigs}"
+                            Click="OnRunConfigsClick"
+                            AutomationProperties.Name="{Binding RunConfigsLabel}"
+                            arc:Tooltip.Tip="{Binding RunConfigsTip}">
+                        <StackPanel Orientation="Horizontal" Spacing="5">
+                            <lucide:LucideIcon Kind="Play" Size="11" VerticalAlignment="Center"
+                                               Foreground="{arc:ArcDesignTokenResource AccentStrong}" />
+                            <TextBlock FontSize="{arc:ArcDesignTokenResource TypeXS}" FontWeight="Medium"
+                                       Foreground="{arc:ArcDesignTokenResource Foreground}"
+                                       Text="{Binding RunConfigsBadge}" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Button Classes="row" HorizontalAlignment="Left" Padding="6,2"
+                            IsVisible="{Binding HasProjectSandbox}"
+                            Command="{Binding ConfigureProjectSandboxCommand}"
+                            arc:Tooltip.Tip="{Binding ProjectSandboxTip}">
+                        <StackPanel Orientation="Horizontal" Spacing="5">
+                            <lucide:LucideIcon Kind="Box" Size="11" VerticalAlignment="Center"
+                                               Foreground="{arc:ArcDesignTokenResource AccentStrong}" />
+                            <TextBlock FontSize="{arc:ArcDesignTokenResource TypeXS}" FontWeight="Medium"
+                                       Foreground="{arc:ArcDesignTokenResource AccentStrong}"
+                                       Text="{Binding ProjectSandboxBadge}" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                </WrapPanel>
             </StackPanel>
             <arc:SearchField Grid.Row="3" Margin="{DynamicResource OctopusPanelSearchMargin}" Size="Small" IsLabelVisible="False"
                              Label="{l:AppLangResource SearchInProject}"
@@ -213,5 +229,6 @@
                 </StackPanel>
             </arc:ScrollArea>
         </Grid>
+        </Panel>
     </Grid>
 </UserControl>

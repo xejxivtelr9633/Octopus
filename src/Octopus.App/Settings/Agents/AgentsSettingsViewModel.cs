@@ -39,6 +39,9 @@ public sealed partial class AgentsSettingsViewModel : ObservableObject, IDisposa
     private bool _isNotInstalledExpanded;
 
     [ObservableProperty]
+    private bool _isRegistryExpanded;
+
+    [ObservableProperty]
     private IReadOnlyList<SelectOption> _permissionOptions = [];
 
     [ObservableProperty]
@@ -66,7 +69,11 @@ public sealed partial class AgentsSettingsViewModel : ObservableObject, IDisposa
         Octopus.Terminal.Avalonia.TerminalSessionRegistry? sessions = null,
         IAgentInstaller? installer = null,
         Octopus.Agents.Providers.IModelProviderService? providers = null,
-        Octopus.App.Shell.ISettingsNavigator? navigator = null)
+        Octopus.App.Shell.ISettingsNavigator? navigator = null,
+        Octopus.Acp.Process.AcpRegistryClient? registryClient = null,
+        Octopus.Acp.Process.AcpAdapterInstaller? acpAdapterInstaller = null,
+        IExecutableLocator? executableLocator = null,
+        ILoginEnvironment? loginEnvironment = null)
     {
         _installer = installer;
         _settings = settings;
@@ -76,6 +83,16 @@ public sealed partial class AgentsSettingsViewModel : ObservableObject, IDisposa
         _store = store;
         _dialogs = dialogs;
         _services = new AgentServices(settings, compiler, discovery, opener, pathPicker, accounts, dialogs, launchPlanner, projects, sessions, providers, navigator, catalog);
+        RegistryBrowser = new AcpRegistryBrowserViewModel(
+            registryClient,
+            acpAdapterInstaller,
+            catalog,
+            store,
+            opener,
+            dialogs,
+            executableLocator,
+            loginEnvironment,
+            onAgentAddedAsync: OnRegistryAgentAddedAsync);
         _isScanning = scanner.IsScanning;
         BuildPermissionOptions();
         BuildAcpAdapterPolicyOptions();
@@ -86,6 +103,12 @@ public sealed partial class AgentsSettingsViewModel : ObservableObject, IDisposa
         settings.Changed += OnSettingsChanged;
         ArcLanguage.Changed += OnLanguageChanged;
     }
+
+    public AcpRegistryBrowserViewModel RegistryBrowser { get; }
+
+    public string RegistryButtonText => AgentsRegistryStrings.RegistryButton;
+
+    public string RegistryTitleText => AgentsRegistryStrings.SectionTitle;
 
     public ObservableCollection<AgentRowViewModel> Installed { get; } = [];
 
@@ -128,6 +151,33 @@ public sealed partial class AgentsSettingsViewModel : ObservableObject, IDisposa
 
     [RelayCommand]
     private void ToggleNotInstalled() => IsNotInstalledExpanded = !IsNotInstalledExpanded;
+
+    [RelayCommand]
+    private async Task ToggleRegistryAsync()
+    {
+        IsRegistryExpanded = !IsRegistryExpanded;
+        if (IsRegistryExpanded && !RegistryBrowser.HasLoaded)
+        {
+            await RegistryBrowser.LoadAsync();
+        }
+    }
+
+    [RelayCommand]
+    private async Task OpenRegistryAsync()
+    {
+        IsRegistryExpanded = true;
+        if (!RegistryBrowser.HasLoaded)
+        {
+            await RegistryBrowser.LoadAsync();
+        }
+    }
+
+    private async Task OnRegistryAgentAddedAsync()
+    {
+        if (_disposed) return;
+        Rebuild();
+        await RescanAsync();
+    }
 
     /// <summary>Selected ACP adapter resolution policy key.</summary>
     public string AcpAdapterPolicyKey
@@ -219,6 +269,28 @@ public sealed partial class AgentsSettingsViewModel : ObservableObject, IDisposa
             _settings.Update(s => s.Agents.DefaultPermission = value);
             OnPropertyChanged();
             OnPropertyChanged(nameof(ShowFullWarning));
+        }
+    }
+
+    private readonly Debouncer _modelDebounce = new();
+
+    /// <summary>The model every agent without one of its own starts with; empty means "the agent's own default".</summary>
+    public string GlobalModel
+    {
+        get => _settings.Current.Agents.DefaultModel ?? "";
+        set
+        {
+            var text = value ?? "";
+            if (text == GlobalModel)
+            {
+                return;
+            }
+            _modelDebounce.Schedule(() =>
+            {
+                var trimmed = text.Trim();
+                _settings.Update(s => s.Agents.DefaultModel = trimmed.Length == 0 ? null : trimmed);
+                OnPropertyChanged();
+            });
         }
     }
 
@@ -371,7 +443,11 @@ public sealed partial class AgentsSettingsViewModel : ObservableObject, IDisposa
 
     private void OnCatalogChanged(object? sender, EventArgs e) => UiContext.PostToUi(() =>
     {
-        if (!_disposed) Rebuild();
+        if (!_disposed)
+        {
+            Rebuild();
+            RegistryBrowser.RefreshInstalledMarkers();
+        }
     });
 
     [RelayCommand(CanExecute = nameof(CanRescan))]
@@ -400,6 +476,7 @@ public sealed partial class AgentsSettingsViewModel : ObservableObject, IDisposa
     /// <summary>Writes the edits of every open row that are still waiting for typing to pause.</summary>
     public void FlushPending()
     {
+        _modelDebounce.Flush();
         foreach (var row in Installed)
         {
             row.FlushPending();
@@ -496,21 +573,9 @@ public sealed partial class AgentsSettingsViewModel : ObservableObject, IDisposa
         var needsAdmin = false;
         try
         {
-            var outcome = await flow.RunAsync(row.Name, plan, asAdmin: row.NeedsAdmin);
-            if (_disposed || outcome.Cancelled) return;
-            if (!outcome.Succeeded)
-            {
-                error = outcome.Error;
-                needsAdmin = outcome.NeedsAdmin;
-                return;
-            }
-            await _scanner.ScanAsync();
-            if (_disposed) return;
-            if (_scanner.Find(row.Id) is null) error = AppLangResources.Get(AppLangResourceKind.SettingsInstallAgentNotFound);
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            error = AppLangResources.Format(AppLangResourceKind.SettingsInstallAgentFailed, ex.Message);
+            var attempt = await flow.InstallAgentAsync(row.Id, row.Name, plan, row.NeedsAdmin, _scanner, () => _disposed);
+            error = attempt.Error;
+            needsAdmin = attempt.NeedsAdmin;
         }
         finally
         {
@@ -608,6 +673,9 @@ public sealed partial class AgentsSettingsViewModel : ObservableObject, IDisposa
         OnPropertyChanged(nameof(CollabDefaultIsolationKey));
         OnPropertyChanged(nameof(CollabMaxHopsKey));
         OnPropertyChanged(nameof(RescanText));
+        OnPropertyChanged(nameof(RegistryButtonText));
+        OnPropertyChanged(nameof(RegistryTitleText));
+        RegistryBrowser.RefreshLocalizedLabels();
     });
 
     public void Dispose()
@@ -617,6 +685,7 @@ public sealed partial class AgentsSettingsViewModel : ObservableObject, IDisposa
             return;
         }
         _disposed = true;
+        _modelDebounce.Flush();
         _scanner.Changed -= OnScannerChanged;
         _catalog.Changed -= OnCatalogChanged;
         _settings.Changed -= OnSettingsChanged;

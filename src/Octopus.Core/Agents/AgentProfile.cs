@@ -90,6 +90,12 @@ public sealed class AgentInstallation
     public string AgentId { get; set; } = "";
     public string Path { get; set; } = "";
     public string? Version { get; set; }
+    /// <summary>Canonical resolved target path at last probe (tracks symlink retargets on npm/nvm/brew upgrades).</summary>
+    public string? RealPath { get; set; }
+    /// <summary>Target file byte length at last probe; used with <see cref="LastWriteUtcTicks"/> to skip unchanged <c>--version</c> spawns.</summary>
+    public long? FileLength { get; set; }
+    /// <summary>Target file UTC last-write ticks at last probe.</summary>
+    public long? LastWriteUtcTicks { get; set; }
 }
 
 /// <summary>The content of agent-scan.json.</summary>

@@ -449,6 +449,11 @@ public sealed class AcpRegistryAgent
     public string Name { get; set; } = "";
     public string Version { get; set; } = "";
     public string? Description { get; set; }
+    public string? Repository { get; set; }
+    public string? Homepage { get; set; }
+    public string? Website { get; set; }
+    public string? Url { get; set; }
+    public string? Icon { get; set; }
     public AcpRegistryDistribution? Distribution { get; set; }
 }
 
@@ -463,6 +468,7 @@ public sealed class AcpRegistryPackage
 {
     public string Package { get; set; } = "";
     public List<string>? Args { get; set; }
+    public Dictionary<string, string>? Env { get; set; }
 }
 
 public sealed class AcpRegistryBinary
@@ -470,5 +476,6 @@ public sealed class AcpRegistryBinary
     public string Archive { get; set; } = "";
     public string Cmd { get; set; } = "";
     public List<string>? Args { get; set; }
+    public Dictionary<string, string>? Env { get; set; }
     public string? Sha256 { get; set; }
 }

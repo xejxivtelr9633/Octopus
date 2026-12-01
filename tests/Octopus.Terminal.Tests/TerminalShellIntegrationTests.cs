@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using Octopus.Core.Terminals;
 using Octopus.Platform;
+using Octopus.Platform.Unix;
 using Octopus.Terminal.Avalonia.CommandBlocks;
 using Octopus.Terminal.ShellIntegration;
 using TKCode.Terminal.Core;
@@ -208,16 +209,11 @@ public sealed class TerminalShellIntegrationTests : IDisposable
     }
 
     [ShellFact("/bin/bash")]
-    public void Issue106_Bash_PromptCommandArrayEntriesStillRun()
+    public void Issue106_Bash_PromptCommandArrayEntriesRunOnceWithTheOriginalStatus()
     {
-        // PROMPT_COMMAND arrays are only executed element-wise by bash >= 5.1.
-        var probe = RunShell("/bin/bash", ["-c", "echo ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"], "", MinimalEnv(_root));
-        var parts = probe.Trim().Split('.');
-        if (parts.Length < 2 || !int.TryParse(parts[0], out var major) || !int.TryParse(parts[1], out var minor)
-            || major < 5 || (major == 5 && minor < 1))
-        {
-            return; // bash < 5.1 has no array PROMPT_COMMAND to preserve
-        }
+        var bash = new UnixExecutableLocator().FindAll("bash", Environment.GetEnvironmentVariable("PATH")).FirstOrDefault() ?? "/bin/bash";
+        var probe = RunShell(bash, ["-c", "echo ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"], "", MinimalEnv(_root));
+        Assert.SkipUnless(Version.Parse(probe.Trim()) >= new Version(5, 1), "PROMPT_COMMAND arrays require Bash 5.1 or later.");
 
         var home = Path.Combine(_root, "bash-home-pc-array");
         Directory.CreateDirectory(home);
@@ -225,13 +221,13 @@ public sealed class TerminalShellIntegrationTests : IDisposable
             "PROMPT_COMMAND=('printf \"one=%s\\n\" \"$?\" >> \"$HOME/pc.log\"' 'printf \"two=%s\\n\" \"$?\" >> \"$HOME/pc.log\"')\n");
 
         var spec = ShellIntegrationPlanner.Enrich(
-            new ShellInfo("/bin/bash", "bash", ShellKind.Posix),
-            new LaunchSpec("/bin/bash", [], _root, MinimalEnv(home)), _root);
-        RunShell("/bin/bash", spec.Arguments.Concat(["-i"]), "false\nexit\n", spec.Environment);
+            new ShellInfo(bash, "bash", ShellKind.Posix),
+            new LaunchSpec(bash, [], _root, MinimalEnv(home)), _root);
+        // Discard the initial prompt so the log covers exactly three commands.
+        var output = RunShell(bash, spec.Arguments.Concat(["-i"]), ": > \"$HOME/pc.log\"\nfalse\n/bin/sh -c 'exit 7'\nexit\n", spec.Environment);
 
-        var lines = File.ReadAllLines(Path.Combine(home, "pc.log"));
-        Assert.Contains("one=1", lines);
-        Assert.Contains("two=1", lines);
+        Assert.Equal(["one=0", "two=0", "one=1", "two=1", "one=7", "two=7"], File.ReadAllLines(Path.Combine(home, "pc.log")));
+        Assert.Contains("\u001b]133;D;7\u0007", output);
     }
 
     [ShellFact("/bin/zsh")]
@@ -250,7 +246,7 @@ public sealed class TerminalShellIntegrationTests : IDisposable
         var spec = ShellIntegrationPlanner.Enrich(
             new ShellInfo("/bin/zsh", "zsh", ShellKind.Posix),
             new LaunchSpec("/bin/zsh", ["-l"], _root, MinimalEnv(home)), _root);
-        var output = RunShell("/bin/zsh", ["-i"], "false\necho hi\nexit\n", spec.Environment);
+        var output = RunShell("/bin/zsh", ["-i", "+Z"], "false\necho hi\nexit\n", spec.Environment);
 
         // The user's real rc ran exactly once; the fallback HOME/.zshrc did not.
         Assert.Equal(["MYZSHRC"], File.ReadAllLines(Path.Combine(home, "rc.log")));
@@ -298,7 +294,7 @@ public sealed class TerminalShellIntegrationTests : IDisposable
             new LaunchSpec("/bin/zsh", ["-l"], _root, env), _root);
         Assert.Equal(myzsh, spec.Environment["OCTOPUS_ORIG_ZDOTDIR"]);
 
-        RunShell("/bin/zsh", ["-i"], "exit\n", spec.Environment);
+        RunShell("/bin/zsh", ["-i", "+Z"], "exit\n", spec.Environment);
         Assert.Equal(["MYZSHRC"], File.ReadAllLines(Path.Combine(home, "rc.log")));
     }
 }

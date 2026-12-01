@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Channels;
@@ -21,6 +22,7 @@ public sealed class RemoteHostClient : IAsyncDisposable
     private readonly ConcurrentDictionary<uint, RemoteTerminalConnection> _terminals = new();
     private readonly ConcurrentDictionary<uint, ClientStreamReader> _streamReaders = new();
     private readonly ConcurrentDictionary<uint, ClientStreamWindow> _streamWindows = new();
+    private FrozenSet<string> _sharedCapabilities = FrozenSet<string>.Empty;
     private int _nextChannel;
 
     private RemoteHostClient(RemoteConnection connection, HelloMessage own, bool wasPaired)
@@ -91,6 +93,7 @@ public sealed class RemoteHostClient : IAsyncDisposable
                 foreach (var window in client._streamWindows.Values) window.Abort();
             }, TaskScheduler.Default);
             client.HostHello = await RemoteHello.SendAsync(client._connection, hello, cancellationToken).ConfigureAwait(false);
+            client._sharedCapabilities = RemoteHello.Shared(client.OwnHello, client.HostHello).ToFrozenSet(StringComparer.Ordinal);
             client.Info = client.HostHello.HostInfo
                 ?? await client.CallAsync(RemoteMethods.HostInfo, new Nothing(), json.Nothing, json.HostInfoMessage, cancellationToken).ConfigureAwait(false);
             return client;
@@ -137,124 +140,122 @@ public sealed class RemoteHostClient : IAsyncDisposable
         var ownHandshake = await endpoint.GatherAsync(stunServer, includeLoopback: true, cancellationToken).ConfigureAwait(false);
         var hostHandshake = await CallAsync(RemoteMethods.TransportP2pHandshake, ownHandshake,
             RemoteJsonContext.Default.P2pHandshakeMessage, RemoteJsonContext.Default.P2pHandshakeMessage, cancellationToken).ConfigureAwait(false);
-        var p2pTransport = await endpoint.PunchAsync(hostHandshake, TimeSpan.FromSeconds(8), cancellationToken).ConfigureAwait(false);
-        try
+        var punchLimit = TimeSpan.FromSeconds(8);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(punchLimit + TimeSpan.FromSeconds(15));
+        await _connection.MigrateAfterHandshakeAsync(async token =>
         {
-            var newChannel = await SecureChannel.ConnectAsync(p2pTransport, identity, description, PeerExpectation.Paired(Host), cancellationToken: cancellationToken).ConfigureAwait(false);
-            await MigrateTransportAsync(newChannel, cancellationToken).ConfigureAwait(false);
-        }
-        catch
-        {
-            await p2pTransport.DisposeAsync().ConfigureAwait(false);
-            throw;
-        }
+            var p2pTransport = await endpoint.PunchAsync(hostHandshake, punchLimit, token).ConfigureAwait(false);
+            return await SecureChannel.ConnectAsync(p2pTransport, identity, description, PeerExpectation.Paired(Host), cancellationToken: token).ConfigureAwait(false);
+        }, deadline.Token).ConfigureAwait(false);
     }
 
     /// <summary>Both sides carry the same build of the terminal library: terminals are handed over as its own snapshot.</summary>
     public bool NativeSnapshots =>
         OwnHello.TerminalBuild is { Length: > 0 } own && own == HostHello.TerminalBuild
-        && RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityNativeSnapshot);
+        && _sharedCapabilities.Contains(RemoteMethods.CapabilityNativeSnapshot);
 
     /// <summary>The host supports browsing folders for picking a new project (<see cref="RemoteMethods.FsBrowse"/>).</summary>
     public bool SupportsBrowse =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityBrowse);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityBrowse);
 
     /// <summary>The host shows its GUI conversations (<see cref="RemoteMethods.CapabilityAcpGui"/>).</summary>
     public bool SupportsAcpGui =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityAcpGui);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityAcpGui);
 
     /// <summary>Both sides support host-checked collaboration turn cancellation (<see cref="RemoteMethods.CapabilityAcpCollabCancel"/>).</summary>
     public bool SupportsAcpCollabCancel =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityAcpCollabCancel);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityAcpCollabCancel);
 
     /// <summary>The host attributes GUI turns to collaboration deliveries (<see cref="RemoteMethods.CapabilityCollabRemote"/>).</summary>
     public bool SupportsCollabRemote =>
-        SupportsAcpGui && RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityCollabRemote);
+        SupportsAcpGui && _sharedCapabilities.Contains(RemoteMethods.CapabilityCollabRemote);
 
     /// <summary>The host sends a typed stop kind on assistant turns (<see cref="RemoteMethods.CapabilityCollabStopReasons"/>).</summary>
     public bool SupportsCollabStopReasons =>
-        SupportsCollabRemote && RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityCollabStopReasons);
+        SupportsCollabRemote && _sharedCapabilities.Contains(RemoteMethods.CapabilityCollabStopReasons);
 
     /// <summary>Both sides support ACP 2.0 chronological block streams and incremental block deltas (<see cref="RemoteMethods.CapabilityAcpV2"/>).</summary>
     public bool SupportsAcpV2 =>
-        SupportsAcpGui && RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityAcpV2);
+        SupportsAcpGui && _sharedCapabilities.Contains(RemoteMethods.CapabilityAcpV2);
 
     /// <summary>The host supports branch workspaces (<see cref="RemoteMethods.WorkspaceOptions"/> and <see cref="RemoteMethods.WorkspaceCreate"/>).</summary>
     public bool SupportsWorkspaces =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityWorkspaces);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityWorkspaces);
 
     /// <summary>The host takes pictures for its sessions (<see cref="RemoteMethods.FsUpload"/>).</summary>
     public bool SupportsUpload =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityUpload);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityUpload);
 
     /// <summary>The host answers <see cref="RemoteMethods.SystemMetrics"/>.</summary>
     public bool SupportsSystemMetrics =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilitySystemMetrics);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilitySystemMetrics);
 
     /// <summary>The host answers <see cref="RemoteMethods.SystemSignalProcess"/>.</summary>
     public bool SupportsSystemSignal =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilitySystemSignal);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilitySystemSignal);
 
     /// <summary>The host answers <see cref="RemoteMethods.ProcessRun"/>.</summary>
     public bool SupportsProcessRun =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityProcessRun);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityProcessRun);
 
     /// <summary>Both sides support raw binary file and image streaming (<see cref="RemoteMethods.CapabilityFileStream"/>).</summary>
     public bool SupportsFileStream =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityFileStream);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityFileStream);
 
     /// <summary>Both sides support terminal ring-buffer delta reconnection (<see cref="RemoteMethods.CapabilitySessionResume"/>).</summary>
     public bool SupportsSessionResume =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilitySessionResume);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilitySessionResume);
 
     /// <summary>Both sides support WebRTC P2P direct transport negotiation (<see cref="RemoteMethods.CapabilityTransportP2p"/>).</summary>
     public bool SupportsTransportP2p =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityTransportP2p);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityTransportP2p);
 
     /// <summary>Both sides support live transport migration (<see cref="RemoteMethods.CapabilityTransportMigrate"/>).</summary>
     public bool SupportsTransportMigrate =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityTransportMigrate);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityTransportMigrate);
 
     /// <summary>Both sides support syncing custom project thumbnail images (<see cref="RemoteMethods.ProjectIcon"/>).</summary>
     public bool SupportsProjectIcons =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityProjectIcons);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityProjectIcons);
 
     /// <summary>Both sides support syncing and managing Desktop project groups (<see cref="RemoteMethods.CapabilityProjectGroups"/>).</summary>
     public bool SupportsProjectGroups =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityProjectGroups);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityProjectGroups);
 
     /// <summary>Both sides support Bots and Bot multi-chat session management (<c>bot/*</c>).</summary>
     public bool SupportsBots =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityBots);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityBots);
 
     public bool SupportsBotAvatars =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityBotAvatars);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityBotAvatars);
 
     /// <summary>Both sides support multi-bot Group Rooms (<c>botGroup/*</c>).</summary>
-    public bool SupportsCrossHostBotGroups => SupportsBotGroups && RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityCrossHostBotGroups);
-
     public bool SupportsBotGroups =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityBotGroups);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityBotGroups);
+
+    public bool SupportsCrossHostBotGroups =>
+        SupportsBotGroups && _sharedCapabilities.Contains(RemoteMethods.CapabilityCrossHostBotGroups);
 
     /// <summary>Both sides support encrypted reverse LLM API tunneling (<c>llm/proxy/*</c>).</summary>
     public bool SupportsLlmTunnel =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityLlmTunnel);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityLlmTunnel);
 
     /// <summary>The host exposes global ACP inbox pending approvals (<see cref="RemoteMethods.AcpPendingApprovals"/>).</summary>
     public bool SupportsAcpInbox =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityAcpInbox);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityAcpInbox);
 
     /// <summary>The host exposes multi-agent usage &amp; quota snapshots (<see cref="RemoteMethods.UsageSummary"/>).</summary>
     public bool SupportsUsageSummary =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityUsageSummary);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityUsageSummary);
 
     /// <summary>The host exposes SSH hosts &amp; port-forwarding tunnels (<c>ssh/*</c>, <c>tunnel/*</c>).</summary>
     public bool SupportsSshTunnels =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilitySshTunnels);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilitySshTunnels);
 
     /// <summary>The host exposes remote Desktop settings &amp; cleanup controls (<c>host/settings/*</c>).</summary>
     public bool SupportsHostSettings =>
-        RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityHostSettings);
+        _sharedCapabilities.Contains(RemoteMethods.CapabilityHostSettings);
 
     /// <summary>Internal hook for <see cref="RemoteLlmProxyHandler"/> to receive high-bit LLM tunnel stream frames.</summary>
     internal Action<FrameHeader, ReadOnlyMemory<byte>>? LlmTunnelFrameReceived { get; set; }
@@ -263,7 +264,7 @@ public sealed class RemoteHostClient : IAsyncDisposable
     public event Action? WorkspaceChanged;
     /// <summary>The host's available agents or discovered models changed.</summary>
     public event Action? AgentCatalogChanged;
-    public bool SupportsAgentModelDiscovery => RemoteHello.Shared(OwnHello, HostHello).Contains(RemoteMethods.CapabilityAgentModelDiscovery);
+    public bool SupportsAgentModelDiscovery => _sharedCapabilities.Contains(RemoteMethods.CapabilityAgentModelDiscovery);
     /// <summary>One item's title or activity changed. Raised on the receiving thread.</summary>
     public event Action<ItemMessage>? ItemChanged;
     /// <summary>Something changed under a folder this device asked to watch; the argument is that folder. Raised on the receiving thread.</summary>

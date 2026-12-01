@@ -252,6 +252,8 @@ public sealed class IceP2pEndpoint : IDisposable
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(limit);
 
+        var sendKey = WebRtcP2pTransport.DerivePacketKey(Ufrag, remote.Ufrag, Pwd, remote.Pwd);
+        var recvKey = WebRtcP2pTransport.DerivePacketKey(remote.Ufrag, Ufrag, remote.Pwd, Pwd);
         var probeOut = BuildProbePacket(KindProbe, Ufrag, remote.Ufrag, remote.Pwd);
         var buffer = new byte[1500];
         IPEndPoint? nominated = null;
@@ -295,7 +297,9 @@ public sealed class IceP2pEndpoint : IDisposable
                     nominated = from;
                     verifiedOut = true;
                 }
-                else if (kind == KindData && verifiedIn && nominated is not null)
+                else if (kind == KindData && verifiedIn && nominated is not null
+                    && WebRtcP2pTransport.IsSameEndPoint(from, nominated)
+                    && WebRtcP2pTransport.VerifyPacket(packet, recvKey, out _))
                 {
                     // The peer already transitioned to data frames on the punched path.
                     verifiedOut = true;
@@ -318,7 +322,7 @@ public sealed class IceP2pEndpoint : IDisposable
         catch { }
 
         _transferred = true;
-        return new WebRtcP2pTransport(_socket, nominated, bufferedData);
+        return new WebRtcP2pTransport(_socket, nominated, sendKey, recvKey, bufferedData);
     }
 
     private static P2pCandidateMessage CreateCandidate(int index, IPAddress address, int port, string type, uint priorityBase) => new()
@@ -370,15 +374,25 @@ public sealed class IceP2pEndpoint : IDisposable
 public sealed class WebRtcP2pTransport : IMessageTransport
 {
     public const int MaxFragmentPayload = 1200;
+    public const int MaxMessageBytes = (1 << 20) + 224;
+    public const int MaxFragmentCount = (MaxMessageBytes + MaxFragmentPayload - 1) / MaxFragmentPayload;
     public const int WindowSizePackets = 64;
+    internal const int MaxReceiveWindowPackets = 256;
+    internal const int MaxIncompleteReassemblers = 16;
+    internal const int MaxTotalReassemblyBytes = 4 * 1024 * 1024;
+    private const int ControlPacketBodyBytes = 5;
     private const int DataHeaderBytes = 16;
     private const int AckPacketBytes = 21;
+    internal const int PacketTagBytes = 16;
 
     private readonly Socket _socket;
-    private IPEndPoint _remote;
+    private readonly IPEndPoint _remote;
+    private readonly byte[] _sendKey;
+    private readonly byte[] _recvKey;
     private readonly Channel<byte[]> _readyMessages = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true });
     private readonly SemaphoreSlim _sendGate = new(1, 1);
-    private readonly object _stateLock = new();
+    private readonly SemaphoreSlim _inflightWake = new(0, 1);
+    private readonly Lock _stateLock = new();
     private readonly SortedDictionary<uint, SentPacket> _inflight = new();
     private readonly SortedDictionary<uint, ReceivedFragment> _outOfOrder = new();
     private readonly Dictionary<ushort, MessageReassembler> _reassemblers = new();
@@ -392,6 +406,7 @@ public sealed class WebRtcP2pTransport : IMessageTransport
     private uint _nextExpectedRecvSeq = 1;
     private ushort _nextExpectedRecvMsgId = 1;
     private readonly SortedDictionary<ushort, byte[]> _completedOutOfOrderMessages = new();
+    private int _reassemblyBytes;
     private int _rtoMs = 60;
     private int _disposed;
 
@@ -407,43 +422,105 @@ public sealed class WebRtcP2pTransport : IMessageTransport
 
     private sealed class MessageReassembler(ushort fragCount)
     {
-        private readonly byte[]?[] _pieces = new byte[fragCount][];
-        private int _received;
+        private readonly Dictionary<ushort, byte[]> _pieces = new(Math.Min((int)fragCount, 16));
         private int _totalBytes;
 
         public ushort FragCount { get; } = fragCount;
+        public int TotalBytes => _totalBytes;
 
-        public bool Add(ushort index, byte[] piece, out byte[]? whole)
+        public bool TryAdd(ushort index, byte[] piece, int maxMessageBytes, out byte[]? whole, out bool invalid, out bool added)
         {
             whole = null;
-            if (index >= FragCount || _pieces[index] is not null) return false;
-            _pieces[index] = piece;
-            _received++;
+            invalid = false;
+            added = false;
+            if (index >= FragCount)
+            {
+                invalid = true;
+                return false;
+            }
+            if (_pieces.ContainsKey(index)) return false;
+            if (_totalBytes + piece.Length > maxMessageBytes)
+            {
+                invalid = true;
+                return false;
+            }
+
+            _pieces.Add(index, piece);
             _totalBytes += piece.Length;
-            if (_received < FragCount) return false;
+            added = true;
+            if (_pieces.Count < FragCount) return false;
 
             var result = new byte[_totalBytes];
             var offset = 0;
-            foreach (var part in _pieces)
+            for (ushort i = 0; i < FragCount; i++)
             {
-                part!.CopyTo(result.AsSpan(offset));
-                offset += part!.Length;
+                var part = _pieces[i];
+                part.CopyTo(result.AsSpan(offset));
+                offset += part.Length;
             }
             whole = result;
             return true;
         }
     }
 
-    internal WebRtcP2pTransport(Socket socket, IPEndPoint remote, IReadOnlyList<byte[]>? initialPackets = null)
+    internal WebRtcP2pTransport(Socket socket, IPEndPoint remote, byte[] sendKey, byte[] recvKey, IReadOnlyList<byte[]>? initialPackets = null)
     {
         _socket = socket;
         _remote = remote;
+        _sendKey = sendKey;
+        _recvKey = recvKey;
         if (initialPackets is { Count: > 0 })
         {
             foreach (var packet in initialPackets) ProcessIncomingPacket(packet);
         }
         _receiveLoop = Task.Run(ReceiveLoopAsync);
         _timerLoop = Task.Run(RetransmitAndKeepAliveLoopAsync);
+    }
+
+    internal static byte[] DerivePacketKey(string senderUfrag, string receiverUfrag, string senderPwd, string receiverPwd) =>
+        SHA256.HashData(Encoding.UTF8.GetBytes($"OP2P-v1|{senderUfrag}|{receiverUfrag}|{senderPwd}|{receiverPwd}"));
+
+    internal static bool IsSameEndPoint(IPEndPoint a, IPEndPoint b)
+    {
+        if (a.Port != b.Port) return false;
+        var addrA = a.Address.IsIPv4MappedToIPv6 ? a.Address.MapToIPv4() : a.Address;
+        var addrB = b.Address.IsIPv4MappedToIPv6 ? b.Address.MapToIPv4() : b.Address;
+        return addrA.Equals(addrB);
+    }
+
+    private static void SignPacket(Span<byte> packetWithTagSpace, ReadOnlySpan<byte> key)
+    {
+        var bodyLength = packetWithTagSpace.Length - PacketTagBytes;
+        Span<byte> mac = stackalloc byte[32];
+        HMACSHA256.HashData(key, packetWithTagSpace[..bodyLength], mac);
+        mac[..PacketTagBytes].CopyTo(packetWithTagSpace[bodyLength..]);
+    }
+
+    internal static bool VerifyPacket(ReadOnlySpan<byte> packet, ReadOnlySpan<byte> key, out ReadOnlySpan<byte> body)
+    {
+        body = default;
+        if (packet.Length < ControlPacketBodyBytes + PacketTagBytes || !packet[..4].SequenceEqual(IceP2pEndpoint.Magic)) return false;
+        var bodyLength = packet.Length - PacketTagBytes;
+        Span<byte> mac = stackalloc byte[32];
+        HMACSHA256.HashData(key, packet[..bodyLength], mac);
+        if (!CryptographicOperations.FixedTimeEquals(mac[..PacketTagBytes], packet[bodyLength..])) return false;
+        body = packet[..bodyLength];
+        return true;
+    }
+
+    internal int OutOfOrderCount
+    {
+        get { lock (_stateLock) return _outOfOrder.Count; }
+    }
+
+    internal int ReassemblerCount
+    {
+        get { lock (_stateLock) return _reassemblers.Count; }
+    }
+
+    internal int ReassemblyBytes
+    {
+        get { lock (_stateLock) return _reassemblyBytes; }
     }
 
     /// <summary>Creates a connected localhost pair of <see cref="WebRtcP2pTransport"/> sockets for direct testing.</summary>
@@ -467,6 +544,10 @@ public sealed class WebRtcP2pTransport : IMessageTransport
     public async ValueTask SendAsync(ReadOnlyMemory<byte> message, CancellationToken cancellationToken = default)
     {
         if (Volatile.Read(ref _disposed) != 0) throw new IOException("The P2P transport is closed.");
+        if (message.Length > MaxMessageBytes)
+        {
+            throw new ArgumentException($"A P2P message is at most {MaxMessageBytes} bytes.", nameof(message));
+        }
         await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -493,10 +574,15 @@ public sealed class WebRtcP2pTransport : IMessageTransport
                         if (_disposed != 0) throw new IOException("The P2P transport is closed.");
                         if (_inflight.Count < WindowSizePackets)
                         {
+                            var wasEmpty = _inflight.Count == 0;
                             var seq = _nextSendSeq++;
                             var datagram = BuildDataDatagram(msgId, fragIndex, fragCount, seq, slice.Span);
                             packet = new SentPacket(seq, datagram);
                             _inflight[seq] = packet;
+                            if (wasEmpty && _inflightWake.CurrentCount == 0)
+                            {
+                                _inflightWake.Release();
+                            }
                             break;
                         }
                         _windowSignal ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -531,9 +617,12 @@ public sealed class WebRtcP2pTransport : IMessageTransport
         }
     }
 
-    private static byte[] BuildDataDatagram(ushort msgId, ushort fragIndex, ushort fragCount, uint seq, ReadOnlySpan<byte> payload)
+    internal byte[] BuildDataDatagramForTest(ushort msgId, ushort fragIndex, ushort fragCount, uint seq, ReadOnlySpan<byte> payload) =>
+        BuildDataDatagram(msgId, fragIndex, fragCount, seq, payload);
+
+    private byte[] BuildDataDatagram(ushort msgId, ushort fragIndex, ushort fragCount, uint seq, ReadOnlySpan<byte> payload)
     {
-        var datagram = new byte[DataHeaderBytes + payload.Length];
+        var datagram = new byte[DataHeaderBytes + payload.Length + PacketTagBytes];
         IceP2pEndpoint.Magic.CopyTo(datagram, 0);
         datagram[4] = IceP2pEndpoint.KindData;
         datagram[5] = 0;
@@ -542,12 +631,22 @@ public sealed class WebRtcP2pTransport : IMessageTransport
         BinaryPrimitives.WriteUInt16LittleEndian(datagram.AsSpan(10, 2), fragCount);
         BinaryPrimitives.WriteUInt32LittleEndian(datagram.AsSpan(12, 4), seq);
         payload.CopyTo(datagram.AsSpan(DataHeaderBytes));
+        SignPacket(datagram, _sendKey);
         return datagram;
+    }
+
+    private byte[] BuildControlPacket(byte kind)
+    {
+        var packet = new byte[ControlPacketBodyBytes + PacketTagBytes];
+        IceP2pEndpoint.Magic.CopyTo(packet, 0);
+        packet[4] = kind;
+        SignPacket(packet, _sendKey);
+        return packet;
     }
 
     private byte[] BuildAckDatagramLocked()
     {
-        var ack = new byte[AckPacketBytes];
+        var ack = new byte[AckPacketBytes + PacketTagBytes];
         IceP2pEndpoint.Magic.CopyTo(ack, 0);
         ack[4] = IceP2pEndpoint.KindAck;
         var cumulative = _nextExpectedRecvSeq - 1;
@@ -563,6 +662,7 @@ public sealed class WebRtcP2pTransport : IMessageTransport
         BinaryPrimitives.WriteUInt32LittleEndian(ack.AsSpan(5, 4), cumulative);
         BinaryPrimitives.WriteUInt32LittleEndian(ack.AsSpan(9, 4), sackBase);
         BinaryPrimitives.WriteUInt64LittleEndian(ack.AsSpan(13, 8), bitmap);
+        SignPacket(ack, _sendKey);
         return ack;
     }
 
@@ -583,7 +683,8 @@ public sealed class WebRtcP2pTransport : IMessageTransport
                 {
                     break;
                 }
-                _remote = (IPEndPoint)result.RemoteEndPoint;
+                var from = (IPEndPoint)result.RemoteEndPoint;
+                if (!IsSameEndPoint(from, _remote)) continue;
                 var ackToSend = ProcessIncomingPacket(buffer.AsSpan(0, result.ReceivedBytes));
                 if (ackToSend is not null)
                 {
@@ -597,25 +698,29 @@ public sealed class WebRtcP2pTransport : IMessageTransport
         }
     }
 
-    private byte[]? ProcessIncomingPacket(ReadOnlySpan<byte> packet)
+    internal byte[]? ProcessIncomingPacket(ReadOnlySpan<byte> packet)
     {
-        if (packet.Length < 5 || !packet[..4].SequenceEqual(IceP2pEndpoint.Magic)) return null;
-        var kind = packet[4];
+        if (!VerifyPacket(packet, _recvKey, out var body)) return null;
+        var kind = body[4];
         switch (kind)
         {
-            case IceP2pEndpoint.KindData when packet.Length >= DataHeaderBytes:
+            case IceP2pEndpoint.KindData when body.Length >= DataHeaderBytes:
             {
-                var msgId = BinaryPrimitives.ReadUInt16LittleEndian(packet.Slice(6, 2));
-                var fragIndex = BinaryPrimitives.ReadUInt16LittleEndian(packet.Slice(8, 2));
-                var fragCount = BinaryPrimitives.ReadUInt16LittleEndian(packet.Slice(10, 2));
-                var seq = BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(12, 4));
-                if (fragCount == 0 || fragIndex >= fragCount) return null;
-                var payload = packet[DataHeaderBytes..].ToArray();
+                var payloadLength = body.Length - DataHeaderBytes;
+                if (payloadLength > MaxFragmentPayload) return null;
+                var msgId = BinaryPrimitives.ReadUInt16LittleEndian(body.Slice(6, 2));
+                var fragIndex = BinaryPrimitives.ReadUInt16LittleEndian(body.Slice(8, 2));
+                var fragCount = BinaryPrimitives.ReadUInt16LittleEndian(body.Slice(10, 2));
+                var seq = BinaryPrimitives.ReadUInt32LittleEndian(body.Slice(12, 4));
+                if (fragCount == 0 || fragCount > MaxFragmentCount || fragIndex >= fragCount) return null;
 
                 lock (_stateLock)
                 {
-                    if (seq >= _nextExpectedRecvSeq && !_outOfOrder.ContainsKey(seq))
+                    if (seq >= _nextExpectedRecvSeq
+                        && seq - _nextExpectedRecvSeq < MaxReceiveWindowPackets
+                        && !_outOfOrder.ContainsKey(seq))
                     {
+                        var payload = body[DataHeaderBytes..].ToArray();
                         _outOfOrder[seq] = new ReceivedFragment(msgId, fragIndex, fragCount, payload);
                         while (_outOfOrder.Remove(_nextExpectedRecvSeq, out var nextFrag))
                         {
@@ -627,11 +732,11 @@ public sealed class WebRtcP2pTransport : IMessageTransport
                 }
             }
 
-            case IceP2pEndpoint.KindAck when packet.Length >= AckPacketBytes:
+            case IceP2pEndpoint.KindAck when body.Length == AckPacketBytes:
             {
-                var cumulative = BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(5, 4));
-                var sackBase = BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(9, 4));
-                var bitmap = BinaryPrimitives.ReadUInt64LittleEndian(packet.Slice(13, 8));
+                var cumulative = BinaryPrimitives.ReadUInt32LittleEndian(body.Slice(5, 4));
+                var sackBase = BinaryPrimitives.ReadUInt32LittleEndian(body.Slice(9, 4));
+                var bitmap = BinaryPrimitives.ReadUInt64LittleEndian(body.Slice(13, 8));
 
                 List<byte[]>? fastRetransmit = null;
                 TaskCompletionSource? wakeWindow = null;
@@ -680,9 +785,12 @@ public sealed class WebRtcP2pTransport : IMessageTransport
                 return null;
             }
 
-            case IceP2pEndpoint.KindClose:
+            case IceP2pEndpoint.KindClose when body.Length == ControlPacketBodyBytes:
                 _readyMessages.Writer.TryComplete();
                 _stop.Cancel();
+                return null;
+
+            case IceP2pEndpoint.KindKeepAlive when body.Length == ControlPacketBodyBytes:
                 return null;
 
             default:
@@ -692,39 +800,88 @@ public sealed class WebRtcP2pTransport : IMessageTransport
 
     private void DeliverFragmentLocked(ReceivedFragment fragment)
     {
+        if (_completedOutOfOrderMessages.ContainsKey(fragment.MsgId)) return;
+
         if (!_reassemblers.TryGetValue(fragment.MsgId, out var reassembler))
         {
+            if (_reassemblers.Count >= MaxIncompleteReassemblers) return;
+            if (_reassemblyBytes + fragment.Payload.Length > MaxTotalReassemblyBytes) return;
             reassembler = new MessageReassembler(fragment.FragCount);
             _reassemblers[fragment.MsgId] = reassembler;
         }
-        if (reassembler.Add(fragment.FragIndex, fragment.Payload, out var whole))
+        else
+        {
+            if (reassembler.FragCount != fragment.FragCount)
+            {
+                _reassemblers.Remove(fragment.MsgId);
+                _reassemblyBytes -= reassembler.TotalBytes;
+                return;
+            }
+            if (_reassemblyBytes + fragment.Payload.Length > MaxTotalReassemblyBytes) return;
+        }
+
+        if (reassembler.TryAdd(fragment.FragIndex, fragment.Payload, MaxMessageBytes, out var whole, out var invalid, out var added))
         {
             _reassemblers.Remove(fragment.MsgId);
+            if (added) _reassemblyBytes += fragment.Payload.Length;
             _completedOutOfOrderMessages[fragment.MsgId] = whole!;
             while (_completedOutOfOrderMessages.Remove(_nextExpectedRecvMsgId, out var ordered))
             {
                 _nextExpectedRecvMsgId++;
+                _reassemblyBytes -= ordered.Length;
                 _readyMessages.Writer.TryWrite(ordered);
             }
+        }
+        else if (invalid)
+        {
+            _reassemblers.Remove(fragment.MsgId);
+            _reassemblyBytes -= reassembler.TotalBytes;
+        }
+        else if (added)
+        {
+            _reassemblyBytes += fragment.Payload.Length;
         }
     }
 
     private async Task RetransmitAndKeepAliveLoopAsync()
     {
+        const long keepAliveIntervalMs = 10_000;
         var lastKeepAlive = Environment.TickCount64;
-        var keepAlivePacket = new byte[] { (byte)'O', (byte)'P', (byte)'2', (byte)'P', IceP2pEndpoint.KindKeepAlive };
+        var keepAlivePacket = BuildControlPacket(IceP2pEndpoint.KindKeepAlive);
         while (!_stop.IsCancellationRequested)
         {
+            var now = Environment.TickCount64;
+            int waitMs;
+            lock (_stateLock)
+            {
+                if (_inflight.Count == 0)
+                {
+                    waitMs = (int)Math.Clamp(keepAliveIntervalMs - (now - lastKeepAlive), 50, keepAliveIntervalMs);
+                }
+                else
+                {
+                    var minWait = (long)_rtoMs;
+                    foreach (var (_, packet) in _inflight)
+                    {
+                        var remaining = _rtoMs - (now - packet.SentAtMs);
+                        if (remaining < minWait) minWait = remaining;
+                        if (minWait <= 10) break;
+                    }
+                    waitMs = (int)Math.Clamp(minWait, 10, 50);
+                }
+            }
+
             try
             {
-                await Task.Delay(20, _stop.Token).ConfigureAwait(false);
+                // Sleeps up to 10 s with zero idle wakeups when _inflight is empty, waking immediately on SendAsync.
+                await _inflightWake.WaitAsync(waitMs, _stop.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
                 return;
             }
 
-            var now = Environment.TickCount64;
+            now = Environment.TickCount64;
             List<byte[]>? expired = null;
             lock (_stateLock)
             {
@@ -744,7 +901,7 @@ public sealed class WebRtcP2pTransport : IMessageTransport
                 foreach (var dgram in expired) await SendDatagramAsync(dgram, CancellationToken.None).ConfigureAwait(false);
                 lastKeepAlive = now;
             }
-            else if (now - lastKeepAlive >= 10_000)
+            else if (now - lastKeepAlive >= keepAliveIntervalMs)
             {
                 await SendDatagramAsync(keepAlivePacket, CancellationToken.None).ConfigureAwait(false);
                 lastKeepAlive = now;
@@ -767,7 +924,7 @@ public sealed class WebRtcP2pTransport : IMessageTransport
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        var closePacket = new byte[] { (byte)'O', (byte)'P', (byte)'2', (byte)'P', IceP2pEndpoint.KindClose };
+        var closePacket = BuildControlPacket(IceP2pEndpoint.KindClose);
         try { await _socket.SendToAsync(closePacket, SocketFlags.None, _remote, CancellationToken.None).ConfigureAwait(false); }
         catch { }
         await _stop.CancelAsync().ConfigureAwait(false);
@@ -782,5 +939,6 @@ public sealed class WebRtcP2pTransport : IMessageTransport
         try { await Task.WhenAll(_receiveLoop, _timerLoop).ConfigureAwait(false); } catch { }
         _readyMessages.Writer.TryComplete();
         _stop.Dispose();
+        _inflightWake.Dispose();
     }
 }

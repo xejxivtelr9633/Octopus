@@ -24,6 +24,7 @@
       }
     },
     "prompt": { "mode": "positional" },
+    "resume": { "continueLatest": ["--continue"], "byId": ["--resume", "{id}"] },
     "model": {
       "args": ["--model", "{value}"],
       "allowCustom": false,
@@ -38,7 +39,7 @@
       "args": ["auth", "status", "--process-model", "in-process"],
       "parse": "keyValues",
       "select": ["account.tier", "account.plan"],
-      "timeoutMs": 10000,
+      "timeoutMs": 30000,
       "minIntervalSec": 3600
     }
   },

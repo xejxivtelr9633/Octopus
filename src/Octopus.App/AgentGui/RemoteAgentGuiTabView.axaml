@@ -24,10 +24,10 @@
         </Style>
 
         <Style Selector="Border.composerCard">
-            <Setter Property="Background" Value="{arc:ArcDesignTokenResource Surface}" />
-            <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Border}" />
+            <Setter Property="Background" Value="{DynamicResource OctopusThemeComposerBackground}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource OctopusThemeComposerBorder}" />
             <Setter Property="BorderThickness" Value="1" />
-            <Setter Property="CornerRadius" Value="10" />
+            <Setter Property="CornerRadius" Value="{DynamicResource OctopusThemeComposerCornerRadius}" />
             <Setter Property="Transitions">
                 <Transitions>
                     <BrushTransition Property="BorderBrush" Duration="0:0:0.16" />
@@ -35,7 +35,7 @@
             </Setter>
         </Style>
         <Style Selector="Border.composerCard:focus-within">
-            <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Accent}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource OctopusThemeComposerFocusBorder}" />
         </Style>
 
         <Style Selector="arc|Button#SendButton lucide|LucideIcon.stopHoverIcon">
@@ -108,14 +108,21 @@
         <Style Selector="Button.composerChip">
             <Setter Property="Height" Value="24" />
             <Setter Property="MinHeight" Value="0" />
-            <Setter Property="Padding" Value="7,0" />
+            <Setter Property="Padding" Value="8,0" />
             <Setter Property="Background" Value="Transparent" />
             <Setter Property="BorderBrush" Value="Transparent" />
             <Setter Property="BorderThickness" Value="1" />
-            <Setter Property="CornerRadius" Value="6" />
+            <Setter Property="CornerRadius" Value="999" />
             <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextSecondary}" />
             <Setter Property="Cursor" Value="Hand" />
             <Setter Property="FocusAdorner" Value="{x:Null}" />
+            <Setter Property="RenderTransform" Value="scale(1)" />
+            <Setter Property="RenderTransformOrigin" Value="50%,50%" />
+            <Setter Property="Transitions">
+                <Transitions>
+                    <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.10" Easing="CubicEaseOut" />
+                </Transitions>
+            </Setter>
             <Setter Property="Template">
                 <ControlTemplate>
                     <Border Name="PART_Chip"
@@ -135,11 +142,83 @@
                 <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource BorderSubtle}" />
                 <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
             </Style>
+            <Style Selector="^:pressed">
+                <Setter Property="RenderTransform" Value="scale(0.97)" />
+            </Style>
             <Style Selector="^.open">
                 <Setter Property="Background" Value="{arc:ArcDesignTokenResource SurfaceMuted}" />
                 <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Border}" />
                 <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
             </Style>
+        </Style>
+
+        <Style Selector="Border.splitModelCapsule">
+            <Setter Property="Height" Value="26" />
+            <Setter Property="Padding" Value="2" />
+            <Setter Property="CornerRadius" Value="999" />
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource Surface}" />
+            <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Border}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+        <Style Selector="Border.splitModelCapsule:pointerover">
+            <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Accent}" />
+        </Style>
+        <Style Selector="Border.splitModelCapsule.open">
+            <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Accent}" />
+        </Style>
+        <Style Selector="Button.splitCapsulePart">
+            <Setter Property="Height" Value="20" />
+            <Setter Property="MinHeight" Value="0" />
+            <Setter Property="Padding" Value="7,0" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="CornerRadius" Value="999" />
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="FocusAdorner" Value="{x:Null}" />
+            <Setter Property="RenderTransform" Value="scale(1)" />
+            <Setter Property="RenderTransformOrigin" Value="50%,50%" />
+            <Setter Property="Transitions">
+                <Transitions>
+                    <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.10" Easing="CubicEaseOut" />
+                </Transitions>
+            </Setter>
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Border Name="PART_SplitBg"
+                            Background="{TemplateBinding Background}"
+                            CornerRadius="{TemplateBinding CornerRadius}"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}"
+                                          VerticalContentAlignment="Center" />
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+            <Style Selector="^:pointerover /template/ Border#PART_SplitBg">
+                <Setter Property="Background" Value="{arc:ArcDesignTokenResource SurfaceMuted}" />
+            </Style>
+            <Style Selector="^:pressed">
+                <Setter Property="RenderTransform" Value="scale(0.96)" />
+            </Style>
+        </Style>
+        <Style Selector="Border.effortBar">
+            <Setter Property="Width" Value="2.5" />
+            <Setter Property="CornerRadius" Value="2" />
+            <Setter Property="VerticalAlignment" Value="Bottom" />
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource BorderStrong}" />
+        </Style>
+        <Style Selector="Border.effortBar.on">
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource Accent}" />
+        </Style>
+        <Style Selector="arc|Button#SendButton">
+            <Setter Property="Width" Value="28" />
+            <Setter Property="Height" Value="28" />
+            <Setter Property="MinWidth" Value="28" />
+            <Setter Property="MinHeight" Value="28" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="CornerRadius" Value="999" />
         </Style>
 
         <Style Selector="Border.activityTray">
@@ -191,10 +270,7 @@
                     <TextBlock Classes="hint" Text="{Binding WorkingDirectoryName}" VerticalAlignment="Center"
                                arc:Tooltip.Tip="{Binding WorkingDirectory}" />
                     <TextBlock Classes="hint" Text="·" VerticalAlignment="Center" />
-                    <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                        <arc:ArcSpinner Width="10" Height="10" IsVisible="{Binding IsBusy}" VerticalAlignment="Center" />
-                        <TextBlock Classes="hint" Text="{Binding StatusText}" VerticalAlignment="Center" />
-                    </StackPanel>
+                    <TextBlock Classes="hint" Text="{Binding StatusText}" VerticalAlignment="Center" />
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="3" VerticalAlignment="Center">
@@ -251,7 +327,7 @@
 
         <!-- Bottom Composer Area -->
         <Border Grid.Row="3" Padding="14,6,14,12">
-            <StackPanel MaxWidth="860" HorizontalAlignment="Stretch" Spacing="6">
+            <StackPanel MaxWidth="860" HorizontalAlignment="Stretch" Spacing="0">
                 <!-- Docked Session Tasks Tray -->
                 <Border Classes="activityTray" IsVisible="{Binding HasWorkflowTasks}">
                     <StackPanel>
@@ -298,7 +374,8 @@
                 <common:SmoothCollapse IsExpanded="{Binding IsMentionPopupOpen}" LazyData="{Binding}">
                     <common:SmoothCollapse.ContentTemplate>
                         <DataTemplate x:DataType="gui:RemoteAgentGuiTabViewModel">
-                            <Border Background="{arc:ArcDesignTokenResource Surface}"
+                            <Border Margin="0,6,0,0"
+                                    Background="{arc:ArcDesignTokenResource Surface}"
                                     BorderBrush="{arc:ArcDesignTokenResource Border}"
                                     BorderThickness="1"
                                     CornerRadius="8"
@@ -331,7 +408,10 @@
                 </common:SmoothCollapse>
 
                 <!-- Floating Composer Card -->
-                <Panel ClipToBounds="False">
+                <Panel ClipToBounds="False" Margin="0,6,0,0">
+                    <appearance:ThemeGlassBackdrop CornerRadius="{DynamicResource OctopusThemeComposerRadiusValue}"
+                                                   BlurSigma="18"
+                                                   SheenOpacity="1.0" />
                     <Border x:Name="ComposerCard"
                             Classes="composerCard"
                             Padding="{DynamicResource OctopusAgentGuiComposerPadding}">
@@ -426,76 +506,136 @@
                                         </StackPanel>
                                     </arc:Popover>
 
-                                    <!-- Model Selector -->
-                                    <arc:Popover x:Name="ModelPickerPopover"
-                                                 Margin="0,0,3,0"
-                                                 Placement="Top" Alignment="Start" Offset="6"
-                                                 IsVisible="{Binding ShowModelSelector}"
-                                                 IsOpen="{Binding IsModelPickerOpen, Mode=TwoWay}">
-                                        <arc:Popover.Trigger>
-                                            <Button Classes="composerChip" Classes.open="{Binding IsModelPickerOpen}"
-                                                    AutomationProperties.Name="{l:AppLangResource AgentGuiModelLabel}"
-                                                    arc:Tooltip.Tip="{Binding SelectedModelLabel}">
-                                                <StackPanel Orientation="Horizontal" Spacing="5">
-                                                    <common:ModelIconView IconKey="{Binding SelectedModelIconKey}" Size="13" VerticalAlignment="Center" />
-                                                    <TextBlock Text="{Binding SelectedModelLabel}"
-                                                               FontSize="{arc:ArcDesignTokenResource TypeXS}" FontWeight="Medium"
-                                                               MaxWidth="240" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                                    <lucide:LucideIcon Classes="chevronPop" Classes.open="{Binding IsModelPickerOpen}"
-                                                                       Kind="ChevronDown" Size="11" Opacity="0.7" VerticalAlignment="Center" />
+                                    <!-- Split Model + Effort Capsule -->
+                                    <Border Classes="splitModelCapsule"
+                                            Classes.open="{Binding IsModelPickerOpen}"
+                                            Margin="0,0,4,0"
+                                            IsVisible="{Binding ShowModelSelector}">
+                                        <StackPanel Orientation="Horizontal" Spacing="0" VerticalAlignment="Center">
+                                            <arc:Popover x:Name="ModelPickerPopover"
+                                                         Placement="Top" Alignment="Start" Offset="8"
+                                                         IsOpen="{Binding IsModelPickerOpen, Mode=TwoWay}">
+                                                <arc:Popover.Trigger>
+                                                    <Button Classes="splitCapsulePart" Classes.open="{Binding IsModelPickerOpen}"
+                                                            AutomationProperties.Name="{l:AppLangResource AgentGuiModelLabel}"
+                                                            arc:Tooltip.Tip="{Binding SelectedModelLabel}">
+                                                        <StackPanel Orientation="Horizontal" Spacing="5">
+                                                            <common:ModelIconView IconKey="{Binding SelectedModelIconKey}" Size="13" VerticalAlignment="Center" />
+                                                            <TextBlock Text="{Binding SelectedModelLabel}"
+                                                                       FontSize="{arc:ArcDesignTokenResource TypeXS}" FontWeight="SemiBold"
+                                                                       MaxWidth="220" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                            <lucide:LucideIcon Classes="chevronPop" Classes.open="{Binding IsModelPickerOpen}"
+                                                                               Kind="ChevronDown" Size="11" Opacity="0.65" VerticalAlignment="Center" />
+                                                        </StackPanel>
+                                                    </Button>
+                                                </arc:Popover.Trigger>
+                                                <StackPanel MinWidth="320" MaxWidth="500" Spacing="5">
+                                                    <arc:SearchField x:Name="ModelSearchBox"
+                                                                     Margin="2,2,2,0" Size="Small" IsLabelVisible="False"
+                                                                     IsVisible="{Binding ShowModelSearch}"
+                                                                     Label="{l:AppLangResource SearchModels}"
+                                                                     Placeholder="{l:AppLangResource SearchModels}"
+                                                                     Text="{Binding ModelSearchQuery, Mode=TwoWay}" />
+                                                    <TextBlock Classes="hint" Margin="8,4,8,2"
+                                                               IsVisible="{Binding !ShowModelSearch}"
+                                                               Text="{l:AppLangResource AgentGuiModelLabel}" />
+                                                    <arc:ScrollArea MaxHeight="260" Orientation="Vertical" FadeLength="0">
+                                                        <StackPanel Spacing="1">
+                                                            <TextBlock Classes="hint" Margin="10,12" HorizontalAlignment="Center"
+                                                                       IsVisible="{Binding ShowNoModelMatches}"
+                                                                       Text="{l:AppLangResource ExplorerNoMatches}" />
+                                                            <ItemsControl ItemsSource="{Binding FilteredModelChoices}">
+                                                                <ItemsControl.ItemTemplate>
+                                                                    <DataTemplate x:DataType="gui:ComposerChoiceItem">
+                                                                        <Button Classes="row" Classes.selected="{Binding IsSelected}" Padding="8,5" Command="{Binding SelectCommand}">
+                                                                            <Grid ColumnDefinitions="Auto,*,18" ColumnSpacing="8">
+                                                                                <common:ModelIconView Grid.Column="0" IconKey="{Binding ModelIconKey}" Size="14" VerticalAlignment="Center" />
+                                                                                <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
+                                                                                    <TextBlock Classes="body" FontSize="{arc:ArcDesignTokenResource TypeXS}" Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
+                                                                                    <TextBlock Classes="hint" Text="{Binding Description}" IsVisible="{Binding HasDescription}" TextTrimming="CharacterEllipsis" />
+                                                                                </StackPanel>
+                                                                                <lucide:LucideIcon Grid.Column="2" Kind="Check" Size="13"
+                                                                                                   Foreground="{arc:ArcDesignTokenResource AccentStrong}"
+                                                                                                   IsVisible="{Binding IsSelected}"
+                                                                                                   HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                                                            </Grid>
+                                                                        </Button>
+                                                                    </DataTemplate>
+                                                                </ItemsControl.ItemTemplate>
+                                                            </ItemsControl>
+                                                        </StackPanel>
+                                                    </arc:ScrollArea>
+                                                    <Border IsVisible="{Binding ShowEffortSelector}"
+                                                            Margin="0,2,0,0"
+                                                            Padding="10,9,10,6"
+                                                            CornerRadius="10"
+                                                            Background="{arc:ArcDesignTokenResource SurfaceMuted}"
+                                                            BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
+                                                            BorderThickness="1">
+                                                        <StackPanel Spacing="7">
+                                                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                                                <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                                                    <TextBlock FontSize="{arc:ArcDesignTokenResource TypeXS}" FontWeight="SemiBold"
+                                                                               Foreground="{arc:ArcDesignTokenResource Foreground}"
+                                                                               Text="{l:AppLangResource AgentGuiEffortLabel}" VerticalAlignment="Center" />
+                                                                    <TextBlock Classes="hint" FontSize="10.5"
+                                                                               Text="{Binding EffortSliderHint}" VerticalAlignment="Center" />
+                                                                </StackPanel>
+                                                                <Border Grid.Column="1" Padding="7,1" CornerRadius="999"
+                                                                        Background="{arc:ArcDesignTokenResource AccentSubtle}">
+                                                                    <TextBlock Text="{Binding SelectedEffortLabel}"
+                                                                               FontFamily="{arc:ArcDesignTokenResource MonoFontFamily}"
+                                                                               FontSize="10.5" FontWeight="SemiBold"
+                                                                               Foreground="{arc:ArcDesignTokenResource AccentStrong}" />
+                                                                </Border>
+                                                            </Grid>
+                                                            <common:SteppedPillSlider Labels="{Binding EffortStepLabels}"
+                                                                                      SelectedIndex="{Binding SelectedEffortIndex, Mode=TwoWay}" />
+                                                        </StackPanel>
+                                                    </Border>
+                                                </StackPanel>
+                                            </arc:Popover>
+                                            <Border Width="1" Height="13" Margin="1,0"
+                                                    Background="{arc:ArcDesignTokenResource Border}"
+                                                    IsVisible="{Binding ShowSplitEffortInCapsule}"
+                                                    VerticalAlignment="Center" />
+                                            <Button Classes="splitCapsulePart"
+                                                    IsVisible="{Binding ShowSplitEffortInCapsule}"
+                                                    Command="{Binding CycleEffortCommand}"
+                                                    AutomationProperties.Name="{Binding EffortCycleTip}"
+                                                    arc:Tooltip.Tip="{Binding EffortCycleTip}">
+                                                <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                                    <StackPanel Orientation="Horizontal" Spacing="2" Height="10" VerticalAlignment="Center">
+                                                        <Border Classes="effortBar" Classes.on="{Binding IsEffortBar1On}" Height="4" />
+                                                        <Border Classes="effortBar" Classes.on="{Binding IsEffortBar2On}" Height="6" />
+                                                        <Border Classes="effortBar" Classes.on="{Binding IsEffortBar3On}" Height="8" />
+                                                        <Border Classes="effortBar" Classes.on="{Binding IsEffortBar4On}" Height="10" />
+                                                    </StackPanel>
+                                                    <TextBlock Text="{Binding SelectedEffortLabel}"
+                                                               FontSize="{arc:ArcDesignTokenResource TypeXS}" FontWeight="SemiBold"
+                                                               Foreground="{arc:ArcDesignTokenResource TextSecondary}"
+                                                               MaxWidth="90" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                                                 </StackPanel>
                                             </Button>
-                                        </arc:Popover.Trigger>
-                                        <StackPanel MinWidth="300" MaxWidth="500" Spacing="4">
-                                            <arc:SearchField x:Name="ModelSearchBox"
-                                                             Margin="2,2,2,0" Size="Small" IsLabelVisible="False"
-                                                             IsVisible="{Binding ShowModelSearch}"
-                                                             Label="{l:AppLangResource SearchModels}"
-                                                             Placeholder="{l:AppLangResource SearchModels}"
-                                                             Text="{Binding ModelSearchQuery, Mode=TwoWay}" />
-                                            <TextBlock Classes="hint" Margin="8,4,8,2"
-                                                       IsVisible="{Binding !ShowModelSearch}"
-                                                       Text="{l:AppLangResource AgentGuiModelLabel}" />
-                                            <arc:ScrollArea MaxHeight="280" Orientation="Vertical" FadeLength="0">
-                                                <StackPanel Spacing="1">
-                                                    <TextBlock Classes="hint" Margin="10,12" HorizontalAlignment="Center"
-                                                               IsVisible="{Binding ShowNoModelMatches}"
-                                                               Text="{l:AppLangResource ExplorerNoMatches}" />
-                                                    <ItemsControl ItemsSource="{Binding FilteredModelChoices}">
-                                                        <ItemsControl.ItemTemplate>
-                                                            <DataTemplate x:DataType="gui:ComposerChoiceItem">
-                                                                <Button Classes="row" Classes.selected="{Binding IsSelected}" Padding="8,5" Command="{Binding SelectCommand}">
-                                                                    <Grid ColumnDefinitions="Auto,*,18" ColumnSpacing="8">
-                                                                        <common:ModelIconView Grid.Column="0" IconKey="{Binding ModelIconKey}" Size="14" VerticalAlignment="Center" />
-                                                                        <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
-                                                                            <TextBlock Classes="body" FontSize="{arc:ArcDesignTokenResource TypeXS}" Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
-                                                                            <TextBlock Classes="hint" Text="{Binding Description}" IsVisible="{Binding HasDescription}" TextTrimming="CharacterEllipsis" />
-                                                                        </StackPanel>
-                                                                        <lucide:LucideIcon Grid.Column="2" Kind="Check" Size="13"
-                                                                                           Foreground="{arc:ArcDesignTokenResource AccentStrong}"
-                                                                                           IsVisible="{Binding IsSelected}"
-                                                                                           HorizontalAlignment="Right" VerticalAlignment="Center" />
-                                                                    </Grid>
-                                                                </Button>
-                                                            </DataTemplate>
-                                                        </ItemsControl.ItemTemplate>
-                                                    </ItemsControl>
-                                                </StackPanel>
-                                            </arc:ScrollArea>
                                         </StackPanel>
-                                    </arc:Popover>
+                                    </Border>
 
-                                    <!-- Effort Selector -->
+                                    <!-- Standalone Effort Selector (when model selector is unavailable) -->
                                     <arc:Popover Margin="0,0,3,0"
                                                  Placement="Top" Alignment="Start" Offset="6"
-                                                 IsVisible="{Binding ShowEffortSelector}"
+                                                 IsVisible="{Binding ShowStandaloneEffortSelector}"
                                                  IsOpen="{Binding IsEffortPickerOpen, Mode=TwoWay}">
                                         <arc:Popover.Trigger>
                                             <Button Classes="composerChip" Classes.open="{Binding IsEffortPickerOpen}"
                                                     AutomationProperties.Name="{l:AppLangResource AgentGuiEffortLabel}"
                                                     arc:Tooltip.Tip="{l:AppLangResource AgentGuiEffortLabel}">
                                                 <StackPanel Orientation="Horizontal" Spacing="5">
-                                                    <lucide:LucideIcon Kind="Gauge" Size="12" VerticalAlignment="Center" />
+                                                    <StackPanel Orientation="Horizontal" Spacing="2" Height="10" VerticalAlignment="Center">
+                                                        <Border Classes="effortBar" Classes.on="{Binding IsEffortBar1On}" Height="4" />
+                                                        <Border Classes="effortBar" Classes.on="{Binding IsEffortBar2On}" Height="6" />
+                                                        <Border Classes="effortBar" Classes.on="{Binding IsEffortBar3On}" Height="8" />
+                                                        <Border Classes="effortBar" Classes.on="{Binding IsEffortBar4On}" Height="10" />
+                                                    </StackPanel>
                                                     <TextBlock Text="{Binding SelectedEffortLabel}"
                                                                FontSize="{arc:ArcDesignTokenResource TypeXS}" FontWeight="Medium"
                                                                MaxWidth="130" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
@@ -504,26 +644,22 @@
                                                 </StackPanel>
                                             </Button>
                                         </arc:Popover.Trigger>
-                                        <StackPanel MinWidth="200" MaxWidth="420" Spacing="1">
-                                            <TextBlock Classes="hint" Margin="8,4,8,4" Text="{l:AppLangResource AgentGuiEffortLabel}" />
-                                            <ItemsControl ItemsSource="{Binding EffortChoices}">
-                                                <ItemsControl.ItemTemplate>
-                                                    <DataTemplate x:DataType="gui:ComposerChoiceItem">
-                                                        <Button Classes="row" Classes.selected="{Binding IsSelected}" Padding="8,5" Command="{Binding SelectCommand}">
-                                                            <Grid ColumnDefinitions="*,18" ColumnSpacing="8">
-                                                                <StackPanel Spacing="1">
-                                                                    <TextBlock Classes="body" FontSize="{arc:ArcDesignTokenResource TypeXS}" Text="{Binding Label}" />
-                                                                    <TextBlock Classes="hint" Text="{Binding Description}" IsVisible="{Binding HasDescription}" TextWrapping="Wrap" />
-                                                                </StackPanel>
-                                                                <lucide:LucideIcon Grid.Column="1" Kind="Check" Size="13"
-                                                                                   Foreground="{arc:ArcDesignTokenResource AccentStrong}"
-                                                                                   IsVisible="{Binding IsSelected}"
-                                                                                   HorizontalAlignment="Right" VerticalAlignment="Center" />
-                                                            </Grid>
-                                                        </Button>
-                                                    </DataTemplate>
-                                                </ItemsControl.ItemTemplate>
-                                            </ItemsControl>
+                                        <StackPanel MinWidth="260" MaxWidth="420" Spacing="6">
+                                            <Grid Margin="6,4,6,0" ColumnDefinitions="*,Auto">
+                                                <TextBlock FontSize="{arc:ArcDesignTokenResource TypeXS}" FontWeight="SemiBold"
+                                                           Foreground="{arc:ArcDesignTokenResource Foreground}"
+                                                           Text="{l:AppLangResource AgentGuiEffortLabel}" VerticalAlignment="Center" />
+                                                <Border Grid.Column="1" Padding="7,1" CornerRadius="999"
+                                                        Background="{arc:ArcDesignTokenResource AccentSubtle}">
+                                                    <TextBlock Text="{Binding SelectedEffortLabel}"
+                                                               FontFamily="{arc:ArcDesignTokenResource MonoFontFamily}"
+                                                               FontSize="10.5" FontWeight="SemiBold"
+                                                               Foreground="{arc:ArcDesignTokenResource AccentStrong}" />
+                                                </Border>
+                                            </Grid>
+                                            <common:SteppedPillSlider Margin="6,2,6,2"
+                                                                      Labels="{Binding EffortStepLabels}"
+                                                                      SelectedIndex="{Binding SelectedEffortIndex, Mode=TwoWay}" />
                                         </StackPanel>
                                     </arc:Popover>
                                 </WrapPanel>
@@ -557,9 +693,10 @@
                             </Grid>
                         </StackPanel>
                     </Border>
-                    <appearance:ThemeInputGlowOverlay CornerRadius="10"
+                    <appearance:ThemeInputGlowOverlay CornerRadius="{DynamicResource OctopusThemeComposerRadiusValue}"
                                                       IsAgentWorking="{Binding IsTurnActive}"
                                                       IsTargetFocused="{Binding #ComposerCard.IsKeyboardFocusWithin}" />
+                    <appearance:ThemeMascotOverlay IsAgentWorking="{Binding IsTurnActive}" />
                 </Panel>
             </StackPanel>
         </Border>

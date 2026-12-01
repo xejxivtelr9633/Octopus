@@ -33,7 +33,7 @@ public sealed class BotGroupStoreTests : IDisposable
         Assert.Equal((east.HostId, east.BotId), (hostId, botId));
         Assert.False(BotGroupMemberIdentity.TryParse("legacy-id", out _, out _));
 
-        var store = new JsonBotGroupStore(Paths());
+        using var store = new JsonBotGroupStore(Paths());
         store.Update(doc => doc.Groups.Add(new BotGroupDefinition
         {
             Id = "mixed",
@@ -53,9 +53,10 @@ public sealed class BotGroupStoreTests : IDisposable
             Text = "hello",
             Turns = [new BotGroupTurn { OperationId = "east-op", BotId = east.MemberId, Source = east.Clone(), ChatId = "east-chat", Reply = "saved on owner", Status = BotGroupTurnStatus.Completed }],
         }));
+        store.Flush();
         Assert.Null(store.LastError);
 
-        var reloaded = new JsonBotGroupStore(Paths());
+        using var reloaded = new JsonBotGroupStore(Paths());
         reloaded.Load();
         var group = Assert.Single(reloaded.Current.Groups);
         Assert.Equal(3, group.Members.Count);

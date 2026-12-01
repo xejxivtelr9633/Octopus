@@ -41,6 +41,10 @@
   <!-- Asked the first time the app connects to a computer on the same network. -->
   <key>NSLocalNetworkUsageDescription</key>
   <string>Octopus connects to your computers on this network to show their terminals and agents.</string>
+  <!-- Some bundled library references CoreBluetooth, so App Store Connect requires the string (ITMS-90683)
+       even though the app itself never prompts for Bluetooth: pairing happens over the local network or the relay. -->
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>Octopus can use Bluetooth to find and connect to your computers nearby.</string>
   <!-- Asked the first time the user scans a pairing or relay QR code inside the app. -->
   <key>NSCameraUsageDescription</key>
   <string>Octopus uses the camera to scan pairing and relay setup QR codes from your computer.</string>

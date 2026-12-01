@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using Octopus.Core.Common;
 using Octopus.Platform;
 
 namespace Octopus.App.Services;
@@ -130,7 +131,7 @@ public sealed class SingleInstanceGuard : IDisposable
     {
         if (uri is not null && ProtocolActivation.TryForwardToRunningInstance(uri, pipeName, timeoutMs))
         {
-            StartupTrace.Log("main:forwarded-protocol", uri.ToString());
+            StartupTrace.Log("main:forwarded-protocol", DeepLinkRedactor.RedactUri(uri));
             return true;
         }
         if (uri is null && ProtocolActivation.TryActivateRunningInstance(pipeName, timeoutMs))

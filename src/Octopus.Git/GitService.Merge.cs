@@ -3,10 +3,20 @@ namespace Octopus.Git;
 /// <summary>Merge, rebase, cherry-pick, in-progress operation state detection (worktree-aware), and conflict resolution.</summary>
 public sealed partial class GitService
 {
-    public async Task<GitOperationState> GetOperationStateAsync(string repositoryRoot, CancellationToken cancellationToken = default)
+    public Task<GitOperationState> GetOperationStateAsync(string repositoryRoot, CancellationToken cancellationToken = default) =>
+        GetOperationStateAsync(repositoryRoot, knownConflictedPaths: null, cancellationToken);
+
+    public async Task<GitOperationState> GetOperationStateAsync(
+        string repositoryRoot,
+        IReadOnlyList<string>? knownConflictedPaths,
+        CancellationToken cancellationToken = default)
     {
-        var dirs = await GetGitDirectoriesAsync(repositoryRoot, cancellationToken).ConfigureAwait(false);
-        var conflicted = await ListConflictedPathsAsync(repositoryRoot, cancellationToken).ConfigureAwait(false);
+        var dirsTask = GetGitDirectoriesAsync(repositoryRoot, cancellationToken);
+        var conflictedTask = knownConflictedPaths is not null
+            ? Task.FromResult(knownConflictedPaths)
+            : ListConflictedPathsAsync(repositoryRoot, cancellationToken);
+        var dirs = await dirsTask.ConfigureAwait(false);
+        var conflicted = await conflictedTask.ConfigureAwait(false);
         if (dirs is null)
         {
             return conflicted.Count == 0

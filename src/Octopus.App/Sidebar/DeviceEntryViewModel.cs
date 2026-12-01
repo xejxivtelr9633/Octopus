@@ -50,7 +50,10 @@ public sealed partial class DeviceEntryViewModel : ObservableObject
         Func<DeviceEntryViewModel, Task> changeIcon,
         Func<DeviceEntryViewModel, Task>? reconnect = null,
         bool isCloud = false,
-        string? cloudMachineId = null)
+        string? cloudMachineId = null,
+        bool requiresPassword = false,
+        bool needsPairing = false,
+        bool isAccountDevice = false)
     {
         _select = select;
         _changeIcon = changeIcon;
@@ -65,6 +68,9 @@ public sealed partial class DeviceEntryViewModel : ObservableObject
         Status = status;
         IsCloud = isCloud;
         CloudMachineId = cloudMachineId;
+        RequiresPassword = requiresPassword;
+        NeedsPairing = needsPairing;
+        IsAccountDevice = isAccountDevice;
         IsCurrent = isCurrent;
         DefaultColor = defaultColor;
         DefaultIcon = defaultIcon;
@@ -126,6 +132,12 @@ public sealed partial class DeviceEntryViewModel : ObservableObject
     public bool IsSsh => Kind == ProjectLocationKind.Ssh;
     public bool IsCloud { get; }
     public string? CloudMachineId { get; }
+    /// <summary>An account device that is not paired yet and takes its access password.</summary>
+    public bool RequiresPassword { get; }
+    /// <summary>An account device that is not paired yet and only takes ordinary pairing.</summary>
+    public bool NeedsPairing { get; }
+    /// <summary>Listed from the signed-in account rather than from the paired-hosts store.</summary>
+    public bool IsAccountDevice { get; }
     public bool IsOffline => Status == DeviceConnectionStatus.Offline;
     public bool IsConnecting => Status == DeviceConnectionStatus.Connecting;
     public bool IsOnlineStatus => Status is DeviceConnectionStatus.Local or DeviceConnectionStatus.Online;

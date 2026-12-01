@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Octopus.Platform;
 
 namespace Octopus.Agents.Signals;
@@ -10,14 +11,16 @@ public sealed record HookCleanupResult(
     int ClaudeStatusLinesRestored,
     bool SignalAttachCacheRemoved,
     bool SignalHubCacheRemoved,
-    bool SignalThrottleRemoved)
+    bool SignalThrottleRemoved,
+    bool CopilotHooksRemoved = false)
 {
     public bool AnyCleaned =>
         AgyHooksRemoved
         || ClaudeStatusLinesRestored > 0
         || SignalAttachCacheRemoved
         || SignalHubCacheRemoved
-        || SignalThrottleRemoved;
+        || SignalThrottleRemoved
+        || CopilotHooksRemoved;
 }
 
 /// <summary>
@@ -33,9 +36,11 @@ public static class SignalHookCleanup
         string? cacheDirectory,
         string? claudeConfigDir = null,
         string? throttleDirectory = null,
-        IEnumerable<string>? additionalDataDirectories = null)
+        IEnumerable<string>? additionalDataDirectories = null,
+        string? copilotHome = null)
     {
         var agyRemoved = !string.IsNullOrWhiteSpace(home) && RemoveAgyHooks(home);
+        var copilotRemoved = RemoveAllCopilotHooks(home, dataDirectory, cacheDirectory, additionalDataDirectories, copilotHome);
         var claudeRestored = RestoreClaudeStatusLines(home, dataDirectory, claudeConfigDir);
         if (additionalDataDirectories is not null)
         {
@@ -54,7 +59,7 @@ public static class SignalHookCleanup
             string.IsNullOrWhiteSpace(cacheDirectory) ? null : Path.Combine(cacheDirectory, SignalHub.RootDirectoryName));
         var throttleRemoved = DeleteDirectoryIfExists(throttleDirectory ?? DefaultThrottleDirectory());
 
-        return new HookCleanupResult(agyRemoved, claudeRestored, attachRemoved, hubRemoved, throttleRemoved);
+        return new HookCleanupResult(agyRemoved, claudeRestored, attachRemoved, hubRemoved, throttleRemoved, copilotRemoved);
     }
 
     /// <summary>
@@ -93,6 +98,174 @@ public static class SignalHookCleanup
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Removes the hooks file Octopus keeps in Copilot CLI's personal hooks directory (<c>~/.copilot/hooks</c>), and
+    /// only when it is ours: one that names the forwarder variable. Every other file there is the user's.
+    /// </summary>
+    public static bool RemoveCopilotHooks(string copilotHome)
+    {
+        if (string.IsNullOrWhiteSpace(copilotHome))
+        {
+            return false;
+        }
+        var path = Path.Combine(copilotHome, "hooks", SignalAttachContent.CopilotHooksFileName);
+        try
+        {
+            if (!File.Exists(path) || !File.ReadAllText(path).Contains(SignalAttachContent.ForwarderVariable, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            File.Delete(path);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static bool RemoveAllCopilotHooks(
+        string home,
+        string? dataDirectory,
+        string? cacheDirectory,
+        IEnumerable<string>? additionalDataDirectories,
+        string? copilotHome)
+    {
+        var candidates = new List<string>();
+        var seen = new HashSet<string>(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
+
+        void Add(string? dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir))
+            {
+                return;
+            }
+            string full;
+            try
+            {
+                full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir));
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return;
+            }
+            if (seen.Add(full))
+            {
+                candidates.Add(full);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(home))
+        {
+            Add(Path.Combine(home, ".copilot"));
+        }
+        Add(copilotHome);
+
+        if (!string.IsNullOrWhiteSpace(cacheDirectory))
+        {
+            var indexPath = Path.Combine(cacheDirectory, SignalAttachPlanner.AttachDirectoryName, SignalAttachPlanner.CopilotDirectoriesFileName);
+            foreach (var dir in ReadRecordedDirectories(indexPath))
+            {
+                Add(dir);
+            }
+        }
+
+        foreach (var dataDir in AllDataDirectories(dataDirectory, additionalDataDirectories))
+        {
+            foreach (var dir in ReadCopilotAccountDirectories(Path.Combine(dataDir, "accounts.json")))
+            {
+                Add(dir);
+            }
+        }
+
+        var removedAny = false;
+        foreach (var dir in candidates)
+        {
+            if (RemoveCopilotHooks(dir))
+            {
+                removedAny = true;
+            }
+        }
+        return removedAny;
+    }
+
+    private static IEnumerable<string> AllDataDirectories(string? primary, IEnumerable<string>? additional)
+    {
+        var comparer = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+        var seen = new HashSet<string>(comparer);
+        if (!string.IsNullOrWhiteSpace(primary) && seen.Add(primary))
+        {
+            yield return primary;
+        }
+        if (additional is null)
+        {
+            yield break;
+        }
+        foreach (var extra in additional)
+        {
+            if (!string.IsNullOrWhiteSpace(extra) && seen.Add(extra))
+            {
+                yield return extra;
+            }
+        }
+    }
+
+    private static IReadOnlyList<string> ReadRecordedDirectories(string indexPath)
+    {
+        try
+        {
+            if (!File.Exists(indexPath) || JsonNode.Parse(File.ReadAllText(indexPath)) is not JsonArray list)
+            {
+                return [];
+            }
+            var dirs = new List<string>();
+            foreach (var node in list)
+            {
+                if (node is JsonValue value && value.TryGetValue<string>(out var dir) && !string.IsNullOrWhiteSpace(dir))
+                {
+                    dirs.Add(dir);
+                }
+            }
+            return dirs;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        {
+            return [];
+        }
+    }
+
+    private static IReadOnlyList<string> ReadCopilotAccountDirectories(string accountsPath)
+    {
+        try
+        {
+            if (!File.Exists(accountsPath)
+                || JsonNode.Parse(File.ReadAllText(accountsPath)) is not JsonObject root
+                || root["accounts"] is not JsonArray accounts)
+            {
+                return [];
+            }
+            var dirs = new List<string>();
+            foreach (var node in accounts)
+            {
+                if (node is JsonObject obj
+                    && obj["agentId"] is JsonValue agentValue
+                    && agentValue.TryGetValue<string>(out var agentId)
+                    && string.Equals(agentId, "copilot", StringComparison.Ordinal)
+                    && obj["directory"] is JsonValue dirValue
+                    && dirValue.TryGetValue<string>(out var dir)
+                    && !string.IsNullOrWhiteSpace(dir))
+                {
+                    dirs.Add(dir);
+                }
+            }
+            return dirs;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        {
+            return [];
         }
     }
 

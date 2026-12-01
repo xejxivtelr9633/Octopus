@@ -22,6 +22,9 @@ public sealed class RemoteConnection : IAsyncDisposable
 
     private SecureChannel _channel;
     private CancellationTokenSource _channelReceiveCts = new();
+    private readonly object _transportGate = new();
+    private TaskCompletionSource? _pendingMigration;
+    private bool _receiveEnded;
     private readonly PrioritySendGate _sendGate = new();
     private readonly ConcurrentDictionary<string, RequestHandler> _requests = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Action<JsonElement>> _notifications = new(StringComparer.Ordinal);
@@ -172,6 +175,34 @@ public sealed class RemoteConnection : IAsyncDisposable
     }
 
     /// <summary>
+    /// Opens a replacement channel while the current transport is still live. If the peer switches first and
+    /// closes the current transport, the receive loop waits for this handshake before ending the connection.
+    /// </summary>
+    public async Task MigrateAfterHandshakeAsync(Func<CancellationToken, Task<SecureChannel>> handshake, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(handshake);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closed.Token);
+        var migration = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_transportGate)
+        {
+            if (_receiveEnded) throw new IOException("The connection is closed.");
+            if (_pendingMigration is not null) throw new InvalidOperationException("A transport migration is already in progress.");
+            _pendingMigration = migration;
+        }
+
+        try
+        {
+            var newChannel = await handshake(deadline.Token).ConfigureAwait(false);
+            await MigrateTransportAsync(newChannel, deadline.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_transportGate) _pendingMigration = null;
+            migration.SetResult();
+        }
+    }
+
+    /// <summary>
     /// Seamlessly migrates this connection to <paramref name="newChannel"/> (e.g. upgrading from a relay tunnel to a
     /// direct QUIC or WebRTC P2P transport) without dropping pending requests or attached terminal/conversation channels.
     /// Both ends must have authenticated the same <see cref="Peer"/> device key.
@@ -179,31 +210,37 @@ public sealed class RemoteConnection : IAsyncDisposable
     public async Task MigrateTransportAsync(SecureChannel newChannel, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(newChannel);
-        if (!newChannel.Peer.Equals(Peer))
-        {
-            await newChannel.DisposeAsync().ConfigureAwait(false);
-            throw new HandshakeException(HandshakeFailure.WrongPeer, "Cannot migrate to a channel authenticated with a different device key.");
-        }
-
-        await _sendGate.WaitAsync(highPriority: true, cancellationToken).ConfigureAwait(false);
         SecureChannel oldChannel;
         CancellationTokenSource oldCts;
         try
         {
-            if (_closed.IsCancellationRequested)
+            if (!newChannel.Peer.Equals(Peer))
             {
-                await newChannel.DisposeAsync().ConfigureAwait(false);
-                throw new IOException("The connection is closed.");
+                throw new HandshakeException(HandshakeFailure.WrongPeer, "Cannot migrate to a channel authenticated with a different device key.");
             }
-            oldChannel = _channel;
-            oldCts = _channelReceiveCts;
-            _channelReceiveCts = new CancellationTokenSource();
-            Volatile.Write(ref _channel, newChannel);
-            Interlocked.Increment(ref _migrationCount);
+
+            await _sendGate.WaitAsync(highPriority: true, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                lock (_transportGate)
+                {
+                    if (_receiveEnded) throw new IOException("The connection is closed.");
+                    oldChannel = _channel;
+                    oldCts = _channelReceiveCts;
+                    _channelReceiveCts = new CancellationTokenSource();
+                    Volatile.Write(ref _channel, newChannel);
+                    Interlocked.Increment(ref _migrationCount);
+                }
+            }
+            finally
+            {
+                _sendGate.Release();
+            }
         }
-        finally
+        catch
         {
-            _sendGate.Release();
+            await newChannel.DisposeAsync().ConfigureAwait(false);
+            throw;
         }
 
         try
@@ -222,13 +259,20 @@ public sealed class RemoteConnection : IAsyncDisposable
         TransportMigrated?.Invoke();
     }
 
+    private int _disposed;
+
     public async ValueTask DisposeAsync()
     {
-        await _closed.CancelAsync().ConfigureAwait(false);
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        var channel = EndReceiving();
+        try { await _closed.CancelAsync().ConfigureAwait(false); } catch (ObjectDisposedException) { }
         try { await _channelReceiveCts.CancelAsync().ConfigureAwait(false); } catch (ObjectDisposedException) { }
         // Unblock pending requests and completion listeners immediately before waiting on network close handshake.
         Finish(new IOException("The connection was closed."));
-        await Volatile.Read(ref _channel).DisposeAsync().ConfigureAwait(false);
+        await channel.DisposeAsync().ConfigureAwait(false);
+        try { _reusableSendCts?.Dispose(); } catch (ObjectDisposedException) { }
+        try { _channelReceiveCts.Dispose(); } catch (ObjectDisposedException) { }
+        try { _closed.Dispose(); } catch (ObjectDisposedException) { }
     }
 
     private static FrameFlags DefaultFlags(FrameType type) =>
@@ -236,7 +280,9 @@ public sealed class RemoteConnection : IAsyncDisposable
         : type is FrameType.Ping or FrameType.Pong ? FrameFlags.Droppable | FrameFlags.HighPriority
         : FrameFlags.None;
 
-    private ValueTask SendJsonAsync(FrameType type, Action<Utf8JsonWriter> write, CancellationToken cancellationToken)
+    private CancellationTokenSource? _reusableSendCts;
+
+    private async ValueTask SendJsonAsync(FrameType type, Action<Utf8JsonWriter> write, CancellationToken cancellationToken)
     {
         using var buffer = new PooledBufferWriter(256);
         using (var writer = new Utf8JsonWriter(buffer))
@@ -247,8 +293,7 @@ public sealed class RemoteConnection : IAsyncDisposable
         }
         var written = buffer.WrittenMemory;
         var flags = written.Length <= HighPriorityJsonMaxBytes ? FrameFlags.HighPriority : FrameFlags.None;
-        // Copy out of the writer's pooled buffer only if SendFrameAsync suspends; SendFrameAsync packs immediately under the gate.
-        return SendFrameAsync(new FrameHeader(type, flags, 0), written.ToArray(), cancellationToken);
+        await SendFrameAsync(new FrameHeader(type, flags, 0), written, cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask SendFrameAsync(FrameHeader header, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
@@ -259,7 +304,23 @@ public sealed class RemoteConnection : IAsyncDisposable
             var (buffer, length) = FrameCodec.PackPooled(header, payload.Span, _compression, _compressThreshold);
             try
             {
-                using var sendLimit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closed.Token);
+                CancellationTokenSource? transientLimit = null;
+                CancellationTokenSource sendLimit;
+                if (!cancellationToken.CanBeCanceled)
+                {
+                    if (_reusableSendCts is null || !_reusableSendCts.TryReset())
+                    {
+                        _reusableSendCts?.Dispose();
+                        _reusableSendCts = CancellationTokenSource.CreateLinkedTokenSource(_closed.Token);
+                    }
+                    sendLimit = _reusableSendCts;
+                }
+                else
+                {
+                    transientLimit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closed.Token);
+                    sendLimit = transientLimit;
+                }
+
                 sendLimit.CancelAfter(SendTimeout);
                 try
                 {
@@ -270,6 +331,18 @@ public sealed class RemoteConnection : IAsyncDisposable
                     // Stalled/half-open socket (e.g. after mobile backgrounding): tear down the dead connection so callers reconnect.
                     _ = Task.Run(() => DisposeAsync().AsTask());
                     throw new IOException("The connection timed out while sending.");
+                }
+                finally
+                {
+                    if (transientLimit is not null)
+                    {
+                        transientLimit.Dispose();
+                    }
+                    else
+                    {
+                        // Disarm timeout timer before returning to idle so TimerQueue has no active entry.
+                        sendLimit.CancelAfter(Timeout.InfiniteTimeSpan);
+                    }
                 }
             }
             finally
@@ -292,35 +365,32 @@ public sealed class RemoteConnection : IAsyncDisposable
         {
             while (!_closed.IsCancellationRequested)
             {
-                var currentChannel = Volatile.Read(ref _channel);
-                var currentCts = _channelReceiveCts;
-                if (!ReferenceEquals(currentCts, linkedForCts) || linked is null)
+                SecureChannel currentChannel;
+                lock (_transportGate)
                 {
-                    linked?.Dispose();
-                    linked = CancellationTokenSource.CreateLinkedTokenSource(_closed.Token, currentCts.Token);
-                    linkedForCts = currentCts;
+                    currentChannel = _channel;
+                    if (!ReferenceEquals(_channelReceiveCts, linkedForCts) || linked is null)
+                    {
+                        linked?.Dispose();
+                        linkedForCts = _channelReceiveCts;
+                        linked = CancellationTokenSource.CreateLinkedTokenSource(_closed.Token, linkedForCts.Token);
+                    }
                 }
                 byte[]? message;
                 try
                 {
                     message = await currentChannel.ReceiveAsync(linked.Token).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (!_closed.IsCancellationRequested && !ReferenceEquals(currentChannel, Volatile.Read(ref _channel)))
+                catch (Exception e)
                 {
-                    // Transport migrated to a new SecureChannel: continue receiving from the new one.
-                    continue;
-                }
-                catch (Exception) when (!_closed.IsCancellationRequested && !ReferenceEquals(currentChannel, Volatile.Read(ref _channel)))
-                {
-                    continue;
+                    if (await WaitForReplacementAsync(currentChannel).ConfigureAwait(false)) continue;
+                    end = e is OperationCanceledException ? new IOException("The connection was closed.") : e;
+                    break;
                 }
 
                 if (message is null)
                 {
-                    if (!_closed.IsCancellationRequested && !ReferenceEquals(currentChannel, Volatile.Read(ref _channel)))
-                    {
-                        continue;
-                    }
+                    if (await WaitForReplacementAsync(currentChannel).ConfigureAwait(false)) continue;
                     break;
                 }
 
@@ -377,9 +447,38 @@ public sealed class RemoteConnection : IAsyncDisposable
         {
             linked?.Dispose();
         }
-        try { await Volatile.Read(ref _channel).DisposeAsync().ConfigureAwait(false); }
+        try { await EndReceiving().DisposeAsync().ConfigureAwait(false); }
         catch { }
         Finish(end);
+    }
+
+    private async Task<bool> WaitForReplacementAsync(SecureChannel previous)
+    {
+        while (true)
+        {
+            Task migration;
+            lock (_transportGate)
+            {
+                if (_receiveEnded) return false;
+                if (!ReferenceEquals(previous, _channel)) return true;
+                if (_pendingMigration is null)
+                {
+                    _receiveEnded = true;
+                    return false;
+                }
+                migration = _pendingMigration.Task;
+            }
+            await migration.WaitAsync(_closed.Token).ConfigureAwait(false);
+        }
+    }
+
+    private SecureChannel EndReceiving()
+    {
+        lock (_transportGate)
+        {
+            _receiveEnded = true;
+            return _channel;
+        }
     }
 
     private void DispatchRequest(ReadOnlyMemory<byte> payload)
@@ -459,7 +558,7 @@ public sealed class RemoteConnection : IAsyncDisposable
 
     private void Finish(Exception reason)
     {
-        _closed.Cancel();
+        try { _closed.Cancel(); } catch (ObjectDisposedException) { }
         foreach (var answer in _pending.Values) answer.TrySetException(new IOException("The connection ended before the answer arrived.", reason));
         foreach (var ping in _pings.Values) ping.TrySetException(new IOException("The connection ended before the pong arrived.", reason));
         _completion.TrySetResult();

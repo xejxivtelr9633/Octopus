@@ -23,7 +23,7 @@ public sealed partial class AgentScanner : IAgentScanner
     private readonly IAppPaths _paths;
     private readonly Func<IReadOnlyList<string>> _searchDirectories;
     private readonly SemaphoreSlim _scanGate = new(1, 1);
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private AgentScanResult _current = new();
     private int _scanning;
 
@@ -102,11 +102,24 @@ public sealed partial class AgentScanner : IAgentScanner
                 var path = WithSearchDirectories(GetPath(env), _searchDirectories());
                 var definitions = _catalog.Definitions.ToList();
                 var found = new AgentInstallation?[definitions.Count];
+                Dictionary<string, AgentInstallation> cachedById;
+                lock (_gate)
+                {
+                    cachedById = new Dictionary<string, AgentInstallation>(_current.Installations.Count, StringComparer.OrdinalIgnoreCase);
+                    foreach (var item in _current.Installations)
+                    {
+                        cachedById[item.AgentId] = item;
+                    }
+                }
 
                 await Parallel.ForEachAsync(
                     Enumerable.Range(0, definitions.Count),
                     new ParallelOptions { MaxDegreeOfParallelism = MaxConcurrency, CancellationToken = cancellationToken },
-                    async (i, ct) => found[i] = await ProbeAsync(definitions[i], env, path, ct).ConfigureAwait(false))
+                    async (i, ct) =>
+                    {
+                        cachedById.TryGetValue(definitions[i].Id, out var cached);
+                        found[i] = await ProbeAsync(definitions[i], env, path, cached, ct).ConfigureAwait(false);
+                    })
                     .ConfigureAwait(false);
 
                 var result = new AgentScanResult
@@ -164,6 +177,7 @@ public sealed partial class AgentScanner : IAgentScanner
         AgentDefinition def,
         IReadOnlyDictionary<string, string> loginEnv,
         string? path,
+        AgentInstallation? cached,
         CancellationToken ct)
     {
         // A malformed user file can carry a null detect block; it simply has nothing to probe.
@@ -172,8 +186,8 @@ public sealed partial class AgentScanner : IAgentScanner
             return null;
         }
 
-        var env = new Dictionary<string, string>(loginEnv,
-            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var env = new Dictionary<string, string>(loginEnv, pathComparer);
         foreach (var (k, v) in detect.ProbeEnv)
         {
             env[k] = v;
@@ -185,7 +199,7 @@ public sealed partial class AgentScanner : IAgentScanner
             .Where(d => d.Length > 0 && Directory.Exists(d))
             .ToList();
         var searchPath = WithSearchDirectories(path, ownDirectories);
-        var tried = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var tried = new HashSet<string>(pathComparer);
 
         foreach (var name in detect.Executables)
         {
@@ -203,9 +217,28 @@ public sealed partial class AgentScanner : IAgentScanner
             {
                 ct.ThrowIfCancellationRequested();
                 // Two names of one program (qoder and qodercli, kilo and kilocode) are started once.
-                if (!tried.Add(RealPath(candidate)))
+                var realPath = RealPath(candidate);
+                if (!tried.Add(realPath))
                 {
                     continue;
+                }
+                var hasStamp = TryReadFileStamp(realPath, out var fileLength, out var lastWriteUtcTicks);
+                if (hasStamp
+                    && cached is { FileLength: { } cachedLen, LastWriteUtcTicks: { } cachedTicks }
+                    && pathComparer.Equals(cached.Path, candidate)
+                    && pathComparer.Equals(cached.RealPath, realPath)
+                    && cachedLen == fileLength
+                    && cachedTicks == lastWriteUtcTicks)
+                {
+                    return new AgentInstallation
+                    {
+                        AgentId = def.Id,
+                        Path = candidate,
+                        Version = cached.Version,
+                        RealPath = realPath,
+                        FileLength = fileLength,
+                        LastWriteUtcTicks = lastWriteUtcTicks,
+                    };
                 }
                 ProcessResult result;
                 try
@@ -226,10 +259,38 @@ public sealed partial class AgentScanner : IAgentScanner
                 {
                     continue;
                 }
-                return new AgentInstallation { AgentId = def.Id, Path = candidate, Version = ExtractVersion(def, output) };
+                return new AgentInstallation
+                {
+                    AgentId = def.Id,
+                    Path = candidate,
+                    Version = ExtractVersion(def, output),
+                    RealPath = hasStamp ? realPath : null,
+                    FileLength = hasStamp ? fileLength : null,
+                    LastWriteUtcTicks = hasStamp ? lastWriteUtcTicks : null,
+                };
             }
         }
         return null;
+    }
+
+    private static bool TryReadFileStamp(string path, out long length, out long lastWriteUtcTicks)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (info.Exists)
+            {
+                length = info.Length;
+                lastWriteUtcTicks = info.LastWriteTimeUtc.Ticks;
+                return true;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+        }
+        length = 0;
+        lastWriteUtcTicks = 0;
+        return false;
     }
 
     /// <summary>

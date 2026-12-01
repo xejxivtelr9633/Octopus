@@ -6,8 +6,7 @@
              xmlns:common="using:Octopus.App.Common"
              xmlns:vm="using:Octopus.App.Sidebar"
              x:Class="Octopus.App.Sidebar.DeviceSwitcherView"
-             x:DataType="vm:DeviceSwitcherViewModel"
-             Width="276">
+             x:DataType="vm:DeviceSwitcherViewModel">
     <UserControl.Resources>
         <DataTemplate x:Key="DeviceRowTemplate" x:DataType="vm:DeviceEntryViewModel">
             <Grid ColumnDefinitions="*,Auto" Margin="0,1">
@@ -99,7 +98,7 @@
     </UserControl.Resources>
 
     <StackPanel Spacing="4">
-        <arc:ScrollArea MaxHeight="380" OverlayScrollbarMode="Auto" FadeLength="0">
+        <arc:ScrollArea MaxHeight="280" OverlayScrollbarMode="Auto" FadeLength="0">
             <StackPanel Spacing="6">
                 <!-- Local computer -->
                 <StackPanel Spacing="2">

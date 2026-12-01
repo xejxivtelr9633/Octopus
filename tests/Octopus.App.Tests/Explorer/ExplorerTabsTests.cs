@@ -99,7 +99,7 @@ public class ExplorerTabsTests
             await WaitUntil(() => view.Model.IsGitRepository && view.Model.ChangeCount > 0);
             Frames.Pump();
             window.UpdateLayout();
-            Assert.True(StepUntil(() => !view.GetVisualDescendants().OfType<TabLabelReveal>().Any(l => l.IsRunning)));
+            Assert.True(Frames.Until(() => !view.GetVisualDescendants().OfType<TabLabelReveal>().Any(l => l.IsRunning)));
             Frames.Pump();
             window.UpdateLayout();
 
@@ -129,7 +129,7 @@ public class ExplorerTabsTests
             await WaitUntil(() => view.Model.ProjectPath == secondRepo.Root && view.Model.IsGitRepository && view.Model.ChangeCount == 1);
             Frames.Pump();
             window.UpdateLayout();
-            Assert.True(StepUntil(() => !view.GetVisualDescendants().OfType<TabLabelReveal>().Any(l => l.IsRunning)));
+            Assert.True(Frames.Until(() => !view.GetVisualDescendants().OfType<TabLabelReveal>().Any(l => l.IsRunning)));
             Frames.Pump();
             window.UpdateLayout();
 
@@ -166,7 +166,7 @@ public class ExplorerTabsTests
             await WaitUntil(() => view.Model.HasProject && view.Model.IsSessionsTab);
             Frames.Pump();
             window.UpdateLayout();
-            Assert.True(StepUntil(() => !view.GetVisualDescendants().OfType<TabLabelReveal>().Any(l => l.IsRunning)));
+            Assert.True(Frames.Until(() => !view.GetVisualDescendants().OfType<TabLabelReveal>().Any(l => l.IsRunning)));
             Frames.Pump();
             window.UpdateLayout();
 
@@ -195,6 +195,8 @@ public class ExplorerTabsTests
         repo.InitRepository();
         repo.Write("a.txt", "x");
 
+        var clock = new ManualFrameClock();
+        using var animationClock = clock.Install();
         var view = new ExplorerPanelView();
         var window = new Window { Width = 320, Height = 400, Content = view };
         window.Show();
@@ -221,7 +223,7 @@ public class ExplorerTabsTests
         var filesWidths = new List<double>();
         var gitWidths = new List<double>();
         ClickContainer(window, group, 1);
-        Assert.True(StepUntil(
+        Assert.True(StepUntil(clock, window,
             () => !labels.Any(l => l.IsRunning) && RectClose(indicator.CurrentRect, ContainerRect(group, indicator, 1), 0.5),
             () =>
             {
@@ -242,7 +244,7 @@ public class ExplorerTabsTests
         // Switch Git -> Files via view model command: glides smoothly back to Files.
         xs.Clear();
         view.Model.ShowFilesCommand.Execute(null);
-        Assert.True(StepUntil(
+        Assert.True(StepUntil(clock, window,
             () => !labels.Any(l => l.IsRunning) && RectClose(indicator.CurrentRect, ContainerRect(group, indicator, 0), 0.5),
             () => xs.Add(indicator.CurrentRect.X)));
 
@@ -253,11 +255,12 @@ public class ExplorerTabsTests
 
         // Mid-flight redirect: Files -> Git, then click Sessions before settling.
         ClickContainer(window, group, 1);
-        Assert.True(StepUntil(() => indicator.CurrentRect.X > filesFinal.X + 1.0));
+        Assert.True(StepUntil(clock, window, () => indicator.CurrentRect.X > filesFinal.X + 1.0));
         var midX = indicator.CurrentRect.X;
+        Assert.InRange(midX, filesFinal.X + 1.0, gitFinal.X - 0.5);
         ClickContainer(window, group, 2);
         var redirectXs = new List<double> { indicator.CurrentRect.X };
-        Assert.True(StepUntil(
+        Assert.True(StepUntil(clock, window,
             () => !labels.Any(l => l.IsRunning) && RectClose(indicator.CurrentRect, ContainerRect(group, indicator, 2), 0.5),
             () => redirectXs.Add(indicator.CurrentRect.X)));
         var sessionsFinal = ContainerRect(group, indicator, 2);
@@ -290,6 +293,8 @@ public class ExplorerTabsTests
             repo.InitRepository();
             repo.Write("a.txt", "x");
 
+            var clock = new ManualFrameClock();
+            using var animationClock = clock.Install();
             var view = new ExplorerPanelView();
             var window = new Window { Width = 304, Height = 400, Content = view };
             window.Show();
@@ -326,7 +331,7 @@ public class ExplorerTabsTests
             {
                 var observedRows = new HashSet<int>();
                 ClickContainer(window, group, targetIndex);
-                Assert.True(StepUntil(
+                Assert.True(StepUntil(clock, window,
                     () => !labels.Any(l => l.IsRunning),
                     () => observedRows.Add(Grid.GetRow(group))));
                 Frames.Pump();
@@ -347,7 +352,7 @@ public class ExplorerTabsTests
             {
                 var observedRows = new HashSet<int>();
                 ClickContainer(window, group, targetIndex);
-                Assert.True(StepUntil(
+                Assert.True(StepUntil(clock, window,
                     () => !labels.Any(l => l.IsRunning),
                     () =>
                     {
@@ -370,20 +375,19 @@ public class ExplorerTabsTests
     }
 
     /// <summary>
-    /// Steps one render tick at a time (unlike <see cref="Frames.Until"/>, which pumps 4 ticks before sampling),
-    /// so even on a heavily loaded CI runner the first deterministic 16ms spring tick is always observed.
+    /// Samples each spring frame after updating layout. Pointer input and dispatcher work cannot advance the spring.
     /// </summary>
-    private static bool StepUntil(Func<bool> done, Action? onFrame = null, int milliseconds = 4000)
+    private static bool StepUntil(ManualFrameClock clock, Window window, Func<bool> done, Action? onFrame = null)
     {
-        var end = DateTime.UtcNow.AddMilliseconds(milliseconds);
-        while (DateTime.UtcNow < end)
+        var frame = TimeSpan.FromSeconds(1.0 / 60);
+        for (var i = 0; i < 240; i++)
         {
             Dispatcher.UIThread.RunJobs();
-            AvaloniaHeadlessPlatform.ForceRenderTimerTick();
+            clock.Advance(frame, frame);
+            window.UpdateLayout();
             Dispatcher.UIThread.RunJobs();
             onFrame?.Invoke();
             if (done()) return true;
-            Thread.Sleep(16);
         }
         return false;
     }

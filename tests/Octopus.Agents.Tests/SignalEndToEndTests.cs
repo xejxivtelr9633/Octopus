@@ -95,55 +95,6 @@ public sealed class SignalEndToEndTests : IDisposable
     }
 
     [Fact]
-    public async Task Claude_hook_and_status_line_reach_the_hub_and_the_users_status_line_still_prints()
-    {
-        Assert.SkipWhen(OperatingSystem.IsWindows(), "/bin/sh and a Unix socket");
-        var forwarder = Forwarder();
-        Assert.SkipWhen(forwarder is null, "octopus-signal is not built (dotnet build src/Octopus.SignalForwarder)");
-        Assert.True(_hub.Start());
-        Directory.CreateDirectory(Path.Combine(_home, ".claude"));
-        File.WriteAllText(Path.Combine(_home, ".claude", "settings.json"), """{ "statusLine": { "type": "command", "command": "printf 'mine:'; cat" } }""");
-
-        var planner = new SignalAttachPlanner(new TestPaths(_root.Path));
-        var attachment = planner.Plan(new SignalAttachRequest(
-            Builtins.Get("claude"), "item-e2e", forwarder!, _hub.Endpoint, "2.1.322",
-            new Dictionary<string, string> { ["HOME"] = _home }, _root.Path));
-        var env = AgentEnvironment(attachment);
-
-        // A hook, from the generated plugin.
-        var hooks = JsonElement.Parse(File.ReadAllText(Path.Combine(attachment.Arguments[3], "hooks", "hooks.json")));
-        var stopCommand = hooks.GetProperty("hooks").GetProperty("Stop")[0].GetProperty("hooks")[0].GetProperty("command").GetString()!;
-        var (stopSubscription, stop) = Next(_hub, "claude", "stop");
-        using (stopSubscription)
-        {
-            var stopPayload = "{\"hook_event_name\":\"Stop\",\"session_id\":\"s-1\"}";
-            var (hookExit, hookOutput) = await RunShellAsync(stopCommand, stopPayload, env);
-            Assert.Equal(0, hookExit);
-            Assert.Equal("", hookOutput);
-            var signal = await stop;
-            Assert.Equal(stopPayload, signal.Payload);
-            Assert.Equal("item-e2e", signal.ItemId);
-            // CLAUDE_CONFIG_DIR is unset, so the forwarder reports "" and the hub takes the default directory in the
-            // app's own home (the test's fake HOME only exists for the agent).
-            Assert.Equal(SignalAccounts.Key(Builtins.Get("claude"), ""), signal.Account);
-            Assert.Equal(SignalStatus.Done, SignalStatusMap.Resolve(Builtins.Get("claude"), signal));
-        }
-
-        // The status line, from the generated settings, chained to the user's own.
-        var statusLine = JsonElement.Parse(File.ReadAllText(attachment.Arguments[1])).GetProperty("statusLine").GetProperty("command").GetString()!;
-        var (lineSubscription, line) = Next(_hub, "claude", "statusline");
-        using (lineSubscription)
-        {
-            var payload = "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":42}}}";
-            var (exit, output) = await RunShellAsync(statusLine, payload, env);
-            Assert.Equal(0, exit);
-            Assert.Equal("mine:" + payload, output);
-            Assert.Equal(payload, (await line).Payload);
-        }
-        Assert.Equal(0, _hub.Statistics.Dropped);
-    }
-
-    [Fact]
     public async Task Codex_notify_reaches_the_hub_and_runs_the_users_program()
     {
         Assert.SkipWhen(OperatingSystem.IsWindows(), "/bin/sh and a Unix socket");

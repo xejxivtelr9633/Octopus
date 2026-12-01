@@ -85,8 +85,8 @@ public sealed class BotHomeManager(
 
         try
         {
-            File.WriteAllText(GetAgentsPath(bot), BuildAgentsMarkdown(bot, projectMemory), Encoding.UTF8);
-            File.WriteAllText(GetClaudePath(bot), "@AGENTS.md\n", Encoding.UTF8);
+            WriteTextIfChanged(GetAgentsPath(bot), BuildAgentsMarkdown(bot, projectMemory));
+            WriteTextIfChanged(GetClaudePath(bot), "@AGENTS.md\n");
 
             var manifest = new BotHomeManifest
             {
@@ -104,8 +104,12 @@ public sealed class BotHomeManager(
                 CreatedAt = bot.CreatedAt,
                 UpdatedAt = DateTimeOffset.UtcNow,
             };
-            var json = JsonSerializer.Serialize(manifest, OctopusJsonContext.FileTypeInfo<BotHomeManifest>());
-            File.WriteAllText(GetManifestPath(bot), json, Encoding.UTF8);
+            var manifestPath = GetManifestPath(bot);
+            if (!IsManifestUnchanged(manifestPath, manifest))
+            {
+                var json = JsonSerializer.Serialize(manifest, OctopusJsonContext.FileTypeInfo<BotHomeManifest>());
+                File.WriteAllText(manifestPath, json, Encoding.UTF8);
+            }
 
             SyncMcpConfig(bot);
             EnsureSessionCronDenied(bot);
@@ -113,6 +117,49 @@ public sealed class BotHomeManager(
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             // Disk errors on mirror files must not crash UI state transitions.
+        }
+    }
+
+    private static void WriteTextIfChanged(string path, string content)
+    {
+        if (File.Exists(path) && string.Equals(File.ReadAllText(path, Encoding.UTF8), content, StringComparison.Ordinal))
+        {
+            return;
+        }
+        File.WriteAllText(path, content, Encoding.UTF8);
+    }
+
+    private static bool IsManifestUnchanged(string manifestPath, BotHomeManifest candidate)
+    {
+        if (!File.Exists(manifestPath))
+        {
+            return false;
+        }
+        try
+        {
+            var existing = JsonSerializer.Deserialize(
+                File.ReadAllText(manifestPath, Encoding.UTF8),
+                OctopusJsonContext.FileTypeInfo<BotHomeManifest>());
+            if (existing is null)
+            {
+                return false;
+            }
+            return existing.Version == candidate.Version
+                && string.Equals(existing.Id, candidate.Id, StringComparison.Ordinal)
+                && string.Equals(existing.Name, candidate.Name, StringComparison.Ordinal)
+                && string.Equals(existing.Slug, candidate.Slug, StringComparison.Ordinal)
+                && string.Equals(existing.AgentId, candidate.AgentId, StringComparison.Ordinal)
+                && string.Equals(existing.Model, candidate.Model, StringComparison.Ordinal)
+                && string.Equals(existing.HostDeviceKey, candidate.HostDeviceKey, StringComparison.Ordinal)
+                && string.Equals(existing.Color, candidate.Color, StringComparison.Ordinal)
+                && existing.IsPaused == candidate.IsPaused
+                && string.Equals(existing.HomeChatId, candidate.HomeChatId, StringComparison.Ordinal)
+                && existing.CreatedAt == candidate.CreatedAt
+                && existing.Connectors.SequenceEqual(candidate.Connectors, StringComparer.Ordinal);
+        }
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 
@@ -152,7 +199,7 @@ public sealed class BotHomeManager(
         }
 
         var json = JsonSerializer.Serialize(doc, OctopusJsonContext.FileTypeInfo<BotMcpFileDocument>());
-        File.WriteAllText(mcpPath, json, Encoding.UTF8);
+        WriteTextIfChanged(mcpPath, json);
     }
 
     /// <summary>
@@ -458,6 +505,15 @@ public sealed class BotHomeManager(
                     sb.Append(" (`").Append(conn.Transport).Append("`: ").Append(conn.Url).Append(')');
                 }
                 sb.AppendLine();
+
+                var instructions = BotCatalog.FindConnectorApp(conn.AppId)?.AgentInstructions;
+                if (!string.IsNullOrWhiteSpace(instructions))
+                {
+                    foreach (var line in instructions.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    {
+                        sb.Append("  ").AppendLine(line);
+                    }
+                }
             }
             if (bot.Connectors.Any(c => c.Enabled && BotConnectorRuntime.TryValidateHttpUrl(c.Url, out _)))
             {

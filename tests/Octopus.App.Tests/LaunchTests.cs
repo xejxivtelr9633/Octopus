@@ -591,4 +591,54 @@ public class StartupItemsTests
         Assert.False(launcher.Resumes(loaded.Items[1]));
         Assert.DoesNotContain("--continue", string.Join(' ', launcher.Plan(loaded, loaded.Items[1]).Arguments));
     }
+
+    [AvaloniaFact]
+    public void EffectiveAttachEnvironment_applies_default_account_reset_unsets_and_forced_values()
+    {
+        var defaultHome = Path.Combine(Path.GetTempPath(), "octopus-attach-home");
+        var defaultCopilotDir = Path.Combine(defaultHome, ".copilot");
+        var inherited = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["HOME"] = Path.Combine(Path.GetTempPath(), "other-home"),
+            ["USERPROFILE"] = Path.Combine(Path.GetTempPath(), "other-home"),
+            ["COPILOT_HOME"] = Path.Combine(Path.GetTempPath(), "inherited-copilot"),
+            ["COPILOT_GITHUB_TOKEN"] = "gho_inherited",
+        };
+        var defaultAccountCommand = new AgentCommand(
+            "copilot",
+            [],
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            UnsetEnvironment: ["COPILOT_GITHUB_TOKEN"],
+            DefaultAccountEnvironment: "COPILOT_HOME",
+            DefaultAccountDirectory: defaultCopilotDir);
+
+        var defaultEffective = ItemLaunchService.EffectiveAttachEnvironment(inherited, defaultAccountCommand);
+
+        Assert.False(defaultEffective.ContainsKey("COPILOT_HOME"));
+        Assert.False(defaultEffective.ContainsKey("COPILOT_GITHUB_TOKEN"));
+        Assert.Equal(defaultHome, defaultEffective["HOME"]);
+        Assert.Equal(
+            defaultCopilotDir,
+            Octopus.Agents.Signals.SignalAccounts.ResolveDirectory(
+                AppHost.Get<IAgentCatalog>().Find("copilot")!,
+                defaultEffective.GetValueOrDefault("COPILOT_HOME"),
+                Octopus.Agents.Signals.SignalAccounts.HomeOf(defaultEffective)));
+
+        var forcedManagedDir = Path.Combine(Path.GetTempPath(), "managed-copilot");
+        var forcedCommand = new AgentCommand(
+            "copilot",
+            [],
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            ForceEnvironment: ["COPILOT_HOME"],
+            ForceEnvironmentValues: new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["COPILOT_HOME"] = forcedManagedDir,
+            });
+
+        var forcedEffective = ItemLaunchService.EffectiveAttachEnvironment(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["HOME"] = defaultHome },
+            forcedCommand);
+
+        Assert.Equal(forcedManagedDir, forcedEffective["COPILOT_HOME"]);
+    }
 }

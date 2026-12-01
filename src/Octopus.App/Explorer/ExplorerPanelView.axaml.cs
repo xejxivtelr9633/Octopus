@@ -40,6 +40,7 @@ public partial class ExplorerPanelView : UserControl
         AvaloniaProperty.Register<ExplorerPanelView, double>(nameof(TrailingInset), 44);
 
     private Window? _window;
+    private readonly ProjectSwitchMotion.ContentEntranceTransition _switchMotion;
     private bool _settingProject;
     private bool _trailingInsetScheduled;
     private bool _syncOptionsPending;
@@ -52,6 +53,10 @@ public partial class ExplorerPanelView : UserControl
         // A closed panel (the shell hides it) does no work; it catches up when it opens again.
         IsVisibleProperty.Changed.AddClassHandler<ExplorerPanelView>((view, e) =>
         {
+            if (!view.IsVisible)
+            {
+                view._switchMotion.CancelAndReset();
+            }
             view.Model.IsActive = view.IsVisible;
             view.SyncPluginHost();
         });
@@ -66,6 +71,7 @@ public partial class ExplorerPanelView : UserControl
         // The view model is attached after the tree is built: a child with its own DataContext binding would otherwise
         // inherit this one for a moment and its compiled bindings would throw an InvalidCastException.
         InitializeComponent();
+        _switchMotion = new ProjectSwitchMotion.ContentEntranceTransition(this, ContentStage);
         DataContext = Model;
         ApplyTrailingInset();
         // The room changes with the panel's width, and the tabs' worst-case width with the available options and counts.
@@ -480,8 +486,15 @@ public partial class ExplorerPanelView : UserControl
     /// Points the panel at a project (or its active worktree). The folder is read again only when the folder, host or
     /// workspace changed: a rename keeps what is open in the tree.
     /// </summary>
-    public void SetProject(string? path, string? name, string? sshHost, string? remoteHost = null, string? rootPath = null, string? workspaceBranch = null)
+    public void SetProject(string? path, string? name, string? sshHost, string? remoteHost = null, string? rootPath = null, string? workspaceBranch = null, int switchDirection = 0)
     {
+        var previousRoot = _projectRootPath ?? ProjectPath;
+        var nextRoot = rootPath ?? path;
+        var projectSwitched = !string.IsNullOrEmpty(previousRoot)
+            && !string.IsNullOrEmpty(nextRoot)
+            && (!string.Equals(previousRoot, nextRoot, StringComparison.Ordinal)
+                || !string.Equals(ProjectSshHost, sshHost, StringComparison.Ordinal)
+                || !string.Equals(ProjectRemoteHost, remoteHost, StringComparison.Ordinal));
         var changed = path != ProjectPath || sshHost != ProjectSshHost || remoteHost != ProjectRemoteHost
             || rootPath != _projectRootPath || workspaceBranch != _workspaceBranch;
         _settingProject = true;
@@ -499,6 +512,14 @@ public partial class ExplorerPanelView : UserControl
             _settingProject = false;
         }
         if (changed) OnProjectChanged();
+        if (projectSwitched && IsVisible && this.IsAttachedToVisualTree())
+        {
+            _switchMotion.Play(switchDirection, ProjectSwitchMotion.SidePanelEnterOffset);
+        }
+        else if (string.IsNullOrEmpty(nextRoot))
+        {
+            _switchMotion.CancelAndReset();
+        }
     }
 
     private void OnProjectChanged()
@@ -515,6 +536,7 @@ public partial class ExplorerPanelView : UserControl
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        _switchMotion.Dispose();
         if (_trailingInsetScheduled)
         {
             _trailingInsetScheduled = false;

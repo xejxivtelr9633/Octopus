@@ -1,6 +1,9 @@
 name: Release
 
 # Push a tag like v0.1.0 to build every platform and publish a GitHub release.
+# Every platform job (macOS arm64, macOS x64, Windows, Linux, Android) packages AND publishes on its own: it adds its files
+# to the GitHub release and to Octopus Server and merges its packages into the signed update.json
+# (.github/actions/publish-release), so a slow, queued or failed platform never holds up another one.
 # "Run workflow" from the Actions tab does a dry run: it builds and uploads artifacts but creates no release.
 on:
   push:
@@ -36,10 +39,51 @@ jobs:
             exit 1
           fi
 
+  # The notes list every commit since the previous release. Platform jobs do not wait for this job; the publish step of
+  # the first one to finish picks the file up, and falls back to GitHub's generated notes if it is missing.
+  notes:
+    name: Release notes
+    if: github.ref_type == 'tag'
+    needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # The whole history and the tags: the release notes list the commits since the previous release.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Generate release notes once so GitHub Releases and Octopus Server share the same changelog. They list every
+      # commit since the previous release: GitHub's generated notes only list merged pull requests, and most changes
+      # go straight to main. GitHub's notes are the fallback if the script fails.
+      - name: Generate release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! python3 tools/make-release-notes.py --tag "$GITHUB_REF_NAME" --repo "$GH_REPO" --out "$RUNNER_TEMP/release-notes.md"; then
+            echo "::warning::tools/make-release-notes.py failed; falling back to GitHub's generated notes."
+            gh api "repos/$GH_REPO/releases/generate-notes" \
+              -f tag_name="$GITHUB_REF_NAME" \
+              --jq '.body' > "$RUNNER_TEMP/release-notes.md" || true
+          fi
+          touch "$RUNNER_TEMP/release-notes.md"
+          cat "$RUNNER_TEMP/release-notes.md"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes.md
+          if-no-files-found: warn
+
   macos:
     name: macOS (${{ matrix.rid }})
     needs: version
     runs-on: macos-latest
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -53,6 +97,8 @@ jobs:
       APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-dotnet@v4
         with:
@@ -95,12 +141,27 @@ jobs:
             dist/*.zip
           if-no-files-found: error
 
+      # Adds this job's files to the release and to the update manifest, without waiting for any other platform.
+      - name: Publish (${{ matrix.rid }})
+        if: github.ref_type == 'tag'
+        uses: ./.github/actions/publish-release
+        with:
+          tag: ${{ github.ref_name }}
+          github-token: ${{ github.token }}
+          update-signing-key: ${{ secrets.UPDATE_SIGNING_KEY }}
+          octopus-release-token: ${{ secrets.OCTOPUS_RELEASE_TOKEN }}
+          octopus-release-server: ${{ vars.OCTOPUS_RELEASE_SERVER || 'https://octoterm.si' }}
+
   windows:
     name: Windows (win-x64)
     needs: version
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-dotnet@v4
         with:
@@ -113,7 +174,7 @@ jobs:
           # NativeAOT (Octopus.App.csproj); the stripped symbols (.pdb) are not shipped.
           dotnet publish src/Octopus.App -c Release -r win-x64 \
             -p:Version="$V" -p:DebugType=None -p:DebugSymbols=false -o build/win-x64
-          rm -f build/win-x64/*.pdb build/win-x64/*.xml
+          find build/win-x64 -type f \( -name '*.pdb' -o -name '*.xml' -o -name '*.dbg' -o -name '*.lib' -o -name '*.exp' -o -name '*.a' \) -delete
 
       - name: Portable zip
         shell: pwsh
@@ -175,12 +236,27 @@ jobs:
             dist/*-setup.exe
           if-no-files-found: error
 
+      # Adds this job's files to the release and to the update manifest, without waiting for any other platform.
+      - name: Publish (win-x64)
+        if: github.ref_type == 'tag'
+        uses: ./.github/actions/publish-release
+        with:
+          tag: ${{ github.ref_name }}
+          github-token: ${{ github.token }}
+          update-signing-key: ${{ secrets.UPDATE_SIGNING_KEY }}
+          octopus-release-token: ${{ secrets.OCTOPUS_RELEASE_TOKEN }}
+          octopus-release-server: ${{ vars.OCTOPUS_RELEASE_SERVER || 'https://octoterm.si' }}
+
   linux:
     name: Linux (linux-x64)
     needs: version
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Publish (glibc 2.28 / AlmaLinux 8) and pack
         run: |
@@ -220,6 +296,17 @@ jobs:
             dist/*.run
           if-no-files-found: error
 
+      # Adds this job's files to the release and to the update manifest, without waiting for any other platform.
+      - name: Publish (linux-x64)
+        if: github.ref_type == 'tag'
+        uses: ./.github/actions/publish-release
+        with:
+          tag: ${{ github.ref_name }}
+          github-token: ${{ github.token }}
+          update-signing-key: ${{ secrets.UPDATE_SIGNING_KEY }}
+          octopus-release-token: ${{ secrets.OCTOPUS_RELEASE_TOKEN }}
+          octopus-release-server: ${{ vars.OCTOPUS_RELEASE_SERVER || 'https://octoterm.si' }}
+
   # The phone app's APK (design/10-自动更新.md §15). With the secrets ANDROID_KEYSTORE, ANDROID_KEYSTORE_PASSWORD and
   # ANDROID_KEY_ALIAS (tools/make-android-keystore.sh) it is signed with the release key, named Octopus-<v>-android.apk,
   # and listed in update.json: the app updates itself to it, and an install of it updates in place. Without them it is
@@ -229,11 +316,15 @@ jobs:
     name: Android (apk)
     needs: version
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     defaults:
       run:
         working-directory: src/Octopus.Mobile.Android
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-dotnet@v4
         with:
@@ -289,91 +380,13 @@ jobs:
           path: dist/*.apk
           if-no-files-found: error
 
-  release:
-    name: GitHub release
-    if: github.ref_type == 'tag'
-    needs: [macos, windows, linux, android]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      # The whole history and the tags: the release notes list the commits since the previous release.
-      - uses: actions/checkout@v4
+      # Adds this job's files to the release and to the update manifest, without waiting for any other platform.
+      - name: Publish (android)
+        if: github.ref_type == 'tag'
+        uses: ./.github/actions/publish-release
         with:
-          fetch-depth: 0
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          pattern: octopus-*
-          merge-multiple: true
-
-      # Generate release notes once so GitHub Releases and Octopus Server share the same changelog. They list every
-      # commit since the previous release: GitHub's generated notes only list merged pull requests, and most changes
-      # go straight to main. GitHub's notes are the fallback if the script fails.
-      - name: Generate release notes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          if ! python3 tools/make-release-notes.py --tag "$GITHUB_REF_NAME" --repo "$GH_REPO" --out "$RUNNER_TEMP/release-notes.md"; then
-            echo "::warning::tools/make-release-notes.py failed; falling back to GitHub's generated notes."
-            gh api "repos/$GH_REPO/releases/generate-notes" \
-              -f tag_name="$GITHUB_REF_NAME" \
-              --jq '.body' > "$RUNNER_TEMP/release-notes.md" || true
-          fi
-          cat "$RUNNER_TEMP/release-notes.md" || true
-
-      # update.json lists each platform's package with its size and SHA-256, signed with UPDATE_SIGNING_KEY
-      # (design/10-自动更新.md §5). Installs only take a release whose manifest is signed by a key they trust.
-      - name: Update manifest (GitHub release)
-        env:
-          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-        run: |
-          if [ -z "$UPDATE_SIGNING_KEY" ]; then
-            echo "::warning::UPDATE_SIGNING_KEY is not set: no update manifest, so installed copies will not update to this release."
-            exit 0
-          fi
-          KEY="$RUNNER_TEMP/update-signing-key.pem"
-          ( umask 077; printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEY" )
-          python3 tools/make-update-manifest.py --tag "$GITHUB_REF_NAME" --dist dist --repo "$GITHUB_REPOSITORY" --key "$KEY"
-          rm -f "$KEY"
-
-      # Compress Windows/Linux update installers and publish to Octopus Server (https://octoterm.si).
-      - name: Publish to Octopus Server
-        env:
-          OCTOPUS_RELEASE_TOKEN: ${{ secrets.OCTOPUS_RELEASE_TOKEN }}
-          OCTOPUS_RELEASE_SERVER: ${{ vars.OCTOPUS_RELEASE_SERVER || 'https://octoterm.si' }}
-          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-        run: |
-          if [ -z "$OCTOPUS_RELEASE_TOKEN" ]; then
-            echo "::warning::OCTOPUS_RELEASE_TOKEN is not set: skipping publish to $OCTOPUS_RELEASE_SERVER."
-            exit 0
-          fi
-          KEY_ARGS=()
-          if [ -n "$UPDATE_SIGNING_KEY" ]; then
-            KEY="$RUNNER_TEMP/server-update-signing-key.pem"
-            ( umask 077; printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEY" )
-            KEY_ARGS=(--key "$KEY")
-          fi
-          python3 tools/publish-release-server.py \
-            --tag "$GITHUB_REF_NAME" \
-            --dist dist \
-            --server "$OCTOPUS_RELEASE_SERVER" \
-            --repo "$GITHUB_REPOSITORY" \
-            --notes-file "$RUNNER_TEMP/release-notes.md" \
-            "${KEY_ARGS[@]}"
-          rm -f "$RUNNER_TEMP/server-update-signing-key.pem"
-
-      - name: Create release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          PRERELEASE=()
-          case "$GITHUB_REF_NAME" in *-*) PRERELEASE=(--prerelease) ;; esac
-          if [ -s "$RUNNER_TEMP/release-notes.md" ]; then
-            gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md" "${PRERELEASE[@]}"
-          else
-            gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes "${PRERELEASE[@]}"
-          fi
+          tag: ${{ github.ref_name }}
+          github-token: ${{ github.token }}
+          update-signing-key: ${{ secrets.UPDATE_SIGNING_KEY }}
+          octopus-release-token: ${{ secrets.OCTOPUS_RELEASE_TOKEN }}
+          octopus-release-server: ${{ vars.OCTOPUS_RELEASE_SERVER || 'https://octoterm.si' }}

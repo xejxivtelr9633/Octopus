@@ -76,16 +76,30 @@ public static class PluginStartup
             wakeTimer.Start();
 
             PublishState();
+            var projectSwitchVersion = 0;
             projects.Changed += (_, e) =>
             {
                 switch (e.Kind)
                 {
                     case ProjectChangeKind.CurrentProject:
-                        PublishState();
-                        _ = manager.ProjectOpenedAsync(projects.Current?.Path);
-                        manager.Broadcast("projects.current", context.Current is { } p
-                            ? new JsonObject { ["id"] = p.Id, ["name"] = p.Name, ["path"] = p.Path }
-                            : null);
+                        var switchVersion = Interlocked.Increment(ref projectSwitchVersion);
+                        var targetPath = projects.Current?.Path;
+                        var targetInfo = context.Current;
+                        _ = Task.Run(async () =>
+                        {
+                            // Brief settle window so rapid A→B→C switches don't trigger plugin activation or IPC bursts on intermediate projects.
+                            await Task.Delay(120).ConfigureAwait(false);
+                            if (Volatile.Read(ref projectSwitchVersion) != switchVersion) return;
+                            Dispatcher.UIThread.Post(() =>
+                            {
+                                if (Volatile.Read(ref projectSwitchVersion) != switchVersion) return;
+                                PublishState();
+                                _ = manager.ProjectOpenedAsync(targetPath);
+                                manager.Broadcast("projects.current", targetInfo is { } p
+                                    ? new JsonObject { ["id"] = p.Id, ["name"] = p.Name, ["path"] = p.Path }
+                                    : null);
+                            }, DispatcherPriority.Background);
+                        });
                         break;
                     case ProjectChangeKind.Active:
                         PublishState();

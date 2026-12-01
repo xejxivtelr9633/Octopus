@@ -75,6 +75,14 @@ public interface ITerminalLaunchPlanner
     LaunchSpec PlanShell(string? workingDirectory, string? shellPath, bool enableShellIntegration, string? scriptRoot) =>
         PlanShell(workingDirectory, shellPath);
 
+    /// <summary>Runs a configured shell command line in <paramref name="workingDirectory"/> with optional environment overrides.</summary>
+    LaunchSpec PlanCommand(
+        string commandLine,
+        string? workingDirectory,
+        IReadOnlyDictionary<string, string>? environmentOverrides = null,
+        string? shellPath = null) =>
+        PlanShell(workingDirectory, shellPath);
+
     /// <summary>
     /// An agent command, run through the user's login + interactive shell so that PATH, aliases and functions are
     /// those of the user's own terminal. Arguments are quoted for that shell; nothing in them is reinterpreted.

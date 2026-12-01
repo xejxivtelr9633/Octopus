@@ -130,6 +130,7 @@ internal sealed class CollabLedger : IDisposable
     private const int MaxPersistedMessagesPerThread = 40;
     private const int MaxPersistedEvents = 500;
     private const int MaxPersistedIdempotencyEntries = 500;
+    private const int MaxPersistedFinishedBatches = 200;
     private const int MaxInMemoryEvents = MaxPersistedEvents * 2;
     /// <summary>Writes use <see cref="CollabLedgerDocument.CurrentVersion"/>; the published v2 shape is imported.</summary>
     private const int MaxReadableVersion = 2;
@@ -161,12 +162,16 @@ internal sealed class CollabLedger : IDisposable
     /// written: the timer, explicit flush and dirty disposal all leave the original file untouched.
     /// </summary>
     private bool _preserveStoreDocument;
+    /// <summary>True when preservation was triggered specifically by a document version newer than this build supports.</summary>
+    private bool _futureVersionLoaded;
 
     public CollabLedger(CollabStateStore? store) => _store = store;
 
     public object Gate { get; } = new();
     public Dictionary<string, CollabTaskRecord> Tasks { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, CollabThreadRecord> Threads { get; } = new(StringComparer.Ordinal);
+    /// <summary>Opt-in batches by id. Membership is a task index kept in sync by the add/remove helpers.</summary>
+    public Dictionary<string, CollabBatchRecord> Batches { get; } = new(StringComparer.Ordinal);
     public Dictionary<(string Child, string Approval), CollabBubbledApproval> Approvals { get; } = [];
     public Dictionary<string, List<PendingExpectation>> Pending { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, List<QueuedWakeup>> ActiveWakeups { get; } = new(StringComparer.Ordinal);
@@ -177,6 +182,7 @@ internal sealed class CollabLedger : IDisposable
 
     /// <summary>Event-id index over <see cref="Inbox"/>; kept in step by append, restore, removal and pruning.</summary>
     private readonly Dictionary<string, CollabInboxEvent> _eventById = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _publicationDeferredEventIds = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Caller, string Tool, string Key), string> _idempotency = new();
     /// <summary>Delivery id → the durable report event that reserved it. Held from reservation through projection.</summary>
     private readonly Dictionary<string, string> _deliveryClaimByEvent = new(StringComparer.Ordinal);
@@ -188,6 +194,7 @@ internal sealed class CollabLedger : IDisposable
     public event Action<CollabTaskRecord>? TaskSettled;
 
     private readonly Dictionary<string, string> _parentTaskByChildTask = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _batchByTask = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _externalTurnByChildTask = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DeferredTurnOwner> _deferredTurnByChildTask = new(StringComparer.Ordinal);
     private List<DeferredTurnOwner>? _readyDeferredTurns;
@@ -263,6 +270,10 @@ internal sealed class CollabLedger : IDisposable
 
     public bool RemoveTask(string taskId)
     {
+        if (Tasks.ContainsKey(taskId) && FindBatchForTask(taskId)?.AcceptsMembers == true)
+        {
+            EnsureSequenceCapacityLocked();
+        }
         if (!Tasks.Remove(taskId)) return false;
         _parentTaskByChildTask.Remove(taskId);
         _externalTurnByChildTask.Remove(taskId);
@@ -271,6 +282,7 @@ internal sealed class CollabLedger : IDisposable
         _terminalCallerRetiredLinkByTask.Remove(taskId);
         _taskOwnershipEpoch.Remove(taskId);
         _taskOwningDelivery.Remove(taskId);
+        RemoveBatchMember(taskId);
         _dirtyVersion++;
         return true;
     }
@@ -298,6 +310,164 @@ internal sealed class CollabLedger : IDisposable
         }
         _dirtyVersion++;
         return true;
+    }
+
+    /* ---------- opt-in batches (hold Gate) ---------- */
+
+    public void AddBatch(CollabBatchRecord batch)
+    {
+        if (string.IsNullOrWhiteSpace(batch.BatchId)) return;
+        EnsureSequenceCapacityLocked();
+        Batches[batch.BatchId] = batch;
+        Touch(batch);
+    }
+
+    /// <summary>The batch a task belongs to, when it was delegated with a <c>batch_id</c>.</summary>
+    public CollabBatchRecord? FindBatchForTask(string taskId) =>
+        _batchByTask.TryGetValue(taskId, out var batchId) ? Batches.GetValueOrDefault(batchId) : null;
+
+    public CollabBatchRecord? FindBatch(string batchId) => Batches.GetValueOrDefault(batchId);
+
+    /// <summary>The caller's own batch opened with <paramref name="key"/>; other callers' batches never match.</summary>
+    public CollabBatchRecord? FindBatchByOpenKey(string callerItemId, string key) =>
+        Batches.Values.FirstOrDefault(b =>
+            string.Equals(b.CallerItemId, callerItemId, StringComparison.Ordinal)
+            && string.Equals(b.OpenKey, key, StringComparison.Ordinal));
+
+    public CollabBatchRecord? FindBatchBySealKey(string callerItemId, string key) =>
+        Batches.Values.FirstOrDefault(b =>
+            string.Equals(b.CallerItemId, callerItemId, StringComparison.Ordinal)
+            && string.Equals(b.SealKey, key, StringComparison.Ordinal));
+
+    /// <summary>
+    /// Counts the members' latest task states and applies the join policy. Only a sealed batch can settle; the caller
+    /// decides what to persist and which single wake to send.
+    /// </summary>
+    public BatchEvaluation EvaluateBatch(CollabBatchRecord batch)
+    {
+        int settled = 0, failed = 0, running = 0, queued = 0, reported = 0, tentative = 0;
+        foreach (var member in batch.Members)
+        {
+            if (member.Reported) reported++;
+            if (member.TentativeReported) tentative++;
+            if (!Tasks.TryGetValue(member.TaskId, out var task))
+            {
+                failed++;
+                continue;
+            }
+            switch (task.Status)
+            {
+                case CollabTaskStatus.Completed:
+                    settled++;
+                    break;
+                case CollabTaskStatus.Failed:
+                case CollabTaskStatus.Cancelled:
+                    failed++;
+                    break;
+                case CollabTaskStatus.Queued:
+                    queued++;
+                    break;
+                default:
+                    running++;
+                    break;
+            }
+        }
+
+        var evaluation = new BatchEvaluation(
+            ShouldTrigger: false,
+            Reason: null,
+            Expected: batch.ExpectedMemberCount,
+            Settled: settled,
+            Failed: failed,
+            Running: running,
+            Queued: queued,
+            Reported: reported,
+            Tentative: tentative);
+        if (batch.State != CollabBatchState.Sealed) return evaluation;
+
+        var (trigger, reason) = batch.JoinPolicy switch
+        {
+            CollabBatchJoinPolicy.All => (evaluation.AllTerminal, "all_members_settled"),
+            _ => (false, null),
+        };
+        return evaluation with { ShouldTrigger = trigger, Reason = reason };
+    }
+
+    /// <summary>Adds one delegated task to a batch. A task belongs to at most one batch.</summary>
+    public bool AddBatchMember(CollabBatchRecord batch, CollabBatchMember member)
+    {
+        if (!batch.AcceptsMembers || string.IsNullOrWhiteSpace(member.TaskId)) return false;
+        if (_batchByTask.TryGetValue(member.TaskId, out var owningId)
+            && !string.Equals(owningId, batch.BatchId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+        if (batch.Members.Any(m => string.Equals(m.TaskId, member.TaskId, StringComparison.Ordinal))) return false;
+        EnsureSequenceCapacityLocked();
+        batch.Members.Add(member);
+        _batchByTask[member.TaskId] = batch.BatchId;
+        Touch(batch);
+        return true;
+    }
+
+    public bool RemoveBatchMember(string taskId)
+    {
+        var batch = FindBatchForTask(taskId);
+        if (batch is null || !batch.AcceptsMembers) return false;
+        EnsureSequenceCapacityLocked();
+        _batchByTask.Remove(taskId);
+        batch.Members.RemoveAll(m => string.Equals(m.TaskId, taskId, StringComparison.Ordinal));
+        Touch(batch);
+        return true;
+    }
+
+    public bool RemoveBatch(string batchId)
+    {
+        if (!Batches.Remove(batchId, out var batch)) return false;
+        foreach (var member in batch.Members)
+        {
+            if (_batchByTask.TryGetValue(member.TaskId, out var owningId)
+                && string.Equals(owningId, batchId, StringComparison.Ordinal))
+            {
+                _batchByTask.Remove(member.TaskId);
+            }
+        }
+        _dirtyVersion++;
+        return true;
+    }
+
+    /// <summary>Freezes membership at seal time and durably records the count the join policy will be measured against.</summary>
+    public void SealBatch(CollabBatchRecord batch, int expectedMemberCount)
+    {
+        if (!batch.AcceptsMembers) return;
+        EnsureSequenceCapacityLocked();
+        batch.ExpectedMemberCount = expectedMemberCount;
+        batch.State = CollabBatchState.Sealed;
+        batch.SealedAt = DateTimeOffset.UtcNow;
+        Touch(batch);
+    }
+
+    public void SetBatchState(CollabBatchRecord batch, CollabBatchState state)
+    {
+        EnsureSequenceCapacityLocked();
+        batch.State = state;
+        Touch(batch);
+    }
+
+    public void MarkBatchTriggered(CollabBatchRecord batch, string? reason)
+    {
+        EnsureSequenceCapacityLocked();
+        batch.Triggered = true;
+        batch.TriggeredReason = reason;
+        batch.State = CollabBatchState.Settled;
+        batch.SettledAt = DateTimeOffset.UtcNow;
+        Touch(batch);
+    }
+
+    public void Touch(CollabBatchRecord batch)
+    {
+        batch.UpdatedSeq = AllocateSequenceLocked();
+        _dirtyVersion++;
     }
 
     public void SetApproval(CollabBubbledApproval approval)
@@ -860,6 +1030,9 @@ internal sealed class CollabLedger : IDisposable
     /// <summary>True when the store held bytes this build cannot safely overwrite (newer version, unknown fields or unreadable).</summary>
     public bool IsStorePreserved => _preserveStoreDocument;
 
+    /// <summary>True when the store held a document from a newer app version, so its inbox was not read.</summary>
+    public bool HasUnsupportedFutureDocument => _futureVersionLoaded;
+
     /// <summary>The event a caller already produced with this tool + key, or null when the key is new.</summary>
     public CollabInboxEvent? FindIdempotentEvent(string callerItemId, string tool, string key)
     {
@@ -950,9 +1123,26 @@ internal sealed class CollabLedger : IDisposable
             .ToList();
         foreach (var key in keys) _idempotency.Remove(key);
         ReleaseDeliveryClaim(eventId);
+        _publicationDeferredEventIds.Remove(eventId);
         _dirtyVersion++;
         return true;
     }
+
+    /// <summary>Defers public cursor visibility for a live writer until its receipt reaches a final state. In-memory only; hold <see cref="Gate"/>.</summary>
+    public void DeferEventPublication(string eventId)
+    {
+        if (!string.IsNullOrWhiteSpace(eventId)) _publicationDeferredEventIds.Add(eventId);
+    }
+
+    /// <summary>Releases a live writer's publication deferral. In-memory only; hold <see cref="Gate"/>.</summary>
+    public void ReleaseEventPublication(string eventId)
+    {
+        if (!string.IsNullOrWhiteSpace(eventId)) _publicationDeferredEventIds.Remove(eventId);
+    }
+
+    /// <summary>True while a live writer still owns this event's projection and delivery finalization. In-memory only; hold <see cref="Gate"/>.</summary>
+    public bool IsEventPublicationDeferred(string eventId) =>
+        !string.IsNullOrWhiteSpace(eventId) && _publicationDeferredEventIds.Contains(eventId);
 
     /// <summary>True when another durable report already reserved this delivery while its write is still pending.</summary>
     public bool IsDeliveryClaimedByOther(string? deliveryId, string? eventId = null)
@@ -1001,16 +1191,35 @@ internal sealed class CollabLedger : IDisposable
     /// <summary>
     /// Events this owner may read after <paramref name="afterSeq"/>, oldest first. <see cref="Inbox"/> is kept sorted by
     /// <see cref="CollabInboxEvent.Seq"/> so a limited read never hides a lower sequence behind the cursor.
+    /// When <paramref name="filterIds"/> is non-empty, only events matching a named thread or task id are returned.
+    /// An uncommitted <c>reserving</c> event or a live publication-deferred receipt stops the page so readers never
+    /// observe an unstable write or advance their cursor past it before its final receipt state settles.
     /// Call with <see cref="Gate"/> held.
     /// </summary>
-    public List<CollabInboxEvent> ReadEventsAfter(string ownerItemId, long afterSeq, int limit)
+    public List<CollabInboxEvent> ReadEventsAfter(
+        string ownerItemId,
+        long afterSeq,
+        int limit,
+        IReadOnlySet<string>? filterIds = null)
     {
         List<CollabInboxEvent> result = [];
         if (string.IsNullOrWhiteSpace(ownerItemId) || limit <= 0) return result;
+        var filter = filterIds is { Count: > 0 } ? filterIds : null;
         foreach (var e in Inbox)
         {
             if (e.Seq > afterSeq && string.Equals(e.OwnerItemId, ownerItemId, StringComparison.Ordinal))
             {
+                if (filter is not null
+                    && !(e.ThreadId is { } threadId && filter.Contains(threadId))
+                    && !(e.TaskId is { } taskId && filter.Contains(taskId)))
+                {
+                    continue;
+                }
+                if (string.Equals(e.State, "reserving", StringComparison.Ordinal)
+                    || _publicationDeferredEventIds.Contains(e.EventId))
+                {
+                    break;
+                }
                 result.Add(e);
                 if (result.Count >= limit) break;
             }
@@ -1933,9 +2142,13 @@ internal sealed class CollabLedger : IDisposable
         try
         {
             using var json = JsonDocument.Parse(text);
-            if (!TryReadSupportedDocument(json.RootElement, out _))
+            if (!TryReadSupportedDocument(json.RootElement, out var version))
             {
-                lock (Gate) { _preserveStoreDocument = true; }
+                lock (Gate)
+                {
+                    _preserveStoreDocument = true;
+                    if (version > MaxReadableVersion) _futureVersionLoaded = true;
+                }
                 return;
             }
         }
@@ -1957,7 +2170,11 @@ internal sealed class CollabLedger : IDisposable
         }
         if (doc is null || doc.Version < 1 || doc.Version > MaxReadableVersion)
         {
-            lock (Gate) { _preserveStoreDocument = true; }
+            lock (Gate)
+            {
+                _preserveStoreDocument = true;
+                if (doc is not null && doc.Version > MaxReadableVersion) _futureVersionLoaded = true;
+            }
             return;
         }
         if (!TryComputeMaxEventSequence(doc.Inbox, out var maxEventSeq))
@@ -2019,6 +2236,30 @@ internal sealed class CollabLedger : IDisposable
         {
             return false;
         }
+        if (root.TryGetProperty("batches", out var batches) && !EveryBatchObjectHasOnly(batches))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    private static bool EveryBatchObjectHasOnly(JsonElement value)
+    {
+        if (value.ValueKind != JsonValueKind.Array) return false;
+        foreach (var item in value.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object || !HasOnly(item, BatchFields)) return false;
+            if (item.TryGetProperty("members", out var members)
+                && !EveryObjectHasOnly(members, BatchMemberFields))
+            {
+                return false;
+            }
+            if (item.TryGetProperty("exceptional_rules", out var rules)
+                && !EveryObjectHasOnly(rules, BatchRuleFields))
+            {
+                return false;
+            }
+        }
         return true;
     }
 
@@ -2078,7 +2319,156 @@ internal sealed class CollabLedger : IDisposable
                 }
             }
         }
+        if (root.TryGetProperty("batches", out var batches) && !HasSafeBatchValues(batches))
+        {
+            return false;
+        }
         return true;
+    }
+
+    private static bool HasSafeBatchValues(JsonElement batches)
+    {
+        if (batches.ValueKind != JsonValueKind.Array) return false;
+        var batchIds = new HashSet<string>(StringComparer.Ordinal);
+        var memberTaskIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var batch in batches.EnumerateArray())
+        {
+            if (!IsNonBlankString(batch, "batch_id") || !IsNonBlankString(batch, "caller")) return false;
+            var batchId = batch.GetProperty("batch_id").GetString()!;
+            if (!batchIds.Add(batchId)) return false;
+            if (!IsOptionalString(batch, "title", allowNull: false)
+                || !IsOptionalEnumValue(batch, "join_policy", BatchJoinPolicyKeys)
+                || !IsOptionalEnumValue(batch, "wake_policy", BatchWakePolicyKeys)
+                || !IsOptionalEnumValue(batch, "state", BatchStateKeys)
+                || !IsOptionalInt32(batch, "milestone_count", allowNull: true)
+                || !IsOptionalDouble(batch, "milestone_ratio", allowNull: true)
+                || !IsOptionalStringArray(batch, "milestone_tasks")
+                || !IsOptionalString(batch, "milestone_stage", allowNull: true)
+                || !IsOptionalInt32(batch, "expected_member_count", allowNull: false)
+                || !IsOptionalDateTimeOffset(batch, "created")
+                || !IsOptionalDateTimeOffset(batch, "sealed")
+                || !IsOptionalDateTimeOffset(batch, "settled")
+                || !IsOptionalBoolean(batch, "triggered")
+                || !IsOptionalString(batch, "triggered_reason", allowNull: true)
+                || !IsOptionalString(batch, "wake_delivery_id", allowNull: true)
+                || !IsOptionalString(batch, "open_key", allowNull: true)
+                || !IsOptionalString(batch, "seal_key", allowNull: true)
+                || !IsOptionalStringArray(batch, "notified_exceptions")
+                || !IsOptionalInt64(batch, "seq", allowNull: false)
+                || !HasSafeBatchRules(batch)
+                || !HasSafeBatchMembers(batch, memberTaskIds))
+            {
+                return false;
+            }
+            if (batch.TryGetProperty("expected_member_count", out var expected)
+                && expected.ValueKind == JsonValueKind.Number
+                && expected.TryGetInt32(out var expectedCount)
+                && expectedCount < 0)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool HasSafeBatchRules(JsonElement batch)
+    {
+        if (!batch.TryGetProperty("exceptional_rules", out var rules)) return true;
+        if (rules.ValueKind != JsonValueKind.Array) return false;
+        var kinds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var rule in rules.EnumerateArray())
+        {
+            if (!IsNonBlankString(rule, "on") || !IsNonBlankString(rule, "policy")) return false;
+            var kind = rule.GetProperty("on").GetString()!;
+            var policy = rule.GetProperty("policy").GetString()!;
+            if (!BatchExceptionKindKeys.Contains(kind) || !BatchExceptionPolicyKeys.Contains(policy)) return false;
+            if (!kinds.Add(kind)) return false;
+        }
+        return true;
+    }
+
+    private static bool HasSafeBatchMembers(JsonElement batch, HashSet<string> memberTaskIds)
+    {
+        if (!batch.TryGetProperty("members", out var members)) return true;
+        if (members.ValueKind != JsonValueKind.Array) return false;
+        foreach (var member in members.EnumerateArray())
+        {
+            if (!IsNonBlankString(member, "task_id") || !IsNonBlankString(member, "session_id")) return false;
+            var taskId = member.GetProperty("task_id").GetString()!;
+            if (!memberTaskIds.Add(taskId)) return false;
+            if (!IsOptionalString(member, "thread_id", allowNull: true)
+                || !IsOptionalString(member, "stage", allowNull: true)
+                || !IsOptionalBoolean(member, "reported")
+                || !IsOptionalBoolean(member, "tentative_reported")
+                || !IsOptionalString(member, "report_status", allowNull: true)
+                || !IsOptionalDateTimeOffset(member, "reported_at"))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool IsNonBlankString(JsonElement value, string property) =>
+        value.TryGetProperty(property, out var node)
+        && node.ValueKind == JsonValueKind.String
+        && !string.IsNullOrWhiteSpace(node.GetString());
+
+    private static bool IsOptionalString(JsonElement value, string property, bool allowNull)
+    {
+        if (!value.TryGetProperty(property, out var node)) return true;
+        return node.ValueKind == JsonValueKind.String
+            || (allowNull && node.ValueKind == JsonValueKind.Null);
+    }
+
+    private static bool IsOptionalEnumValue(JsonElement value, string property, HashSet<string> keys)
+    {
+        if (!value.TryGetProperty(property, out var node) || node.ValueKind == JsonValueKind.Null) return true;
+        return node.ValueKind == JsonValueKind.String && keys.Contains(node.GetString()!);
+    }
+
+    private static bool IsOptionalStringArray(JsonElement value, string property)
+    {
+        if (!value.TryGetProperty(property, out var node)) return true;
+        if (node.ValueKind != JsonValueKind.Array) return false;
+        foreach (var item in node.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String) return false;
+        }
+        return true;
+    }
+
+    private static bool IsOptionalInt32(JsonElement value, string property, bool allowNull)
+    {
+        if (!value.TryGetProperty(property, out var node)) return true;
+        if (node.ValueKind == JsonValueKind.Null) return allowNull;
+        return node.ValueKind == JsonValueKind.Number && node.TryGetInt32(out _);
+    }
+
+    private static bool IsOptionalInt64(JsonElement value, string property, bool allowNull)
+    {
+        if (!value.TryGetProperty(property, out var node)) return true;
+        if (node.ValueKind == JsonValueKind.Null) return allowNull;
+        return node.ValueKind == JsonValueKind.Number && node.TryGetInt64(out _);
+    }
+
+    private static bool IsOptionalDouble(JsonElement value, string property, bool allowNull)
+    {
+        if (!value.TryGetProperty(property, out var node)) return true;
+        if (node.ValueKind == JsonValueKind.Null) return allowNull;
+        return node.ValueKind == JsonValueKind.Number && node.TryGetDouble(out _);
+    }
+
+    private static bool IsOptionalBoolean(JsonElement value, string property)
+    {
+        if (!value.TryGetProperty(property, out var node)) return true;
+        return node.ValueKind is JsonValueKind.True or JsonValueKind.False;
+    }
+
+    private static bool IsOptionalDateTimeOffset(JsonElement value, string property)
+    {
+        if (!value.TryGetProperty(property, out var node) || node.ValueKind == JsonValueKind.Null) return true;
+        return node.ValueKind == JsonValueKind.String && node.TryGetDateTimeOffset(out _);
     }
 
     private static bool EveryObjectHasStrings(JsonElement value, params string[] required)
@@ -2152,8 +2542,35 @@ internal sealed class CollabLedger : IDisposable
 
     private static readonly HashSet<string> TopLevelFields =
     [
-        "version", "id_seq", "event_seq", "tasks", "threads", "seen", "inbox", "idempotency",
+        "version", "id_seq", "event_seq", "tasks", "threads", "seen", "inbox", "idempotency", "batches",
     ];
+
+    private static readonly HashSet<string> BatchFields =
+    [
+        "batch_id", "caller", "title", "join_policy", "wake_policy", "state", "milestone_count",
+        "milestone_ratio", "milestone_tasks", "milestone_stage", "exceptional_rules", "members",
+        "expected_member_count", "created", "sealed", "settled", "triggered", "triggered_reason",
+        "wake_delivery_id", "open_key", "seal_key", "notified_exceptions", "seq",
+    ];
+
+    private static readonly HashSet<string> BatchMemberFields =
+    [
+        "task_id", "session_id", "thread_id", "stage", "reported", "tentative_reported",
+        "report_status", "reported_at",
+    ];
+
+    private static readonly HashSet<string> BatchRuleFields =
+    [
+        "on", "policy",
+    ];
+
+    private static readonly HashSet<string> BatchJoinPolicyKeys = ["all", "any", "milestone", "manual"];
+    private static readonly HashSet<string> BatchWakePolicyKeys = ["idle_only", "immediate", "none"];
+    private static readonly HashSet<string> BatchStateKeys = ["open", "sealed", "paused", "settled", "cancelled"];
+    private static readonly HashSet<string> BatchExceptionKindKeys =
+        ["error", "timeout", "process_exit", "approval_required", "disconnect", "retries_exhausted"];
+    private static readonly HashSet<string> BatchExceptionPolicyKeys =
+        ["record_only", "wake_immediately", "fail_fast_cancel_batch", "pause_for_human"];
 
     private static readonly HashSet<string> TaskFields =
     [
@@ -2361,6 +2778,51 @@ internal sealed class CollabLedger : IDisposable
                     Key = x.Key,
                     EventId = x.EventId,
                 })],
+            Batches = [.. Batches.Values.Where(b => !b.IsFinished)
+                .Concat(Batches.Values.Where(b => b.IsFinished)
+                    .OrderByDescending(b => b.CreatedAt)
+                    .Take(MaxPersistedFinishedBatches))
+                .OrderBy(b => b.CreatedAt)
+                .Select(b => new CollabBatchDocument
+                {
+                    BatchId = b.BatchId,
+                    Caller = b.CallerItemId,
+                    Title = b.Title,
+                    JoinPolicy = b.JoinPolicy.ToKey(),
+                    WakePolicy = b.WakePolicy.ToKey(),
+                    State = b.State.ToKey(),
+                    MilestoneCount = b.MilestoneCount,
+                    MilestoneRatio = b.MilestoneRatio,
+                    MilestoneTasks = [.. b.MilestoneTasks],
+                    MilestoneStage = b.MilestoneStage,
+                    ExceptionalRules = [.. b.ExceptionalRules.Select(r => new CollabBatchRuleDocument
+                    {
+                        Event = r.Key.ToKey(),
+                        Policy = r.Value.ToKey(),
+                    })],
+                    Members = [.. b.Members.Select(m => new CollabBatchMemberDocument
+                    {
+                        TaskId = m.TaskId,
+                        SessionId = m.SessionId,
+                        ThreadId = m.ThreadId,
+                        Stage = m.Stage,
+                        Reported = m.Reported,
+                        TentativeReported = m.TentativeReported,
+                        ReportStatus = m.ReportStatus,
+                        ReportedAt = m.ReportedAt,
+                    })],
+                    ExpectedMemberCount = b.ExpectedMemberCount,
+                    Created = b.CreatedAt,
+                    Sealed = b.SealedAt,
+                    Settled = b.SettledAt,
+                    Triggered = b.Triggered,
+                    TriggeredReason = b.TriggeredReason,
+                    WakeDeliveryId = b.WakeDeliveryId,
+                    OpenKey = b.OpenKey,
+                    SealKey = b.SealKey,
+                    NotifiedExceptions = [.. b.NotifiedExceptions],
+                    Seq = b.UpdatedSeq,
+                })],
         };
     }
 
@@ -2375,6 +2837,10 @@ internal sealed class CollabLedger : IDisposable
         foreach (var thread in doc.Threads)
         {
             highWater = Math.Max(highWater, thread.Seq);
+        }
+        foreach (var batch in doc.Batches ?? [])
+        {
+            highWater = Math.Max(highWater, batch.Seq);
         }
         foreach (var entries in doc.Seen.Values)
         {
@@ -2535,6 +3001,64 @@ internal sealed class CollabLedger : IDisposable
                 continue;
             }
             _idempotency[(key.Caller, key.Tool, key.Key)] = key.EventId;
+        }
+
+        foreach (var b in doc.Batches ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(b.BatchId) || Batches.ContainsKey(b.BatchId)) continue;
+            var joinPolicy = CollabBatchKeys.ParseJoinPolicy(b.JoinPolicy);
+            var rules = CollabBatchKeys.DefaultExceptionalRules(joinPolicy);
+            foreach (var rule in b.ExceptionalRules ?? [])
+            {
+                if (CollabBatchKeys.ParseExceptionKind(rule.Event) is { } kind
+                    && CollabBatchKeys.ParseExceptionPolicy(rule.Policy) is { } policy)
+                {
+                    rules[kind] = policy;
+                }
+            }
+            var batch = new CollabBatchRecord
+            {
+                BatchId = b.BatchId,
+                CallerItemId = b.Caller,
+                Title = b.Title ?? b.BatchId,
+                JoinPolicy = joinPolicy,
+                WakePolicy = CollabBatchKeys.ParseWakePolicy(b.WakePolicy),
+                State = CollabBatchKeys.ParseState(b.State),
+                MilestoneCount = b.MilestoneCount,
+                MilestoneRatio = b.MilestoneRatio,
+                MilestoneTasks = [.. b.MilestoneTasks ?? []],
+                MilestoneStage = b.MilestoneStage,
+                ExceptionalRules = rules,
+                ExpectedMemberCount = b.ExpectedMemberCount,
+                CreatedAt = b.Created ?? DateTimeOffset.UtcNow,
+                SealedAt = b.Sealed,
+                SettledAt = b.Settled,
+                Triggered = b.Triggered,
+                TriggeredReason = b.TriggeredReason,
+                WakeDeliveryId = b.WakeDeliveryId,
+                OpenKey = b.OpenKey,
+                SealKey = b.SealKey,
+                NotifiedExceptions = [.. b.NotifiedExceptions ?? []],
+                UpdatedSeq = b.Seq,
+            };
+            foreach (var m in b.Members ?? [])
+            {
+                if (string.IsNullOrWhiteSpace(m.TaskId) || _batchByTask.ContainsKey(m.TaskId)) continue;
+                batch.Members.Add(new CollabBatchMember
+                {
+                    TaskId = m.TaskId,
+                    SessionId = m.SessionId,
+                    ThreadId = m.ThreadId,
+                    Stage = m.Stage,
+                    Reported = m.Reported,
+                    TentativeReported = m.TentativeReported,
+                    ReportStatus = m.ReportStatus,
+                    ReportedAt = m.ReportedAt,
+                });
+                _batchByTask[m.TaskId] = batch.BatchId;
+            }
+            Batches[batch.BatchId] = batch;
+            _eventSeq = Math.Max(_eventSeq, batch.UpdatedSeq);
         }
 
         // A crash between "dispatching" being written and the bridge confirming it is not evidence of delivery.

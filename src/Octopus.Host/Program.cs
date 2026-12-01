@@ -166,6 +166,9 @@ internal static class Program
             Console.WriteLine($"[octopus-host] accessPassword={password}");
         }
 
+        // Install the octopus-preview agent skill (~/.agents/skills & friends) in the background; never blocks startup.
+        _ = CloudPreviewSkillWriter.WriteWithRetryAsync(relay, options.MachineId, cancellationToken);
+
         // Keep the 30-day refresh token rotating and report activity heartbeats while the cloud host stays up.
         using var activityReporter = new CloudActivityReporter(hostRuntime, service);
         await Task.WhenAll(

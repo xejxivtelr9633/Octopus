@@ -475,7 +475,7 @@ public sealed class WorkspaceCleanupService : IWorkspaceCleanupService
         var repoRoot = await _git.FindRepositoryRootAsync(project.Path, cancellationToken).ConfigureAwait(false);
         if (repoRoot is null)
         {
-            return Retained("not_a_repository", uncertain: true, path: fullPath);
+            return Retained("not_a_repository", uncertain: true, path: worktreePath);
         }
 
         var worktrees = await _git.GetWorktreesAsync(repoRoot, cancellationToken).ConfigureAwait(false);
@@ -483,7 +483,7 @@ public sealed class WorkspaceCleanupService : IWorkspaceCleanupService
             !w.IsMain && !w.IsBare && !w.IsPrunable && SamePath(w.Path, fullPath));
         if (match is null)
         {
-            return Retained("not_a_worktree", uncertain: true, path: fullPath);
+            return Retained("not_a_worktree", uncertain: true, path: worktreePath);
         }
 
         // A stale path can now hold a different worktree. Require the requested branch to match the worktree Git
@@ -492,11 +492,11 @@ public sealed class WorkspaceCleanupService : IWorkspaceCleanupService
         var requestedBranch = string.IsNullOrWhiteSpace(branch) ? null : branch.Trim();
         if (observedBranch is null)
         {
-            return Retained("branch_unavailable", uncertain: true, path: fullPath);
+            return Retained("branch_unavailable", uncertain: true, path: worktreePath);
         }
         if (requestedBranch is not null && !string.Equals(requestedBranch, observedBranch, StringComparison.Ordinal))
         {
-            return Retained("identity_mismatch", uncertain: true, path: fullPath);
+            return Retained("identity_mismatch", uncertain: true, path: worktreePath);
         }
 
         var existing = await RunOnUiAsync(() =>
@@ -505,7 +505,7 @@ public sealed class WorkspaceCleanupService : IWorkspaceCleanupService
             && !string.IsNullOrWhiteSpace(existing.Branch)
             && !string.Equals(existing.Branch, observedBranch, StringComparison.Ordinal))
         {
-            return Retained("identity_mismatch", uncertain: true, workspaceId: existing.Id, path: fullPath);
+            return Retained("identity_mismatch", uncertain: true, workspaceId: existing.Id, path: worktreePath);
         }
 
         async Task MarkDelegatedAsync(ProjectWorkspace workspace)
@@ -525,7 +525,7 @@ public sealed class WorkspaceCleanupService : IWorkspaceCleanupService
         if (status is null)
         {
             if (existing is not null) await MarkDelegatedAsync(existing).ConfigureAwait(false);
-            return Retained("status_unavailable", uncertain: true, workspaceId: existing?.Id, path: fullPath);
+            return Retained("status_unavailable", uncertain: true, workspaceId: existing?.Id, path: worktreePath);
         }
 
         var probe = await _git.ProbeWorkspaceCleanupAsync(
@@ -533,17 +533,17 @@ public sealed class WorkspaceCleanupService : IWorkspaceCleanupService
         if (probe.StatusUnavailable)
         {
             if (existing is not null) await MarkDelegatedAsync(existing).ConfigureAwait(false);
-            return Retained("status_unavailable", uncertain: true, workspaceId: existing?.Id, path: fullPath);
+            return Retained("status_unavailable", uncertain: true, workspaceId: existing?.Id, path: worktreePath);
         }
         if (string.IsNullOrWhiteSpace(status.Head) || string.IsNullOrWhiteSpace(probe.HeadHash))
         {
             if (existing is not null) await MarkDelegatedAsync(existing).ConfigureAwait(false);
-            return Retained("head_unavailable", uncertain: true, workspaceId: existing?.Id, path: fullPath);
+            return Retained("head_unavailable", uncertain: true, workspaceId: existing?.Id, path: worktreePath);
         }
         if (string.IsNullOrWhiteSpace(probe.DefaultRef))
         {
             if (existing is not null) await MarkDelegatedAsync(existing).ConfigureAwait(false);
-            return Retained("default_ref_unavailable", uncertain: true, workspaceId: existing?.Id, path: fullPath);
+            return Retained("default_ref_unavailable", uncertain: true, workspaceId: existing?.Id, path: worktreePath);
         }
 
         var registered = false;
@@ -555,7 +555,7 @@ public sealed class WorkspaceCleanupService : IWorkspaceCleanupService
             {
                 Name = observedBranch,
                 Branch = observedBranch,
-                Path = fullPath,
+                Path = worktreePath,
                 InitialHead = match.Head,
                 IsDelegated = true,
                 CreatedAt = now,
@@ -584,14 +584,14 @@ public sealed class WorkspaceCleanupService : IWorkspaceCleanupService
             if (ahead) reasons.Add("ahead");
             return Retained(string.Join('+', reasons), uncertain: false, dirty: dirty, untracked: untracked,
                 ahead: ahead, uncommitted: probe.UncommittedChangeCount, untrackedCount: untrackedCount,
-                commitsAhead: commitsAhead, registered: registered, workspaceId: workspace.Id, path: fullPath);
+                commitsAhead: commitsAhead, registered: registered, workspaceId: workspace.Id, path: worktreePath);
         }
 
         var cfg = _settings.Current.WorkspaceCleanup;
         if (!cfg.HasAutoRulesEnabled())
         {
             return Retained("cleanup_disabled", uncertain: false, registered: registered,
-                workspaceId: workspace.Id, path: fullPath);
+                workspaceId: workspace.Id, path: worktreePath);
         }
 
         var candidate = await EvaluateWorkspaceAsync(
@@ -604,7 +604,7 @@ public sealed class WorkspaceCleanupService : IWorkspaceCleanupService
             : candidate.IsProtected ? "protected" : "no_enabled_rule_matches";
         return new DelegatedWorktreeAudit(
             workspace.Id,
-            fullPath,
+            workspace.Path,
             workspace.Branch,
             state,
             IsDirty: false,
@@ -937,31 +937,9 @@ public sealed class WorkspaceCleanupService : IWorkspaceCleanupService
         return candidate.Equals(root, comparison) || candidate.StartsWith(root + Path.DirectorySeparatorChar, comparison);
     }
 
-    private static string NormalizeRealPath(string path)
-    {
-        try
-        {
-            var full = Path.GetFullPath(path);
-            if (Directory.Exists(full))
-            {
-                return new DirectoryInfo(full).ResolveLinkTarget(true)?.FullName ?? full;
-            }
-            if (File.Exists(full))
-            {
-                return new FileInfo(full).ResolveLinkTarget(true)?.FullName ?? full;
-            }
-            if (Path.GetDirectoryName(full) is { } parent && Directory.Exists(parent))
-            {
-                var resolvedParent = new DirectoryInfo(parent).ResolveLinkTarget(true)?.FullName ?? parent;
-                return Path.Combine(resolvedParent, Path.GetFileName(full));
-            }
-            return full;
-        }
-        catch (IOException)
-        {
-            return path;
-        }
-    }
+    // Git always reports the fully resolved location of a worktree, so the comparison has to resolve every
+    // symlink in the chain (on macOS /var and /tmp are links), not just the final component.
+    private static string NormalizeRealPath(string path) => Common.RealPath.Resolve(path);
 
     private static Task<T> RunOnUiAsync<T>(Func<T> func)
     {

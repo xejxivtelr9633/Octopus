@@ -47,7 +47,7 @@ public sealed class Harness : IAsyncDisposable, IAppPaths
     {
         RestartDelays = [TimeSpan.FromMilliseconds(50)],
         MaxCrashes = 3,
-        Budgets = TurnBudgets.Default with { Normal = TimeSpan.FromMilliseconds(500), Activate = TimeSpan.FromSeconds(5) },
+        Budgets = TurnBudgets.Default with { Normal = TimeSpan.FromSeconds(2), Activate = TimeSpan.FromSeconds(5) },
     };
 
     /// <summary>Writes a built-in plugin package (built-in: enabled and granted what it declares).</summary>

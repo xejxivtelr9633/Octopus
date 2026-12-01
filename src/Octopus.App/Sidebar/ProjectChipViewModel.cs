@@ -36,7 +36,11 @@ public sealed partial class ProjectChipViewModel(
     IReadOnlyList<ProjectAgentAccountMenu>? agentAccounts = null,
     Action<ProjectChipViewModel, ProjectAgentAccountSelection>? setAgentAccount = null,
     Func<ProjectChipViewModel, Task>? configureSandbox = null,
-    Action<ProjectChipViewModel, bool>? setHidden = null) : ObservableObject
+    Action<ProjectChipViewModel, bool>? setHidden = null,
+    Action<ProjectChipViewModel>? moveUp = null,
+    Action<ProjectChipViewModel>? moveDown = null,
+    bool canMoveUp = false,
+    bool canMoveDown = false) : ObservableObject
 {
     public string Id { get; } = project.Id;
     public string Name { get; } = project.Name;
@@ -71,7 +75,7 @@ public sealed partial class ProjectChipViewModel(
 
     /// <summary>The square of the current project. Set in place by the rail when another project is chosen.</summary>
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ChipOpacity), nameof(ShowDimBackdrop))]
+    [NotifyPropertyChangedFor(nameof(ChipOpacity), nameof(ShowDimBackdrop), nameof(AccessibleName), nameof(AccessibleHelpText))]
     public partial bool IsCurrent { get; set; } = isCurrent;
 
     /// <summary>
@@ -95,13 +99,50 @@ public sealed partial class ProjectChipViewModel(
     public bool HasAgentAccounts => AgentAccounts.Count > 0;
 
     /// <summary>An agent (or terminal) of the project is working: the square carries a loading ring. Set in place by the rail.</summary>
-    [ObservableProperty] public partial bool IsWorking { get; set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ActivityStatusText), nameof(AccessibleName), nameof(AccessibleHelpText))]
+    public partial bool IsWorking { get; set; }
 
     /// <summary>An agent of the project stopped to ask the user: the square carries a yellow dot (it wins over the ring).</summary>
-    [ObservableProperty] public partial bool NeedsInput { get; set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ActivityStatusText), nameof(AccessibleName), nameof(AccessibleHelpText))]
+    public partial bool NeedsInput { get; set; }
+
+    /// <summary>An agent of the project ended a turn with an error.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ActivityStatusText), nameof(AccessibleName), nameof(AccessibleHelpText))]
+    public partial bool HasError { get; set; }
 
     /// <summary>A turn of the project finished while the user was elsewhere: a green dot, under the ring and the yellow dot, until it is viewed.</summary>
-    [ObservableProperty] public partial bool IsDone { get; set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ActivityStatusText), nameof(AccessibleName), nameof(AccessibleHelpText))]
+    public partial bool IsDone { get; set; }
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(MoveUpCommand))]
+    [NotifyPropertyChangedFor(nameof(AccessibleHelpText))]
+    public partial bool CanMoveUp { get; set; } = canMoveUp;
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(MoveDownCommand))]
+    [NotifyPropertyChangedFor(nameof(AccessibleHelpText))]
+    public partial bool CanMoveDown { get; set; } = canMoveDown;
+
+    public string ActivityStatusText =>
+        ProjectRailAccessibilityText.FormatActivityStatus(NeedsInput, HasError, IsWorking, IsDone);
+
+    public string AccessibleName =>
+        ProjectRailAccessibilityText.FormatProjectAccessibleName(Name, NeedsInput, HasError, IsWorking, IsDone);
+
+    public string AccessibleHelpText =>
+        ProjectRailAccessibilityText.FormatProjectHelpText(Name, IsCurrent, NeedsInput, HasError, IsWorking, IsDone, CanMoveUp, CanMoveDown);
+
+    public void RefreshAccessibility()
+    {
+        OnPropertyChanged(nameof(ActivityStatusText));
+        OnPropertyChanged(nameof(AccessibleName));
+        OnPropertyChanged(nameof(AccessibleHelpText));
+    }
 
     public string Tip { get; } = project.Name + "\n" + ProjectLocation.Describe(project,
         project.RemoteHost is { } host ? Composition.AppHost.Get<Remote.RemoteClientRuntime>().HostName(host) : null);
@@ -116,6 +157,8 @@ public sealed partial class ProjectChipViewModel(
     public bool CanConfigureSandbox => configureSandbox is not null;
     [RelayCommand] private void ToggleHidden() => setHidden?.Invoke(this, !IsHidden);
     public bool CanToggleHidden => setHidden is not null;
+    [RelayCommand(CanExecute = nameof(CanMoveUp))] private void MoveUp() => moveUp?.Invoke(this);
+    [RelayCommand(CanExecute = nameof(CanMoveDown))] private void MoveDown() => moveDown?.Invoke(this);
     /// <summary>Moves the project into the group with this id; null takes it out of its group.</summary>
     [RelayCommand] private void MoveToGroup(string? groupId) => moveToGroup?.Invoke(this, groupId);
     /// <summary>Asks for a name and puts the project into a new group of that name.</summary>

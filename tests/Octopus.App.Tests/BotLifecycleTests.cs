@@ -882,6 +882,7 @@ public sealed class BotLifecycleTests
         public Task<Octopus.Ssh.SshHostDraft?> AskNewSshHostAsync() => _inner.AskNewSshHostAsync();
         public Task<Octopus.Ssh.SshHostDraft?> AskEditSshHostAsync(Octopus.Ssh.SshHost host) => _inner.AskEditSshHostAsync(host);
         public Task<string?> AskNameAsync(string title, string label, string? initial, string confirmText) => _inner.AskNameAsync(title, label, initial, confirmText);
+        public Task<string?> AskAccessPasswordAsync(string deviceName, string? errorText = null) => _inner.AskAccessPasswordAsync(deviceName, errorText);
         public Task<bool> RunAccountLoginAsync(string title, string description, LaunchSpec spec, bool autoCloseOnSuccess = true) => _inner.RunAccountLoginAsync(title, description, spec, autoCloseOnSuccess);
         public Task<Octopus.App.Services.Workspaces.CreateWorkspaceRequest?> AskCreateWorkspaceAsync(Project project, string repositoryRoot, IReadOnlyList<GitBranch> branches, IReadOnlyList<GitWorktree> worktrees, Octopus.App.Services.Workspaces.IGitHubTaskProvider taskProvider, Func<string, string> computePath, string homeDirectory, string? defaultAgentName, Octopus.App.Services.Workspaces.CreateWorkspaceRequest? initial = null, string? initialError = null) =>
             _inner.AskCreateWorkspaceAsync(project, repositoryRoot, branches, worktrees, taskProvider, computePath, homeDirectory, defaultAgentName, initial, initialError);

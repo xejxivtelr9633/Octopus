@@ -55,8 +55,9 @@ public static class UninstallHookCleanup
         var home = ResolveHome(homeOverride);
         var (dataDir, legacyDataDir, cacheDir) = ResolveDirectories(home, dataDirOverride, cacheDirOverride);
         var claudeConfigDir = claudeConfigDirOverride ?? Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR");
+        var copilotHome = Environment.GetEnvironmentVariable("COPILOT_HOME");
         IReadOnlyList<string>? additionalDataDirs = string.IsNullOrWhiteSpace(legacyDataDir) ? null : [legacyDataDir];
-        return SignalHookCleanup.CleanAll(home, dataDir, cacheDir, claudeConfigDir, throttleDirOverride, additionalDataDirs);
+        return SignalHookCleanup.CleanAll(home, dataDir, cacheDir, claudeConfigDir, throttleDirOverride, additionalDataDirs, copilotHome);
     }
 
     internal static (string DataDirectory, string? LegacyDataDirectory, string CacheDirectory) ResolveDirectories(

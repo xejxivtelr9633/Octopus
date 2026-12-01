@@ -104,6 +104,34 @@ public sealed class ItemLaunchService(
             : null;
         if (item.Kind != ProjectItemKind.Agent)
         {
+            if (!string.IsNullOrWhiteSpace(item.RunCommand))
+            {
+                if (sandboxProfile is not null)
+                {
+                    var shell = string.IsNullOrWhiteSpace(sandboxProfile.Shell) ? SandboxProfile.DefaultShell : sandboxProfile.Shell;
+                    var hostBaseDir = workspace?.Path ?? project.Path;
+                    var containerCwd = ResolveContainerWorkingDirectory(hostBaseDir, cwd, sandboxProfile.MountPolicy.ContainerWorkdir);
+                    var containerEnv = new Dictionary<string, string>(StringComparer.Ordinal);
+                    if (item.RunEnvironment is not null)
+                    {
+                        foreach (var (k, v) in item.RunEnvironment)
+                        {
+                            containerEnv[k] = v;
+                        }
+                    }
+                    var containerCmd = $"cd -- {QuotePosix(containerCwd)}; {item.RunCommand}";
+                    return new TerminalLaunch(new LaunchSpec(
+                        shell,
+                        ["-lc", containerCmd],
+                        containerCwd,
+                        containerEnv));
+                }
+                if (project.SshHost is null)
+                {
+                    var commandSpec = planner.PlanCommand(item.RunCommand, cwd, item.RunEnvironment, current.Terminal.Shell);
+                    return new TerminalLaunch(UseSystemProxy(commandSpec, current.Agents.UseSystemProxy));
+                }
+            }
             if (sandboxProfile is not null)
             {
                 var shell = string.IsNullOrWhiteSpace(sandboxProfile.Shell) ? SandboxProfile.DefaultShell : sandboxProfile.Shell;
@@ -180,7 +208,7 @@ public sealed class ItemLaunchService(
             && !string.IsNullOrWhiteSpace(item.Launch.TunnelLoopbackBaseUrl)
             && materializer is not null)
         {
-            var chosenModel = !string.IsNullOrWhiteSpace(launch.Model) ? launch.Model : profile.Model;
+            var chosenModel = Octopus.Agents.Providers.AgentBackendResolver.ChosenModel(launch, profile, current.Agents.DefaultModel);
             var materialized = materializer.MaterializeTunnel(definition, tunnelSpec, item.Launch.TunnelLoopbackBaseUrl!, chosenModel);
             backendEnv = materialized.Environment;
             unsetEnv = materialized.UnsetEnvironment;
@@ -190,7 +218,7 @@ public sealed class ItemLaunchService(
         }
         else if (backends is not null)
         {
-            var resolved = backends.ResolveAsync(definition, profile, project, launch).GetAwaiter().GetResult();
+            var resolved = backends.ResolveAsync(definition, profile, project, launch, defaultModel: current.Agents.DefaultModel).GetAwaiter().GetResult();
             backendEnv = resolved.Environment;
             unsetEnv = resolved.UnsetEnvironment;
             modelPrefix = resolved.ModelPrefix;
@@ -253,7 +281,8 @@ public sealed class ItemLaunchService(
             ForceEnvironmentValues: forceEnvironmentValues,
             BackendArgs: backendArgs,
             DefaultAccountEnvironment: defaultAccountEnvironment,
-            DefaultAccountDirectory: defaultAccountDirectory);
+            DefaultAccountDirectory: defaultAccountDirectory,
+            DefaultModel: current.Agents.DefaultModel);
         var command = compiler.Compile(request);
         if (sandboxProfile is not null)
         {
@@ -418,7 +447,11 @@ public sealed class ItemLaunchService(
                     conditionalExpectedExecutable,
                     detachedUnsetVariables,
                     cwd,
-                    current.Terminal.Shell);
+                    current.Terminal.Shell) with
+                {
+                    AccountId = resolvedAccountId,
+                    BackendRef = resolvedBackendRef,
+                };
                 return new TerminalLaunch(conditionalSpec, CombineLeases(useLease ? collab.Lease : null, pluginMcpAttachment?.Lease));
             }
 
@@ -616,10 +649,127 @@ public sealed class ItemLaunchService(
         {
             return null;
         }
-        var environment = BaseEnvironment();
-        foreach (var (key, value) in command.Environment) environment[key] = value;
+        var environment = EffectiveAttachEnvironment(BaseEnvironment(), command);
         var plan = attach.Plan(new SignalAttachRequest(definition, item.Id, forwarder, endpoint, scanner.Find(definition.Id)?.Version, environment, cwd));
         return plan.Arguments.Count == 0 && plan.Environment.Count == 0 ? null : plan;
+    }
+
+    /// <summary>
+    /// Builds the environment the launched agent will actually observe, mirroring <see cref="TerminalLaunchPlanner.PlanAgent"/>:
+    /// applies command overrides, unsets requested variables and explicit default-account resets, applies forced
+    /// account values when absent, and restores <c>HOME</c>/<c>USERPROFILE</c> to the default account's home.
+    /// </summary>
+    internal static Dictionary<string, string> EffectiveAttachEnvironment(
+        IReadOnlyDictionary<string, string> baseEnvironment,
+        AgentCommand command)
+    {
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var environment = new Dictionary<string, string>(baseEnvironment, comparer);
+        foreach (var (key, value) in command.Environment)
+        {
+            environment[key] = value;
+        }
+
+        var unsets = new List<string>(command.UnsetEnvironment ?? []);
+        var defaultAccountUnset = false;
+        string? defaultAccountHome = null;
+        if (command.DefaultAccountEnvironment is { Length: > 0 } defaultEnv
+            && command.DefaultAccountDirectory is { Length: > 0 } defaultDirectory)
+        {
+            if (!unsets.Contains(defaultEnv, comparer))
+            {
+                unsets.Add(defaultEnv);
+            }
+            defaultAccountUnset = true;
+            var parent = Path.GetDirectoryName(defaultDirectory.TrimEnd('/', '\\'));
+            defaultAccountHome = string.IsNullOrWhiteSpace(parent) ? null : parent;
+        }
+
+        foreach (var name in unsets)
+        {
+            var resetDefaultAccount = defaultAccountUnset && comparer.Equals(name, command.DefaultAccountEnvironment);
+            if (!resetDefaultAccount && ContainsKey(command.Environment, name, comparer))
+            {
+                continue;
+            }
+            environment.Remove(name);
+        }
+
+        if (command.ForceEnvironment is { Count: > 0 } forced && command.ForceEnvironmentValues is { } forcedValues)
+        {
+            foreach (var name in forced)
+            {
+                if (defaultAccountUnset && comparer.Equals(name, command.DefaultAccountEnvironment))
+                {
+                    continue;
+                }
+                if (environment.TryGetValue(name, out var existing) && !string.IsNullOrWhiteSpace(existing))
+                {
+                    continue;
+                }
+                if (TryGetNonBlank(forcedValues, name, comparer, out var forcedValue))
+                {
+                    environment[name] = forcedValue;
+                }
+            }
+        }
+
+        if (defaultAccountHome is not null)
+        {
+            var homeNames = OperatingSystem.IsWindows()
+                ? new[] { "USERPROFILE", "HOME" }
+                : new[] { "HOME" };
+            foreach (var name in homeNames)
+            {
+                environment[name] = defaultAccountHome;
+            }
+        }
+
+        return environment;
+    }
+
+    private static bool ContainsKey(IReadOnlyDictionary<string, string> map, string name, StringComparer comparer)
+    {
+        if (map.ContainsKey(name))
+        {
+            return true;
+        }
+        if (!ReferenceEquals(comparer, StringComparer.Ordinal))
+        {
+            foreach (var key in map.Keys)
+            {
+                if (comparer.Equals(key, name))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool TryGetNonBlank(
+        IReadOnlyDictionary<string, string> map,
+        string name,
+        StringComparer comparer,
+        out string value)
+    {
+        if (map.TryGetValue(name, out value!) && !string.IsNullOrWhiteSpace(value))
+        {
+            return true;
+        }
+        if (!ReferenceEquals(comparer, StringComparer.Ordinal))
+        {
+            foreach (var (key, candidate) in map)
+            {
+                if (comparer.Equals(key, name))
+                {
+                    value = candidate;
+                    return !string.IsNullOrWhiteSpace(candidate);
+                }
+            }
+        }
+        value = "";
+        return false;
     }
 
     internal static string? ResolveForwarderPath() => ForwarderPath();
@@ -641,6 +791,28 @@ public sealed class ItemLaunchService(
             return "''";
         }
         return "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+    }
+
+    private static string ResolveContainerWorkingDirectory(string hostBaseDir, string hostCwd, string containerWorkdir)
+    {
+        if (string.IsNullOrWhiteSpace(hostBaseDir) || string.IsNullOrWhiteSpace(hostCwd))
+        {
+            return containerWorkdir;
+        }
+        try
+        {
+            var rel = Path.GetRelativePath(Path.GetFullPath(hostBaseDir), Path.GetFullPath(hostCwd));
+            if (string.IsNullOrWhiteSpace(rel) || rel == "." || rel.StartsWith("..", StringComparison.Ordinal))
+            {
+                return containerWorkdir;
+            }
+            var posixRel = rel.Replace('\\', '/').Trim('/');
+            return posixRel.Length == 0 ? containerWorkdir : containerWorkdir.TrimEnd('/') + "/" + posixRel;
+        }
+        catch
+        {
+            return containerWorkdir;
+        }
     }
 
     /// <summary>

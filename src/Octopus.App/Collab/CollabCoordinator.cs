@@ -230,8 +230,82 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
     {
         Delivered,
         DeliveredViaAwait,
+        /// <summary>Recorded here; the origin follows this turn through its mirror and there is no local recipient to wake.</summary>
+        AwaitingMirror,
         Failed,
+        /// <summary>A dispatch marker was saved, but the delivery outcome could not be durably confirmed.</summary>
+        Ambiguous,
         Skipped,
+        /// <summary>A batch owns this wake; the report is recorded and no per-report prompt was sent.</summary>
+        BatchedPendingSeal,
+        /// <summary>The batch settled, and its one aggregate is queued for a busy terminal owner until it is idle.</summary>
+        QueuedForIdle,
+    }
+
+    private sealed class KeyedAsyncGate
+    {
+        private readonly object _sync = new();
+        private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
+
+        public async Task<IDisposable> AcquireAsync(string key, CancellationToken ct)
+        {
+            Entry entry;
+            lock (_sync)
+            {
+                if (!_entries.TryGetValue(key, out var found))
+                {
+                    entry = new Entry();
+                    _entries[key] = entry;
+                }
+                else
+                {
+                    entry = found;
+                }
+                entry.References++;
+            }
+
+            try
+            {
+                await entry.Semaphore.WaitAsync(ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                ReleaseReference(key, entry);
+                throw;
+            }
+
+            return new Lease(() =>
+            {
+                entry.Semaphore.Release();
+                ReleaseReference(key, entry);
+            });
+        }
+
+        private void ReleaseReference(string key, Entry entry)
+        {
+            lock (_sync)
+            {
+                if (--entry.References == 0 && _entries.TryGetValue(key, out var current) && ReferenceEquals(current, entry))
+                {
+                    _entries.Remove(key);
+                }
+            }
+        }
+
+        private sealed class Entry
+        {
+            public readonly SemaphoreSlim Semaphore = new(1, 1);
+            public int References;
+        }
+
+        private sealed class Lease(Action dispose) : IDisposable
+        {
+            private int _disposed;
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) == 0) dispose();
+            }
+        }
     }
 
     private readonly IProjectService _projects;
@@ -256,6 +330,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
     private readonly CollabLedger _ledger;
     // Per-bridge delivery ownership & lifetime tracker (leaf lock; never holds _ledger.Gate).
     private readonly CollabDeliveryTracker _deliveryTracker = new();
+    private readonly KeyedAsyncGate _batchOperationGates = new();
     // The MCP tools agents see; each maps its JSON arguments to one of the ICollabOperations below.
     private readonly CollabToolRegistry _tools;
     // Rules product decisions may change (wake-ups, cascades, budgets, limits); defaults follow the user's settings.
@@ -1564,6 +1639,20 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         }
 
         var collabCfg = _settings.Current.Agents.Collab;
+        var batchId = string.IsNullOrWhiteSpace(request.BatchId) ? null : request.BatchId.Trim();
+        using var batchOperationGate = batchId is null
+            ? null
+            : await AcquireBatchOperationGateAsync(callerItemId, batchId, ct).ConfigureAwait(false);
+        if (batchId is not null)
+        {
+            lock (_ledger.Gate)
+            {
+                if (ValidateBatchForDelegationLocked(callerItemId, batchId) is { } batchError)
+                {
+                    return ToolError(batchError);
+                }
+            }
+        }
         var depth = ComputeDelegationDepth(callerItemId);
         if (depth >= _policy.MaxDelegationDepth)
         {
@@ -1583,11 +1672,16 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                 return ToolError("Cannot delegate a task to yourself.");
             }
             var targetProject = _index.FindProjectOf(existingItem.Id);
-            if (targetProject is not null
-                && ProjectLocation.IsOnRemoteHost(targetProject)
-                && !string.IsNullOrWhiteSpace(request.Account))
+            if (targetProject is not null && ProjectLocation.IsOnRemoteHost(targetProject))
             {
-                return ToolError("Account selection applies to agents started on this computer; a remote project uses the remote host's accounts.");
+                if (batchId is not null)
+                {
+                    return ToolError("batch_id is not supported for remote sessions or projects; delegate locally within the batch.");
+                }
+                if (!string.IsNullOrWhiteSpace(request.Account))
+                {
+                    return ToolError("Account selection applies to agents started on this computer; a remote project uses the remote host's accounts.");
+                }
             }
             if (request.RemoteGuarantees is { Count: > 0 })
             {
@@ -1673,8 +1767,34 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             };
             lock (_ledger.Gate)
             {
+                if (batchId is not null)
+                {
+                    if (ValidateBatchForDelegationLocked(callerItemId, batchId) is { } batchError)
+                    {
+                        return ToolError(batchError);
+                    }
+                    if (!_ledger.AddBatchMember(_ledger.FindBatch(batchId)!, new CollabBatchMember
+                    {
+                        TaskId = taskId,
+                        SessionId = existingItem.Id,
+                        ThreadId = threadId,
+                    }))
+                    {
+                        return ToolError($"Could not add the task to batch '{batchId}'; delegate a new task.");
+                    }
+                }
                 _ledger.Add(taskRecord);
                 RecordDelegatedChildOwnershipLocked(callerItemId, taskId, callerActiveTurn, callerTerminalLinkId);
+            }
+            if (batchId is not null && !_ledger.Flush())
+            {
+                lock (_ledger.Gate)
+                {
+                    _ledger.RemoveTask(taskId);
+                    _ledger.RemoveThread(threadId);
+                }
+                RaiseChanged(callerItemId);
+                return ToolError($"Could not save the membership of batch '{batchId}'; nothing was delivered. Retry the delegation.");
             }
             (bool Succeeded, CollabThreadRecord? Thread, string? Error) sent;
             try
@@ -1694,20 +1814,24 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             }
             catch
             {
+                var rolledBack = false;
                 lock (_ledger.Gate)
                 {
                     if (_ledger.Tasks.TryGetValue(taskId, out var existing) && !existing.IsFinished)
                     {
                         _ledger.RemoveTask(taskId);
                         _ledger.RemoveThread(threadId);
+                        rolledBack = true;
                     }
                 }
+                if (rolledBack && batchId is not null) _ledger.Flush();
                 RaiseChanged(callerItemId);
                 throw;
             }
             if (!sent.Succeeded)
             {
                 var wasCancelled = false;
+                var rolledBack = false;
                 lock (_ledger.Gate)
                 {
                     if (_ledger.Tasks.TryGetValue(taskId, out var existing) && existing.IsFinished)
@@ -1718,8 +1842,10 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                     {
                         _ledger.RemoveTask(taskId);
                         _ledger.RemoveThread(threadId);
+                        rolledBack = true;
                     }
                 }
+                if (rolledBack && batchId is not null) _ledger.Flush();
                 RaiseChanged(callerItemId);
                 return ToolError(wasCancelled
                     ? "Task was cancelled before delivery completed."
@@ -1747,6 +1873,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                 existingResponse["account_id"] = existingAccount.Id;
                 existingResponse["account_label"] = existingAccount.Label;
             }
+            if (batchId is not null) existingResponse["batch_id"] = batchId;
             if (request.RemoteGuarantees is { Count: > 0 } reusedGuarantees)
             {
                 existingResponse["guarantees"] = new JsonArray([.. reusedGuarantees
@@ -1777,6 +1904,10 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             var remoteProject = VisibleRemoteProjects().FirstOrDefault(p => p.Id == projectId);
             if (remoteProject is not null)
             {
+                if (batchId is not null)
+                {
+                    return ToolError("batch_id is not supported for remote projects; delegate locally within the batch.");
+                }
                 if (!string.IsNullOrWhiteSpace(request.Account))
                 {
                     return ToolError("Account selection applies to agents started on this computer; a remote project uses the remote host's accounts.");
@@ -1844,9 +1975,48 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             {
                 return ToolError(dupConflict);
             }
+            var memberClaimed = false;
+            var alreadyInBatch = false;
+            if (batchId is not null)
+            {
+                lock (_ledger.Gate)
+                {
+                    if (ValidateBatchForDelegationLocked(callerItemId, batchId) is { } batchError)
+                    {
+                        return ToolError(batchError);
+                    }
+                    var owningBatch = _ledger.FindBatchForTask(dup.TaskId);
+                    if (owningBatch is not null
+                        && !string.Equals(owningBatch.BatchId, batchId, StringComparison.Ordinal))
+                    {
+                        return ToolError($"Task '{dup.TaskId}' already belongs to batch '{owningBatch.BatchId}'; delegate a new task for batch '{batchId}'.");
+                    }
+                    memberClaimed = _ledger.AddBatchMember(_ledger.FindBatch(batchId)!, new CollabBatchMember
+                    {
+                        TaskId = dup.TaskId,
+                        SessionId = dup.TargetItemId,
+                        ThreadId = dup.ThreadId,
+                    });
+                    alreadyInBatch = string.Equals(_ledger.FindBatchForTask(dup.TaskId)?.BatchId, batchId, StringComparison.Ordinal);
+                }
+                if (!memberClaimed && !alreadyInBatch)
+                {
+                    return ToolError($"Could not add task '{dup.TaskId}' to batch '{batchId}'; delegate a new task.");
+                }
+                if (!_ledger.Flush())
+                {
+                    if (memberClaimed) lock (_ledger.Gate) { _ledger.RemoveBatchMember(dup.TaskId); }
+                    return ToolError($"Could not save the membership of batch '{batchId}'; nothing was delivered. Retry the delegation.");
+                }
+            }
             await InvokeOnUiAsync(() =>
             {
-                var control = _tabRegistryFactory?.Invoke()?.GetOrCreate(dupProject, dupItem);
+                var registry = _tabRegistryFactory?.Invoke();
+                if (registry is null || registry.TryEnsureAgentGuiStartedHeadless(dupProject, dupItem))
+                {
+                    return;
+                }
+                var control = registry.GetOrCreate(dupProject, dupItem);
                 if (control is AgentGui.AgentGuiTabView guiView)
                 {
                     guiView.EnsureStarted();
@@ -1869,6 +2039,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                 ["isolation_enforced"] = false,
                 ["note"] = "An identical task is already running on this agent; wait for it with await_events or cancel it with cancel_task before re-delegating.",
             };
+            if (batchId is not null) dupResponse["batch_id"] = batchId;
             if (dup.AccountId is not null)
             {
                 dupResponse["account_id"] = dup.AccountId;
@@ -2085,12 +2256,29 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             LatestActivity = $"Starting {definition.Name} ({resolvedSurface})",
         };
 
+        PendingExpectation initialPending;
         lock (_ledger.Gate)
         {
+            if (batchId is not null)
+            {
+                if (ValidateBatchForDelegationLocked(callerItemId, batchId) is { } batchError)
+                {
+                    return ToolError(batchError);
+                }
+                if (!_ledger.AddBatchMember(_ledger.FindBatch(batchId)!, new CollabBatchMember
+                {
+                    TaskId = taskIdNew,
+                    SessionId = childItem.Id,
+                    ThreadId = threadIdNew,
+                }))
+                {
+                    return ToolError($"Could not add the task to batch '{batchId}'; delegate a new task.");
+                }
+            }
             _ledger.Add(thread);
             _ledger.Add(record);
             RecordDelegatedChildOwnershipLocked(callerItemId, taskIdNew, callerActiveTurn, callerTerminalLinkId);
-            var initialPending = new PendingExpectation(
+            initialPending = new PendingExpectation(
                 callerItemId,
                 taskIdNew,
                 threadIdNew,
@@ -2104,12 +2292,28 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             _ledger.EnqueuePending(childItem.Id, initialPending);
             _ledger.SetTaskOwnerDelivery(taskIdNew, initialDeliveryId);
         }
+        if (batchId is not null && !_ledger.Flush())
+        {
+            lock (_ledger.Gate)
+            {
+                _ledger.RemovePending(childItem.Id, initialPending);
+                _ledger.RemoveTask(taskIdNew);
+                _ledger.RemoveThread(threadIdNew);
+            }
+            RaiseChanged(callerItemId);
+            return ToolError($"Could not save the membership of batch '{batchId}'; nothing was delivered. Retry the delegation.");
+        }
 
         // Mount the spawned agent underneath its parent in the sidebar and start its session behind the scenes.
         await InvokeOnUiAsync(() =>
         {
             _projects.AddItem(callerProject, childItem, activate: false);
-            var control = _tabRegistryFactory?.Invoke()?.GetOrCreate(callerProject, childItem);
+            var registry = _tabRegistryFactory?.Invoke();
+            if (registry is null || registry.TryEnsureAgentGuiStartedHeadless(callerProject, childItem))
+            {
+                return;
+            }
+            var control = registry.GetOrCreate(callerProject, childItem);
             if (control is AgentGui.AgentGuiTabView guiView)
             {
                 guiView.EnsureStarted();
@@ -2139,6 +2343,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         };
         if (worktreeBranch is not null) response["worktree_branch"] = worktreeBranch;
         if (worktreeNote is not null) response["note"] = worktreeNote;
+        if (batchId is not null) response["batch_id"] = batchId;
         if (selectedAccount is not null)
         {
             response["account_id"] = selectedAccount.Id;
@@ -2177,6 +2382,171 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             ["status"] = "delivered",
             ["expect_reply"] = expectReply,
         });
+    }
+
+    /// <summary>
+    /// True when this thread was initiated by a session on this computer (or already has a local task). Its report is
+    /// recorded by the local ledger and must never be duplicated into a synthetic <c>remote:</c> task.
+    /// </summary>
+    private bool IsLocallyOwnedThreadLocked(CollabThreadRecord thread, string responderItemId)
+    {
+        if (!string.IsNullOrWhiteSpace(thread.InitiatorItemId)
+            && !thread.InitiatorItemId.StartsWith("remote:", StringComparison.Ordinal)
+            && !string.Equals(thread.InitiatorItemId, "user", StringComparison.Ordinal))
+        {
+            return true;
+        }
+        foreach (var task in _ledger.Tasks.Values)
+        {
+            if (string.Equals(task.ThreadId, thread.ThreadId, StringComparison.Ordinal)
+                && string.Equals(task.TargetItemId, responderItemId, StringComparison.Ordinal)
+                && !task.CallerItemId.StartsWith("remote:", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool CanReopenHostRemoteTask(CollabTaskRecord task, string? deliveryId) =>
+        (string.IsNullOrWhiteSpace(deliveryId)
+            || !string.Equals(task.ResultDeliveryId, deliveryId, StringComparison.Ordinal))
+        && task.Status == CollabTaskStatus.Completed;
+
+    private const string TypedReportRequiresOpenTurn =
+        "This turn's delivery is already closed; a typed report needs an open turn or a new follow-up.";
+
+    private static string? ConflictingReplyDeliveryId(string threadId, string? deliveryId, CollabTurnRef? active) =>
+        !string.IsNullOrWhiteSpace(deliveryId)
+        && active is { HasIdentity: true }
+        && string.Equals(active.ThreadId, threadId, StringComparison.Ordinal)
+        && !string.IsNullOrWhiteSpace(active.DeliveryId)
+        && !string.Equals(deliveryId, active.DeliveryId, StringComparison.Ordinal)
+            ? active.DeliveryId
+            : null;
+
+    private string? PrepareNewStructuredReply(string responderItemId, string threadId, string? requestedDeliveryId)
+    {
+        var bridge = _sessions.Find(responderItemId);
+        if (bridge?.ActiveCollabTurn is not { HasIdentity: true } active
+            || !string.Equals(active.ThreadId, threadId, StringComparison.Ordinal))
+        {
+            return null;
+        }
+        if (ConflictingReplyDeliveryId(threadId, requestedDeliveryId, active) is { } conflictingDeliveryId)
+        {
+            return $"delivery_id '{requestedDeliveryId}' is not the active turn; the admitted delivery is '{conflictingDeliveryId}'.";
+        }
+        // A caller-supplied id cannot admit a tracked turn whose prompt did not provide one.
+        if (bridge.TracksActiveDelivery && string.IsNullOrWhiteSpace(active.DeliveryId))
+        {
+            return TypedReportRequiresOpenTurn;
+        }
+
+        var deliveryId = !string.IsNullOrWhiteSpace(active.DeliveryId) ? active.DeliveryId : requestedDeliveryId;
+        EnsureRemoteThreadForActiveTurn(responderItemId, threadId, active, deliveryId);
+        return null;
+    }
+
+    /// <summary>
+    /// Gives a host GUI turn whose parent lives on another computer a local thread/task to report against. Only the
+    /// active turn's exact thread and delivery may be adopted; a locally owned thread, conflicting delivery, or closed
+    /// final delivery is never adopted or reopened.
+    /// </summary>
+    private void EnsureRemoteThreadForActiveTurn(string responderItemId, string threadId, CollabTurnRef active, string? deliveryId)
+    {
+        var item = _index.FindItem(responderItemId);
+        if (item is null) return;
+
+        var callerLabel = active.CallerLabel;
+        var callerId = !string.IsNullOrWhiteSpace(callerLabel)
+            ? "remote:" + (string.IsNullOrWhiteSpace(active.CallerDevice) ? "unknown" : active.CallerDevice) + ":" + callerLabel
+            : "remote:thread:" + threadId;
+        lock (_ledger.Gate)
+        {
+            if (_ledger.Threads.TryGetValue(threadId, out var existingThread))
+            {
+                if (IsLocallyOwnedThreadLocked(existingThread, responderItemId)) return;
+                if (!string.IsNullOrWhiteSpace(deliveryId) && HasFinalReportForDelivery(existingThread, deliveryId))
+                {
+                    return;
+                }
+                _ledger.AddThreadParticipant(existingThread, callerId);
+            }
+            else
+            {
+                _ledger.Add(new CollabThreadRecord
+                {
+                    ThreadId = threadId,
+                    Title = $"{item.DisplayTitle} · remote delegate",
+                    InitiatorItemId = callerId,
+                    ParticipantItemIds = [callerId, responderItemId],
+                    Hops = 1,
+                    MaxHops = _policy.DefaultMaxHops,
+                    Messages = [],
+                });
+            }
+
+            var task = _ledger.Tasks.Values.FirstOrDefault(t =>
+                string.Equals(t.ThreadId, threadId, StringComparison.Ordinal)
+                && string.Equals(t.TargetItemId, responderItemId, StringComparison.Ordinal)
+                && string.Equals(t.CallerItemId, callerId, StringComparison.Ordinal));
+            if (task is null)
+            {
+                var taskId = !string.IsNullOrWhiteSpace(active.TaskId) && !_ledger.Tasks.ContainsKey(active.TaskId)
+                    ? active.TaskId
+                    : _ledger.NextId("task");
+                task = new CollabTaskRecord
+                {
+                    TaskId = taskId,
+                    CallerItemId = callerId,
+                    TargetItemId = responderItemId,
+                    TargetAgentId = item.AgentId ?? "terminal",
+                    Title = $"{item.DisplayTitle} · remote delegate",
+                    Goal = "A delegated turn from another computer.",
+                    Isolation = CollabIsolationMode.Shared,
+                    ThreadId = threadId,
+                    DeliveryId = deliveryId,
+                    Status = CollabTaskStatus.Running,
+                    LatestActivity = "Remote delegator awaits this turn's report",
+                };
+                _ledger.Add(task);
+            }
+            else if (task.IsFinished)
+            {
+                if (!CanReopenHostRemoteTask(task, deliveryId))
+                {
+                    return;
+                }
+                _ledger.SetTaskStatus(task, CollabTaskStatus.Running, "Remote follow-up", result: null);
+            }
+
+            var alreadyPending = _ledger.Pending.TryGetValue(responderItemId, out var pending)
+                && pending.Any(p => !p.SettledExplicitly
+                    && string.Equals(p.ThreadId, threadId, StringComparison.Ordinal)
+                    && (deliveryId is null || string.Equals(p.DeliveryId, deliveryId, StringComparison.Ordinal)));
+            var alreadyAnchoredOnOpenTurn = !string.IsNullOrWhiteSpace(deliveryId)
+                && (string.Equals(task.ResultDeliveryId, deliveryId, StringComparison.Ordinal)
+                    || _ledger.FindSettledPendingByDelivery(responderItemId, threadId, deliveryId) is not null);
+            if (!alreadyPending && !alreadyAnchoredOnOpenTurn)
+            {
+                var expectation = new PendingExpectation(
+                    task.CallerItemId,
+                    task.TaskId,
+                    threadId,
+                    DateTimeOffset.UtcNow,
+                    deliveryId: deliveryId)
+                {
+                    Accepted = true,
+                    AcceptedSeq = _ledger.RecordAcceptedDelivery(responderItemId, threadId),
+                    AcceptedThreadRevision = _ledger.GetThreadTurnRevision(threadId),
+                };
+                _ledger.EnqueuePending(responderItemId, expectation);
+            }
+            if (!string.IsNullOrWhiteSpace(deliveryId)) _ledger.SetTaskOwnerDelivery(task.TaskId, deliveryId);
+            _ledger.Touch(task);
+            if (_ledger.Threads.TryGetValue(threadId, out var thread)) _ledger.Touch(thread);
+        }
     }
 
     public async Task<JsonObject> ReplyThreadAsync(string callerItemId, CollabReplyRequest request, CancellationToken ct)
@@ -2221,13 +2591,13 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         if (referenceError is not null) return ToolError(referenceError);
         var artifacts = ExactStructuredReferences(request.Artifacts);
         var modifiedFiles = ExactStructuredReferences(request.ModifiedFiles);
-
         var pureConversation = request.DeliveryId is null
             && string.IsNullOrWhiteSpace(request.Status)
             && string.IsNullOrWhiteSpace(request.Outcome)
             && string.IsNullOrWhiteSpace(request.Summary)
             && request.Artifacts.Count == 0
             && request.ModifiedFiles.Count == 0;
+
         var key = string.IsNullOrWhiteSpace(request.IdempotencyKey) ? null : request.IdempotencyKey.Trim();
         if (key is not null)
         {
@@ -2240,10 +2610,15 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                 summary,
                 artifacts,
                 modifiedFiles,
-                string.IsNullOrWhiteSpace(request.DeliveryId) ? null : request.DeliveryId.Trim(),
+                request.DeliveryId,
                 key,
                 pureConversation,
                 ct).ConfigureAwait(false);
+        }
+
+        if (!pureConversation && PrepareNewStructuredReply(callerItemId, threadId, request.DeliveryId) is { } preparationError)
+        {
+            return ToolError(preparationError);
         }
 
         var result = await RecordReplyAndWakeAsync(
@@ -2264,20 +2639,34 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             return ToolError(result.Error ?? "Failed to reply to thread.");
         }
 
-        var deliveryState = result.DeliveryOutcome switch
-        {
-            ReplyDeliveryOutcome.Delivered => "delivered",
-            ReplyDeliveryOutcome.DeliveredViaAwait => "delivered_via_await",
-            ReplyDeliveryOutcome.Failed => "failed",
-            _ => "skipped",
-        };
+        // The local ledger records this reply; the same typed result rides the running turn so a remote mirror can
+        // settle its own task with the identical delivery id and references.
+        var publishedDeliveryId = result.BoundDeliveryId ?? request.DeliveryId;
+        var publication = PublishStructuredReply(callerItemId, threadId, publishedDeliveryId, pureConversation, result);
+
+        var foreignHostReport = result.RecipientItemId?.StartsWith("remote:", StringComparison.Ordinal) == true;
+        var mirrorPublished = publication == CollabReportPublication.Published;
+        var deliveryState = foreignHostReport
+            ? (mirrorPublished ? "awaiting_mirror" : "failed")
+            : result.DeliveryOutcome switch
+            {
+                ReplyDeliveryOutcome.Delivered => "delivered",
+                ReplyDeliveryOutcome.DeliveredViaAwait => "delivered_via_await",
+                ReplyDeliveryOutcome.AwaitingMirror => "awaiting_mirror",
+                ReplyDeliveryOutcome.Failed => "failed",
+                ReplyDeliveryOutcome.Ambiguous => "ambiguous",
+                ReplyDeliveryOutcome.BatchedPendingSeal => "batched_pending_seal",
+                ReplyDeliveryOutcome.QueuedForIdle => "queued_for_idle",
+                _ => "skipped",
+            };
+        var recorded = result.BatchReport ? _ledger.Flush() : true;
         var delivered = result.DeliveryOutcome is ReplyDeliveryOutcome.Delivered or ReplyDeliveryOutcome.DeliveredViaAwait;
         var payload = new JsonObject
         {
             ["thread_id"] = threadId,
             ["round"] = result.Round,
             ["status"] = status,
-            ["recorded"] = true,
+            ["recorded"] = recorded,
             ["delivery"] = deliveryState,
             ["delivered_to"] = delivered ? result.RecipientItemId : null,
             ["recipient_session_id"] = result.RecipientItemId,
@@ -2291,17 +2680,87 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             ["exit_reason"] = result.ExitReason,
             ["structured_result"] = StructuredResultJson(result.Outcome, result.Summary, result.Artifacts, result.ModifiedFiles),
         };
-        if (result.DeliveryOutcome == ReplyDeliveryOutcome.Failed)
+        if (foreignHostReport)
+        {
+            payload["recipient_id"] = result.RecipientItemId;
+            payload["local_publication"] = mirrorPublished ? "accepted" : "not_published";
+            if (mirrorPublished)
+            {
+                payload["note"] = "Reply recorded; the originating computer receives it through its mirrored turn. No remote acknowledgment is implied.";
+            }
+            else
+            {
+                payload["delivery_error"] = publication == CollabReportPublication.TurnClosed
+                    ? "mirror_turn_closed"
+                    : "mirror_not_published";
+                payload["note"] = publication == CollabReportPublication.TurnClosed
+                    ? "Reply recorded in the host ledger, but its GUI turn had already ended; nothing was published to the originating computer. No remote acknowledgment is implied."
+                    : "Reply recorded in the host ledger, but no live GUI turn accepted it for publication; nothing was published to the originating computer. No remote acknowledgment is implied.";
+            }
+        }
+        else if (!recorded)
+        {
+            payload["delivery"] = "failed";
+            payload["delivery_error"] = "storage_not_saved";
+            payload["retryable"] = true;
+            payload["note"] = "The report and batch state could not be saved; no wake was sent. After storage recovers, "
+                + "call batch_seal again to persist the report and settle the batch once; do not resend the report.";
+        }
+        else if (result.StorageFailed)
+        {
+            payload["settlement_saved"] = false;
+            payload["retryable"] = true;
+            payload["note"] = "Reply recorded in thread, but the batch settlement could not be saved; no wake was sent. "
+                + "After storage recovers, call batch_seal again; it will settle the batch once.";
+        }
+        else if (result.DeliveryOutcome == ReplyDeliveryOutcome.Failed)
         {
             payload["recipient_id"] = result.RecipientItemId;
             payload["delivery_error"] = result.DeliveryError ?? "Wakeup prompt could not be delivered to the recipient session.";
             payload["note"] = "Reply recorded in thread, but wakeup prompt could not be delivered to the recipient session.";
+        }
+        else if (result.DeliveryOutcome == ReplyDeliveryOutcome.BatchedPendingSeal)
+        {
+            payload["note"] = "Reply recorded in thread; the owning batch sends its single aggregate wake when the batch settles.";
+        }
+        else if (result.DeliveryOutcome == ReplyDeliveryOutcome.QueuedForIdle)
+        {
+            payload["note"] = "Reply recorded in thread; the batch settled and its single aggregate wake is queued until the owner's terminal turn ends.";
+        }
+        else if (result.DeliveryOutcome == ReplyDeliveryOutcome.Skipped && result.BatchWakeAlreadyTriggered)
+        {
+            payload["note"] = "Reply recorded in thread; the batch aggregate wake had already been triggered by another settlement call, "
+                + "so this call did not dispatch a wake or send a second one.";
         }
         else if (result.DeliveryOutcome == ReplyDeliveryOutcome.Skipped && result.RecipientItemId is not null)
         {
             payload["note"] = "Reply recorded in thread; recipient wake-up was skipped by policy.";
         }
         return ToolOk(payload);
+    }
+
+    private CollabReportPublication PublishStructuredReply(
+        string callerItemId,
+        string threadId,
+        string? publishedDeliveryId,
+        bool pureConversation,
+        ReplyRecord result)
+    {
+        if (pureConversation || string.IsNullOrWhiteSpace(publishedDeliveryId))
+        {
+            return CollabReportPublication.NotAttempted;
+        }
+        return _sessions.Find(callerItemId)?.ReportStructuredResult(
+            new CollabTurnRef(threadId, null, publishedDeliveryId),
+            new AcpStructuredResultMessage
+            {
+                Outcome = result.Outcome,
+                Summary = result.Summary,
+                Artifacts = result.Artifacts.Count > 0 ? [.. result.Artifacts] : null,
+                ModifiedFiles = result.ModifiedFiles.Count > 0 ? [.. result.ModifiedFiles] : null,
+                DeliveryId = publishedDeliveryId,
+                ExitReason = result.ExitReason,
+            }) ?? CollabReportPublication.NotAttempted;
     }
 
     private const string ReplyThreadToolName = "reply_thread";
@@ -2341,18 +2800,25 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         string summary,
         IReadOnlyList<string> artifacts,
         IReadOnlyList<string> modifiedFiles,
-        string? deliveryId,
+        string? requestedDeliveryId,
         string key,
         bool pureConversation,
         CancellationToken ct)
     {
+        var deliveryId = requestedDeliveryId?.Trim();
         var responderBridge = _sessions.Find(callerItemId);
-        var tracksActiveDelivery = responderBridge is { TracksActiveDelivery: true };
-        var activeTurnDeliveryId = responderBridge?.ActiveTurnDeliveryId;
 
         DurableReplyReservation reservation;
+        string? publicationDeferredEventId = null;
+        var liveOwnerActive = false;
         lock (_ledger.Gate)
         {
+            var existing = _ledger.FindIdempotentEvent(callerItemId, ReplyThreadToolName, key);
+            if (existing is null && !pureConversation
+                && PrepareNewStructuredReply(callerItemId, threadId, requestedDeliveryId) is { } preparationError)
+            {
+                return ToolError(preparationError);
+            }
             if (!_ledger.Threads.TryGetValue(threadId, out var thread))
             {
                 return ToolError($"Unknown collaboration thread '{threadId}'.");
@@ -2362,7 +2828,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                 return ToolError($"You are not a participant of thread '{threadId}'.");
             }
 
-            if (_ledger.FindIdempotentEvent(callerItemId, ReplyThreadToolName, key) is { } existing)
+            if (existing is not null)
             {
                 if (string.Equals(existing.State, "reserving", StringComparison.Ordinal))
                 {
@@ -2379,6 +2845,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                 var storedMessage = stored?["message"]?.GetValue<string>() ?? message;
                 var durableSummary = stored?["summary"]?.GetValue<string>();
                 if (string.IsNullOrWhiteSpace(durableSummary)) durableSummary = storedMessage;
+                liveOwnerActive = _ledger.IsEventPublicationDeferred(existing.EventId);
                 reservation = new DurableReplyReservation(
                     existing.EventId,
                     existing.Seq,
@@ -2407,6 +2874,8 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                     return ToolError("Could not save the report to the collaboration ledger because the existing store could not be safely read or round-tripped; nothing was recorded.");
                 }
 
+                var tracksActiveDelivery = responderBridge is { TracksActiveDelivery: true };
+                var activeTurnDeliveryId = responderBridge?.ActiveTurnDeliveryId;
                 var runningTasks = _ledger.Tasks.Values
                     .Where(t => t.ThreadId == threadId && t.TargetItemId == callerItemId && !t.IsFinished)
                     .OrderByDescending(t => t.UpdatedSeq)
@@ -2416,7 +2885,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                     && !HasFinalReportForDelivery(thread, admittedDeliveryId);
                 if (!pureConversation && tracksActiveDelivery && !admittedOpen)
                 {
-                    return ToolError("This turn's delivery is already closed; a typed report needs an open turn or a new follow-up.");
+                    return ToolError(TypedReportRequiresOpenTurn);
                 }
 
                 var taskProjectionBlocked = false;
@@ -2653,6 +3122,8 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                     _ledger.RemoveEvent(created.EventId);
                     return ToolError($"delivery_id '{effectiveDeliveryId}' is already being settled by another report; no reply was recorded.");
                 }
+                _ledger.DeferEventPublication(created.EventId);
+                publicationDeferredEventId = created.EventId;
                 reservation = new DurableReplyReservation(
                     created.EventId,
                     created.Seq,
@@ -2676,40 +3147,75 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             }
         }
 
-        if (!reservation.Duplicate)
+        // A live writer still owns this event's projection and wake/mirror delivery; return the deduplicated receipt
+        // without stealing projection, releasing its delivery claim, or dispatching a second notification.
+        if (reservation.Duplicate && liveOwnerActive)
         {
-            if (!_ledger.Flush())
-            {
-                lock (_ledger.Gate) { _ledger.RemoveEvent(reservation.EventId); }
-                return ToolError("Could not save the report to the collaboration ledger; nothing was recorded. Retry with the same idempotency_key.");
-            }
-            lock (_ledger.Gate) { _ledger.TrySetEventState(reservation.EventId, "recorded"); }
+            return BuildDurableReplyReplay(reservation, reservation.Round);
         }
 
-        var result = await RecordReplyAndWakeAsync(
-            callerItemId,
-            reservation.ThreadId,
-            reservation.Message,
-            reservation.Status,
-            isImplicitFallback: false,
-            outcome: reservation.Outcome,
-            summary: reservation.Summary,
-            artifacts: reservation.Artifacts,
-            modifiedFiles: reservation.ModifiedFiles,
-            resolvedDeliveryId: reservation.DeliveryId,
-            settlementResolved: true,
-            linkedCallerItemId: reservation.TaskOwnerCallerId,
-            linkedTaskId: reservation.TaskOwnerTaskId,
-            recipientOverride: reservation.Payload["recipient"]?.GetValue<string>(),
-            pureConversation: reservation.PureConversation,
-            taskProjectionBlocked: reservation.TaskProjectionBlocked,
-            durableEventId: reservation.EventId,
-            messageId: string.IsNullOrWhiteSpace(reservation.MessageId) ? null : reservation.MessageId,
-            reservedRound: reservation.Round,
-            dispatch: !reservation.Duplicate,
-            ct: ct).ConfigureAwait(false);
+        // A replay for an earlier delivery must leave the newer turn untouched, including when the original event
+        // reached disk before its thread projection did.
+        if (reservation.Duplicate
+            && ConflictingReplyDeliveryId(reservation.ThreadId, reservation.DeliveryId, responderBridge?.ActiveCollabTurn) is not null)
+        {
+            return BuildDurableReplyReplay(reservation, reservation.Round);
+        }
+
+        var recipientBeforeProjection = reservation.Payload["recipient"]?.GetValue<string>()?.StartsWith("remote:", StringComparison.Ordinal) == true;
+        var releasePublicationAfterMirror = publicationDeferredEventId is not null && recipientBeforeProjection;
+        var recordReplyCompleted = false;
+        ReplyRecord result;
+        try
+        {
+            if (!reservation.Duplicate)
+            {
+                if (!_ledger.Flush())
+                {
+                    lock (_ledger.Gate) { _ledger.RemoveEvent(reservation.EventId); }
+                    return ToolError("Could not save the report to the collaboration ledger; nothing was recorded. Retry with the same idempotency_key.");
+                }
+                lock (_ledger.Gate) { _ledger.TrySetEventState(reservation.EventId, "recorded"); }
+            }
+
+            result = await RecordReplyAndWakeAsync(
+                callerItemId,
+                reservation.ThreadId,
+                reservation.Message,
+                reservation.Status,
+                isImplicitFallback: false,
+                outcome: reservation.Outcome,
+                summary: reservation.Summary,
+                artifacts: reservation.Artifacts,
+                modifiedFiles: reservation.ModifiedFiles,
+                resolvedDeliveryId: reservation.DeliveryId,
+                settlementResolved: true,
+                linkedCallerItemId: reservation.TaskOwnerCallerId,
+                linkedTaskId: reservation.TaskOwnerTaskId,
+                recipientOverride: reservation.Payload["recipient"]?.GetValue<string>(),
+                pureConversation: reservation.PureConversation,
+                taskProjectionBlocked: reservation.TaskProjectionBlocked,
+                durableEventId: reservation.EventId,
+                messageId: string.IsNullOrWhiteSpace(reservation.MessageId) ? null : reservation.MessageId,
+                reservedRound: reservation.Round,
+                dispatch: !reservation.Duplicate,
+                deferDurableDeliveryState: recipientBeforeProjection,
+                ct: ct).ConfigureAwait(false);
+            recordReplyCompleted = true;
+        }
+        finally
+        {
+            if (publicationDeferredEventId is not null && (!releasePublicationAfterMirror || !recordReplyCompleted))
+            {
+                FinishDurableEventPublication(publicationDeferredEventId);
+            }
+        }
         if (!result.Succeeded)
         {
+            if (publicationDeferredEventId is not null && releasePublicationAfterMirror)
+            {
+                FinishDurableEventPublication(publicationDeferredEventId);
+            }
             return ToolError(result.Error ?? "Failed to reply to thread.");
         }
 
@@ -2717,52 +3223,82 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         var storedOutcome = reservation.Outcome;
         var storedSummary = reservation.Summary;
         var structuredResult = StructuredResultJson(storedOutcome, storedSummary, reservation.Artifacts, reservation.ModifiedFiles);
+        var foreignHostReport = recipient?.StartsWith("remote:", StringComparison.Ordinal) == true;
+        var publishedDeliveryId = result.BoundDeliveryId ?? reservation.DeliveryId;
+        (CollabReportPublication Publication, bool MirrorPublished, string DeliveryState, string PublicationError, string LocalPublication) PublishAndPersistMirrorOutcome()
+        {
+            var mirrorPublicationAllowed = !foreignHostReport || result.DeliveryOutcome == ReplyDeliveryOutcome.AwaitingMirror;
+            var attemptedPublication = reservation.Duplicate || !mirrorPublicationAllowed
+                ? CollabReportPublication.NotAttempted
+                : PublishStructuredReply(callerItemId, reservation.ThreadId, publishedDeliveryId, pureConversation: false, result);
+            var published = attemptedPublication == CollabReportPublication.Published;
+            var state = foreignHostReport && result.DeliveryOutcome == ReplyDeliveryOutcome.AwaitingMirror
+                ? (published ? "awaiting_mirror" : "failed")
+                : result.DeliveryOutcome switch
+                {
+                    ReplyDeliveryOutcome.Delivered => "delivered",
+                    ReplyDeliveryOutcome.DeliveredViaAwait => "delivered_via_await",
+                    ReplyDeliveryOutcome.AwaitingMirror => "awaiting_mirror",
+                    ReplyDeliveryOutcome.Failed => "failed",
+                    ReplyDeliveryOutcome.Ambiguous => "ambiguous",
+                    ReplyDeliveryOutcome.BatchedPendingSeal => "batched_pending_seal",
+                    ReplyDeliveryOutcome.QueuedForIdle => "queued_for_idle",
+                    _ => "skipped",
+                };
+            var error = attemptedPublication == CollabReportPublication.TurnClosed
+                ? "mirror_turn_closed"
+                : attemptedPublication == CollabReportPublication.NotAttempted && result.DeliveryError is not null
+                    ? result.DeliveryError
+                    : "mirror_not_published";
+            var localPublication = published ? "accepted" : "not_published";
+            if (!reservation.Duplicate && foreignHostReport)
+            {
+                var outcomePersisted = SetDurableEventState(
+                    reservation.EventId,
+                    state == "failed" ? "failed" : "skipped",
+                    state,
+                    localPublication,
+                    published ? null : error);
+                if (!outcomePersisted)
+                {
+                    state = "ambiguous";
+                    error = "mirror_outcome_not_saved";
+                    localPublication = "unknown";
+                    SetDurableEventState(reservation.EventId, "ambiguous", state, localPublication, error);
+                }
+            }
+            return (attemptedPublication, published, state, error, localPublication);
+        }
+
+        var mirrorOutcome = releasePublicationAfterMirror
+            ? PublishAndPersistMirrorOutcomeWithRelease()
+            : PublishAndPersistMirrorOutcome();
+        var publication = mirrorOutcome.Publication;
+        var mirrorPublished = mirrorOutcome.MirrorPublished;
+        var deliveryState = mirrorOutcome.DeliveryState;
+        var publicationError = mirrorOutcome.PublicationError;
+        var localPublication = mirrorOutcome.LocalPublication;
+
+        (CollabReportPublication Publication, bool MirrorPublished, string DeliveryState, string PublicationError, string LocalPublication) PublishAndPersistMirrorOutcomeWithRelease()
+        {
+            try
+            {
+                return PublishAndPersistMirrorOutcome();
+            }
+            finally
+            {
+                if (publicationDeferredEventId is not null)
+                {
+                    FinishDurableEventPublication(publicationDeferredEventId);
+                }
+            }
+        }
         if (reservation.Duplicate)
         {
             // A duplicate may recover a projection lost in the crash window, but it never dispatches a wakeup.
             _ledger.Flush();
-            var (state, storedPayload) = ReadEventStateAndPayload(reservation.EventId);
-            var effectiveState = state ?? "recorded";
-            var delivery = DeliveryStateFromEvent(effectiveState, storedPayload ?? reservation.Payload);
-            var duplicateDelivered = delivery is "delivered" or "delivered_via_await";
-            var duplicate = new JsonObject
-            {
-                ["thread_id"] = reservation.ThreadId,
-                ["round"] = result.Round,
-                ["status"] = reservation.Status,
-                ["recorded"] = true,
-                ["deduplicated"] = true,
-                ["event_id"] = reservation.EventId,
-                ["seq"] = reservation.Seq,
-                ["delivery"] = delivery,
-                ["delivered_to"] = duplicateDelivered ? recipient : null,
-                ["recipient_session_id"] = recipient,
-                ["wakeup_delivered"] = duplicateDelivered,
-                ["reply_id"] = reservation.MessageId,
-                ["delivery_id"] = reservation.DeliveryId,
-                ["outcome"] = storedOutcome,
-                ["summary"] = storedSummary,
-                ["artifacts"] = ToJsonArray(reservation.Artifacts),
-                ["modified_files"] = ToJsonArray(reservation.ModifiedFiles),
-                ["exit_reason"] = reservation.ExitReason,
-                ["structured_result"] = structuredResult,
-            };
-            duplicate["note"] = effectiveState switch
-            {
-                "ambiguous" or "dispatching" => "The original report was recorded and a wakeup was in flight when the app stopped; its outcome is unconfirmed and it was not resent. The parent can read the recorded thread state with await_events.",
-                "recorded" => "The original report is recorded but no wakeup was ever dispatched; it was not resent. The parent can read the recorded thread state with await_events.",
-                _ => "Duplicate report (same idempotency_key): the original event was returned; no second message or wakeup was sent.",
-            };
-            return ToolOk(duplicate);
+            return BuildDurableReplyReplay(reservation, result.Round);
         }
-
-        var deliveryState = result.DeliveryOutcome switch
-        {
-            ReplyDeliveryOutcome.Delivered => "delivered",
-            ReplyDeliveryOutcome.DeliveredViaAwait => "delivered_via_await",
-            ReplyDeliveryOutcome.Failed => "failed",
-            _ => "skipped",
-        };
         var delivered = result.DeliveryOutcome is ReplyDeliveryOutcome.Delivered or ReplyDeliveryOutcome.DeliveredViaAwait;
         var payload = new JsonObject
         {
@@ -2786,11 +3322,60 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             ["exit_reason"] = reservation.ExitReason,
             ["structured_result"] = structuredResult,
         };
-        if (result.DeliveryOutcome == ReplyDeliveryOutcome.Failed)
+        if (foreignHostReport)
+        {
+            payload["recipient_id"] = result.RecipientItemId;
+            payload["local_publication"] = localPublication;
+            if (deliveryState == "ambiguous")
+            {
+                payload["delivery_error"] = publicationError;
+                payload["note"] = "Reply recorded durably, but the mirror publication outcome could not be durably confirmed; do not resend it as a new report. The parent can read the recorded thread state with await_events.";
+            }
+            else if (mirrorPublished)
+            {
+                payload["note"] = "Reply recorded durably; the originating computer receives it through its mirrored turn. No remote acknowledgment is implied.";
+            }
+            else
+            {
+                payload["delivery_error"] = publicationError;
+                payload["note"] = publicationError == "dispatch_marker_not_saved"
+                    ? "Reply recorded durably; mirror publication was not attempted because its dispatch marker could not be saved. The parent can read the recorded thread state with await_events."
+                    : publication == CollabReportPublication.TurnClosed
+                        ? "Reply recorded durably in the host ledger, but its GUI turn had already ended; nothing was published to the originating computer. No remote acknowledgment is implied."
+                        : "Reply recorded durably in the host ledger, but no live GUI turn accepted it for publication; nothing was published to the originating computer. No remote acknowledgment is implied.";
+            }
+        }
+        else if (result.StorageFailed)
+        {
+            payload["settlement_saved"] = false;
+            payload["retryable"] = true;
+            payload["note"] = "Reply recorded durably, but the batch settlement could not be saved; no wake was sent. "
+                + "After storage recovers, call batch_seal again; it will settle the batch once.";
+        }
+        else if (result.DeliveryOutcome == ReplyDeliveryOutcome.Ambiguous)
+        {
+            payload["recipient_id"] = result.RecipientItemId;
+            payload["delivery_error"] = result.DeliveryError ?? "delivery_outcome_not_saved";
+            payload["note"] = "Reply recorded durably, but the wakeup delivery outcome could not be durably confirmed; do not resend it as a new report. The parent can read the recorded thread state with await_events.";
+        }
+        else if (result.DeliveryOutcome == ReplyDeliveryOutcome.Failed)
         {
             payload["recipient_id"] = result.RecipientItemId;
             payload["delivery_error"] = result.DeliveryError ?? "Wakeup prompt could not be delivered to the recipient session.";
             payload["note"] = "Reply recorded durably, but the wakeup prompt could not be delivered to the recipient session.";
+        }
+        else if (result.DeliveryOutcome == ReplyDeliveryOutcome.BatchedPendingSeal)
+        {
+            payload["note"] = "Reply recorded durably; the owning batch sends its single aggregate wake when the batch settles.";
+        }
+        else if (result.DeliveryOutcome == ReplyDeliveryOutcome.QueuedForIdle)
+        {
+            payload["note"] = "Reply recorded durably; the batch settled and its single aggregate wake is queued until the owner's terminal turn ends.";
+        }
+        else if (result.DeliveryOutcome == ReplyDeliveryOutcome.Skipped && result.BatchWakeAlreadyTriggered)
+        {
+            payload["note"] = "Reply recorded durably; the batch aggregate wake had already been triggered by another settlement call, "
+                + "so this call did not dispatch a wake or send a second one. The parent can read the recorded thread state with await_events.";
         }
         else if (result.DeliveryError == "dispatch_marker_not_saved")
         {
@@ -2801,6 +3386,66 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             payload["note"] = "Reply recorded durably; recipient wake-up was skipped by policy. The parent can read the recorded thread state with await_events.";
         }
         return ToolOk(payload);
+    }
+
+    private JsonObject BuildDurableReplyReplay(DurableReplyReservation reservation, int round)
+    {
+        var recipient = reservation.Payload["recipient"]?.GetValue<string>();
+        var foreignHostReport = recipient?.StartsWith("remote:", StringComparison.Ordinal) == true;
+        var (state, storedPayload, liveOwnerActive) = ReadEventStateAndPayload(reservation.EventId);
+        var effectiveState = state ?? "recorded";
+        var eventPayload = storedPayload ?? reservation.Payload;
+        var inFlightBeforeDispatch = liveOwnerActive
+            && string.Equals(effectiveState, "recorded", StringComparison.Ordinal)
+            && eventPayload?["delivery"]?.GetValue<string>() is not ("batched_pending_seal" or "queued_for_idle");
+        var delivery = inFlightBeforeDispatch
+            ? "ambiguous"
+            : DeliveryStateFromEvent(effectiveState, eventPayload);
+        var duplicateDelivered = delivery is "delivered" or "delivered_via_await";
+        var duplicate = new JsonObject
+        {
+            ["thread_id"] = reservation.ThreadId,
+            ["round"] = round,
+            ["status"] = reservation.Status,
+            ["recorded"] = true,
+            ["deduplicated"] = true,
+            ["event_id"] = reservation.EventId,
+            ["seq"] = reservation.Seq,
+            ["delivery"] = delivery,
+            ["delivered_to"] = duplicateDelivered ? recipient : null,
+            ["recipient_session_id"] = recipient,
+            ["wakeup_delivered"] = duplicateDelivered,
+            ["reply_id"] = reservation.MessageId,
+            ["delivery_id"] = reservation.DeliveryId,
+            ["outcome"] = reservation.Outcome,
+            ["summary"] = reservation.Summary,
+            ["artifacts"] = ToJsonArray(reservation.Artifacts),
+            ["modified_files"] = ToJsonArray(reservation.ModifiedFiles),
+            ["exit_reason"] = reservation.ExitReason,
+            ["structured_result"] = StructuredResultJson(reservation.Outcome, reservation.Summary, reservation.Artifacts, reservation.ModifiedFiles),
+        };
+        if (foreignHostReport)
+        {
+            duplicate["recipient_id"] = recipient;
+            duplicate["local_publication"] = eventPayload?["local_publication"]?.GetValue<string>()
+                ?? (delivery == "ambiguous" ? "unknown" : "not_published");
+        }
+        duplicate["note"] = effectiveState switch
+        {
+            "ambiguous" or "dispatching" => foreignHostReport
+                ? "The original report was recorded and mirror publication may have completed when the app stopped; its outcome is unconfirmed and it was not resent. The parent can read the recorded thread state with await_events."
+                : "The original report was recorded and a wakeup was in flight when the app stopped; its outcome is unconfirmed and it was not resent. The parent can read the recorded thread state with await_events.",
+            "recorded" when delivery == "queued_for_idle" => "Duplicate report (same idempotency_key): the original event was returned; the batch aggregate wake remains the only wake and no second one was sent.",
+            "recorded" when delivery == "batched_pending_seal" => "Duplicate report (same idempotency_key): the original event was returned; the owning batch still controls the wake and no second one was sent.",
+            "recorded" when inFlightBeforeDispatch => foreignHostReport
+                ? "Duplicate report (same idempotency_key): the original report is recorded and mirror publication is still in flight; it was not resent. The parent can read the recorded thread state with await_events."
+                : "Duplicate report (same idempotency_key): the original report is recorded and its projection and delivery are still in flight; it was not resent. The parent can read the recorded thread state with await_events.",
+            "recorded" => foreignHostReport
+                ? "The original report is recorded but mirror publication was never attempted; it was not resent. The parent can read the recorded thread state with await_events."
+                : "The original report is recorded but no wakeup was ever dispatched; it was not resent. The parent can read the recorded thread state with await_events.",
+            _ => "Duplicate report (same idempotency_key): the original event was returned; no second message or wakeup was sent.",
+        };
+        return ToolOk(duplicate);
     }
 
     private static IReadOnlyList<string> ParseStringArray(JsonObject? payload, string key)
@@ -2830,12 +3475,13 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         }
     }
 
-    private (string? State, JsonObject? Payload) ReadEventStateAndPayload(string eventId)
+    private (string? State, JsonObject? Payload, bool LiveOwnerActive) ReadEventStateAndPayload(string eventId)
     {
         lock (_ledger.Gate)
         {
             var found = _ledger.FindEvent(eventId);
-            return found is null ? (null, null) : (found.State, ParseEventPayload(found.Payload));
+            var liveOwner = _ledger.IsEventPublicationDeferred(eventId);
+            return found is null ? (null, null, false) : (found.State, ParseEventPayload(found.Payload), liveOwner);
         }
     }
 
@@ -2847,20 +3493,45 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         _ledger.TrySetEventState(eventId, existing.State, payload.ToJsonString());
     }
 
-    private bool SetDurableEventState(string eventId, string state, string? delivery = null)
+    private bool SetDurableEventState(
+        string eventId,
+        string state,
+        string? delivery = null,
+        string? localPublication = null,
+        string? deliveryError = null)
     {
         lock (_ledger.Gate)
         {
             string? updatedPayload = null;
-            if (!string.IsNullOrWhiteSpace(delivery) && _ledger.FindEvent(eventId) is { } existing)
+            if ((!string.IsNullOrWhiteSpace(delivery) || !string.IsNullOrWhiteSpace(localPublication) || !string.IsNullOrWhiteSpace(deliveryError))
+                && _ledger.FindEvent(eventId) is { } existing)
             {
                 var payload = ParseEventPayload(existing.Payload) ?? new JsonObject();
-                payload["delivery"] = delivery;
+                if (!string.IsNullOrWhiteSpace(delivery)) payload["delivery"] = delivery;
+                if (!string.IsNullOrWhiteSpace(localPublication)) payload["local_publication"] = localPublication;
+                if (!string.IsNullOrWhiteSpace(deliveryError)) payload["delivery_error"] = deliveryError;
                 updatedPayload = payload.ToJsonString();
             }
             _ledger.TrySetEventState(eventId, state, updatedPayload);
         }
         return _ledger.Flush();
+    }
+
+    private void FinishDurableEventPublication(string eventId)
+    {
+        var madeAmbiguous = false;
+        lock (_ledger.Gate)
+        {
+            if (_ledger.FindEvent(eventId) is { } existing
+                && string.Equals(existing.State, "dispatching", StringComparison.Ordinal))
+            {
+                _ledger.TrySetEventState(eventId, "ambiguous");
+                madeAmbiguous = true;
+            }
+            _ledger.ReleaseDeliveryClaim(eventId);
+            _ledger.ReleaseEventPublication(eventId);
+        }
+        if (madeAmbiguous) _ledger.Flush();
     }
 
     private static string DeliveryStateFromEvent(string state, JsonObject? payload = null) => state switch
@@ -2871,11 +3542,27 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         "delivered_via_await" => "delivered_via_await",
         "failed" => "failed",
         "ambiguous" or "dispatching" => "ambiguous",
+        "skipped" => string.Equals(payload?["delivery"]?.GetValue<string>(), "awaiting_mirror", StringComparison.Ordinal)
+            ? "awaiting_mirror"
+            : "skipped",
+        "recorded" => payload?["delivery"]?.GetValue<string>() is "batched_pending_seal" or "queued_for_idle"
+            ? payload["delivery"]!.GetValue<string>()
+            : "skipped",
         _ => "skipped",
     };
 
-    public async Task<JsonObject> AwaitEventsAsync(string callerItemId, IReadOnlyCollection<string> ids, int timeoutSeconds, CancellationToken ct)
+    public async Task<JsonObject> AwaitEventsAsync(
+        string callerItemId,
+        IReadOnlyCollection<string> ids,
+        int timeoutSeconds,
+        CancellationToken ct,
+        long? afterSeq = null)
     {
+        if (afterSeq is { } cursor)
+        {
+            return ReadDurableEvents(callerItemId, ids, Math.Max(0, cursor));
+        }
+
         var watched = new HashSet<string>(ids, StringComparer.Ordinal);
         var deadline = DateTimeOffset.UtcNow.AddSeconds(timeoutSeconds);
 
@@ -2947,6 +3634,169 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         List<(string Id, long Seq)> Reported,
         Dictionary<string, long> ObservedThreadSeqs,
         Dictionary<string, long> ObservedTaskSeqs);
+
+    private const int MaxEventsPerRead = 200;
+
+    private sealed record DurableEventSnapshot(
+        string EventId,
+        long Seq,
+        string Kind,
+        string State,
+        string OwnerItemId,
+        string? ActorItemId,
+        DateTimeOffset At,
+        string? ThreadId,
+        string? TaskId,
+        string? DeliveryId,
+        string? Payload);
+
+    /// <summary>
+    /// The opt-in cursor view of await_events: durable events owned by <paramref name="callerItemId"/> with a sequence
+    /// after <paramref name="afterSeq"/>. It never waits, never marks the legacy seen state and never consumes a wakeup,
+    /// so a fresh session can recover reports recorded before a restart. IDs of other sessions are reported as unknown.
+    /// </summary>
+    private JsonObject ReadDurableEvents(string callerItemId, IReadOnlyCollection<string> ids, long afterSeq)
+    {
+        var watched = new HashSet<string>(ids, StringComparer.Ordinal);
+        List<DurableEventSnapshot> events;
+        List<string> unknown;
+        bool storePreserved;
+        bool futureVersion;
+        lock (_ledger.Gate)
+        {
+            storePreserved = _ledger.IsStorePreserved;
+            futureVersion = _ledger.HasUnsupportedFutureDocument;
+            if (storePreserved)
+            {
+                events = [];
+                unknown = [];
+            }
+            else
+            {
+                var known = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var task in _ledger.Tasks.Values)
+                {
+                    if (string.Equals(task.CallerItemId, callerItemId, StringComparison.Ordinal)) known.Add(task.TaskId);
+                }
+                foreach (var thread in _ledger.Threads.Values)
+                {
+                    if (thread.ParticipantItemIds.Contains(callerItemId, StringComparer.Ordinal)) known.Add(thread.ThreadId);
+                }
+                foreach (var e in _ledger.Inbox)
+                {
+                    if (!string.Equals(e.OwnerItemId, callerItemId, StringComparison.Ordinal)
+                        || string.Equals(e.State, "reserving", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    if (!string.IsNullOrWhiteSpace(e.ThreadId)) known.Add(e.ThreadId);
+                    if (!string.IsNullOrWhiteSpace(e.TaskId)
+                        && (!_ledger.Tasks.TryGetValue(e.TaskId, out var ownedTask)
+                            || string.Equals(ownedTask.CallerItemId, callerItemId, StringComparison.Ordinal)))
+                    {
+                        known.Add(e.TaskId);
+                    }
+                }
+                unknown = ids.Where(id => !known.Contains(id)).Distinct(StringComparer.Ordinal).ToList();
+
+                List<CollabInboxEvent> rawEvents;
+                if (watched.Count == 0)
+                {
+                    rawEvents = _ledger.ReadEventsAfter(callerItemId, afterSeq, MaxEventsPerRead, filterIds: null);
+                }
+                else
+                {
+                    var allowedFilter = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var id in watched)
+                    {
+                        if (known.Contains(id)) allowedFilter.Add(id);
+                    }
+                    rawEvents = allowedFilter.Count == 0
+                        ? []
+                        : _ledger.ReadEventsAfter(callerItemId, afterSeq, MaxEventsPerRead, allowedFilter);
+                }
+
+                events = new List<DurableEventSnapshot>(rawEvents.Count);
+                foreach (var e in rawEvents)
+                {
+                    // Guard against disclosing an unrelated caller's task id if a 3-party thread race tagged one.
+                    var visibleTaskId = !string.IsNullOrWhiteSpace(e.TaskId)
+                        && (!_ledger.Tasks.TryGetValue(e.TaskId, out var linkedTask)
+                            || string.Equals(linkedTask.CallerItemId, callerItemId, StringComparison.Ordinal)
+                            || string.Equals(linkedTask.TargetItemId, callerItemId, StringComparison.Ordinal))
+                        ? e.TaskId
+                        : null;
+                    events.Add(new DurableEventSnapshot(
+                        e.EventId,
+                        e.Seq,
+                        e.Kind,
+                        e.State,
+                        e.OwnerItemId,
+                        e.ActorItemId,
+                        e.At,
+                        e.ThreadId,
+                        visibleTaskId,
+                        e.DeliveryId,
+                        e.Payload));
+                }
+            }
+        }
+
+        if (storePreserved)
+        {
+            return ToolError(futureVersion
+                ? "The collaboration ledger on disk was written by a newer app version and was not read; this inbox is unavailable, not empty. Upgrade Octopus to read it."
+                : "The collaboration ledger on disk could not be safely read or round-tripped; this inbox is unavailable, not empty.");
+        }
+
+        var eventsArray = new JsonArray();
+        var cursor = afterSeq;
+        foreach (var e in events)
+        {
+            var item = new JsonObject
+            {
+                ["event_id"] = e.EventId,
+                ["seq"] = e.Seq,
+                ["kind"] = e.Kind,
+                ["state"] = e.State,
+                ["owner_session_id"] = e.OwnerItemId,
+                ["actor_session_id"] = e.ActorItemId,
+                ["at"] = e.At,
+            };
+            if (!string.IsNullOrWhiteSpace(e.ThreadId)) item["thread_id"] = e.ThreadId;
+            if (!string.IsNullOrWhiteSpace(e.TaskId)) item["task_id"] = e.TaskId;
+            if (!string.IsNullOrWhiteSpace(e.DeliveryId)) item["delivery_id"] = e.DeliveryId;
+            if (ParsePublicEventPayload(e.Payload) is { } payload) item["payload"] = payload;
+            else if (!string.IsNullOrWhiteSpace(e.Payload)) item["payload"] = e.Payload;
+            eventsArray.Add((JsonNode)item);
+            if (e.Seq > cursor) cursor = e.Seq;
+        }
+
+        var result = new JsonObject
+        {
+            ["events"] = eventsArray,
+            ["cursor"] = cursor,
+        };
+        if (events.Count == 0) result["note"] = "No durable events after this cursor for this session.";
+        if (unknown.Count > 0)
+        {
+            var arr = new JsonArray();
+            foreach (var id in unknown) arr.Add((JsonNode)JsonValue.Create(id));
+            result["unknown_ids"] = arr;
+        }
+        return ToolOk(result);
+    }
+
+    private static JsonObject? ParsePublicEventPayload(string? payload)
+    {
+        var parsed = ParseEventPayload(payload);
+        if (parsed is null) return null;
+        parsed.Remove("task_owner");
+        parsed.Remove("task_owner_task");
+        parsed.Remove("task_projection_blocked");
+        parsed.Remove("pure_conversation");
+        return parsed;
+    }
 
     /// <summary>
     /// Builds the await_events view for <paramref name="callerItemId"/>. A task or thread counts as an update only when it
@@ -3197,6 +4047,415 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         }
     }
 
+
+    /* ==================== Opt-in batches ==================== */
+
+    private static CollabBatchJoinPolicy? ParseBatchJoinPolicy(string? raw) => raw?.Trim().ToLowerInvariant() switch
+    {
+        null or "" or "all" => CollabBatchJoinPolicy.All,
+        _ => null,
+    };
+
+    private static CollabBatchWakePolicy? ParseBatchWakePolicy(string? raw) => raw?.Trim().ToLowerInvariant() switch
+    {
+        null or "" or "idle_only" => CollabBatchWakePolicy.IdleOnly,
+        _ => null,
+    };
+
+    private static string BatchOpenGateKey(string callerItemId, string key) =>
+        $"batch-open:{callerItemId.Length}:{callerItemId}{key.Length}:{key}";
+
+    private static string BatchOperationGateKey(string callerItemId, string batchId) =>
+        $"batch:{callerItemId.Length}:{callerItemId}{batchId.Length}:{batchId}";
+
+    private Task<IDisposable> AcquireBatchOperationGateAsync(string callerItemId, string batchId, CancellationToken ct) =>
+        _batchOperationGates.AcquireAsync(BatchOperationGateKey(callerItemId, batchId), ct);
+
+    public async Task<JsonObject> BatchOpenAsync(string callerItemId, CollabBatchOpenRequest request, CancellationToken ct)
+    {
+        var joinPolicy = ParseBatchJoinPolicy(request.JoinPolicy);
+        if (joinPolicy is null)
+        {
+            return ToolError("join_policy must be \"all\".");
+        }
+        var wakePolicy = ParseBatchWakePolicy(request.WakePolicy);
+        if (wakePolicy is null)
+        {
+            return ToolError(
+                "wake_policy must be \"idle_only\" in this build; \"immediate\" and \"none\" are not implemented yet.");
+        }
+        var key = string.IsNullOrWhiteSpace(request.IdempotencyKey) ? null : request.IdempotencyKey.Trim();
+        var title = string.IsNullOrWhiteSpace(request.Title) ? "Batch" : request.Title.Trim();
+
+        using var openGate = key is null
+            ? null
+            : await _batchOperationGates.AcquireAsync(BatchOpenGateKey(callerItemId, key), ct).ConfigureAwait(false);
+
+        CollabBatchRecord batch;
+        lock (_ledger.Gate)
+        {
+            if (key is not null && _ledger.FindBatchByOpenKey(callerItemId, key) is { } existing)
+            {
+                return ToolOk(new JsonObject
+                {
+                    ["batch_id"] = existing.BatchId,
+                    ["state"] = existing.State.ToKey(),
+                    ["join_policy"] = existing.JoinPolicy.ToKey(),
+                    ["wake_policy"] = existing.WakePolicy.ToKey(),
+                    ["deduplicated"] = true,
+                });
+            }
+            batch = new CollabBatchRecord
+            {
+                BatchId = _ledger.NextId("batch"),
+                CallerItemId = callerItemId,
+                Title = title,
+                JoinPolicy = joinPolicy.Value,
+                WakePolicy = wakePolicy.Value,
+                ExceptionalRules = CollabBatchKeys.DefaultExceptionalRules(joinPolicy.Value),
+                OpenKey = key,
+            };
+            _ledger.AddBatch(batch);
+        }
+
+        if (!_ledger.Flush())
+        {
+            lock (_ledger.Gate) { _ledger.RemoveBatch(batch.BatchId); }
+            return ToolError(
+                "Could not save the batch to the collaboration ledger; nothing was recorded. Retry with the same idempotency_key.");
+        }
+
+        RaiseChanged(callerItemId);
+        return ToolOk(new JsonObject
+        {
+            ["batch_id"] = batch.BatchId,
+            ["state"] = batch.State.ToKey(),
+            ["join_policy"] = batch.JoinPolicy.ToKey(),
+            ["wake_policy"] = batch.WakePolicy.ToKey(),
+            ["deduplicated"] = false,
+        });
+    }
+
+    public async Task<JsonObject> BatchSealAsync(
+        string callerItemId,
+        string batchId,
+        int? expectedCount,
+        string? idempotencyKey,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(batchId)) return ToolError("batch_id is required.");
+        var key = string.IsNullOrWhiteSpace(idempotencyKey) ? null : idempotencyKey.Trim();
+
+        CollabBatchRecord batch;
+        var retrySettlement = false;
+        var deduplicated = false;
+        var previousState = CollabBatchState.Open;
+        string? previousSealKey = null;
+        DateTimeOffset? previousSealedAt = null;
+        var previousExpected = 0;
+        using (await AcquireBatchOperationGateAsync(callerItemId, batchId, ct).ConfigureAwait(false))
+        {
+            lock (_ledger.Gate)
+            {
+                if (key is not null
+                    && _ledger.FindBatchBySealKey(callerItemId, key) is { } sealedEarlier
+                    && !string.Equals(sealedEarlier.BatchId, batchId, StringComparison.Ordinal))
+                {
+                    return ToolError($"idempotency_key '{key}' was already used for batch '{sealedEarlier.BatchId}'; use a new key for a different batch.");
+                }
+
+                if (_ledger.FindBatch(batchId) is not { } found
+                    || !string.Equals(found.CallerItemId, callerItemId, StringComparison.Ordinal))
+                {
+                    return ToolError($"Unknown batch '{batchId}'.");
+                }
+                batch = found;
+
+                if (batch.State != CollabBatchState.Open)
+                {
+                    deduplicated = key is not null && string.Equals(batch.SealKey, key, StringComparison.Ordinal);
+                    var evaluation = _ledger.EvaluateBatch(batch);
+                    retrySettlement = batch.State == CollabBatchState.Sealed
+                        && !batch.Triggered
+                        && evaluation.ShouldTrigger;
+                    if (!retrySettlement)
+                    {
+                        return ToolOk(BatchSealPayload(batch, evaluation, deduplicated));
+                    }
+                }
+                else
+                {
+                    if (batch.Members.Count == 0)
+                    {
+                        return ToolError($"Batch '{batchId}' has no members; delegate at least one task before sealing.");
+                    }
+                    if (expectedCount is { } expected && expected != batch.Members.Count)
+                    {
+                        return ToolError($"expected_count {expected} does not match the {batch.Members.Count} members in batch '{batchId}'.");
+                    }
+
+                    previousState = batch.State;
+                    previousSealKey = batch.SealKey;
+                    previousSealedAt = batch.SealedAt;
+                    previousExpected = batch.ExpectedMemberCount;
+                    if (key is not null) batch.SealKey = key;
+                    _ledger.SealBatch(batch, batch.Members.Count);
+                }
+            }
+
+            if (!retrySettlement && !_ledger.Flush())
+            {
+                lock (_ledger.Gate)
+                {
+                    batch.State = previousState;
+                    batch.SealKey = previousSealKey;
+                    batch.SealedAt = previousSealedAt;
+                    batch.ExpectedMemberCount = previousExpected;
+                    _ledger.Touch(batch);
+                }
+                return ToolError($"Could not save the seal of batch '{batchId}'; it is still open. Retry with the same idempotency_key.");
+            }
+        }
+
+        var settlement = await TrySettleBatchAsync(batch, durableReportEventId: null, ct: ct).ConfigureAwait(false);
+        var payload = BatchSealPayload(batch, settlement.Evaluation, deduplicated);
+        if (settlement.SaveFailed)
+        {
+            payload["settlement_saved"] = false;
+            payload["retryable"] = true;
+            payload["note"] = "The settlement could not be saved; no wake was sent. After storage recovers, call batch_seal again to settle it once.";
+        }
+        else if (settlement.Triggered)
+        {
+            payload["wake_delivery"] = settlement.Delivered || settlement.Deferred ? settlement.WakeDeliveryId : null;
+            payload["wake_delivered"] = settlement.Delivered;
+            payload["delivery"] = settlement.Delivered ? "delivered"
+                : settlement.Deferred ? "queued_for_idle"
+                : "failed";
+            if (settlement.Deferred)
+            {
+                payload["note"] = "The single aggregate wake is queued and will be sent when the owner's terminal is idle.";
+            }
+        }
+        return ToolOk(payload);
+    }
+
+    private static JsonObject BatchSealPayload(CollabBatchRecord batch, BatchEvaluation evaluation, bool deduplicated)
+    {
+        var payload = new JsonObject
+        {
+            ["batch_id"] = batch.BatchId,
+            ["state"] = batch.Triggered ? "settled" : batch.State.ToKey(),
+            ["expected_count"] = evaluation.Expected,
+            ["settled_count"] = evaluation.Settled,
+            ["failed_count"] = evaluation.Failed,
+            ["running_count"] = evaluation.Running,
+            ["queued_count"] = evaluation.Queued,
+            ["triggered"] = batch.Triggered,
+            ["wake_delivery"] = batch.WakeDeliveryId,
+            ["deduplicated"] = deduplicated,
+        };
+        if (deduplicated)
+        {
+            payload["note"] = "This idempotency_key already sealed the batch; counts are the latest member state and no second wake is sent.";
+        }
+        return payload;
+    }
+
+    private sealed record BatchSettlementResult(
+        bool Triggered,
+        bool Delivered,
+        bool Deferred,
+        bool SaveFailed,
+        string? WakeDeliveryId,
+        BatchEvaluation Evaluation,
+        bool WakeAttemptedByThisCall);
+
+    private sealed record BatchDeliveryResult(bool Delivered, bool Deferred);
+
+    private sealed record DeferredBatchWake(
+        string TargetItemId,
+        string Envelope,
+        string WakeDeliveryId,
+        TerminalSession Session,
+        long Generation);
+
+    private readonly object _deferredBatchWakeGate = new();
+    private readonly Dictionary<string, DeferredBatchWake> _deferredBatchWakes = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Evaluates a batch and, when its policy is met for the first time, persists the one-shot latch and sends the single
+    /// aggregate wake. Nothing is delivered when the latch cannot be saved; a later seal retry can settle it. Once the
+    /// latch is durable, delivery is intentionally at-most-once: a crash after that flush but before the wake is accepted
+    /// (or before a keyed report's final delivery state is written) is not replayed after restart, so replay evidence can
+    /// remain recorded/ambiguous rather than proving delivery.
+    /// </summary>
+    private async Task<BatchSettlementResult> TrySettleBatchAsync(
+        CollabBatchRecord batch,
+        string? durableReportEventId,
+        CancellationToken ct)
+    {
+        BatchEvaluation evaluation;
+        string? wakeDeliveryId = null;
+        string? reportEventStateBeforeDispatch = null;
+        var reportEventMarkedDispatching = false;
+        using (await AcquireBatchOperationGateAsync(batch.CallerItemId, batch.BatchId, ct).ConfigureAwait(false))
+        {
+            lock (_ledger.Gate)
+            {
+                evaluation = _ledger.EvaluateBatch(batch);
+                if (batch.Triggered || !evaluation.ShouldTrigger)
+                {
+                    return new BatchSettlementResult(batch.Triggered, false, false, false, batch.WakeDeliveryId, evaluation, false);
+                }
+                if (durableReportEventId is not null && _ledger.FindEvent(durableReportEventId) is { } reportEvent)
+                {
+                    reportEventStateBeforeDispatch = reportEvent.State;
+                    reportEventMarkedDispatching = _ledger.TrySetEventState(durableReportEventId, "dispatching");
+                }
+                if (durableReportEventId is not null && !reportEventMarkedDispatching)
+                {
+                    return new BatchSettlementResult(false, false, false, true, null, evaluation with { ShouldTrigger = true }, false);
+                }
+                wakeDeliveryId = _ledger.NextId("bwake");
+                batch.WakeDeliveryId = wakeDeliveryId;
+                _ledger.MarkBatchTriggered(batch, evaluation.Reason);
+            }
+
+            if (!_ledger.Flush())
+            {
+                lock (_ledger.Gate)
+                {
+                    if (reportEventMarkedDispatching)
+                    {
+                        _ledger.TrySetEventState(durableReportEventId!, reportEventStateBeforeDispatch ?? "recorded");
+                    }
+                    batch.Triggered = false;
+                    batch.TriggeredReason = null;
+                    batch.State = CollabBatchState.Sealed;
+                    batch.SettledAt = null;
+                    batch.WakeDeliveryId = null;
+                    _ledger.Touch(batch);
+                }
+                return new BatchSettlementResult(false, false, false, true, null, evaluation with { ShouldTrigger = true }, false);
+            }
+        }
+
+        RaiseChangedForItems(CollabChangeKind.Topology, batch.CallerItemId);
+        var delivery = await DeliverBatchSettlementAsync(batch, evaluation, wakeDeliveryId, ct).ConfigureAwait(false);
+        return new BatchSettlementResult(true, delivery.Delivered, delivery.Deferred, false, wakeDeliveryId, evaluation, true);
+    }
+
+    private async Task<BatchDeliveryResult> DeliverBatchSettlementAsync(
+        CollabBatchRecord batch,
+        BatchEvaluation evaluation,
+        string wakeDeliveryId,
+        CancellationToken ct)
+    {
+        string title;
+        string joinPolicy;
+        List<(string SessionId, string Status, bool Tentative, string? Result)> members = [];
+        lock (_ledger.Gate)
+        {
+            title = batch.Title;
+            joinPolicy = batch.JoinPolicy.ToKey();
+            foreach (var member in batch.Members)
+            {
+                _ledger.Tasks.TryGetValue(member.TaskId, out var task);
+                members.Add((
+                    member.SessionId,
+                    (task?.Status ?? CollabTaskStatus.Cancelled).ToString().ToLowerInvariant(),
+                    member.TentativeReported && !member.Reported,
+                    task?.ResultSummary));
+            }
+        }
+
+        var envelope = CollabEnvelope.BatchSettlement(
+            batch.BatchId,
+            title,
+            joinPolicy,
+            evaluation.Expected,
+            evaluation.Settled,
+            evaluation.Failed,
+            [.. members.Select(m => new CollabEnvelope.BatchSettlementMember(
+                _index.FindItem(m.SessionId)?.DisplayTitle ?? m.SessionId,
+                m.SessionId,
+                m.Status,
+                m.Tentative,
+                m.Result))]);
+        if (TryDeferBatchWake(batch.CallerItemId, wakeDeliveryId, envelope))
+        {
+            return new BatchDeliveryResult(false, true);
+        }
+        var delivered = await DeliverEnvelopeCoreAsync(
+            batch.CallerItemId,
+            envelope,
+            threadId: null,
+            taskId: null,
+            expectReply: false,
+            callerItemId: "",
+            wakeup: null,
+            reopenCompletedTask: false,
+            ct: ct,
+            reservedDeliveryId: wakeDeliveryId,
+            requireIdle: true).ConfigureAwait(false);
+        if (!delivered && TryDeferBatchWake(batch.CallerItemId, wakeDeliveryId, envelope))
+        {
+            return new BatchDeliveryResult(false, true);
+        }
+        return new BatchDeliveryResult(delivered, false);
+    }
+
+    /// <summary>
+    /// A terminal owner cannot queue a prompt itself, so a running PTY would receive the aggregate in the middle of its
+    /// turn. Hold it here and send it from the owner's idle activity event instead.
+    /// </summary>
+    private bool TryDeferBatchWake(string ownerItemId, string wakeDeliveryId, string envelope)
+    {
+        if (_activity is null || _terminalSessions is null) return false;
+        if (_index.FindItem(ownerItemId) is not { } owner) return false;
+        if (_index.FindProjectOf(ownerItemId) is not { } project) return false;
+        var bridge = _sessions.Find(ownerItemId) ?? _sessions.TryAttach(project, owner);
+        if (bridge is not TerminalCollabSession { IsBusy: true }) return false;
+        if (_terminalSessions.Find(ownerItemId) is not { IsRunning: true } session) return false;
+        lock (_deferredBatchWakeGate)
+        {
+            if (_disposed) return false;
+            _deferredBatchWakes[wakeDeliveryId] = new DeferredBatchWake(
+                ownerItemId, envelope, wakeDeliveryId, session, session.Generation);
+        }
+        if (_activity.Of(ownerItemId) is ItemActivity.Idle or ItemActivity.Done)
+        {
+            bool removed;
+            lock (_deferredBatchWakeGate) { removed = _deferredBatchWakes.Remove(wakeDeliveryId); }
+            if (removed) return false;
+        }
+        return true;
+    }
+
+    /// <summary>Runs the settle check for every batch a changed task belongs to. Safe to call with none.</summary>
+    private void SettleBatchesForTasks(IReadOnlyCollection<string> taskIds)
+    {
+        if (taskIds.Count == 0) return;
+        List<CollabBatchRecord> batches = [];
+        lock (_ledger.Gate)
+        {
+            foreach (var taskId in taskIds)
+            {
+                var batch = _ledger.FindBatchForTask(taskId);
+                if (batch is not null && batches.All(b => !ReferenceEquals(b, batch))) batches.Add(batch);
+            }
+        }
+        if (batches.Count == 0) return;
+        _ = Task.Run(async () =>
+        {
+            foreach (var batch in batches)
+            {
+                await TrySettleBatchAsync(batch, durableReportEventId: null, ct: CancellationToken.None).ConfigureAwait(false);
+            }
+        });
+    }
+
     /* ==================== Routing, Wakeup & Delivery ==================== */
 
     private async Task<(bool Succeeded, CollabThreadRecord? Thread, string? Error)> SendMessageInternalAsync(
@@ -3365,10 +4624,13 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         string Summary,
         IReadOnlyList<string> Artifacts,
         IReadOnlyList<string> ModifiedFiles,
-        string? ExitReason)
+        string? ExitReason,
+        bool BatchReport,
+        bool StorageFailed,
+        bool BatchWakeAlreadyTriggered = false)
     {
         public static ReplyRecord Fail(string error) =>
-            new(false, error, 0, null, ReplyDeliveryOutcome.Failed, null, null, null, null, "", [], [], null);
+            new(false, error, 0, null, ReplyDeliveryOutcome.Failed, null, null, null, null, "", [], [], null, false, false);
     }
 
     private static JsonArray ToJsonArray(IReadOnlyList<string> values)
@@ -3452,6 +4714,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         string? messageId = null,
         int? reservedRound = null,
         bool dispatch = true,
+        bool deferDurableDeliveryState = false,
         CancellationToken ct = default)
     {
         var responderItem = _index.FindItem(responderItemId);
@@ -3491,6 +4754,8 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         string? settledDeliveryId = null;
         var callerActivelyAwaiting = false;
         var alreadyProjected = false;
+        CollabBatchRecord? reportBatch = null;
+        var suppressIndividualWake = false;
 
         lock (_ledger.Gate)
         {
@@ -3512,7 +4777,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                 // scheduled before that report acknowledged, but applying it last must not rewrite the authoritative
                 // thread result, summary, delivery or status.
                 return new ReplyRecord(
-                    true, null, thread.Hops, null, ReplyDeliveryOutcome.Skipped, null, null, null, null, "", [], [], null);
+                    true, null, thread.Hops, null, ReplyDeliveryOutcome.Skipped, null, null, null, null, "", [], [], null, false, false);
             }
 
             // A retry of a durable report whose message already reached the thread (or aged out of the 40-message
@@ -3548,6 +4813,31 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                 replySeq = thread.UpdatedSeq;
                 appendedMessageId = messageId;
                 settledDeliveryId = resolvedDeliveryId;
+                if (!pureConversation && !taskProjectionBlocked)
+                {
+                    CollabTaskRecord? projectedTask = null;
+                    if (!string.IsNullOrWhiteSpace(settledTaskId))
+                    {
+                        _ledger.Tasks.TryGetValue(settledTaskId, out projectedTask);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(settledDeliveryId))
+                    {
+                        projectedTask = threadTasks.FirstOrDefault(t =>
+                            string.Equals(t.ResultDeliveryId, settledDeliveryId, StringComparison.Ordinal)
+                            || string.Equals(t.DeliveryId, settledDeliveryId, StringComparison.Ordinal));
+                    }
+                    else if (!string.IsNullOrWhiteSpace(settledCallerItemId))
+                    {
+                        projectedTask = threadTasks.FirstOrDefault(t =>
+                            string.Equals(t.CallerItemId, settledCallerItemId, StringComparison.Ordinal));
+                    }
+                    if (projectedTask is not null
+                        && _ledger.FindBatchForTask(projectedTask.TaskId) is { } memberBatch
+                        && string.Equals(memberBatch.CallerItemId, projectedTask.CallerItemId, StringComparison.Ordinal))
+                    {
+                        reportBatch = memberBatch;
+                    }
+                }
             }
             else
             {
@@ -3618,8 +4908,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                 {
                     // A typed repeat of a closed turn must not append, advance hops, rewrite thread outcome or wake a
                     // different participant. A genuine follow-up needs a new admitted delivery (send_message or a new turn).
-                    return ReplyRecord.Fail(
-                        "This turn's delivery is already closed; a typed report needs an open turn or a new follow-up.");
+                    return ReplyRecord.Fail(TypedReportRequiresOpenTurn);
                 }
                 else
                 {
@@ -3898,7 +5187,18 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                             continue;
                         }
 
-                        if (recordOutcome is CollabResults.NeedsInput or CollabResults.Continue)
+                        var memberBatch = _ledger.FindBatchForTask(task.TaskId);
+                        var ownedMember = memberBatch is not null
+                            && string.Equals(memberBatch.CallerItemId, task.CallerItemId, StringComparison.Ordinal);
+                        var batchFinal = ownedMember && !isImplicitFallback
+                            && recordOutcome is not (CollabResults.NeedsInput or CollabResults.Continue);
+                        if (ownedMember && !batchFinal)
+                        {
+                            // A batch member's progress or tentative end-of-turn text is recorded, but only an explicit
+                            // final report settles its task for an all batch.
+                            _ledger.SetTaskStatus(task, CollabTaskStatus.Running, "Progress reported", recordSummary);
+                        }
+                        else if (recordOutcome is CollabResults.NeedsInput or CollabResults.Continue)
                         {
                             task.LatestActivity = recordOutcome == CollabResults.NeedsInput
                                 ? "Waiting for caller input"
@@ -3916,6 +5216,19 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                             // Drop any superseded deferred/follow-up pending bound strictly to this now-finished task.
                             _ledger.RemovePendingByTaskId(responderItemId, task.TaskId, retiredTaskDeliveries ??= [], onlyDeferred: true);
                         }
+                        if (ownedMember)
+                        {
+                            var member = memberBatch!.Members.FirstOrDefault(m => string.Equals(m.TaskId, task.TaskId, StringComparison.Ordinal));
+                            if (member is not null)
+                            {
+                                if (isImplicitFallback) member.TentativeReported = true;
+                                else member.Reported = true;
+                                member.ReportStatus = status;
+                                member.ReportedAt = DateTimeOffset.UtcNow;
+                                _ledger.Touch(memberBatch);
+                            }
+                            reportBatch = memberBatch;
+                        }
                         task.Outcome = recordOutcome;
                         task.ExitReason = exitReason;
                         task.ReportedSummary = recordSummary;
@@ -3928,9 +5241,11 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                 }
             }
 
+            suppressIndividualWake = reportBatch is not null;
+
             // If the recipient is already blocked in await_events watching this thread/task,
             // _ledger.SignalWaiters() will deliver the reply inline — skip queueing a duplicate wakeup turn.
-            if (recipientId is not null && dispatch)
+            if (recipientId is not null && dispatch && !suppressIndividualWake)
             {
                 var taskIds = matchingTasks.Select(m => m.TaskId).ToList();
                 callerActivelyAwaiting = _ledger.Waiters.Any(w =>
@@ -3968,19 +5283,79 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             RaiseChangedForItems(CollabChangeKind.Topology, responderItemId, recipientId);
         }
 
+        var batchWakeDelivered = false;
+        var batchWakeDeferred = false;
+        var batchWakeFailed = false;
+        var batchWakeAlreadyTriggered = false;
+        var settlementSaveFailed = false;
+        var persistedDispatchMarker = false;
+        if (reportBatch is not null && dispatch)
+        {
+            var settlement = await TrySettleBatchAsync(reportBatch, durableEventId, ct).ConfigureAwait(false);
+            batchWakeDelivered = settlement.Delivered;
+            batchWakeDeferred = settlement.Deferred;
+            settlementSaveFailed = settlement.SaveFailed;
+            batchWakeAlreadyTriggered = settlement.Triggered && !settlement.WakeAttemptedByThisCall;
+            batchWakeFailed = settlement.Triggered && settlement.WakeAttemptedByThisCall && !settlement.Delivered && !settlement.Deferred;
+            persistedDispatchMarker = durableEventId is not null && settlement.WakeAttemptedByThisCall;
+        }
+
         var dispatchMarkerSaved = true;
-        if (durableEventId is not null && dispatch)
+        if (durableEventId is not null && dispatch && !suppressIndividualWake)
         {
             // Written before the bridge is called: after a crash this becomes "ambiguous", never a silent re-send.
-            // If it cannot be saved, do not dispatch: an untracked wake could never be recovered as ambiguous.
+            // If it cannot be saved, roll back the in-memory state and do not dispatch: an untracked wake could never
+            // be recovered as ambiguous, and a stale in-memory "dispatching" marker must not misclassify skipped reports.
+            string? priorState;
+            lock (_ledger.Gate) { priorState = _ledger.FindEvent(durableEventId)?.State; }
             dispatchMarkerSaved = SetDurableEventState(durableEventId, "dispatching");
+            if (!dispatchMarkerSaved && priorState is not null)
+            {
+                lock (_ledger.Gate) { _ledger.TrySetEventState(durableEventId, priorState); }
+            }
+            persistedDispatchMarker = dispatchMarkerSaved;
         }
 
         var deliveryOutcome = ReplyDeliveryOutcome.Skipped;
         string? deliveryError = null;
         if (recipientId is not null && dispatch)
         {
-            if (callerActivelyAwaiting)
+            if (suppressIndividualWake)
+            {
+                if (batchWakeDelivered)
+                {
+                    deliveryOutcome = ReplyDeliveryOutcome.Delivered;
+                }
+                else if (batchWakeDeferred)
+                {
+                    deliveryOutcome = ReplyDeliveryOutcome.QueuedForIdle;
+                }
+                else if (batchWakeFailed)
+                {
+                    deliveryOutcome = ReplyDeliveryOutcome.Failed;
+                    deliveryError = "batch_settlement_wake_not_delivered";
+                }
+                else if (batchWakeAlreadyTriggered)
+                {
+                    deliveryOutcome = ReplyDeliveryOutcome.Skipped;
+                }
+                else
+                {
+                    deliveryOutcome = ReplyDeliveryOutcome.BatchedPendingSeal;
+                }
+            }
+            else if (recipientId.StartsWith("remote:", StringComparison.Ordinal))
+            {
+                if (!dispatchMarkerSaved)
+                {
+                    deliveryError = "dispatch_marker_not_saved";
+                }
+                else
+                {
+                    deliveryOutcome = ReplyDeliveryOutcome.AwaitingMirror;
+                }
+            }
+            else if (callerActivelyAwaiting)
             {
                 deliveryOutcome = ReplyDeliveryOutcome.DeliveredViaAwait;
             }
@@ -4032,12 +5407,13 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             }
         }
 
-        if (durableEventId is not null && dispatch)
+        if (durableEventId is not null && dispatch && !deferDurableDeliveryState)
         {
             var finalState = deliveryOutcome switch
             {
                 ReplyDeliveryOutcome.Delivered or ReplyDeliveryOutcome.DeliveredViaAwait => "delivered",
                 ReplyDeliveryOutcome.Failed => "failed",
+                ReplyDeliveryOutcome.BatchedPendingSeal or ReplyDeliveryOutcome.QueuedForIdle => "recorded",
                 _ => "skipped",
             };
             var finalDelivery = deliveryOutcome switch
@@ -4045,9 +5421,17 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                 ReplyDeliveryOutcome.Delivered => "delivered",
                 ReplyDeliveryOutcome.DeliveredViaAwait => "delivered_via_await",
                 ReplyDeliveryOutcome.Failed => "failed",
+                ReplyDeliveryOutcome.BatchedPendingSeal => "batched_pending_seal",
+                ReplyDeliveryOutcome.QueuedForIdle => "queued_for_idle",
                 _ => "skipped",
             };
-            SetDurableEventState(durableEventId, finalState, finalDelivery);
+            var outcomePersisted = SetDurableEventState(durableEventId, finalState, finalDelivery);
+            if (!outcomePersisted && persistedDispatchMarker)
+            {
+                deliveryOutcome = ReplyDeliveryOutcome.Ambiguous;
+                deliveryError = "delivery_outcome_not_saved";
+                SetDurableEventState(durableEventId, "ambiguous", "ambiguous", deliveryError: deliveryError);
+            }
         }
 
         return new ReplyRecord(
@@ -4063,7 +5447,10 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             recordSummary,
             recordArtifacts,
             recordModifiedFiles,
-            exitReason);
+            exitReason,
+            reportBatch is not null,
+            settlementSaveFailed,
+            batchWakeAlreadyTriggered);
     }
 
     public void NotifyTurnCompleted(string itemId, string? finalAssistantText) =>
@@ -4199,6 +5586,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             FlushReadyDeferredTurns();
             _ledger.SignalWaiters();
             RaiseChangedForItems(CollabChangeKind.Topology, pending.CallerItemId, itemId);
+            SettleBatchesForTasks([taskId]);
         }
     }
 
@@ -4231,7 +5619,8 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         QueuedWakeup? wakeup,
         bool reopenCompletedTask,
         CancellationToken ct,
-        string? reservedDeliveryId = null)
+        string? reservedDeliveryId = null,
+        bool requireIdle = false)
     {
         if (_index.FindItem(targetItemId) is not { } targetItem || _index.FindProjectOf(targetItemId) is not { } targetProject) return false;
         if (await _sessions.EnsureAsync(targetProject, targetItem, ct).ConfigureAwait(false) is not { } bridge) return false;
@@ -4326,7 +5715,8 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             TaskId: taskId,
             DeliveryId: deliveryId,
             ExpectReply: expectReply,
-            ShouldCommit: ShouldCommit);
+            ShouldCommit: ShouldCommit,
+            RequireIdle: requireIdle);
 
         var delivered = false;
         var cancelledByDeliverySignal = false;
@@ -4426,6 +5816,22 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         }
         _deliveryTracker.UntrackDeliveryForOwner(lifetime, deliveryId);
         return false;
+    }
+
+
+    private string? ValidateBatchForDelegationLocked(string callerItemId, string? batchId)
+    {
+        if (string.IsNullOrWhiteSpace(batchId)) return null;
+        if (_ledger.FindBatch(batchId) is not { } batch
+            || !string.Equals(batch.CallerItemId, callerItemId, StringComparison.Ordinal))
+        {
+            return $"Unknown batch '{batchId}'.";
+        }
+        if (batch.State != CollabBatchState.Open)
+        {
+            return $"Batch '{batchId}' is {batch.State.ToKey()}; delegate before batch_seal.";
+        }
+        return null;
     }
 
     /* ==================== Nested Delegation Ownership ==================== */
@@ -5008,6 +6414,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         List<(string CallerId, string? ThreadId, string Title, int Round, int MaxHops, bool Awaiting, long ReplySeq, List<(string TaskId, long Seq)> MatchingTasks)> notify = [];
         var responderLabel = _index.FindItem(targetItemId) is { } responder ? FormatCallerLabel(responder) : targetItemId;
         List<string> removedDeliveryIds = [];
+        List<string> settledTaskIds = [];
         var scopedFilter = onlyDeliveryIds is not null || onlyOwnerLinkIds is not null;
 
         lock (_ledger.Gate)
@@ -5038,7 +6445,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                 if (removedDeliveryIds.Count == 0) return;
             }
 
-            List<(string TaskId, long Seq, string? ThreadId)> settledTasks = [];
+            List<(string TaskId, long Seq, string? ThreadId, bool BatchMember)> settledTasks = [];
             var applyStructured = !clearStructured && structuredResult is not null;
             var structuredOutcome = applyStructured ? CollabResults.NormalizeReportOutcome(structuredResult!.Outcome) : null;
             var structuredSummary = applyStructured && !string.IsNullOrWhiteSpace(structuredResult!.Summary)
@@ -5094,9 +6501,11 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                                     && string.Equals(p.CallerItemId, task.CallerItemId, StringComparison.Ordinal)))?.DeliveryId;
                         task.ResultDeliveryId = string.IsNullOrWhiteSpace(taskAbortDeliveryId) ? null : taskAbortDeliveryId;
                     }
+                    var batchMember = _ledger.FindBatchForTask(task.TaskId) is not null;
                     _ledger.SetTaskStatus(task, newStatus, failed ? "Failed" : "Stopped", reason, effectiveAbortExitReason);
                     _ledger.RemovePendingByTaskId(targetItemId, task.TaskId, removedDeliveryIds);
-                    settledTasks.Add((task.TaskId, task.UpdatedSeq, task.ThreadId));
+                    settledTasks.Add((task.TaskId, task.UpdatedSeq, task.ThreadId, batchMember));
+                    settledTaskIds.Add(task.TaskId);
                 }
 
                 // Close the thread(s) the target owed a reply on, recording why, so the other side sees the outcome.
@@ -5159,13 +6568,17 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                     });
                     if (callerId is not null && callerId != "user")
                     {
-                        var matchingForThread = settledTasks
+                        var matchingSettled = settledTasks
                             .Where(t => string.Equals(t.ThreadId, threadId, StringComparison.Ordinal))
-                            .Select(t => (t.TaskId, t.Seq))
                             .ToList();
-                        var taskIds = matchingForThread.Select(t => t.TaskId).ToList();
-                        var awaiting = _ledger.Waiters.Any(w => !w.IsCancelled && w.CallerItemId == callerId && w.Matches(threadId, taskIds));
-                        notify.Add((callerId, threadId, thread.Title, thread.Hops, thread.MaxHops, awaiting, thread.UpdatedSeq, matchingForThread));
+                        var batchOwned = matchingSettled.Count > 0 && matchingSettled.All(t => t.BatchMember);
+                        if (!batchOwned)
+                        {
+                            var matchingForThread = matchingSettled.Select(t => (t.TaskId, t.Seq)).ToList();
+                            var taskIds = matchingForThread.Select(t => t.TaskId).ToList();
+                            var awaiting = _ledger.Waiters.Any(w => !w.IsCancelled && w.CallerItemId == callerId && w.Matches(threadId, taskIds));
+                            notify.Add((callerId, threadId, thread.Title, thread.Hops, thread.MaxHops, awaiting, thread.UpdatedSeq, matchingForThread));
+                        }
                     }
                 }
             }
@@ -5177,6 +6590,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             _deliveryTracker.UntrackDeliveries(_sessions.Find(targetItemId), removedDeliveryIds);
         }
 
+        SettleBatchesForTasks(settledTaskIds);
         FlushReadyDeferredTurns();
         _ledger.SignalWaiters();
         var affectedItems = new HashSet<string>(StringComparer.Ordinal) { targetItemId };
@@ -5248,6 +6662,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         queue.Enqueue((rootTaskId, reason));
         var visited = new HashSet<string>(StringComparer.Ordinal);
         var affectedItems = new HashSet<string>(StringComparer.Ordinal);
+        List<string> cancelledTaskIds = [];
 
         try
         {
@@ -5310,6 +6725,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                 }
 
                 count++;
+                cancelledTaskIds.Add(task.TaskId);
                 affectedItems.Add(task.CallerItemId);
                 affectedItems.Add(task.TargetItemId);
 
@@ -5347,6 +6763,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         }
 
         FlushReadyDeferredTurns();
+        SettleBatchesForTasks(cancelledTaskIds);
         return new CancelTreeResult(count, unstoppedLegacyHosts);
     }
 
@@ -5558,11 +6975,14 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
     {
         if (_sessions.Find(itemId) is { } gui)
         {
+            bool hasAcceptedUndispatchedCollabWork;
             lock (_ledger.Gate)
             {
                 if (_ledger.Approvals.Any(kv => kv.Key.Child == itemId && !kv.Value.IsResolved)) return "waiting_approval";
+                hasAcceptedUndispatchedCollabWork = _ledger.Pending.TryGetValue(itemId, out var pending)
+                    && pending.Any(p => p.Accepted && !p.Dispatched && !p.SettledExplicitly);
             }
-            return gui.IsBusy ? "working" : (gui.IsConnected ? "idle" : "disconnected");
+            return gui.IsBusy && (!gui.TracksActiveTurn || gui.HasActiveTurn || hasAcceptedUndispatchedCollabWork) ? "working" : (gui.IsConnected ? "idle" : "disconnected");
         }
         return (_activity?.Of(itemId) ?? ItemActivity.Idle) switch
         {
@@ -5597,6 +7017,77 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
     {
         if (_disposed || string.IsNullOrEmpty(itemId)) return;
         NotifyRelatedItemObservers(itemId, CollabChangeKind.Activity);
+        if (_activity?.Of(itemId) is not (ItemActivity.Idle or ItemActivity.Done)) return;
+
+        List<DeferredBatchWake> ready = [];
+        lock (_deferredBatchWakeGate)
+        {
+            foreach (var wake in _deferredBatchWakes.Values.ToList())
+            {
+                if (!string.Equals(wake.TargetItemId, itemId, StringComparison.Ordinal)) continue;
+                ready.Add(wake);
+                _deferredBatchWakes.Remove(wake.WakeDeliveryId);
+            }
+        }
+        if (ready.Count == 0) return;
+        _ = Task.Run(async () =>
+        {
+            foreach (var wake in ready)
+            {
+                await DeliverDeferredBatchWakeAsync(wake).ConfigureAwait(false);
+            }
+        });
+    }
+
+    private async Task DeliverDeferredBatchWakeAsync(DeferredBatchWake wake)
+    {
+        if (_disposed) return;
+        var current = _terminalSessions?.Find(wake.TargetItemId);
+        if (current is null
+            || !ReferenceEquals(current, wake.Session)
+            || current.Generation != wake.Generation
+            || !current.IsRunning)
+        {
+            return;
+        }
+        if (_activity?.Of(wake.TargetItemId) is ItemActivity.Working or ItemActivity.Waiting)
+        {
+            RequeueDeferredBatchWake(wake);
+            return;
+        }
+        var delivered = await DeliverEnvelopeCoreAsync(
+            wake.TargetItemId,
+            wake.Envelope,
+            threadId: null,
+            taskId: null,
+            expectReply: false,
+            callerItemId: "",
+            wakeup: null,
+            reopenCompletedTask: false,
+            ct: CancellationToken.None,
+            reservedDeliveryId: wake.WakeDeliveryId,
+            requireIdle: true).ConfigureAwait(false);
+        if (!delivered)
+        {
+            var after = _terminalSessions?.Find(wake.TargetItemId);
+            if (after is not null
+                && ReferenceEquals(after, wake.Session)
+                && after.Generation == wake.Generation
+                && after.IsRunning
+                && _activity?.Of(wake.TargetItemId) is ItemActivity.Working or ItemActivity.Waiting)
+            {
+                RequeueDeferredBatchWake(wake);
+            }
+        }
+    }
+
+    private void RequeueDeferredBatchWake(DeferredBatchWake wake)
+    {
+        lock (_deferredBatchWakeGate)
+        {
+            if (_disposed) return;
+            _deferredBatchWakes[wake.WakeDeliveryId] = wake;
+        }
     }
 
     private void OnProjectsChanged(object? sender, ProjectChangedEventArgs e)

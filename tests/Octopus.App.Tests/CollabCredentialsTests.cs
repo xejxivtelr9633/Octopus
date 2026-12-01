@@ -107,8 +107,10 @@ public sealed class CollabCredentialsTests
             var item = new ProjectItem { Kind = ProjectItemKind.Agent, AgentId = "claude", Title = "Claude CLI" };
             var attach = injector.Plan(catalog.Find("claude")!, item, fakeForwarder, "claude");
             Assert.NotNull(attach);
-            Assert.Equal(2, attach!.Arguments.Count);
+            Assert.Equal(3, attach!.Arguments.Count);
             Assert.Equal("--mcp-config", attach.Arguments[0]);
+            // The catalog pre-approves the first-party collaboration tools so they never wait on interactive approval.
+            Assert.Contains(attach.Arguments, a => a.StartsWith("--allowedTools=mcp__octopus-collab", StringComparison.Ordinal));
 
             var configPath = attach.Arguments[1];
             Assert.True(File.Exists(configPath));

@@ -1,9 +1,11 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Octopus.Agents.Sessions;
+using Octopus.App.AgentGui;
 using Octopus.App.Common;
 using Octopus.App.Localization;
 using Octopus.Core.Agents;
+using Octopus.Core.Usage;
 
 namespace Octopus.App.Explorer.Sessions;
 
@@ -13,6 +15,7 @@ public sealed partial class SessionRowViewModel : ObservableObject
     private readonly Func<SessionRowViewModel, Task> _continue;
     private readonly Func<SessionRowViewModel, AgentSurface, Task>? _continueWithSurface;
     private readonly Func<SessionRowViewModel, Task> _migrate;
+    private readonly Func<SessionRowViewModel, SessionExportFormat, Task>? _export;
     private readonly bool _supportsAcp;
     private readonly AgentSurface _defaultSurface;
 
@@ -29,7 +32,9 @@ public sealed partial class SessionRowViewModel : ObservableObject
         bool showWorkspaceBadge = false,
         bool supportsAcp = false,
         AgentSurface defaultSurface = AgentSurface.Terminal,
-        Func<SessionRowViewModel, AgentSurface, Task>? resumeWithSurface = null)
+        Func<SessionRowViewModel, AgentSurface, Task>? resumeWithSurface = null,
+        Func<SessionRowViewModel, SessionExportFormat, Task>? export = null,
+        SessionStatsRecord? stats = null)
     {
         Info = info;
         LiveItemId = liveItemId;
@@ -43,6 +48,9 @@ public sealed partial class SessionRowViewModel : ObservableObject
         _continue = resume;
         _continueWithSurface = resumeWithSurface;
         _migrate = migrate;
+        _export = export;
+        Stats = stats;
+        StatsSummaryText = SessionStatsFormatting.FormatSummary(stats);
         WhenText = RelativeTime.Format(info.UpdatedAt, now);
         var parts = new List<string> { AppLangResources.Format(AppLangResourceKind.SessionsMessages, info.MessageCount) };
         if (ModelText(info.Model) is { } model) parts.Add(model);
@@ -51,10 +59,13 @@ public sealed partial class SessionRowViewModel : ObservableObject
     }
 
     public AgentSessionInfo Info { get; }
+    public SessionStatsRecord? Stats { get; }
 
     public string Title => Info.Title;
     public string WhenText { get; }
     public string MetaText { get; }
+    public string StatsSummaryText { get; }
+    public bool HasStatsSummary => StatsSummaryText.Length > 0;
     /// <summary>The <c>ProjectWorkspace.Id</c> this session belongs to; null for default directory or unmanaged worktree.</summary>
     public string? WorkspaceId { get; }
     /// <summary>The directory where this session was originally recorded.</summary>
@@ -79,10 +90,17 @@ public sealed partial class SessionRowViewModel : ObservableObject
 
     public string ContinueTip => AppLangResources.Get(IsLive ? AppLangResourceKind.SessionsSwitchTo : AppLangResourceKind.SessionsContinue);
 
-    /// <summary>The tooltip of the row: the full title, workspace path (if any) and session id.</summary>
-    public string Tip => string.IsNullOrEmpty(WorkspacePath)
-        ? $"{Info.Title}\n{Info.SessionId}"
-        : $"{Info.Title}\n{WorkspacePath}\n{Info.SessionId}";
+    /// <summary>The tooltip of the row: the full title, workspace path (if any), session id, and persisted stats summary.</summary>
+    public string Tip
+    {
+        get
+        {
+            var baseTip = string.IsNullOrEmpty(WorkspacePath)
+                ? $"{Info.Title}\n{Info.SessionId}"
+                : $"{Info.Title}\n{WorkspacePath}\n{Info.SessionId}";
+            return HasStatsSummary ? $"{baseTip}\n{StatsSummaryText}" : baseTip;
+        }
+    }
 
     [RelayCommand]
     private Task Continue() => _continue(this);
@@ -94,6 +112,17 @@ public sealed partial class SessionRowViewModel : ObservableObject
 
     [RelayCommand]
     private Task Migrate() => _migrate(this);
+
+    public bool CanExport => _export is not null;
+
+    [RelayCommand]
+    private Task ExportMarkdown() => _export is not null ? _export(this, SessionExportFormat.Markdown) : Task.CompletedTask;
+
+    [RelayCommand]
+    private Task ExportJson() => _export is not null ? _export(this, SessionExportFormat.Json) : Task.CompletedTask;
+
+    [RelayCommand]
+    private Task ExportHtml() => _export is not null ? _export(this, SessionExportFormat.Html) : Task.CompletedTask;
 
     /// <summary><c>claude-opus-5-5</c> reads as <c>Opus 5.5</c>; other names are shown as the agent wrote them.</summary>
     internal static string? ModelText(string? model)

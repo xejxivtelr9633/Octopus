@@ -98,6 +98,77 @@ public sealed partial class FileTreeViewModel : ObservableObject
         DeleteContextCommand.NotifyCanExecuteChanged();
     }
 
+    /// <summary>Cached local file tree state so switching back to a recently visited project restores instantaneously without re-listing or losing expanded folders.</summary>
+    internal sealed class FileTreeSnapshot(
+        string root,
+        bool showHidden,
+        List<FileNodeViewModel> roots,
+        Dictionary<string, FileNodeViewModel> nodes,
+        Dictionary<string, FileNodeViewModel> nodesByRelativePath,
+        HashSet<FileNodeViewModel> decoratedNodes,
+        Dictionary<string, GitChangeKind> changedFiles,
+        HashSet<string> changedFolders,
+        IReadOnlyList<GitChange>? appliedChanges)
+    {
+        public string Root { get; } = root;
+        public bool ShowHidden { get; } = showHidden;
+        public List<FileNodeViewModel> Roots { get; } = roots;
+        public Dictionary<string, FileNodeViewModel> Nodes { get; } = nodes;
+        public Dictionary<string, FileNodeViewModel> NodesByRelativePath { get; } = nodesByRelativePath;
+        public HashSet<FileNodeViewModel> DecoratedNodes { get; } = decoratedNodes;
+        public Dictionary<string, GitChangeKind> ChangedFiles { get; } = changedFiles;
+        public HashSet<string> ChangedFolders { get; } = changedFolders;
+        public IReadOnlyList<GitChange>? AppliedChanges { get; } = appliedChanges;
+    }
+
+    internal FileTreeSnapshot? CaptureSnapshot()
+    {
+        if (Root is not { } root || IsRemote || _roots.Count == 0)
+        {
+            return null;
+        }
+        return new FileTreeSnapshot(
+            root,
+            ShowHidden,
+            [.. _roots],
+            new Dictionary<string, FileNodeViewModel>(_nodes, StringComparer.Ordinal),
+            new Dictionary<string, FileNodeViewModel>(_nodesByRelativePath, StringComparer.Ordinal),
+            new HashSet<FileNodeViewModel>(_decoratedNodes, ReferenceEqualityComparer.Instance),
+            new Dictionary<string, GitChangeKind>(_changedFiles, StringComparer.Ordinal),
+            new HashSet<string>(_changedFolders, StringComparer.Ordinal),
+            _appliedChanges);
+    }
+
+    internal bool RestoreSnapshot(FileTreeSnapshot snapshot)
+    {
+        if (snapshot.ShowHidden != ShowHidden)
+        {
+            return false;
+        }
+        _generation++;
+        _inFlightDirs.Clear();
+        SelectedNode = null;
+        ContextNode = null;
+        Root = snapshot.Root;
+        _service = _local;
+        IsRemote = false;
+
+        _nodes.Clear();
+        foreach (var kv in snapshot.Nodes) _nodes[kv.Key] = kv.Value;
+        _nodesByRelativePath.Clear();
+        foreach (var kv in snapshot.NodesByRelativePath) _nodesByRelativePath[kv.Key] = kv.Value;
+        _decoratedNodes.Clear();
+        foreach (var node in snapshot.DecoratedNodes) _decoratedNodes.Add(node);
+        _changedFiles = new Dictionary<string, GitChangeKind>(snapshot.ChangedFiles, StringComparer.Ordinal);
+        _changedFolders = new HashSet<string>(snapshot.ChangedFolders, StringComparer.Ordinal);
+        _appliedChanges = snapshot.AppliedChanges;
+
+        _roots.ReplaceAll(snapshot.Roots);
+        RevealProjectCommand.NotifyCanExecuteChanged();
+        NotifyContextCommands();
+        return true;
+    }
+
     /// <param name="root">The folder to show (null: none).</param>
     /// <param name="service">Where its folders are read from; null reads this computer.</param>
     public void Load(string? root, IFileTreeService? service = null)

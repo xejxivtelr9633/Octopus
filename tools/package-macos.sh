@@ -31,8 +31,9 @@ echo "==> publish ($RID)"
 # would count as unsigned nested code in Contents/MacOS; the native libraries stay beside it as real Mach-O files.
 dotnet publish "$ROOT/src/Octopus.App" -c Release -r "$RID" \
   -p:Version="$VERSION" -p:DebugType=None -p:DebugSymbols=false -o "$WORK/publish"
-# The stripped symbols (Octopus.dSYM), project PDBs and XML docs are not shipped.
-rm -rf "$WORK/publish/"*.dSYM "$WORK/publish/"*.pdb "$WORK/publish/"*.xml
+# The stripped symbols (Octopus.dSYM), project PDBs, XML docs and link-time static archives are not shipped.
+find "$WORK/publish" -type d -name '*.dSYM' -prune -exec rm -rf {} +
+find "$WORK/publish" -type f \( -name '*.pdb' -o -name '*.dbg' -o -name '*.xml' -o -name '*.a' \) -delete
 
 echo "==> assemble Octopus.app"
 APP="$WORK/Octopus.app"
@@ -51,6 +52,22 @@ cp "$ROOT/src/Octopus.App/Assets/Icon/octopus.icns" "$APP/Contents/Resources/oct
 sed -e "s|@BUNDLE_ID@|$BUNDLE_ID|g" -e "s|@VERSION@|$NUMERIC_VERSION|g" \
   "$ROOT/packaging/macos/Info.plist" > "$APP/Contents/Info.plist"
 chmod +x "$APP/Contents/MacOS/Octopus"
+
+# Strip debug and local (non-global) symbols from bundled dylibs before codesign; exported symbols stay intact.
+while IFS= read -r -d '' dylib; do
+  tmp="$WORK/$(basename "$dylib").stripped"
+  if strip -S -x -o "$tmp" "$dylib" 2>/dev/null; then
+    orig_sz="$(stat -f%z "$dylib")"
+    new_sz="$(stat -f%z "$tmp")"
+    if [ "$new_sz" -lt "$orig_sz" ]; then
+      mv "$tmp" "$dylib"
+    else
+      rm -f "$tmp"
+    fi
+  else
+    rm -f "$tmp"
+  fi
+done < <(find "$APP/Contents" -type f -name '*.dylib' -print0)
 
 echo "==> codesign ($([ "$SIGN_IDENTITY" = "-" ] && echo ad-hoc || echo "$SIGN_IDENTITY"))"
 if [ "$SIGN_IDENTITY" = "-" ]; then TIMESTAMP=(--timestamp=none); else TIMESTAMP=(--timestamp); fi

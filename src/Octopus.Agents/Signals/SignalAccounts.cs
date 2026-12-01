@@ -56,7 +56,8 @@ public static class SignalAccounts
     /// <summary>
     /// The agent's default local data directory, including single-account agents that declare
     /// <c>signals.account.default</c> without an environment variable (e.g. Antigravity CLI's
-    /// <c>~/.gemini/antigravity-cli</c>). Empty when none is declared.
+    /// <c>~/.gemini/antigravity-cli</c>) or SQLite-backed agents (Devin CLI, OpenCode) whose session stores follow
+    /// XDG/AppData conventions. Empty when none is known.
     /// </summary>
     public static string DefaultDataDirectory(AgentDefinition definition, string? home = null)
     {
@@ -66,7 +67,32 @@ public static class SignalAccounts
             return resolved;
         }
         var fallback = definition.Signals?.Account?.Default;
-        return string.IsNullOrWhiteSpace(fallback) ? "" : NormalizeDirectory(fallback, home);
+        if (!string.IsNullOrWhiteSpace(fallback))
+        {
+            return NormalizeDirectory(fallback, home);
+        }
+        return WellKnownDataDirectory(definition.Id, home);
+    }
+
+    private static string WellKnownDataDirectory(string agentId, string? home)
+    {
+        if (agentId is not ("devin" or "opencode")) return "";
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var effectiveHome = string.IsNullOrWhiteSpace(home) ? userProfile : home;
+        var customHome = !string.IsNullOrWhiteSpace(home)
+            && !string.Equals(NormalizeDirectory(home, null), NormalizeDirectory(userProfile, null),
+                OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
+
+        if (agentId == "devin")
+        {
+            if (customHome) return NormalizeDirectory(Path.Combine(effectiveHome, ".local", "share", "devin", "cli"), effectiveHome);
+            var dir = new Sessions.DevinSessionSource().DefaultDirectory(effectiveHome);
+            return string.IsNullOrWhiteSpace(dir) ? "" : NormalizeDirectory(dir, effectiveHome);
+        }
+
+        if (customHome) return NormalizeDirectory(Path.Combine(effectiveHome, ".local", "share", "opencode"), effectiveHome);
+        var openCodeDir = new Sessions.OpenCodeSessionSource().DefaultDirectory(effectiveHome);
+        return string.IsNullOrWhiteSpace(openCodeDir) ? "" : NormalizeDirectory(openCodeDir, effectiveHome);
     }
 
     /// <summary>The account key for a raw variable value; empty for agents with a single account.</summary>

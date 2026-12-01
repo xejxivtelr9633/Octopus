@@ -74,6 +74,7 @@ public static class ImageDecoders
         var scale = Math.Min(MaxSvgPixels / longest, Math.Max(2, Math.Min(8, 2048 / longest)));
         var pixelWidth = Math.Max(1, (int)Math.Round(bounds.Width * scale));
         var pixelHeight = Math.Max(1, (int)Math.Round(bounds.Height * scale));
+        Services.CrashBreadcrumbs.Record("img:svg", $"{pixelWidth}x{pixelHeight}");
 
         using var bitmap = new SKBitmap(new SKImageInfo(pixelWidth, pixelHeight, SKColorType.Bgra8888, SKAlphaType.Premul));
         bitmap.Erase(SKColors.Transparent);
@@ -127,6 +128,7 @@ public static class ImageDecoders
         // Avalonia live together for a moment: count both.
         var keptBytes = (long)kept.Width * kept.Height * 4;
         if (frames.Length > MaxFrames || frames.Length * keptBytes > MaxAnimationBytes) return null;
+        Services.CrashBreadcrumbs.Record("img:anim", $"{info.Width}x{info.Height}x{frames.Length}");
 
         // Track the last frame that depends on each earlier frame so intermediate SKBitmaps can be freed as soon as possible.
         var lastUsedBy = new int[frames.Length];

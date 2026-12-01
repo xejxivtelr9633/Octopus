@@ -21,6 +21,53 @@ internal sealed class CollabLedgerDocument
     [JsonPropertyName("inbox")] public List<CollabEventDocument> Inbox { get; set; } = [];
     /// <summary>Applied idempotency keys: caller + tool + key → the event they produced. Additive in v1.</summary>
     [JsonPropertyName("idempotency")] public List<CollabIdempotencyDocument> Idempotency { get; set; } = [];
+    /// <summary>Opt-in batches and their frozen membership; files written before batches load with none.</summary>
+    [JsonPropertyName("batches")] public List<CollabBatchDocument> Batches { get; set; } = [];
+}
+
+internal sealed class CollabBatchDocument
+{
+    [JsonPropertyName("batch_id")] public string BatchId { get; set; } = "";
+    [JsonPropertyName("caller")] public string Caller { get; set; } = "";
+    [JsonPropertyName("title")] public string Title { get; set; } = "";
+    [JsonPropertyName("join_policy")] public string? JoinPolicy { get; set; }
+    [JsonPropertyName("wake_policy")] public string? WakePolicy { get; set; }
+    [JsonPropertyName("state")] public string? State { get; set; }
+    [JsonPropertyName("milestone_count")] public int? MilestoneCount { get; set; }
+    [JsonPropertyName("milestone_ratio")] public double? MilestoneRatio { get; set; }
+    [JsonPropertyName("milestone_tasks")] public List<string> MilestoneTasks { get; set; } = [];
+    [JsonPropertyName("milestone_stage")] public string? MilestoneStage { get; set; }
+    [JsonPropertyName("exceptional_rules")] public List<CollabBatchRuleDocument> ExceptionalRules { get; set; } = [];
+    [JsonPropertyName("members")] public List<CollabBatchMemberDocument> Members { get; set; } = [];
+    [JsonPropertyName("expected_member_count")] public int ExpectedMemberCount { get; set; }
+    [JsonPropertyName("created")] public DateTimeOffset? Created { get; set; }
+    [JsonPropertyName("sealed")] public DateTimeOffset? Sealed { get; set; }
+    [JsonPropertyName("settled")] public DateTimeOffset? Settled { get; set; }
+    [JsonPropertyName("triggered")] public bool Triggered { get; set; }
+    [JsonPropertyName("triggered_reason")] public string? TriggeredReason { get; set; }
+    [JsonPropertyName("wake_delivery_id")] public string? WakeDeliveryId { get; set; }
+    [JsonPropertyName("open_key")] public string? OpenKey { get; set; }
+    [JsonPropertyName("seal_key")] public string? SealKey { get; set; }
+    [JsonPropertyName("notified_exceptions")] public List<string> NotifiedExceptions { get; set; } = [];
+    [JsonPropertyName("seq")] public long Seq { get; set; }
+}
+
+internal sealed class CollabBatchMemberDocument
+{
+    [JsonPropertyName("task_id")] public string TaskId { get; set; } = "";
+    [JsonPropertyName("session_id")] public string SessionId { get; set; } = "";
+    [JsonPropertyName("thread_id")] public string? ThreadId { get; set; }
+    [JsonPropertyName("stage")] public string? Stage { get; set; }
+    [JsonPropertyName("reported")] public bool Reported { get; set; }
+    [JsonPropertyName("tentative_reported")] public bool TentativeReported { get; set; }
+    [JsonPropertyName("report_status")] public string? ReportStatus { get; set; }
+    [JsonPropertyName("reported_at")] public DateTimeOffset? ReportedAt { get; set; }
+}
+
+internal sealed class CollabBatchRuleDocument
+{
+    [JsonPropertyName("on")] public string Event { get; set; } = "";
+    [JsonPropertyName("policy")] public string Policy { get; set; } = "";
 }
 
 internal sealed class CollabTaskDocument

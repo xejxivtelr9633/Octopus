@@ -1,4 +1,5 @@
 using Octopus.Platform;
+using Octopus.Platform.Unix;
 
 namespace Octopus.Host;
 
@@ -45,6 +46,7 @@ internal sealed class CloudHostOptions
 /// <summary>Redirects Octopus data and cache folders into a mounted cloud volume (e.g. <c>/home/octo/.octopus</c>).</summary>
 internal sealed class CloudAppPaths(string dataDirectory) : IAppPaths
 {
-    public string DataDirectory { get; } = Path.GetFullPath(dataDirectory);
-    public string CacheDirectory { get; } = Path.Combine(Path.GetFullPath(dataDirectory), "cache");
+    private readonly string _data = Path.GetFullPath(dataDirectory);
+    public string DataDirectory => UnixFile.EnsurePrivateDirectory(_data);
+    public string CacheDirectory => Directory.CreateDirectory(Path.Combine(_data, "cache")).FullName;
 }

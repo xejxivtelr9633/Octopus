@@ -279,6 +279,26 @@ internal sealed class RemoteNativeBotGroupSession : IBotGroupService, IBotGroupC
     }
 
     public string? GetStreamingPreview(string operationId) => _backend.Entries.SelectMany(e => e.Message.Turns).FirstOrDefault(t => t.OperationId == operationId)?.StreamingPreview;
+
+    public BotGroupMemberLiveActivity? GetMemberLiveActivity(string groupId, string? threadId, string botId)
+    {
+        if (_disposed || groupId != _groupId || threadId != CurrentThreadId || _backend.Group is not { } group || group.Id != groupId)
+            return null;
+
+        var members = threadId is null ? group.Members : group.Threads.FirstOrDefault(t => t.Id == threadId)?.Members;
+        var member = members?.FirstOrDefault(m => m.BotId == botId);
+        if (member is null) return null;
+
+        var running = _backend.Entries.Any(e => e.Message.GroupId == groupId && e.Message.ThreadId == threadId &&
+            e.Message.Turns.Any(t => t.BotId == botId && t.ChatId == member.ChatId && t.Status is "queued" or "running"));
+        var pending = _backend.Approvals.Any(a => a.Message.GroupId == groupId && a.Message.ThreadId == threadId &&
+            a.Message.BotId == botId && a.Message.ChatId == member.ChatId);
+        return new(botId, member.ChatId, running, CurrentToolTitle: null, ToolCallCount: 0, HasPendingApproval: pending);
+    }
+
+    // Group-room snapshots carry turn state and approvals; detailed ACP steps belong to the member session.
+    public IReadOnlyList<BotGroupTraceStep> GetMemberTraceSteps(string groupId, string? threadId, string botId) => [];
+
     public int TotalPendingApprovalCount() => _backend.Approvals.Count;
     public bool HasWorkingGroups() => _backend.Group?.IsWorking == true;
     public bool IsGroupWorking(string groupId) => groupId == _groupId && HasWorkingGroups();

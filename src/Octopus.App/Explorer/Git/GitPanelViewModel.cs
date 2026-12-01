@@ -506,12 +506,14 @@ public sealed partial class GitPanelViewModel : ObservableObject
         {
             var commitLimit = Commits.Count > CommitPageSize ? Math.Min(Commits.Count, MaxAutoRefreshCommits) : CommitPageSize;
             var statusTask = _git.GetStatusAsync(root);
-            var opStateTask = _git.GetOperationStateAsync(root);
             var logTask = includeLog ? _git.GetLogPageAsync(root, commitLimit + 1, skip: 0) : null;
             var branchesTask = includeLog ? _git.GetBranchesAsync(root) : null;
             var stashTask = includeLog ? _git.GetStashCountAsync(root) : null;
             var status = await statusTask;
-            var opState = await opStateTask;
+            IReadOnlyList<string>? knownConflicted = status is null
+                ? null
+                : [.. status.Changes.Where(c => c.Kind == GitChangeKind.Conflicted).Select(c => c.Path).Distinct(StringComparer.Ordinal)];
+            var opState = await _git.GetOperationStateAsync(root, knownConflicted);
             var logRaw = logTask is null ? null : await logTask;
             var branches = branchesTask is null ? null : await branchesTask;
             var stashes = stashTask is null ? (int?)null : await stashTask;

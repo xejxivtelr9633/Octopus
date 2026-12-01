@@ -36,4 +36,38 @@ public static class UnixFile
             return Path.GetFullPath(path);
         }
     }
+
+    /// <summary>
+    /// Creates <paramref name="path"/> if missing and enforces owner-only directory permissions (<c>0700</c>) on Unix
+    /// so umask <c>022</c> or pre-existing directories never expose private data to group/other users.
+    /// </summary>
+    public static string EnsurePrivateDirectory(string path)
+    {
+        var fullPath = Path.GetFullPath(path);
+        if (OperatingSystem.IsWindows())
+        {
+            return Directory.CreateDirectory(fullPath).FullName;
+        }
+
+        const UnixFileMode privateDirMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        var info = Directory.CreateDirectory(fullPath, privateDirMode);
+        if (info.LinkTarget is null)
+        {
+            File.SetUnixFileMode(fullPath, privateDirMode);
+        }
+        return info.FullName;
+    }
+
+    /// <summary>Removes group and other permission bits from an existing file on Unix (preserving user bits).</summary>
+    public static void StripGroupAndOtherPermissions(string path)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        if (new FileInfo(path).LinkTarget is not null) return;
+        var mode = File.GetUnixFileMode(path);
+        var tightened = mode & (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        if (tightened != mode)
+        {
+            File.SetUnixFileMode(path, tightened);
+        }
+    }
 }

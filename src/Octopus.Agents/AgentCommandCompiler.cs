@@ -64,7 +64,7 @@ public sealed class AgentCommandCompiler : IAgentCommandCompiler
             args.AddRange(signals.Arguments);
         }
 
-        var model = Normalize(launch?.Model ?? profile.Model);
+        var model = Normalize(launch?.Model ?? profile.Model ?? request.DefaultModel);
         var effort = Normalize(launch?.Effort ?? profile.Effort);
         var fast = launch?.Fast ?? profile.Fast;
 

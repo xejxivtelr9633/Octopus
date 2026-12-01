@@ -182,11 +182,60 @@ public sealed partial class RemoteAgentGuiTabViewModel : ObservableObject, IDisp
     public bool SupportsUpload => _client?.SupportsUpload == true;
     public bool SupportsMentions => _client?.SupportsAcpGui == true && RemoteHello.Shared(_client.OwnHello, _client.HostHello).Contains(RemoteMethods.CapabilityAcpMentions);
 
+    private IReadOnlyList<string> _effortStepLabels = [];
+
     public bool ShowModelSelector => ModelChoices.Count > 0;
     public bool ShowModelSearch => ModelChoices.Count > 8;
     public bool ShowNoModelMatches => ShowModelSearch && FilteredModelChoices.Count == 0;
     public bool ShowModeSelector => ModeChoices.Count > 0;
     public bool ShowEffortSelector => EffortChoices.Count > 0;
+    public bool ShowSplitEffortInCapsule => ShowModelSelector && ShowEffortSelector;
+    public bool ShowStandaloneEffortSelector => !ShowModelSelector && ShowEffortSelector;
+
+    public IReadOnlyList<string> EffortStepLabels => _effortStepLabels;
+
+    public int SelectedEffortIndex
+    {
+        get
+        {
+            if (EffortChoices.Count == 0) return 0;
+            for (var i = 0; i < EffortChoices.Count; i++)
+            {
+                if (string.Equals(EffortChoices[i].Id, SelectedEffortId, StringComparison.Ordinal))
+                {
+                    return i;
+                }
+            }
+            return 0;
+        }
+        set
+        {
+            if (EffortChoices.Count == 0) return;
+            var clamped = Math.Clamp(value, 0, EffortChoices.Count - 1);
+            var nextId = EffortChoices[clamped].Id;
+            if (!string.Equals(SelectedEffortId, nextId, StringComparison.Ordinal))
+            {
+                SelectRemoteOption(AcpOptionKinds.Effort, nextId);
+            }
+        }
+    }
+
+    public int EffortBarLevel => AgentComposerCapabilities.ComputeEffortBarLevel(SelectedEffortIndex, EffortChoices.Count);
+    public bool IsEffortBar1On => EffortBarLevel >= 1;
+    public bool IsEffortBar2On => EffortBarLevel >= 2;
+    public bool IsEffortBar3On => EffortBarLevel >= 3;
+    public bool IsEffortBar4On => EffortBarLevel >= 4;
+    public string EffortSliderHint => Plugins.PluginText.Get("· 拖拽或左右键", "· Drag or ←/→");
+    public string EffortCycleTip => ShowEffortSelector
+        ? Plugins.PluginText.Get($"推理深度：{SelectedEffortLabel}（点击快速切换）", $"Reasoning Effort: {SelectedEffortLabel} (click to cycle)")
+        : AppLangResources.Get(AppLangResourceKind.AgentGuiEffortLabel);
+
+    [RelayCommand]
+    private void CycleEffort()
+    {
+        if (EffortChoices.Count <= 1) return;
+        SelectedEffortIndex = (SelectedEffortIndex + 1) % EffortChoices.Count;
+    }
 
     public string SelectedModelLabel =>
         ModelChoices.FirstOrDefault(c => c.Id == SelectedModelId)?.Label
@@ -1223,14 +1272,34 @@ public sealed partial class RemoteAgentGuiTabViewModel : ObservableObject, IDisp
         SyncChoices(EffortChoices, message.Efforts, SelectedEffortId, id => SelectRemoteOption(AcpOptionKinds.Effort, id), includeModelIcon: false);
 
         ApplyModelFilter();
+        var nextEffortLabels = EffortChoices.Select(c => c.Label).ToList();
+        if (!_effortStepLabels.SequenceEqual(nextEffortLabels, StringComparer.Ordinal))
+        {
+            _effortStepLabels = nextEffortLabels;
+            OnPropertyChanged(nameof(EffortStepLabels));
+        }
         OnPropertyChanged(nameof(ShowModelSelector));
         OnPropertyChanged(nameof(ShowModelSearch));
         OnPropertyChanged(nameof(ShowModeSelector));
         OnPropertyChanged(nameof(ShowEffortSelector));
+        OnPropertyChanged(nameof(ShowSplitEffortInCapsule));
+        OnPropertyChanged(nameof(ShowStandaloneEffortSelector));
         OnPropertyChanged(nameof(SelectedModelLabel));
         OnPropertyChanged(nameof(SelectedModelIconKey));
         OnPropertyChanged(nameof(SelectedModeLabel));
+        NotifyRemoteEffortChanged();
+    }
+
+    private void NotifyRemoteEffortChanged()
+    {
         OnPropertyChanged(nameof(SelectedEffortLabel));
+        OnPropertyChanged(nameof(SelectedEffortIndex));
+        OnPropertyChanged(nameof(EffortBarLevel));
+        OnPropertyChanged(nameof(IsEffortBar1On));
+        OnPropertyChanged(nameof(IsEffortBar2On));
+        OnPropertyChanged(nameof(IsEffortBar3On));
+        OnPropertyChanged(nameof(IsEffortBar4On));
+        OnPropertyChanged(nameof(EffortCycleTip));
     }
 
     private void SyncChoices(
@@ -1317,7 +1386,7 @@ public sealed partial class RemoteAgentGuiTabViewModel : ObservableObject, IDisp
                 SelectedEffortId = value;
                 IsEffortPickerOpen = false;
                 foreach (var c in EffortChoices) c.IsSelected = c.Id == value;
-                OnPropertyChanged(nameof(SelectedEffortLabel));
+                NotifyRemoteEffortChanged();
                 break;
         }
         _ = SendSetOptionAsync(kind, value);

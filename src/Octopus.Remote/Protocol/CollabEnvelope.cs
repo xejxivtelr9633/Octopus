@@ -6,7 +6,8 @@ namespace Octopus.Remote.Protocol;
 /// <param name="ThreadId">The collaboration thread id, if present in the envelope header.</param>
 /// <param name="TaskId">The collaboration task id, if present in the envelope header or task body prefix.</param>
 /// <param name="ExpectsReply">True when this envelope expects a reply or implicit turn-end report.</param>
-public readonly record struct CollabEnvelopeCorrelation(string? ThreadId, string? TaskId, bool ExpectsReply);
+/// <param name="FromLabel">The display label of the session that sent the envelope, when the header names it.</param>
+public readonly record struct CollabEnvelopeCorrelation(string? ThreadId, string? TaskId, bool ExpectsReply, string? FromLabel = null);
 
 /// <summary>
 /// The envelope the multi-agent collaboration bus wraps around every prompt it injects into a session: a first line
@@ -134,6 +135,47 @@ public sealed record CollabEnvelope(string RawHeader, string Header, string Body
         return sb.ToString();
     }
 
+
+    /// <summary>One member line of a <see cref="BatchSettlement"/> wake.</summary>
+    public readonly record struct BatchSettlementMember(
+        string Label,
+        string SessionId,
+        string Status,
+        bool Tentative,
+        string? Result);
+
+    /// <summary>The single wake a settled batch sends to its owner instead of one wake per member report.</summary>
+    public static string BatchSettlement(
+        string batchId,
+        string title,
+        string joinPolicy,
+        int expected,
+        int settled,
+        int failed,
+        IReadOnlyList<BatchSettlementMember> members)
+    {
+        var sb = new StringBuilder();
+        sb.Append("[Octopus Collab Batch · ").Append(title)
+          .Append(" · Batch #").Append(batchId)
+          .Append(" · ").Append(joinPolicy).AppendLine("]");
+        sb.Append(settled).Append('/').Append(expected).Append(" tasks settled");
+        if (failed > 0) sb.Append(" (").Append(failed).Append(" failed or stopped)");
+        sb.AppendLine(".");
+        sb.AppendLine();
+        foreach (var member in members)
+        {
+            sb.Append("- @").Append(member.Label).Append(" (").Append(member.SessionId).Append("): ").Append(member.Status);
+            if (member.Tentative) sb.Append(" [turn ended without reply_thread]");
+            var result = member.Result?.Trim();
+            if (!string.IsNullOrEmpty(result)) sb.Append(" — ").Append(result);
+            sb.AppendLine();
+        }
+        sb.AppendLine();
+        sb.Append("This is the batch's single settlement wake; do not wait for another one. ")
+          .Append("Read the member threads, await_events, or read_session for details.");
+        return sb.ToString();
+    }
+
     /// <summary>What the user typed into a thread between agents.</summary>
     public static string Interjection(string threadId, string text) =>
         $"[Octopus Collab · User Interjection · Thread #{threadId}]\n{text.Trim()}\n{InterjectionFooter} via reply_thread.)";
@@ -195,7 +237,6 @@ public sealed record CollabEnvelope(string RawHeader, string Header, string Body
         var inner = firstLine[1..^1].Trim();
         if (inner.StartsWith("Octopus ", StringComparison.Ordinal)) inner = inner["Octopus ".Length..];
 
-        string? threadId = null;
         string? taskId = null;
         string? replyStatus = null;
         var isDelegation = false;
@@ -217,10 +258,6 @@ public sealed record CollabEnvelope(string RawHeader, string Header, string Body
             {
                 isInterjection = true;
             }
-            else if (raw.StartsWith("Thread #", StringComparison.Ordinal))
-            {
-                threadId ??= ExtractToken(raw["Thread #".Length..]);
-            }
             else if (raw.StartsWith("Status: ", StringComparison.Ordinal))
             {
                 replyStatus = ExtractToken(raw["Status: ".Length..]);
@@ -237,11 +274,100 @@ public sealed record CollabEnvelope(string RawHeader, string Header, string Body
             }
         }
 
+        var threadField = FindStructuralThreadField(inner, isDelegation, isReply);
+
         var expectsReply = isDelegation
             || (!isInterjection && isReply && string.Equals(replyStatus, "continue", StringComparison.Ordinal))
             || (!isInterjection && !isReply && (body.Contains(ReplyFooter, StringComparison.Ordinal) || body.Contains(RemoteMessageFooter, StringComparison.Ordinal)));
 
-        return new CollabEnvelopeCorrelation(threadId, taskId, expectsReply);
+        return new CollabEnvelopeCorrelation(threadField?.Token, taskId, expectsReply,
+            ExtractFromLabel(inner, threadField));
+    }
+
+    private readonly record struct ThreadField(int Index, string Token);
+
+    /// <summary>
+    /// The real thread field for each envelope layout. Only the builder's <c> · Thread #</c> delimiter marks a
+    /// structural field; ordinary text inside a session or thread title is not one. A delegation puts the field before
+    /// its free-form label; a message puts the label first and the field last; a reply puts the true id before a
+    /// parenthesized title.
+    /// </summary>
+    private static ThreadField? FindStructuralThreadField(string inner, bool isDelegation, bool isReply)
+    {
+        var fields = ThreadFields(inner, " · Thread #", indexOffset: 3);
+        if (fields.Count == 0)
+        {
+            fields = ThreadFields(inner, "Thread #", indexOffset: 0);
+        }
+        if (fields.Count == 0) return null;
+        if (isDelegation) return fields[0];
+        if (isReply)
+        {
+            foreach (var field in fields)
+            {
+                var after = field.Index + "Thread #".Length + field.Token.Length;
+                if (after + 1 < inner.Length && inner[after] == ' ' && inner[after + 1] == '(') return field;
+            }
+        }
+        return fields[^1];
+    }
+
+    private static List<ThreadField> ThreadFields(string inner, string marker, int indexOffset)
+    {
+        List<ThreadField> fields = [];
+        var at = 0;
+        while (true)
+        {
+            var found = inner.IndexOf(marker, at, StringComparison.Ordinal);
+            if (found < 0) break;
+            var index = found + indexOffset;
+            var token = ExtractToken(inner[(index + "Thread #".Length)..]);
+            if (!string.IsNullOrWhiteSpace(token))
+            {
+                fields.Add(new ThreadField(index, token));
+            }
+            at = found + marker.Length;
+        }
+        return fields;
+    }
+
+    private static string? ExtractFromLabel(string inner, ThreadField? threadField)
+    {
+        if (IndexOfMarker(inner, "Delegated by @") is { } delegationStart)
+        {
+            return SliceLabel(inner, delegationStart,
+                " · Delivery #", " · From device ", " · Git Worktree: ", " · Read-Only Mode");
+        }
+        if (IndexOfMarker(inner, "From @") is { } messageStart)
+        {
+            if (threadField is { } field && field.Index > messageStart)
+            {
+                var end = field.Index;
+                if (end >= 3 && string.CompareOrdinal(inner, end - 3, " · ", 0, 3) == 0) end -= 3;
+                var label = inner[messageStart..end].Trim();
+                return label.Length == 0 ? null : label;
+            }
+            return SliceLabel(inner, messageStart, " · Round ");
+        }
+        return null;
+    }
+
+    private static int? IndexOfMarker(string inner, string marker)
+    {
+        var at = inner.IndexOf(marker, StringComparison.Ordinal);
+        return at < 0 ? null : at + marker.Length;
+    }
+
+    private static string? SliceLabel(string inner, int start, params string[] boundaries)
+    {
+        var end = inner.Length;
+        foreach (var boundary in boundaries)
+        {
+            var last = inner.LastIndexOf(boundary, StringComparison.Ordinal);
+            if (last >= start && last < end) end = last;
+        }
+        var label = inner[start..end].Trim();
+        return label.Length == 0 ? null : label;
     }
 
     private static string? ExtractToken(string value)

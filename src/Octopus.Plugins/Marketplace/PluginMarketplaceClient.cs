@@ -72,7 +72,9 @@ public sealed class PluginMarketplaceClient(HttpClient? httpClient = null)
         int? apiVersion = null,
         CancellationToken cancellationToken = default,
         bool trustConfiguredServer = false,
-        string? engineVersion = null)
+        string? engineVersion = null,
+        int? page = null,
+        int? pageSize = null)
     {
         var baseUri = MarketplaceEndpointPolicy.ValidateServerUrl(serverBaseUrl, trustConfiguredServer);
         var baseUrl = baseUri.AbsoluteUri.TrimEnd('/');
@@ -82,6 +84,8 @@ public sealed class PluginMarketplaceClient(HttpClient? httpClient = null)
         if (!string.IsNullOrWhiteSpace(sort)) parts.Add($"sort={Uri.EscapeDataString(sort)}");
         if (apiVersion is { } api) parts.Add($"apiVersion={api}");
         if (!string.IsNullOrWhiteSpace(engineVersion)) parts.Add($"engineVersion={Uri.EscapeDataString(engineVersion.Trim())}");
+        if (page is { } p && p > 0) parts.Add($"page={p}");
+        if (pageSize is { } ps && ps > 0) parts.Add($"pageSize={ps}");
         var url = $"{baseUrl}/v1/plugins/catalog" + (parts.Count > 0 ? "?" + string.Join("&", parts) : "");
 
         using var resp = await MarketplaceEndpointPolicy.GetWithValidatedRedirectsAsync(

@@ -235,6 +235,154 @@ public class TerminalLaunchPlannerTests
     }
 
     [Fact]
+    public void PlanConditionalAgent_keeps_arbitrary_user_environment_values_out_of_shell_argv()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        const string userVariable = "USER_SUPPLIED_PLAIN_VALUE";
+        const string syntheticUserValue = "synthetic-user-profile-value-for-argv-test";
+        var planner = new TerminalLaunchPlanner(new FakeResolver(), new ShellCommandBuilder(), new DirtyEnvironment());
+        var home = Path.Combine(Path.GetTempPath(), "conditional user env home");
+        var accountDirectory = Path.Combine(home, ".claude");
+        var environment = new Dictionary<string, string>
+        {
+            [userVariable] = syntheticUserValue,
+        };
+        var attached = new AgentCommand(
+            "claude",
+            ["--mcp-config", "/tmp/attached.json"],
+            environment,
+            DefaultAccountEnvironment: "CLAUDE_CONFIG_DIR",
+            DefaultAccountDirectory: accountDirectory);
+        var detached = new AgentCommand(
+            "claude",
+            [],
+            environment,
+            DefaultAccountEnvironment: "CLAUDE_CONFIG_DIR",
+            DefaultAccountDirectory: accountDirectory);
+
+        var spec = planner.PlanConditionalAgent(attached, detached, "/tmp/scanned-claude", [], Path.GetTempPath());
+        var shellArgv = string.Join('\0', spec.Arguments);
+
+        Assert.Equal(syntheticUserValue, spec.Environment[userVariable]);
+        Assert.Contains("unset CLAUDE_CONFIG_DIR;", spec.Arguments[^1], StringComparison.Ordinal);
+        Assert.DoesNotContain(syntheticUserValue, shellArgv, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PlanConditionalAgent_reserves_forced_protected_target_names_from_transfer_copies()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        const string forcedTarget = "OCTOPUS_PROTECTED_ENV_0";
+        var accountDirectory = Path.Combine(Path.GetTempPath(), "conditional forced protected account");
+        var planner = new TerminalLaunchPlanner(new FakeResolver(), new ShellCommandBuilder(), new FakeEnvironment());
+        var environment = new Dictionary<string, string>
+        {
+            ["ROUNDTRIP_TARGET"] = "synthetic ordinary value",
+        };
+        var attached = new AgentCommand(
+            "claude",
+            ["--mcp-config", "/tmp/attached.json"],
+            environment,
+            UnsetEnvironment: ["UNUSED_PROCESS_VARIABLE"],
+            ForceEnvironment: [forcedTarget],
+            ForceEnvironmentValues: new Dictionary<string, string> { [forcedTarget] = accountDirectory });
+        var detached = new AgentCommand(
+            "claude",
+            [],
+            environment,
+            UnsetEnvironment: ["UNUSED_PROCESS_VARIABLE"],
+            ForceEnvironment: [forcedTarget],
+            ForceEnvironmentValues: new Dictionary<string, string> { [forcedTarget] = accountDirectory });
+
+        var spec = planner.PlanConditionalAgent(attached, detached, "/tmp/scanned-claude", [], Path.GetTempPath());
+        var commandLine = spec.Arguments[^1];
+        var assignments = System.Text.RegularExpressions.Regex.Matches(
+            commandLine,
+            "export\\s+([A-Za-z_][A-Za-z0-9_]*)=\"\\$\\{(OCTOPUS_PROTECTED_ENV_[0-9]+)\\}\"");
+        var transferNames = assignments.Select(match => match.Groups[2].Value).ToList();
+        var forcedAssignment = assignments.Single(match => match.Groups[1].Value == forcedTarget);
+        var forcedTransferName = forcedAssignment.Groups[2].Value;
+
+        Assert.DoesNotContain(forcedTarget, transferNames);
+        Assert.True(spec.Environment.TryGetValue(forcedTransferName, out var forcedCopyValue));
+        Assert.Equal(accountDirectory, forcedCopyValue);
+        Assert.DoesNotContain(accountDirectory, string.Join('\0', spec.Arguments), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PlanConditionalAgent_preserves_default_account_environment_and_evidence()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        var planner = new TerminalLaunchPlanner(new FakeResolver(), new ShellCommandBuilder(), new DirtyEnvironment());
+        var home = Path.Combine(Path.GetTempPath(), "conditional account home");
+        var accountDirectory = Path.Combine(home, ".claude");
+        var attached = new AgentCommand(
+            "claude",
+            ["--mcp-config", "/tmp/attached.json"],
+            new Dictionary<string, string>(),
+            DefaultAccountEnvironment: "CLAUDE_CONFIG_DIR",
+            DefaultAccountDirectory: accountDirectory);
+        var detached = new AgentCommand(
+            "claude",
+            [],
+            new Dictionary<string, string>(),
+            DefaultAccountEnvironment: "CLAUDE_CONFIG_DIR",
+            DefaultAccountDirectory: accountDirectory);
+
+        var spec = planner.PlanConditionalAgent(attached, detached, "/tmp/scanned-claude", [], Path.GetTempPath());
+        var ordinary = planner.PlanAgent(attached, Path.GetTempPath());
+        var actualHome = spec.Environment.TryGetValue("HOME", out var homeValue) ? homeValue : null;
+
+        Assert.Equal(ordinary.AccountDirectory, spec.AccountDirectory);
+        Assert.Equal(accountDirectory, spec.AccountDirectory);
+        Assert.Equal(home, actualHome);
+        Assert.Contains("unset CLAUDE_CONFIG_DIR;", spec.Arguments[^1], StringComparison.Ordinal);
+        Assert.Contains("export HOME=\"${OCTOPUS_PROTECTED_ENV_", spec.Arguments[^1], StringComparison.Ordinal);
+        Assert.DoesNotContain(home, spec.Arguments[^1], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PlanConditionalAgent_preserves_forced_account_environment_and_evidence()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        var planner = new TerminalLaunchPlanner(new FakeResolver(), new ShellCommandBuilder(), new FakeEnvironment());
+        var accountDirectory = Path.Combine(Path.GetTempPath(), "conditional work account");
+        var forcedValues = new Dictionary<string, string> { ["CLAUDE_CONFIG_DIR"] = accountDirectory };
+        var attached = new AgentCommand(
+            "claude",
+            ["--mcp-config", "/tmp/attached.json"],
+            new Dictionary<string, string>(),
+            ForceEnvironment: ["CLAUDE_CONFIG_DIR"],
+            ForceEnvironmentValues: forcedValues);
+        var detached = new AgentCommand(
+            "claude",
+            [],
+            new Dictionary<string, string>(),
+            ForceEnvironment: ["CLAUDE_CONFIG_DIR"],
+            ForceEnvironmentValues: forcedValues);
+
+        var spec = planner.PlanConditionalAgent(attached, detached, "/tmp/scanned-claude", [], Path.GetTempPath());
+        var ordinary = planner.PlanAgent(attached, Path.GetTempPath());
+
+        Assert.Equal(ordinary.AccountDirectory, spec.AccountDirectory);
+        Assert.Equal(accountDirectory, spec.AccountDirectory);
+        Assert.Contains("export CLAUDE_CONFIG_DIR=\"${OCTOPUS_PROTECTED_ENV_", spec.Arguments[^1], StringComparison.Ordinal);
+        Assert.DoesNotContain(accountDirectory, spec.Arguments[^1], StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void PlanConditionalAgent_keeps_secrets_out_of_command_line_and_falls_back_on_non_posix_shells()
     {
         const string secret = "synthetic-conditional-token";

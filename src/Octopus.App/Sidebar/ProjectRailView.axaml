@@ -5,6 +5,7 @@
              xmlns:lucide="https://github.com/AIDotNet/TKCode.Arc/lucide"
              xmlns:common="using:Octopus.App.Common"
              xmlns:vm="using:Octopus.App.Sidebar"
+             xmlns:account="using:Octopus.App.Account"
              x:Class="Octopus.App.Sidebar.ProjectRailView"
              x:DataType="vm:ProjectRailViewModel">
     <Grid Width="{DynamicResource OctopusRailWidth}" RowDefinitions="Auto,*,Auto"
@@ -44,24 +45,40 @@
                     </Panel>
                 </Button>
 
-                <!-- Bottom-right: current device connection status dot -->
+                <!-- Bottom-right: one merged status dot (worst of the device connection and the account relay link) -->
                 <Border IsHitTestVisible="False" Width="12" Height="12" CornerRadius="6"
                         HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,1,1"
                         Background="{arc:ArcDesignTokenResource SurfaceMuted}">
                     <Panel>
-                        <Ellipse Width="7" Height="7" IsVisible="{Binding Devices.CurrentDevice.IsOnlineStatus}"
+                        <Ellipse Width="7" Height="7" IsVisible="{Binding Devices.BadgeOnline}"
                                  Fill="{arc:ArcDesignTokenResource Success}" />
-                        <Ellipse Width="7" Height="7" IsVisible="{Binding Devices.CurrentDevice.IsConnecting}"
+                        <Ellipse Width="7" Height="7" IsVisible="{Binding Devices.BadgeConnecting}"
                                  Fill="{arc:ArcDesignTokenResource Warning}" />
-                        <Ellipse Width="7" Height="7" IsVisible="{Binding Devices.CurrentDevice.IsOffline}"
+                        <Ellipse Width="7" Height="7" IsVisible="{Binding Devices.BadgeOffline}"
                                  Fill="{arc:ArcDesignTokenResource TextMuted}" Opacity="0.55" />
-                        <Ellipse Width="7" Height="7" IsVisible="{Binding Devices.CurrentDevice.IsSshStatus}"
+                        <Ellipse Width="7" Height="7" IsVisible="{Binding Devices.BadgeSsh}"
                                  Fill="{arc:ArcDesignTokenResource Accent}" />
                     </Panel>
                 </Border>
 
-                <!-- Bottom-left: tiny chevron cue indicating this badge opens a switcher -->
-                <Border IsHitTestVisible="False" Width="13" Height="13" CornerRadius="6.5"
+                <!-- Bottom-left: the signed-in account rides on the device avatar as a small initial badge;
+                     session ended shows a danger "!"; signed out keeps the plain chevron cue that this badge opens a switcher. -->
+                <Border IsVisible="{Binding Devices.ShowAccountCorner}" IsHitTestVisible="False"
+                        Width="17" Height="17" CornerRadius="8.5"
+                        HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="-1,0,0,-1"
+                        Background="{arc:ArcDesignTokenResource SurfaceMuted}"
+                        BorderBrush="{arc:ArcDesignTokenResource SurfaceMuted}" BorderThickness="1.5">
+                    <account:AccountAvatarView DataContext="{Binding Devices.OwnerAccount}" />
+                </Border>
+                <Border IsVisible="{Binding Devices.ShowAccountEndedCorner}" IsHitTestVisible="False"
+                        Width="15" Height="15" CornerRadius="7.5"
+                        HorizontalAlignment="Left" VerticalAlignment="Bottom"
+                        Background="{arc:ArcDesignTokenResource Danger}"
+                        BorderBrush="{arc:ArcDesignTokenResource SurfaceMuted}" BorderThickness="1.5">
+                    <TextBlock Text="!" Foreground="White" FontSize="9" FontWeight="Bold"
+                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                </Border>
+                <Border IsVisible="{Binding Devices.ShowChevronCorner}" IsHitTestVisible="False" Width="13" Height="13" CornerRadius="6.5"
                         HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="1,0,0,1"
                         Background="{arc:ArcDesignTokenResource Surface}"
                         BorderBrush="{arc:ArcDesignTokenResource Border}" BorderThickness="1">
@@ -85,8 +102,9 @@
                         HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-1,-1,0"
                         Background="{arc:ArcDesignTokenResource Background}"
                         BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1">
-                    <arc:ArcSpinner Width="9" Height="9" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                    Foreground="{arc:ArcDesignTokenResource Accent}" />
+                    <common:CalmActivityIndicator Mode="Ring" Width="10" Height="10"
+                                                  HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                  Foreground="{arc:ArcDesignTokenResource Accent}" />
                 </Border>
             </Grid>
 
@@ -186,47 +204,61 @@
                                Text="{Binding BotAttentionBadgeText}" />
                 </Border>
 
-                <!-- Bottom-right: spinner when a Bot is working and nothing waits on the user -->
+                <!-- Bottom-right: calm orbital loading arc when a Bot is working and nothing waits on the user -->
                 <Border IsVisible="{Binding ShowBotWorking}" IsHitTestVisible="False"
                         Width="{DynamicResource OctopusStatusBadgeSize}" Height="{DynamicResource OctopusStatusBadgeSize}"
                         CornerRadius="{DynamicResource OctopusStatusBadgeCorner}"
                         HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-1,-1"
                         Background="{arc:ArcDesignTokenResource Background}"
                         BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1">
-                    <arc:ArcSpinner Width="9" Height="9" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                    Foreground="{arc:ArcDesignTokenResource Accent}" />
+                    <common:CalmActivityIndicator Mode="Ring" Width="10" Height="10"
+                                                  HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                  Foreground="{arc:ArcDesignTokenResource Accent}" />
                 </Border>
             </Grid>
 
             <Border Width="24" Height="1" Background="{arc:ArcDesignTokenResource Border}" HorizontalAlignment="Center" />
         </StackPanel>
 
-        <arc:ScrollArea Grid.Row="1" OverlayScrollbarMode="Auto" FadeLength="0">
-            <StackPanel Spacing="{DynamicResource OctopusRailSpacing}" Margin="{DynamicResource OctopusRailMargin}">
-                <!-- Squares of projects in no group, then the group folders (ProjectRailViewModel.Entries). -->
-                <ItemsControl ItemsSource="{Binding Entries}">
-                    <ItemsControl.ItemsPanel>
-                        <ItemsPanelTemplate>
-                            <StackPanel Spacing="{DynamicResource OctopusRailSpacing}" />
-                        </ItemsPanelTemplate>
-                    </ItemsControl.ItemsPanel>
-                    <ItemsControl.DataTemplates>
-                        <DataTemplate x:DataType="vm:ProjectChipViewModel">
-                            <vm:ProjectChipView />
-                        </DataTemplate>
-                        <DataTemplate x:DataType="vm:ProjectGroupViewModel">
-                            <vm:ProjectGroupView />
-                        </DataTemplate>
-                    </ItemsControl.DataTemplates>
-                </ItemsControl>
-                <arc:Button Classes="icon" Variant="Ghost" HorizontalAlignment="Center"
-                            Command="{Binding NewProjectCommand}"
-                            AutomationProperties.Name="{l:AppLangResource NewProject}"
-                            arc:Tooltip.Tip="{l:AppLangResource NewProject}" arc:Tooltip.Side="Right">
-                    <lucide:LucideIcon Kind="Plus" Size="{DynamicResource OctopusTopIconSize}" />
-                </arc:Button>
-            </StackPanel>
-        </arc:ScrollArea>
+        <!-- Scrollbar hidden on purpose: wheel / trackpad scrolling still works. -->
+        <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Hidden">
+            <Panel x:Name="RailEntriesHost">
+                <!-- Gliding left-edge selection pill that smoothly springs to whichever project (or closed group) is active. -->
+                <Border x:Name="ActiveProjectPill"
+                        IsVisible="False"
+                        IsHitTestVisible="False"
+                        Width="3"
+                        Height="22"
+                        CornerRadius="0,3,3,0"
+                        HorizontalAlignment="Left"
+                        VerticalAlignment="Top"
+                        Background="{arc:ArcDesignTokenResource Accent}" />
+                <StackPanel Spacing="{DynamicResource OctopusRailSpacing}" Margin="{DynamicResource OctopusRailMargin}">
+                    <!-- Squares of projects in no group, then the group folders (ProjectRailViewModel.Entries). -->
+                    <ItemsControl ItemsSource="{Binding Entries}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <StackPanel Spacing="{DynamicResource OctopusRailSpacing}" />
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.DataTemplates>
+                            <DataTemplate x:DataType="vm:ProjectChipViewModel">
+                                <vm:ProjectChipView />
+                            </DataTemplate>
+                            <DataTemplate x:DataType="vm:ProjectGroupViewModel">
+                                <vm:ProjectGroupView />
+                            </DataTemplate>
+                        </ItemsControl.DataTemplates>
+                    </ItemsControl>
+                    <arc:Button Classes="icon" Variant="Ghost" HorizontalAlignment="Center"
+                                Command="{Binding NewProjectCommand}"
+                                AutomationProperties.Name="{l:AppLangResource NewProject}"
+                                arc:Tooltip.Tip="{l:AppLangResource NewProject}" arc:Tooltip.Side="Right">
+                        <lucide:LucideIcon Kind="Plus" Size="{DynamicResource OctopusTopIconSize}" />
+                    </arc:Button>
+                </StackPanel>
+            </Panel>
+        </ScrollViewer>
         <!-- Bottom utility dock (Scheme D): "..." hover drawer (hidden projects + Plugin Marketplace) + pinned Marketplace + Settings -->
         <StackPanel Grid.Row="2" ZIndex="20" HorizontalAlignment="Center" Spacing="4"
                     Margin="0,4,0,8" ClipToBounds="False">
@@ -263,14 +295,15 @@
                                      IsHitTestVisible="False"
                                      HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,3,3,0"
                                      Fill="{arc:ArcDesignTokenResource Accent}" />
-                            <!-- Working spinner when a hidden project is actively running -->
+                            <!-- Calm orbital loading arc when a hidden project is actively running -->
                             <Border IsVisible="{Binding ShowHiddenWorking}"
                                     IsHitTestVisible="False"
                                     Width="12" Height="12" CornerRadius="6"
                                     HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,1,1,0"
                                     Background="{arc:ArcDesignTokenResource SurfaceMuted}">
-                                <arc:ArcSpinner Width="8" Height="8" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                                Foreground="{arc:ArcDesignTokenResource Accent}" />
+                                <common:CalmActivityIndicator Mode="Ring" Width="9" Height="9"
+                                                              HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                              Foreground="{arc:ArcDesignTokenResource Accent}" />
                             </Border>
                             <!-- Quiet count pill when hidden projects are tucked inside -->
                             <Border IsVisible="{Binding ShowOverflowHiddenCount}"
@@ -297,10 +330,11 @@
                                         HorizontalAlignment="Center"
                                         RenderTransformOrigin="0.5,1">
                                 <!-- Hidden project squares (clickable to open; right-click to unhide) -->
-                                <ScrollViewer IsVisible="{Binding HasHiddenProjects}"
+                                <ScrollViewer x:Name="HiddenProjectsScrollViewer"
+                                              IsVisible="{Binding HasHiddenProjects}"
                                               MaxHeight="210"
                                               HorizontalScrollBarVisibility="Disabled"
-                                              VerticalScrollBarVisibility="Auto">
+                                              VerticalScrollBarVisibility="Hidden">
                                     <ItemsControl ItemsSource="{Binding HiddenChips}">
                                         <ItemsControl.ItemsPanel>
                                             <ItemsPanelTemplate>
@@ -408,5 +442,12 @@
                 <lucide:LucideIcon Kind="Settings" Size="{DynamicResource OctopusTopIconSize}" />
             </arc:Button>
         </StackPanel>
+
+        <!-- Polite live region for screen-reader status and keyboard-reorder announcements. -->
+        <TextBlock x:Name="LiveAnnouncementText"
+                   Width="0" Height="0" Opacity="0" IsHitTestVisible="False" Focusable="False"
+                   Text="{Binding LiveAnnouncement}"
+                   AutomationProperties.Name="{Binding LiveAnnouncement}"
+                   AutomationProperties.LiveSetting="Polite" />
     </Grid>
 </UserControl>

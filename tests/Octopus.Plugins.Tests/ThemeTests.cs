@@ -29,6 +29,77 @@ public class ThemeReaderTests
         }
         """;
 
+    private static ThemeReader.Result ReadMascot(string fields)
+    {
+        var path = Path.Combine(Path.GetTempPath(), "octopus-theme-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            File.WriteAllText(path, "{\"effects\":{\"mascot\":{" + fields + "}}}");
+            return ThemeReader.ReadFile(path);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void Mascot_defaults_and_relative_path_are_preserved()
+    {
+        var result = ReadMascot("\"lottie\":\"assets/pet.json\"");
+        Assert.Empty(result.Issues);
+        Assert.Equal(new MascotEffect("assets/pet.json"), result.Theme!.Effects!.Mascot);
+    }
+
+    [Fact]
+    public void Mascot_fields_are_normalized_and_clamped()
+    {
+        var result = ReadMascot("\"lottie\":\"pet.json\",\"size\":120,\"tint\":\"#abcdef80\",\"placement\":\"composer-top-left\",\"idleSpeed\":-1,\"workingSpeed\":9,\"opacity\":2");
+        Assert.Equal(new MascotEffect("pet.json", 96, "#ABCDEF80", "composer-top-left", 0, 4, 1), result.Theme!.Effects!.Mascot);
+        Assert.Equal(4, result.Issues.Count);
+        var lower = ReadMascot("\"lottie\":\"pet.json\",\"size\":1,\"workingSpeed\":-1,\"idleSpeed\":9,\"opacity\":-1");
+        Assert.Equal(new MascotEffect("pet.json", 24, null, "composer-top-right", 4, 0, 0), lower.Theme!.Effects!.Mascot);
+    }
+
+    [Fact]
+    public void Mascot_unknown_placement_and_invalid_values_fall_back()
+    {
+        var result = ReadMascot("\"lottie\":\"pet.json\",\"placement\":\"elsewhere\",\"tint\":\"red\",\"size\":\"large\",\"unknown\":true");
+        Assert.Equal(new MascotEffect("pet.json"), result.Theme!.Effects!.Mascot);
+        Assert.Equal(4, result.Issues.Count);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("\"lottie\":\"\"")]
+    [InlineData("\"lottie\":\"pet.png\"")]
+    [InlineData("\"lottie\":\"/tmp/pet.json\"")]
+    public void Mascot_invalid_or_missing_lottie_is_ignored(string fields)
+    {
+        var result = ReadMascot(fields);
+        Assert.Null(result.Theme!.Effects);
+        Assert.NotEmpty(result.Issues);
+    }
+
+    [Fact]
+    public void Mascot_is_ignored_in_json_overrides_without_losing_other_effects()
+    {
+        var result = ThemeReader.Parse("""{"effects":{"hudCorners":true,"mascot":{"lottie":"pet.json"}}}""");
+        Assert.True(result.Theme!.Effects!.HudCorners);
+        Assert.Null(result.Theme.Effects.Mascot);
+        Assert.Contains(result.Issues, i => i.Message.Contains("directory", StringComparison.Ordinal));
+        Assert.Null(ThemeReader.Parse("{}").Theme!.Effects);
+        Assert.Null(ThemeReader.Parse(TokyoNight).Theme!.Effects);
+    }
+
+    [Fact]
+    public void Composing_other_effects_preserves_mascot()
+    {
+        var theme = ReadMascot("\"lottie\":\"pet.json\"").Theme!;
+        var overlay = new ThemeDefinition { Effects = new ThemeEffects(HudCorners: true, Glass: new GlassEffect()) };
+        var composed = ThemeComposer.Compose(ThemeAppearance.Dark, theme, UserAppearance.FollowTheme, [overlay]);
+        Assert.Equal(theme.Effects!.Mascot, composed.Effects!.Mascot);
+        Assert.True(composed.Effects.HudCorners);
+        Assert.NotNull(composed.Effects.Glass);
+    }
+
     [Fact]
     public void Reads_every_section_and_normalizes_colors()
     {

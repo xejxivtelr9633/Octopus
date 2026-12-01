@@ -158,6 +158,83 @@ public sealed class AccountSignInTests
     }
 
     [AvaloniaFact]
+    public async Task Picture_is_chosen_uploaded_shown_and_removed_from_the_account_menu()
+    {
+        await using var relay = new FakeRelay();
+        var access = AppHost.Get<RelayAccess>();
+        access.PollInterval = TimeSpan.FromMilliseconds(30);
+        var picker = new FakePickerService();
+        using var vm = new AccountViewModel(AppHost.Get<ISettingsStore>(), access, AppHost.Get<RemoteHostRuntime>(), new RecordingNavigator(), new RecordingOpener(), pickers: picker);
+        vm.ActivateCapsuleCommand.Execute(null);
+        vm.ToggleCustomServerCommand.Execute(null);
+        vm.CustomServerUrl = relay.Url;
+        vm.StartSignInCommand.Execute(null);
+        await Until(() => vm.UserCode is not null, "device code is displayed");
+        Assert.True(relay.Approve(vm.UserCode!));
+        await Wait(vm.SignInTask);
+        Assert.True(vm.IsSignedIn);
+
+        // No picture yet: the logo shows, and there is nothing to remove.
+        Assert.False(vm.HasAvatar);
+        Assert.True(vm.ShowLogoAvatar);
+        Assert.False(vm.IsUploadedAvatar);
+        Assert.False(vm.CanRemoveAvatar);
+
+        var dir = Directory.CreateTempSubdirectory("octopus-avatar-").FullName;
+        try
+        {
+            // A picture is chosen in the system picker and sent; its address replaces the logo at once.
+            var png = Path.Combine(dir, "me.png");
+            await File.WriteAllBytesAsync(png, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4]);
+            picker.Image = png;
+            await Wait(vm.ChangeAvatarCommand.ExecuteAsync(null));
+            Assert.Null(vm.AvatarError);
+            Assert.False(vm.AvatarBusy);
+            Assert.True(vm.IsUploadedAvatar);
+            Assert.True(vm.CanRemoveAvatar);
+            Assert.StartsWith(relay.Url + "/api/avatars/", access.Account!.AvatarUrl);
+            Assert.NotNull(relay.AvatarOf("ada"));
+
+            // Over 2 MB: turned down on this computer, nothing is sent and nothing changes.
+            var before = relay.AvatarOf("ada");
+            var big = Path.Combine(dir, "big.png");
+            await File.WriteAllBytesAsync(big, new byte[2 * 1024 * 1024 + 1]);
+            picker.Image = big;
+            await Wait(vm.ChangeAvatarCommand.ExecuteAsync(null));
+            Assert.True(vm.HasAvatarError);
+            Assert.Contains("2 MB", vm.AvatarError);
+            Assert.Equal(before, relay.AvatarOf("ada"));
+
+            // Not a picture: the relay's refusal is shown in words; a later good pick clears the message.
+            var text = Path.Combine(dir, "note.png");
+            await File.WriteAllTextAsync(text, "just some text, not a picture");
+            picker.Image = text;
+            await Wait(vm.ChangeAvatarCommand.ExecuteAsync(null));
+            Assert.True(vm.HasAvatarError);
+            Assert.Equal(before, relay.AvatarOf("ada"));
+            picker.Image = png;
+            await Wait(vm.ChangeAvatarCommand.ExecuteAsync(null));
+            Assert.False(vm.HasAvatarError);
+
+            // Cancelling the picker changes nothing.
+            var kept = relay.AvatarOf("ada");
+            picker.Image = null;
+            await Wait(vm.ChangeAvatarCommand.ExecuteAsync(null));
+            Assert.Equal(kept, relay.AvatarOf("ada"));
+
+            await Wait(vm.RemoveAvatarCommand.ExecuteAsync(null));
+            Assert.False(vm.IsUploadedAvatar);
+            Assert.Null(relay.AvatarOf("ada"));
+            Assert.Null(access.Account!.AvatarUrl);
+            Assert.True(vm.ShowLogoAvatar);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [AvaloniaFact]
     public void Shell_hosts_account_capsule_and_escape_closes_sign_in_modal()
     {
         var window = new MainWindow();

@@ -1,3 +1,4 @@
+using Octopus.Core.Agents;
 using System.Net;
 using System.Text;
 using Octopus.Platform;
@@ -57,6 +58,25 @@ public sealed class HermesModelDiscoveryTests
         Assert.Same(first, second);
         Assert.Equal(1, runner.Calls);
         Assert.Equal(1, queries);
+    }
+
+    [Theory]
+    [InlineData("available", "adapter-model")]
+    [InlineData("empty", "configured-model")]
+    [InlineData("unsupported", "configured-model")]
+    public async Task Acp_catalog_is_authoritative_and_older_adapters_use_the_selected_profile(string acpResult, string expected)
+    {
+        using var temp = new TempDir();
+        File.WriteAllText(Path.Combine(temp.Path, "config.yaml"), "model: {default: configured-model}");
+        var runner = new FakeRunner((_, _, _) => throw new InvalidOperationException("The selected profile already has its config path."));
+        var acp = new TestAcpDiscovery(acpResult);
+        var discovery = new ModelDiscovery(runner, new FakeLoginEnvironment(), acp: acp);
+        var models = await discovery.DiscoverAsync(Builtins.Get("hermes"), "hermes",
+            cancellationToken: TestContext.Current.CancellationToken,
+            environmentOverrides: new Dictionary<string, string> { ["HERMES_HOME"] = temp.Path });
+        Assert.Equal(1, acp.Calls);
+        Assert.Equal(expected, Assert.Single(models).Id);
+        Assert.Empty(runner.Calls);
     }
 
     [Fact]
@@ -218,6 +238,17 @@ public sealed class HermesModelDiscoveryTests
     }
 
     private static HttpResponseMessage Json(string body) => new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+    private sealed class TestAcpDiscovery(string result) : IAcpModelDiscovery
+    {
+        public int Calls { get; private set; }
+        public Task<IReadOnlyList<AgentOption>> DiscoverAsync(AgentDefinition definition, string executable,
+            IReadOnlyDictionary<string, string> environment, CancellationToken cancellationToken)
+        {
+            Calls++;
+            if (result == "unsupported") throw new NotSupportedException("The adapter does not support model discovery.");
+            return Task.FromResult<IReadOnlyList<AgentOption>>(result == "available" ? [new AgentOption { Id = "adapter-model" }] : []);
+        }
+    }
     private sealed class PathRunner(Func<string, IEnumerable<string>, TimeSpan?, ProcessResult> run) : IProcessRunner
     {
         public int Calls { get; private set; }

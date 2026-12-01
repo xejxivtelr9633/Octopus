@@ -380,6 +380,48 @@ public class AgentGuiTests
         }
     }
 
+    [AvaloniaFact, FreshApp]
+    public async Task Agent_gui_header_badge_shows_acp_v2_after_protocol_v2_negotiation()
+    {
+        var tempDir = Directory.CreateTempSubdirectory("octopus-acp-badge-").FullName;
+        var window = default(Window);
+        try
+        {
+            var fakeFactory = AppHost.Get<FakeAcpSessionFactory>();
+            fakeFactory.ConfigureNext = session =>
+            {
+                session.Initialized = new AcpInitializeResult
+                {
+                    ProtocolVersion = 2,
+                    AgentCapabilities = new() { PromptCapabilities = new() { Image = true } },
+                };
+            };
+
+            var settings = AppHost.Get<ISettingsStore>();
+            settings.Update(s => s.Agents.DefaultSurface = AgentSurface.Gui);
+            var projects = AppHost.Get<IProjectService>();
+            var project = projects.AddProject(tempDir, "acp-badge-test");
+            var item = AppHost.Get<IItemOpener>().OpenAgent("opencode")!;
+            var view = Assert.IsType<AgentGuiTabView>(AppHost.Get<ITabContentRegistry>().GetOrCreate(project, item));
+            var vm = Assert.IsType<AgentGuiTabViewModel>(view.DataContext);
+
+            Assert.Equal("ACP", vm.AcpProtocolBadgeText);
+            window = new Window { Width = 900, Height = 620, Content = view };
+            window.Show();
+            await WaitUntilAsync(() => vm.State == AgentGuiState.Ready);
+
+            Assert.Equal("ACP v2", vm.AcpProtocolBadgeText);
+            await view.CloseAsync();
+            vm.Dispose();
+        }
+        finally
+        {
+            window?.Close();
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            try { Directory.Delete(tempDir, true); } catch (IOException) { }
+        }
+    }
+
     [AvaloniaFact]
     public async Task StyleA_agent_gui_streams_thought_diff_markdown_permission_question_and_adapts_composer_per_agent()
     {
@@ -803,13 +845,18 @@ public class AgentGuiTests
             Assert.False(lastAssistant.IsWorkExpanded);
             Assert.Null(lastAssistant.ExpandedWorkSteps);
 
-            // Usage cost formatting & NewSession reset.
+            // Usage cost formatting & NewSession reset (current context stays separate from cumulative session cost).
             fakeFactory.Created[^1].Emit(new AcpUsageEvent(new AcpContextUsage { Used = 8000, Size = 100000, CostAmount = 0.04, CostCurrency = "USD" }));
-            await WaitUntilAsync(() => vm.ContextUsageText.Contains("$0.04"));
+            await WaitUntilAsync(() => vm.ContextUsageText.Contains("8k") && vm.SessionStatsText.Contains("$0.04"));
+            Assert.DoesNotContain("$0.04", vm.ContextUsageText);
+            Assert.True(vm.HasUsageStats);
+            Assert.Equal(vm.ContextUsageText, vm.UsageStatsText);
 
             await vm.NewSessionAsync();
             Assert.Empty(vm.Timeline);
             Assert.False(vm.HasContextUsage);
+            Assert.False(vm.HasSessionStats);
+            Assert.False(vm.HasUsageStats);
         }
         finally
         {
@@ -3633,6 +3680,55 @@ public class AgentGuiTests
     }
 
     [AvaloniaFact, FreshApp]
+    public async Task Bot_home_acp_session_id_is_persisted_and_reused_on_reconnect()
+    {
+        var bots = AppHost.Get<IBotService>();
+        var bot = bots.CreateBot(new NewBotRequest("SessionHome", "opencode", "#2f9e63", null, null));
+        var project = bots.GetBackingProject(bots.Bots.Single(b => b.Id == bot.Id));
+        var item = project.Items.Single(i => i.Id == bot.HomeChatId);
+        item.Surface = AgentSurface.Gui;
+        var tabs = AppHost.Get<ITabContentRegistry>();
+        var factory = AppHost.Get<FakeAcpSessionFactory>();
+        var vm = Assert.IsType<AgentGuiTabViewModel>(tabs.GetOrCreate(project, item).DataContext);
+
+        var firstResume = "unset";
+        factory.ConfigureNext = session =>
+        {
+            session.SessionId = "bot-home-acp-session";
+            session.StartHandler = (_, resumeId) => firstResume = resumeId;
+        };
+
+        try
+        {
+            await vm.ConnectAsync();
+            Assert.Equal(AgentGuiState.Ready, vm.State);
+            Assert.Null(firstResume);
+            Assert.Equal("bot-home-acp-session", item.AcpSessionId);
+
+            var storedChat = bots.Bots.Single(b => b.Id == bot.Id).Chats.Single(c => c.Id == bot.HomeChatId);
+            Assert.Equal("bot-home-acp-session", storedChat.AcpSessionId);
+
+            var secondResume = "unset";
+            factory.ConfigureNext = session =>
+            {
+                session.SessionId = "bot-home-acp-session";
+                session.StartHandler = (_, resumeId) => secondResume = resumeId;
+            };
+            await vm.ConnectAsync();
+
+            Assert.Equal(AgentGuiState.Ready, vm.State);
+            Assert.Equal(2, factory.Created.Count);
+            Assert.Equal("bot-home-acp-session", secondResume);
+        }
+        finally
+        {
+            factory.ConfigureNext = null;
+            vm.Dispose();
+            await tabs.ReleaseAsync(item.Id);
+        }
+    }
+
+    [AvaloniaFact, FreshApp]
     public async Task Current_reconnect_delayed_authentication_updates_tab() =>
         await AssertCurrentDelayedFailureAsync(auth: true);
 
@@ -3679,6 +3775,126 @@ public class AgentGuiTests
             finish.TrySetResult();
             vm.Dispose();
             await tabs.ReleaseAsync(item.Id);
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SessionHistory_SupportsCursorPaginationDeduplicationRefreshAndErrorRetry()
+    {
+        var projects = AppHost.Get<IProjectService>();
+        var opener = AppHost.Get<IItemOpener>();
+        var tabs = AppHost.Get<ITabContentRegistry>();
+        var fakeFactory = AppHost.Get<FakeAcpSessionFactory>();
+
+        var dir = Directory.CreateTempSubdirectory("octopus-acp-page-").FullName;
+        var proj = projects.AddProject(dir, "Paginated");
+
+        var callLog = new List<(string? Cwd, string? Cursor)>();
+        var failCursor = true;
+        var mode = "paginated";
+
+        fakeFactory.ConfigureNext = session =>
+        {
+            session.Initialized = new AcpInitializeResult
+            {
+                ProtocolVersion = 2,
+                AgentCapabilities = new()
+                {
+                    SessionCapabilities = new() { SupportsList = true },
+                },
+            };
+            session.ListSessionsHandler = (_, cwd, cursor, _) =>
+            {
+                callLog.Add((cwd, cursor));
+                if (mode == "null-cursor")
+                {
+                    return Task.FromResult(new AcpSessionListResult
+                    {
+                        Sessions = [new AcpSessionInfo { SessionId = "s-single", Title = "Single", Cwd = cwd }],
+                        NextCursor = null,
+                    });
+                }
+                if (cursor is null)
+                {
+                    return Task.FromResult(new AcpSessionListResult
+                    {
+                        Sessions =
+                        [
+                            new AcpSessionInfo { SessionId = "s-1", Title = "First", Cwd = cwd },
+                            new AcpSessionInfo { SessionId = "s-2", Title = "Second", Cwd = cwd },
+                        ],
+                        NextCursor = "cur-2",
+                    });
+                }
+                if (cursor == "cur-2")
+                {
+                    if (failCursor) throw new InvalidOperationException("Temporary list error");
+                    return Task.FromResult(new AcpSessionListResult
+                    {
+                        Sessions =
+                        [
+                            new AcpSessionInfo { SessionId = "s-2", Title = "Second Duplicate", Cwd = cwd },
+                            new AcpSessionInfo { SessionId = "s-3", Title = "Third", Cwd = cwd },
+                        ],
+                        NextCursor = null,
+                    });
+                }
+                return Task.FromResult(new AcpSessionListResult());
+            };
+        };
+
+        var item = opener.OpenAgent("opencode", new AgentLaunchOptions { Surface = AgentSurface.Gui })!;
+        var view = Assert.IsType<AgentGuiTabView>(tabs.GetOrCreate(proj, item));
+        var vm = Assert.IsType<AgentGuiTabViewModel>(view.DataContext);
+        var window = new Window { Width = 1000, Height = 700, Content = view };
+        window.Show();
+        try
+        {
+            await WaitUntilAsync(() => vm.State == AgentGuiState.Ready);
+            Assert.True(vm.CanListSessions);
+
+            // 1. Initial refresh fetches page 1 and exposes NextCursor / LoadMore.
+            await vm.RefreshSessionHistoryAsync();
+            Assert.Equal(["s-1", "s-2"], vm.RemoteSessions.Select(s => s.SessionId).ToArray());
+            Assert.Equal("cur-2", vm.SessionHistoryNextCursor);
+            Assert.True(vm.HasMoreSessionHistory);
+            Assert.True(vm.CanLoadMoreSessionHistory);
+
+            // 2. LoadMore error preserves existing entries, keeps cursor, and exposes Retry.
+            await vm.LoadMoreSessionHistoryAsync();
+            Assert.Equal(["s-1", "s-2"], vm.RemoteSessions.Select(s => s.SessionId).ToArray());
+            Assert.True(vm.HasSessionHistoryError);
+            Assert.Contains("Temporary list error", vm.SessionHistoryError);
+            Assert.Equal("cur-2", vm.SessionHistoryNextCursor);
+
+            // 3. Retry succeeds, preserves WorkingDirectory filter, appends & deduplicates by SessionId, clears NextCursor.
+            failCursor = false;
+            await vm.RetrySessionHistoryCommand.ExecuteAsync(null);
+            Assert.False(vm.HasSessionHistoryError);
+            Assert.Equal(["s-1", "s-2", "s-3"], vm.RemoteSessions.Select(s => s.SessionId).ToArray());
+            Assert.False(vm.HasMoreSessionHistory);
+            Assert.Null(vm.SessionHistoryNextCursor);
+            Assert.All(callLog, c => Assert.Equal(dir, c.Cwd));
+            Assert.Equal(new string?[] { null, "cur-2", "cur-2" }, callLog.Select(c => c.Cursor).ToArray());
+
+            // 4. Full refresh resets cursor and reloads from page 1.
+            await vm.RefreshSessionHistoryAsync();
+            Assert.Equal(["s-1", "s-2"], vm.RemoteSessions.Select(s => s.SessionId).ToArray());
+            Assert.Equal("cur-2", vm.SessionHistoryNextCursor);
+            Assert.True(vm.HasMoreSessionHistory);
+
+            // 5. Null-cursor agents keep working with HasMoreSessionHistory == false.
+            mode = "null-cursor";
+            await vm.RefreshSessionHistoryAsync();
+            Assert.Equal(["s-single"], vm.RemoteSessions.Select(s => s.SessionId).ToArray());
+            Assert.False(vm.HasMoreSessionHistory);
+        }
+        finally
+        {
+            window.Close();
+            vm.Dispose();
+            await tabs.ReleaseAsync(item.Id);
+            try { Directory.Delete(dir, true); } catch (IOException) { }
         }
     }
 

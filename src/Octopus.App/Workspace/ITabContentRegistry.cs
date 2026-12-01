@@ -22,6 +22,11 @@ public interface ITabContentRegistry
     /// </summary>
     IReadOnlyList<AgentGui.AgentGuiTabViewModel> GetOpenAgentGuis() => [];
     /// <summary>
+    /// Starts a local/sandbox GUI agent session without instantiating its XAML view tree when the tab is not yet visible.
+    /// Returns true if the item is a GUI agent and its view model is now started (either attached or detached).
+    /// </summary>
+    bool TryEnsureAgentGuiStartedHeadless(Project project, ProjectItem item) => false;
+    /// <summary>
     /// The item's tab was closed but the item keeps running: lets go of what only draws it and keeps what runs it.
     /// <see cref="GetOrCreate"/> gives it a control again; <see cref="ReleaseAsync"/> still ends it.
     /// </summary>

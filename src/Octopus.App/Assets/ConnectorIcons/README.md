@@ -10,7 +10,7 @@ Built-in authentic product brand icons (`connector-icons.json`) for the Bot Conn
 - `google`, `yunxiao` (Alibaba Cloud): `@lobehub/icons-static-svg` (MIT)
 - `dingtalk`: Ant Design Icons (`ant-design:dingtalk`, MIT)
 - `context7`: `upstash/context7` (`public/context7-icon-green.svg`, MIT)
-- `feishu`, `tencentdocs`, `amap`, `baidumap`, `tencentmap`: crafted official-style multi-path 24x24 SVGs using standard `M/L/C/Z` path geometry for NativeAOT-safe Avalonia rendering
+- `feishu`, `tencentdocs`, `amap`, `baidumap`, `tencentmap`, `luckin`: crafted official-style multi-path 24x24 SVGs using standard `M/L/C/Z` path geometry for NativeAOT-safe Avalonia rendering
 
 ## Format
 

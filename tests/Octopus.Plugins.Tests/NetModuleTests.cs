@@ -126,6 +126,144 @@ public sealed class NetModuleTests
         Assert.Equal("{\"ok\":true}", decoded);
     }
 
+    [Theory]
+    [InlineData("127.0.0.1")]
+    [InlineData("::1")]
+    [InlineData("10.0.0.1")]
+    [InlineData("169.254.169.254")]
+    public async Task Localhost_grant_does_not_allow_other_granted_domain_resolving_to_internal_ip(string resolvedIp)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var resolved = IPAddress.Parse(resolvedIp);
+        using var module = new NetModule(
+            new BypassAllProxy(),
+            (host, _) => Task.FromResult(
+                host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+                    ? [IPAddress.Loopback]
+                    : new[] { resolved }));
+
+        var ex = await Assert.ThrowsAsync<PluginApiException>(() =>
+            module.FetchCoreAsync(
+                "acme.test",
+                ["localhost", "internal.example.test"],
+                "https://internal.example.test/",
+                "GET",
+                null,
+                null,
+                ct));
+
+        Assert.Equal("Io", ex.Code);
+        Assert.Contains("internal addresses", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Localhost_still_works_when_granted_alongside_other_domains_while_other_domain_is_blocked_on_loopback()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(ct);
+            using var stream = client.GetStream();
+            using var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true);
+            while (!string.IsNullOrEmpty(await reader.ReadLineAsync(ct))) { }
+            var body = "{\"ok\":true}"u8.ToArray();
+            var header = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+            await stream.WriteAsync(header, ct);
+            await stream.WriteAsync(body, ct);
+        }, ct);
+
+        using var module = new NetModule(
+            new BypassAllProxy(),
+            (_, _) => Task.FromResult(new[] { IPAddress.Loopback }));
+
+        string[] grants = ["localhost", "internal.example.test"];
+
+        var blockedEx = await Assert.ThrowsAsync<PluginApiException>(() =>
+            module.FetchCoreAsync("acme.test", grants, $"https://internal.example.test:{port}/secret", "GET", null, null, ct));
+        Assert.Equal("Io", blockedEx.Code);
+        Assert.Contains("internal addresses", blockedEx.Message, StringComparison.OrdinalIgnoreCase);
+
+        var reply = await module.FetchCoreAsync("acme.test", grants, $"http://localhost:{port}/ping", "GET", null, null, ct);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        var json = JsonNode.Parse(reply.Json)!.AsObject();
+        Assert.Equal(200, json["status"]!.GetValue<int>());
+    }
+
+    [Theory]
+    [InlineData("https://169.254.169.254/latest/meta-data/", "169.254.169.254")]
+    [InlineData("https://10.0.0.1/", "10.0.0.1")]
+    [InlineData("https://192.168.1.1/", "192.168.1.1")]
+    public async Task Localhost_grant_still_blocks_other_internal_ip_literals(string url, string grantedIp)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var module = new NetModule(new BypassAllProxy());
+
+        var ex = await Assert.ThrowsAsync<PluginApiException>(() =>
+            module.FetchCoreAsync("acme.test", ["localhost", grantedIp], url, "GET", null, null, ct));
+
+        Assert.Equal("Io", ex.Code);
+        Assert.Contains("internal addresses", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Localhost_grant_still_blocks_non_loopback_private_ip_returned_for_localhost()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var module = new NetModule(
+            new BypassAllProxy(),
+            (_, _) => Task.FromResult(new[] { IPAddress.Parse("169.254.169.254") }));
+
+        var ex = await Assert.ThrowsAsync<PluginApiException>(() =>
+            module.FetchCoreAsync("acme.test", ["localhost"], "https://localhost/", "GET", null, null, ct));
+
+        Assert.Equal("Io", ex.Code);
+        Assert.Contains("internal addresses", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Redirect_from_localhost_to_other_granted_domain_resolving_to_loopback_is_blocked()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(ct);
+            using var stream = client.GetStream();
+            using var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true);
+            while (!string.IsNullOrEmpty(await reader.ReadLineAsync(ct))) { }
+            var reply = Encoding.ASCII.GetBytes(
+                $"HTTP/1.1 302 Found\r\nLocation: https://internal.example.test:{port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            await stream.WriteAsync(reply, ct);
+        }, ct);
+
+        using var module = new NetModule(
+            new BypassAllProxy(),
+            (_, _) => Task.FromResult(new[] { IPAddress.Loopback }));
+
+        var ex = await Assert.ThrowsAsync<PluginApiException>(() =>
+            module.FetchCoreAsync(
+                "acme.test",
+                ["localhost", "internal.example.test"],
+                $"http://localhost:{port}/redirect",
+                "GET",
+                null,
+                null,
+                ct));
+
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        Assert.Equal("Io", ex.Code);
+        Assert.Contains("internal addresses", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
     [Fact]
     public void IsConfiguredProxy_matches_ipv4_ipv6_and_socks_endpoints_and_respects_bypass()
     {

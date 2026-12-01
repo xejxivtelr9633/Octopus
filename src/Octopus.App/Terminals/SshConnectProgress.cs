@@ -49,18 +49,19 @@ public sealed partial class SshConnectProgress : ObservableObject, IDisposable
 
     private readonly string _host;
     private readonly string _logPath;
-    /// <summary>Fires on a thread-pool thread; each tick is posted to the UI thread, where the log is read.</summary>
+    /// <summary>Fires on a thread-pool thread; reads log bytes off the UI thread and posts only parsed lines.</summary>
     private readonly Timer _timer;
+    private readonly Lock _ioGate = new();
     private long _offset;
     private string _partial = "";
     private SshStage? _reached;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public SshConnectProgress(string host, string logPath)
     {
         _host = host;
         _logPath = logPath;
-        _timer = new Timer(_ => Dispatcher.UIThread.Post(Read), null, Timeout.Infinite, Timeout.Infinite);
+        _timer = new Timer(_ => PollLogBackground(), null, Timeout.Infinite, Timeout.Infinite);
         Steps.Add(new SshConnectStep(SshStage.Connecting, AppLangResources.Get(AppLangResourceKind.TerminalConnectStepConnect)));
         Steps.Add(new SshConnectStep(SshStage.Negotiating, AppLangResources.Get(AppLangResourceKind.TerminalConnectStepNegotiate)));
         Steps.Add(new SshConnectStep(SshStage.CheckingHostKey, AppLangResources.Get(AppLangResourceKind.TerminalConnectStepHostKey)));
@@ -129,33 +130,60 @@ public sealed partial class SshConnectProgress : ObservableObject, IDisposable
 
     private void StopTimer() => _timer.Change(Timeout.Infinite, Timeout.Infinite);
 
+    private void PollLogBackground()
+    {
+        var lines = ReadPendingLines();
+        if (lines is not { Length: > 0 } || _disposed) return;
+        Dispatcher.UIThread.Post(() => ApplyLines(lines));
+    }
+
     /// <summary>Reads what ssh wrote since the last read. A log that was emptied for a new run is read from its start.</summary>
     private void Read()
     {
-        if (_disposed) return;
-        try
+        var lines = ReadPendingLines();
+        if (lines is { Length: > 0 })
         {
-            using var file = new FileStream(_logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            if (file.Length < _offset)
+            ApplyLines(lines);
+        }
+    }
+
+    private string[]? ReadPendingLines()
+    {
+        if (_disposed) return null;
+        lock (_ioGate)
+        {
+            if (_disposed) return null;
+            try
             {
-                _offset = 0;
-                _partial = "";
+                using var file = new FileStream(_logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (file.Length < _offset)
+                {
+                    _offset = 0;
+                    _partial = "";
+                }
+                var count = file.Length - _offset;
+                if (count <= 0) return null;
+                var buffer = new byte[count];
+                file.Seek(_offset, SeekOrigin.Begin);
+                file.ReadExactly(buffer);
+                _offset = file.Length;
+                var text = _partial + Encoding.UTF8.GetString(buffer);
+                var lines = text.Split('\n');
+                _partial = lines[^1];
+                return lines.Length > 1 ? lines[..^1] : null;
             }
-            var count = file.Length - _offset;
-            if (count <= 0) return;
-            var buffer = new byte[count];
-            file.Seek(_offset, SeekOrigin.Begin);
-            file.ReadExactly(buffer);
-            _offset = file.Length;
-            var text = _partial + Encoding.UTF8.GetString(buffer);
-            var lines = text.Split('\n');
-            _partial = lines[^1];
-            foreach (var line in lines[..^1]) ApplyLine(line.TrimEnd('\r'));
+            catch (IOException)
+            {
+                // The log is not there yet (ssh has not started): the next read finds it.
+                return null;
+            }
         }
-        catch (IOException)
-        {
-            // The log is not there yet (ssh has not started): the next read finds it.
-        }
+    }
+
+    private void ApplyLines(string[] lines)
+    {
+        if (_disposed) return;
+        foreach (var line in lines) ApplyLine(line.TrimEnd('\r'));
     }
 
     private void ApplyLine(string line)

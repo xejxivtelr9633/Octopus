@@ -1,3 +1,4 @@
+using System.Text;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Octopus.Acp.Protocol;
@@ -181,6 +182,51 @@ public class WorkbenchLayoutAndTelemetryTests
         Assert.Equal(WorkbenchLayoutPresets.Classic, layout.Preset);
         Assert.True(layout.ShowActivityBar);
         Assert.True(layout.IsStatusBarItemVisible("octopus.session-telemetry.metrics"));
+    }
+
+    [AvaloniaFact, FreshApp]
+    public void ExportLayoutJson_preserves_the_complete_utf8_output()
+    {
+        AppHost.Get<ISettingsStore>().Update(s =>
+        {
+            s.Layout.Preset = WorkbenchLayoutPresets.Custom;
+            s.Layout.ShowActivityBar = false;
+            s.Layout.SidebarMode = SidebarLayoutModes.CodexTree;
+            s.Sidebar.IsCollapsed = true;
+            s.RightPanel.IsOpen = true;
+            s.Layout.ShowStatusBar = false;
+            s.Layout.SidebarSectionOrder = [WorkbenchLayoutService.SectionRecent, WorkbenchLayoutService.SectionProjects, WorkbenchLayoutService.SectionBots];
+            s.Layout.HiddenSidebarSections = [WorkbenchLayoutService.SectionBots];
+            s.Layout.HiddenProjectMenuItems = [WorkbenchLayoutService.ProjectMenuRemove];
+            s.Layout.HiddenStatusBarItems = ["octopus.session-telemetry.metrics"];
+        });
+
+        // Pin the UTF-8 bytes, including property/array order and pretty-print formatting.
+        var expected = """
+            {
+              "preset": "custom",
+              "showActivityBar": false,
+              "sidebarMode": "codex-tree",
+              "showPrimarySidebar": false,
+              "showSecondarySidebar": true,
+              "showStatusBar": false,
+              "sidebarSectionOrder": [
+                "recent",
+                "projects",
+                "bots"
+              ],
+              "hiddenSidebarSections": [
+                "bots"
+              ],
+              "hiddenProjectMenuItems": [
+                "builtin:remove"
+              ],
+              "hiddenStatusBarItems": [
+                "octopus.session-telemetry.metrics"
+              ]
+            }
+            """.ReplaceLineEndings(Environment.NewLine);
+        Assert.Equal(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(AppHost.Get<WorkbenchLayoutService>().ExportLayoutJson()));
     }
 
     [AvaloniaFact, FreshApp]

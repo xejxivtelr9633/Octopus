@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Octopus.Core.Bots;
 using Octopus.Platform;
+using Octopus.Platform.Unix;
 
 namespace Octopus.Storage;
 
@@ -217,7 +218,7 @@ public sealed class JsonBotGroupStore(IAppPaths paths) : IBotGroupStore, IDispos
             {
                 try
                 {
-                    WriteBytesAtomic(_indexPath, indexBytes);
+                    AtomicFile.WriteAllBytes(_indexPath, indexBytes);
                     LastError = null;
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException)
@@ -236,8 +237,8 @@ public sealed class JsonBotGroupStore(IAppPaths paths) : IBotGroupStore, IDispos
                 {
                     try
                     {
-                        Directory.CreateDirectory(_roomsDir);
-                        WriteBytesAtomic(RoomPath(groupId), bytes);
+                        UnixFile.EnsurePrivateDirectory(_roomsDir);
+                        AtomicFile.WriteAllBytes(RoomPath(groupId), bytes);
                         LastError = null;
                     }
                     catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException)
@@ -253,27 +254,6 @@ public sealed class JsonBotGroupStore(IAppPaths paths) : IBotGroupStore, IDispos
                     }
                 }
             }
-        }
-    }
-
-    private static void WriteBytesAtomic(string path, byte[] bytes)
-    {
-        var directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
-        Directory.CreateDirectory(directory);
-        var temp = Path.Combine(directory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
-        try
-        {
-            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 65536))
-            {
-                stream.Write(bytes);
-                stream.Flush(flushToDisk: true);
-            }
-            File.Move(temp, path, overwrite: true);
-        }
-        catch
-        {
-            try { File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-            throw;
         }
     }
 

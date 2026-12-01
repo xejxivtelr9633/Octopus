@@ -1,3 +1,4 @@
+using System.Text;
 using Octopus.Core.Agents;
 using Octopus.Core.Terminals;
 using Octopus.Platform;
@@ -11,6 +12,8 @@ public sealed class TerminalLaunchPlanner(
     ITerminalEnvironment environment,
     IExecutableLocator? locator = null) : ITerminalLaunchPlanner
 {
+    private const string ProtectedEnvironmentVariablePrefix = "OCTOPUS_PROTECTED_ENV_";
+
     /// <inheritdoc />
     public LaunchSpec PlanShell(string? workingDirectory, string? shellPath = null) =>
         PlanShell(workingDirectory, shellPath, enableShellIntegration: false, scriptRoot: null);
@@ -33,15 +36,56 @@ public sealed class TerminalLaunchPlanner(
     }
 
     /// <inheritdoc />
+    public LaunchSpec PlanCommand(
+        string commandLine,
+        string? workingDirectory,
+        IReadOnlyDictionary<string, string>? environmentOverrides = null,
+        string? shellPath = null)
+    {
+        var shell = ResolveShell(shellPath);
+        var resolvedDirectory = ResolveDirectory(workingDirectory);
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var builtEnv = new Dictionary<string, string>(environment.Build(environmentOverrides), comparer);
+        var wrapped = commandBuilder.WrapWorkingDirectory(commandLine, shell.Kind, resolvedDirectory);
+        return new LaunchSpec(
+            shell.Path,
+            shells.GetCommandArguments(shell, wrapped),
+            resolvedDirectory,
+            builtEnv);
+    }
+
+    /// <inheritdoc />
     public LaunchSpec PlanAgent(AgentCommand command, string? workingDirectory, string? shellPath = null)
     {
         var shell = ResolveShell(shellPath);
         var resolvedDirectory = ResolveDirectory(workingDirectory);
         var commandLine = commandBuilder.Build(command.Executable, command.Arguments, shell.Kind);
+        var (builtEnv, wrappedCommandLine, launchedAccountDirectory) = ApplyAgentEnvironment(command, shell, commandLine);
+        // Re-apply the target folder inside the login/interactive shell so /etc/profile (Git Bash), $PROFILE
+        // (PowerShell), ~/.bashrc / ~/.zshrc, or packaged shell launchers cannot leave the agent in C:\Users\...
+        wrappedCommandLine = commandBuilder.WrapWorkingDirectory(wrappedCommandLine, shell.Kind, resolvedDirectory);
+        return new LaunchSpec(
+            shell.Path,
+            shells.GetCommandArguments(shell, wrappedCommandLine),
+            resolvedDirectory,
+            builtEnv,
+            AccountDirectory: launchedAccountDirectory);
+    }
+
+    private (IReadOnlyDictionary<string, string> Environment, string CommandLine, string? AccountDirectory) ApplyAgentEnvironment(
+        AgentCommand command,
+        ShellInfo shell,
+        string commandLine,
+        bool protectShellEnvironmentValues = false)
+    {
         var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         var builtEnv = new Dictionary<string, string>(environment.Build(command.Environment), comparer);
         var unsets = new List<string>(command.UnsetEnvironment ?? []);
         var shellSetEnv = new Dictionary<string, string>(comparer);
+        var useProtectedEnvironmentReferences = protectShellEnvironmentValues && shell.Kind == ShellKind.Posix;
+        var protectedShellSetEnv = useProtectedEnvironmentReferences ? new List<(string Name, string ValueVariable)>() : null;
+        var protectedShellSetIndex = useProtectedEnvironmentReferences ? new Dictionary<string, int>(comparer) : null;
+        var reservedShellTargetNames = new HashSet<string>(command.ForceEnvironment ?? [], comparer);
         string? launchedAccountDirectory = null;
 
         var defaultAccountUnset = false;
@@ -61,10 +105,10 @@ public sealed class TerminalLaunchPlanner(
             defaultAccountHome = HomeOfDirectory(defaultDirectory);
         }
 
+        // Remove from the parent PTY environment AND unset/re-export inside the interactive login shell so ~/.zshrc
+        // or $PROFILE cannot re-inject API keys or overwrite the isolated account directory variable.
         if (unsets.Count > 0)
         {
-            // Remove from the parent PTY environment AND unset/re-export inside the interactive login shell so ~/.zshrc
-            // or $PROFILE cannot re-inject API keys or overwrite the isolated account directory variable.
             var filtered = new Dictionary<string, string>(comparer);
             foreach (var (k, v) in builtEnv) filtered[k] = v;
             foreach (var name in unsets)
@@ -77,13 +121,17 @@ public sealed class TerminalLaunchPlanner(
                 filtered.Remove(name);
             }
             builtEnv = filtered;
+        }
+        var environmentBeforeShellTransfers = new Dictionary<string, string>(builtEnv, comparer);
+        if (unsets.Count > 0)
+        {
             foreach (var (k, v) in FilterCommandLineSafeEnvironment(command.Environment))
             {
                 if (defaultAccountUnset && comparer.Equals(k, command.DefaultAccountEnvironment))
                 {
                     continue;
                 }
-                shellSetEnv[k] = v;
+                SetShellEnvironmentValue(k, v);
             }
         }
         if (command.ForceEnvironment is { Count: > 0 } forced)
@@ -98,7 +146,7 @@ public sealed class TerminalLaunchPlanner(
                     continue;
                 }
                 string? value = null;
-                if (TryGetNonBlank(builtEnv, name, comparer, out var built))
+                if (TryGetNonBlank(environmentBeforeShellTransfers, name, comparer, out var built))
                 {
                     value = built;
                 }
@@ -110,7 +158,7 @@ public sealed class TerminalLaunchPlanner(
                 }
                 if (value is not null)
                 {
-                    shellSetEnv[name] = value;
+                    SetShellEnvironmentValue(name, value);
                 }
             }
         }
@@ -125,26 +173,83 @@ public sealed class TerminalLaunchPlanner(
             foreach (var name in homeNames)
             {
                 builtEnv[name] = defaultAccountHome;
-                shellSetEnv[name] = defaultAccountHome;
+                SetShellEnvironmentValue(name, defaultAccountHome);
             }
         }
-        if (unsets.Count > 0 || shellSetEnv.Count > 0)
+        if (unsets.Count > 0 || shellSetEnv.Count > 0 || protectedShellSetEnv?.Count > 0)
         {
-            commandLine = commandBuilder.WrapEnvironment(
-                commandLine,
-                shell.Kind,
-                unsets.Count > 0 ? unsets : null,
-                shellSetEnv.Count > 0 ? shellSetEnv : null);
+            commandLine = protectedShellSetEnv is not null
+                ? WrapProtectedPosixEnvironment(commandLine, unsets, protectedShellSetEnv)
+                : commandBuilder.WrapEnvironment(
+                    commandLine,
+                    shell.Kind,
+                    unsets.Count > 0 ? unsets : null,
+                    shellSetEnv.Count > 0 ? shellSetEnv : null);
         }
-        // Re-apply the target folder inside the login/interactive shell so /etc/profile (Git Bash), $PROFILE
-        // (PowerShell), ~/.bashrc / ~/.zshrc, or packaged shell launchers cannot leave the agent in C:\Users\...
-        commandLine = commandBuilder.WrapWorkingDirectory(commandLine, shell.Kind, resolvedDirectory);
-        return new LaunchSpec(
-            shell.Path,
-            shells.GetCommandArguments(shell, commandLine),
-            resolvedDirectory,
-            builtEnv,
-            AccountDirectory: launchedAccountDirectory);
+        return (builtEnv, commandLine, launchedAccountDirectory);
+
+        void SetShellEnvironmentValue(string name, string value)
+        {
+            if (protectedShellSetEnv is null || protectedShellSetIndex is null)
+            {
+                shellSetEnv[name] = value;
+                return;
+            }
+            if (!IsValidPosixEnvName(name))
+            {
+                return;
+            }
+            if (protectedShellSetIndex.TryGetValue(name, out var assignmentIndex))
+            {
+                builtEnv[protectedShellSetEnv[assignmentIndex].ValueVariable] = value;
+                return;
+            }
+
+            var suffix = 0;
+            string valueVariable;
+            do
+            {
+                valueVariable = ProtectedEnvironmentVariablePrefix + suffix.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                suffix++;
+            } while (builtEnv.ContainsKey(valueVariable)
+                || unsets.Contains(valueVariable, comparer)
+                || reservedShellTargetNames.Contains(valueVariable));
+            builtEnv[valueVariable] = value;
+            protectedShellSetIndex[name] = protectedShellSetEnv.Count;
+            protectedShellSetEnv.Add((name, valueVariable));
+        }
+    }
+
+    private static string WrapProtectedPosixEnvironment(
+        string commandLine,
+        IReadOnlyList<string> unsetVariables,
+        IReadOnlyList<(string Name, string ValueVariable)> setVariables)
+    {
+        var unsets = unsetVariables.Where(IsValidPosixEnvName).Distinct(StringComparer.Ordinal).ToList();
+        var sets = setVariables
+            .Where(variable => IsValidPosixEnvName(variable.Name) && IsValidPosixEnvName(variable.ValueVariable))
+            .ToList();
+        var builder = new StringBuilder();
+        if (unsets.Count > 0)
+        {
+            builder.Append("unset");
+            foreach (var name in unsets) builder.Append(' ').Append(name);
+            builder.Append("; ");
+        }
+        foreach (var (name, valueVariable) in sets)
+        {
+            builder.Append("export ").Append(name).Append("=\"${").Append(valueVariable).Append("}\"; ");
+        }
+        if (sets.Count > 0)
+        {
+            builder.Append("unset");
+            foreach (var valueVariable in sets.Select(variable => variable.ValueVariable).Distinct(StringComparer.Ordinal))
+            {
+                builder.Append(' ').Append(valueVariable);
+            }
+            builder.Append("; ");
+        }
+        return builder.Append(commandLine).ToString();
     }
 
     private static string? HomeOfDirectory(string directory)
@@ -199,35 +304,23 @@ public sealed class TerminalLaunchPlanner(
         }
 
         var resolvedDirectory = ResolveDirectory(workingDirectory);
-        var builtEnv = environment.Build(attachedCommand.Environment);
         var commandLine = BuildPosixConditionalInvocation(
             attachedCommand,
             detachedCommand,
             expectedExecutablePath,
             detachedUnsetVariables);
-
-        if (attachedCommand.UnsetEnvironment is { Count: > 0 } unsets)
-        {
-            var filtered = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var (k, v) in builtEnv) filtered[k] = v;
-            foreach (var name in unsets)
-            {
-                if (!attachedCommand.Environment.ContainsKey(name))
-                {
-                    filtered.Remove(name);
-                }
-            }
-            builtEnv = filtered;
-            var shellSetEnv = FilterCommandLineSafeEnvironment(attachedCommand.Environment);
-            commandLine = commandBuilder.WrapEnvironment(commandLine, shell.Kind, unsets, shellSetEnv);
-        }
-
-        commandLine = commandBuilder.WrapWorkingDirectory(commandLine, shell.Kind, resolvedDirectory);
+        var (builtEnv, wrappedCommandLine, launchedAccountDirectory) = ApplyAgentEnvironment(
+            attachedCommand,
+            shell,
+            commandLine,
+            protectShellEnvironmentValues: true);
+        wrappedCommandLine = commandBuilder.WrapWorkingDirectory(wrappedCommandLine, shell.Kind, resolvedDirectory);
         return new LaunchSpec(
             shell.Path,
-            shells.GetCommandArguments(shell, commandLine),
+            shells.GetCommandArguments(shell, wrappedCommandLine),
             resolvedDirectory,
-            builtEnv);
+            builtEnv,
+            AccountDirectory: launchedAccountDirectory);
     }
 
     private string BuildPosixConditionalInvocation(

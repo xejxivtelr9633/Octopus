@@ -207,8 +207,11 @@ public sealed class SandboxEgressProxy : IDisposable
             try
             {
                 await using var clientStream = client.GetStream();
-                var rawHeaders = await ReadHeadersAsync(clientStream, ct).ConfigureAwait(false);
-                if (rawHeaders is null) return;
+                using var headerTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                headerTimeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+                var headerResult = await ReadHeadersAsync(clientStream, headerTimeoutCts.Token).ConfigureAwait(false);
+                if (headerResult is null) return;
+                var (rawHeaders, excessBody) = headerResult.Value;
 
                 var headerText = Encoding.ASCII.GetString(rawHeaders);
                 var firstLineEnd = headerText.IndexOf("\r\n", StringComparison.Ordinal);
@@ -261,21 +264,31 @@ public sealed class SandboxEgressProxy : IDisposable
 
                 if (method.Equals("CONNECT", StringComparison.OrdinalIgnoreCase))
                 {
-                    var established = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
-                    await clientStream.WriteAsync(established, ct).ConfigureAwait(false);
+                    await clientStream.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), ct).ConfigureAwait(false);
                     await clientStream.FlushAsync(ct).ConfigureAwait(false);
+                    if (excessBody.Length > 0)
+                    {
+                        await upstreamStream.WriteAsync(excessBody, ct).ConfigureAwait(false);
+                        await upstreamStream.FlushAsync(ct).ConfigureAwait(false);
+                    }
                 }
                 else
                 {
                     // Strip Proxy-Authorization header so the local sandbox proxy token is never forwarded upstream.
                     var sanitized = StripProxyAuthHeader(headerText);
                     await upstreamStream.WriteAsync(Encoding.ASCII.GetBytes(sanitized), ct).ConfigureAwait(false);
+                    if (excessBody.Length > 0)
+                    {
+                        await upstreamStream.WriteAsync(excessBody, ct).ConfigureAwait(false);
+                    }
                     await upstreamStream.FlushAsync(ct).ConfigureAwait(false);
                 }
 
-                await Task.WhenAny(
-                    clientStream.CopyToAsync(upstreamStream, ct),
-                    upstreamStream.CopyToAsync(clientStream, ct)).ConfigureAwait(false);
+                using var relayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var up = clientStream.CopyToAsync(upstreamStream, relayCts.Token);
+                var down = upstreamStream.CopyToAsync(clientStream, relayCts.Token);
+                await Task.WhenAny(up, down).ConfigureAwait(false);
+                await relayCts.CancelAsync().ConfigureAwait(false);
             }
             catch
             {
@@ -413,22 +426,41 @@ public sealed class SandboxEgressProxy : IDisposable
         return false;
     }
 
-    private static async Task<byte[]?> ReadHeadersAsync(Stream stream, CancellationToken ct)
+    private static async Task<(byte[] Headers, byte[] Excess)?> ReadHeadersAsync(Stream stream, CancellationToken ct)
     {
-        var buf = new List<byte>(512);
-        var one = new byte[1];
-        while (buf.Count < 32_768)
+        const int maxHeaderBytes = 32_768;
+        var rented = System.Buffers.ArrayPool<byte>.Shared.Rent(4096);
+        try
         {
-            var n = await stream.ReadAsync(one.AsMemory(0, 1), ct).ConfigureAwait(false);
-            if (n == 0) return null;
-            buf.Add(one[0]);
-            var c = buf.Count;
-            if (c >= 4 && buf[c - 4] == (byte)'\r' && buf[c - 3] == (byte)'\n' && buf[c - 2] == (byte)'\r' && buf[c - 1] == (byte)'\n')
+            var buf = new byte[Math.Min(4096, maxHeaderBytes)];
+            var total = 0;
+            while (total < maxHeaderBytes)
             {
-                return buf.ToArray();
+                var n = await stream.ReadAsync(rented.AsMemory(0, Math.Min(rented.Length, maxHeaderBytes - total)), ct).ConfigureAwait(false);
+                if (n == 0) return null;
+                if (total + n > buf.Length)
+                {
+                    Array.Resize(ref buf, Math.Min(maxHeaderBytes, Math.Max(buf.Length * 2, total + n)));
+                }
+                Buffer.BlockCopy(rented, 0, buf, total, n);
+                var searchFrom = Math.Max(0, total - 3);
+                total += n;
+                var idx = buf.AsSpan(searchFrom, total - searchFrom).IndexOf("\r\n\r\n"u8);
+                if (idx >= 0)
+                {
+                    var headerLen = searchFrom + idx + 4;
+                    var headers = buf.AsSpan(0, headerLen).ToArray();
+                    var excessLen = total - headerLen;
+                    var excess = excessLen > 0 ? buf.AsSpan(headerLen, excessLen).ToArray() : [];
+                    return (headers, excess);
+                }
             }
+            return null;
         }
-        return null;
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
     private static async Task WriteErrorAsync(Stream stream, int code, string reason, CancellationToken ct)

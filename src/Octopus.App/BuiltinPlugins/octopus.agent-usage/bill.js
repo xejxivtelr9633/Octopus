@@ -1,10 +1,11 @@
-// The usage bill (issue #5): the usage history of a period and a choice of models, laid out as a till receipt (HTML,
-// printable) or as a CSV of per-day rows. Pure functions on the history's rows; no host access, so it is easy to test.
+// The usage bill (issue #5, #140): the usage history of a period and a choice of models, laid out as a till receipt
+// (HTML, printable) or as a CSV of per-day rows. Pure functions on the history's rows; no host access, so it is easy
+// to test.
 //
 // A row is one day of one model of one agent:
-//   { day: '2026-11-17', agent, model, requests, input, output, cache, cost, unpriced }
-// `cost` is the estimate in USD at public API prices; `unpriced` counts the tokens of models without a price, which
-// the cost leaves out.
+//   { day: '2026-11-17', agent, model, requests, input, output, cache, cost, unpriced, priceSource?, priceSyncedAt?, estimatedAt? }
+// `cost` is the snapshot estimate in USD at public API prices; `unpriced` counts the tokens of models without a price,
+// which the cost leaves out.
 
 /** 1,010,000 → "1.01M": at most two decimals, trailing zeros dropped. */
 export function compact(n) {
@@ -30,20 +31,59 @@ export function isDay(text) {
   return d.getFullYear() === Number(m[1]) && d.getMonth() === Number(m[2]) - 1 && d.getDate() === Number(m[3]);
 }
 
+function formatStamp(value) {
+  if (value === undefined || value === null) return '';
+  const d = value instanceof Date ? value : new Date(value);
+  if (!Number.isFinite(d.getTime())) return '';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function isoStamp(value) {
+  if (value === undefined || value === null) return '';
+  const d = value instanceof Date ? value : new Date(value);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : '';
+}
+
+/** Summarizes price source, syncedAt version, and estimation timestamp from explicit metadata or rows. */
+export function summarizePricing(rows = [], pricing = undefined, estimatedAt = undefined) {
+  const sources = new Set();
+  const syncedAts = new Set();
+  let rowEstimatedAt;
+  for (const r of rows) {
+    if (r?.priceSource) sources.add(r.priceSource);
+    if (typeof r?.priceSyncedAt === 'number' && Number.isFinite(r.priceSyncedAt)) syncedAts.add(r.priceSyncedAt);
+    if (typeof r?.estimatedAt === 'number' && Number.isFinite(r.estimatedAt)) {
+      rowEstimatedAt = rowEstimatedAt === undefined ? r.estimatedAt : Math.max(rowEstimatedAt, r.estimatedAt);
+    }
+  }
+  const source = pricing?.source ?? (sources.size > 1 ? 'mixed' : ([...sources][0] ?? 'builtin'));
+  const syncedAt = pricing?.syncedAt !== undefined ? pricing.syncedAt : (syncedAts.size === 1 ? [...syncedAts][0] : undefined);
+  const resolvedEstimatedAt = estimatedAt ?? pricing?.estimatedAt ?? rowEstimatedAt;
+  return {
+    source,
+    syncedAt,
+    count: pricing?.count ?? 0,
+    estimatedAt: resolvedEstimatedAt,
+    mixed: !!pricing?.mixed || syncedAts.size > 1 || sources.size > 1,
+  };
+}
+
 /**
  * What the bill adds up: the rows from `from` to `to` (both inclusive, "YYYY-MM-DD" on this machine's calendar) whose
  * model is in `models` (a Set of `${agent}|${model}`; omitted means every model), grouped by agent, then by model.
  * Days compare as text, which is right for zero-padded ISO dates.
  */
-export function buildBill(rows, { from, to, models } = {}) {
+export function buildBill(rows, { from, to, models, pricing, estimatedAt } = {}) {
   const groups = new Map();
   const total = { requests: 0, input: 0, output: 0, cache: 0, cost: 0, unpriced: 0 };
   const days = new Set();
+  const matched = [];
   for (const row of rows) {
     if (from && row.day < from) continue;
     if (to && row.day > to) continue;
     if (models && !models.has(`${row.agent}|${row.model}`)) continue;
     if (row.input + row.output + row.cache === 0) continue; // Claude's "<synthetic>" replies and the like
+    matched.push(row);
     days.add(row.day);
     let group = groups.get(row.agent);
     if (!group) groups.set(row.agent, group = { agent: row.agent, models: new Map(), requests: 0, cost: 0, unpriced: 0 });
@@ -65,6 +105,7 @@ export function buildBill(rows, { from, to, models } = {}) {
     from, to,
     activeDays: days.size,
     total,
+    pricing: summarizePricing(matched, pricing, estimatedAt),
     groups: [...groups.values()].map(g => ({ ...g, models: [...g.models.values()].sort(byCost) })).sort(byCost),
   };
 }
@@ -98,29 +139,59 @@ function barcode(text) {
 
 const LABELS = {
   zh: {
-    subtitle: '本地 AI 智能体 · 用量账单', period: '区间', issued: '生成时间', number: '单号', currency: '币种', scope: '范围',
+    subtitle: '本地 AI 智能体 · 用量账单（API 等效估算）', period: '区间', issued: '生成时间', estimated: '估算时间', priceVersion: '价格版本',
+    number: '单号', currency: '币种', scope: '范围',
     allModels: '全部模型', someModels: n => `${n} 个模型`, calls: '次', inLabel: '入', outLabel: '出', cacheLabel: '缓存',
     subtotal: '小计', requests: '请求合计', activeDays: '有用量的天数', input: '输入 Token', output: '输出 Token', cache: '缓存 Token',
-    total: '合计 TOTAL', note: '金额按各模型 API 公开价格估算 · 仅供参考', unpriced: n => `另有 ${compact(n)} tokens 的模型没有价格，未计入`,
+    total: '合计 TOTAL',
+    note: 'API 价格估算，非供应商实付金额 · 仅供参考',
+    subNote: '订阅套餐不按 token 计费，以上金额为 API 等效估算',
+    builtinPrice: '内置价格表 (builtin)',
+    mixedPrice: 'models.dev（多版本快照）',
+    modelsCount: n => ` (${n} 个模型)`,
+    unpriced: n => `另有 ${compact(n)} tokens 的模型没有价格，未计入`,
     thanks: '* 感谢使用 OCTOPUS *', empty: '这段时间没有用量', title: 'Octopus 用量账单',
   },
   en: {
-    subtitle: 'Local AI agents · usage bill', period: 'Period', issued: 'Issued', number: 'No.', currency: 'Currency', scope: 'Scope',
+    subtitle: 'Local AI agents · usage bill (API-equivalent estimate)', period: 'Period', issued: 'Issued', estimated: 'Estimated', priceVersion: 'Price source',
+    number: 'No.', currency: 'Currency', scope: 'Scope',
     allModels: 'All models', someModels: n => `${n} model${n === 1 ? '' : 's'}`, calls: 'req', inLabel: 'in', outLabel: 'out', cacheLabel: 'cache',
     subtotal: 'Subtotal', requests: 'Requests', activeDays: 'Active days', input: 'Input tokens', output: 'Output tokens', cache: 'Cache tokens',
-    total: 'TOTAL', note: 'Amounts are estimated at public API prices · for reference only', unpriced: n => `${compact(n)} more tokens are of models without a price and not counted`,
+    total: 'TOTAL',
+    note: 'API price estimate, not actual vendor billing · for reference only',
+    subNote: 'Subscription plans are not billed per token; amounts are API-equivalent estimates',
+    builtinPrice: 'Built-in table (builtin)',
+    mixedPrice: 'models.dev (multi-version snapshot)',
+    modelsCount: n => ` (${n} models)`,
+    unpriced: n => `${compact(n)} more tokens are of models without a price and not counted`,
     thanks: '* THANK YOU FOR USING OCTOPUS *', empty: 'No usage in this period', title: 'Octopus usage bill',
   },
 };
+
+export function formatPriceVersion(pricing, language = 'en') {
+  const L = String(language).startsWith('zh') ? LABELS.zh : LABELS.en;
+  const meta = pricing ?? {};
+  if (meta.mixed) {
+    return meta.syncedAt ? `${meta.source ?? 'models.dev'} · ${formatStamp(meta.syncedAt)} (${L.mixedPrice})` : L.mixedPrice;
+  }
+  if (meta.syncedAt) {
+    const countPart = meta.count ? L.modelsCount(meta.count) : '';
+    return `${meta.source ?? 'models.dev'} · ${formatStamp(meta.syncedAt)}${countPart}`;
+  }
+  return meta.source === 'models.dev' ? 'models.dev' : L.builtinPrice;
+}
 
 /**
  * The receipt as one self-contained HTML page. `modelCount` and `allModels` tell the "scope" line what was chosen;
  * `issuedAt` is when it is made (a Date), `language` picks Chinese or English.
  */
-export function renderHtml(bill, { language = 'en', modelCount = 0, allModels = true, issuedAt = new Date() } = {}) {
+export function renderHtml(bill, { language = 'en', modelCount = 0, allModels = true, issuedAt = new Date(), pricing } = {}) {
   const L = String(language).startsWith('zh') ? LABELS.zh : LABELS.en;
   const number = billNumber(bill);
-  const stamp = `${issuedAt.getFullYear()}-${String(issuedAt.getMonth() + 1).padStart(2, '0')}-${String(issuedAt.getDate()).padStart(2, '0')} ${String(issuedAt.getHours()).padStart(2, '0')}:${String(issuedAt.getMinutes()).padStart(2, '0')}`;
+  const stamp = formatStamp(issuedAt);
+  const meta = pricing ?? bill.pricing ?? {};
+  const estStamp = formatStamp(meta.estimatedAt ?? issuedAt);
+  const priceText = formatPriceVersion(meta, language);
   const period = bill.from === bill.to ? bill.from : `${bill.from} – ${bill.to}`;
   const t = bill.total;
   const info = (label, value) => `<div class="line"><span class="muted">${escapeHtml(label)}</span><span class="mono">${escapeHtml(value)}</span></div>`;
@@ -178,6 +249,8 @@ export function renderHtml(bill, { language = 'en', modelCount = 0, allModels = 
   <hr>
   ${info(L.period, period)}
   ${info(L.issued, stamp)}
+  ${info(L.estimated, estStamp)}
+  ${info(L.priceVersion, priceText)}
   ${info(L.number, number)}
   ${info(L.currency, 'USD')}
   ${info(L.scope, allModels ? L.allModels : L.someModels(modelCount))}
@@ -191,7 +264,7 @@ export function renderHtml(bill, { language = 'en', modelCount = 0, allModels = 
   ${sums(L.cache, t.cache.toLocaleString('en-US'))}
   <hr>
   <div class="line total"><span class="label">${escapeHtml(L.total)}</span><span class="sum mono">${money(t.cost)}</span></div>
-  <p class="note">${escapeHtml(L.note)}${t.unpriced > 0 ? `<br>${escapeHtml(L.unpriced(t.unpriced))}` : ''}</p>
+  <p class="note">${escapeHtml(L.note)}<br>${escapeHtml(L.subNote)}${t.unpriced > 0 ? `<br>${escapeHtml(L.unpriced(t.unpriced))}` : ''}</p>
   ${barcode(number)}
   <p class="no">${escapeHtml(number.replaceAll('-', ' '))}</p>
   <p class="thanks">${escapeHtml(L.thanks)}</p>
@@ -206,14 +279,25 @@ const csvCell = value => {
   return /[",\r\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
 };
 
-/** One line per day, agent and model: the figures behind the receipt, for a spreadsheet. */
-export function renderCsv(rows, { from, to, models } = {}) {
-  const lines = ['date,agent,model,requests,input_tokens,output_tokens,cache_tokens,total_tokens,cost_usd,unpriced_tokens'];
+/** One line per day, agent and model: the figures behind the receipt, with price version, estimation time, and disclaimer. */
+export function renderCsv(rows, { from, to, models, pricing, estimatedAt, language = 'en' } = {}) {
+  const lines = ['date,agent,model,requests,input_tokens,output_tokens,cache_tokens,total_tokens,cost_usd,unpriced_tokens,price_source,price_synced_at,estimated_at,estimate_note'];
   const picked = rows
     .filter(r => (!from || r.day >= from) && (!to || r.day <= to) && (!models || models.has(`${r.agent}|${r.model}`)) && r.input + r.output + r.cache > 0)
     .sort((a, b) => a.day.localeCompare(b.day) || a.agent.localeCompare(b.agent) || a.model.localeCompare(b.model));
+  const meta = summarizePricing(picked, pricing, estimatedAt);
+  const note = String(language).startsWith('zh')
+    ? 'API 价格估算，非供应商实付金额；订阅套餐为 API 等效估算'
+    : 'API price estimate, not actual vendor billing; subscription plans are API-equivalent estimates';
   for (const r of picked) {
-    lines.push([r.day, r.agent, r.model, r.requests, r.input, r.output, r.cache, r.input + r.output + r.cache, r.unpriced > 0 && r.cost === 0 ? '' : r.cost.toFixed(6), r.unpriced].map(csvCell).join(','));
+    const src = r.priceSource ?? meta.source ?? 'builtin';
+    const synced = isoStamp(r.priceSyncedAt ?? meta.syncedAt);
+    const est = isoStamp(r.estimatedAt ?? meta.estimatedAt);
+    lines.push([
+      r.day, r.agent, r.model, r.requests, r.input, r.output, r.cache, r.input + r.output + r.cache,
+      r.unpriced > 0 && r.cost === 0 ? '' : r.cost.toFixed(6), r.unpriced,
+      src, synced, est, note,
+    ].map(csvCell).join(','));
   }
   return lines.join('\r\n') + '\r\n';
 }

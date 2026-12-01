@@ -18,6 +18,13 @@ public sealed class AgentCliMcpCapability
 
     /// <summary>Where the route is documented, or why it is unsupported. For whoever maintains the definition.</summary>
     public string? Note { get; set; }
+
+    /// <summary>
+    /// Extra CLI arguments that pre-approve the collaboration server's tools for this session, so the agent never
+    /// routes Octopus's first-party IPC through interactive approval or a remote approval review. Empty or null when
+    /// the CLI auto-approves MCP tools on its own or has no such flag.
+    /// </summary>
+    public string[]? ApproveArgs { get; set; }
 }
 
 /// <summary>The private per-session CLI MCP routes the host knows how to generate.</summary>

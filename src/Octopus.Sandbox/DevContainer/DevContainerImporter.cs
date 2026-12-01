@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Octopus.Sandbox.Security;
 
 namespace Octopus.Sandbox.DevContainer;
 
@@ -51,22 +52,29 @@ public static class DevContainerImporter
     public static DevContainerSpec? TryLoadFromDirectory(string? projectDirectory)
     {
         var path = FindDevContainerFile(projectDirectory);
-        if (path is null)
+        if (path is null || string.IsNullOrWhiteSpace(projectDirectory))
         {
             return null;
         }
 
         try
         {
-            return ParseJson(File.ReadAllText(path), path);
+            if (!SandboxSecurityBuilder.IsPathWithinDirectory(path, projectDirectory))
+            {
+                return null;
+            }
+            return ParseJson(File.ReadAllText(path), path, projectDirectory);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
         {
             return null;
         }
     }
 
-    public static DevContainerSpec? ParseJson(string json, string sourcePath = "devcontainer.json")
+    public static DevContainerSpec? ParseJson(string json, string sourcePath = "devcontainer.json") =>
+        ParseJson(json, sourcePath, projectDirectory: null);
+
+    public static DevContainerSpec? ParseJson(string json, string sourcePath, string? projectDirectory)
     {
         if (string.IsNullOrWhiteSpace(json))
         {
@@ -112,19 +120,13 @@ public static class DevContainerImporter
 
         string? dockerfilePath = null;
         string? buildContextPath = null;
-        if (!string.IsNullOrWhiteSpace(rawDockerfile))
+        if (!string.IsNullOrWhiteSpace(rawDockerfile) || !string.IsNullOrWhiteSpace(rawContext))
         {
-            var baseDir = Path.GetDirectoryName(sourcePath);
-            if (!string.IsNullOrWhiteSpace(baseDir) && Path.IsPathRooted(sourcePath))
-            {
-                dockerfilePath = Path.GetFullPath(Path.Combine(baseDir, rawDockerfile));
-                buildContextPath = Path.GetFullPath(Path.Combine(baseDir, string.IsNullOrWhiteSpace(rawContext) ? "." : rawContext));
-            }
-            else
-            {
-                dockerfilePath = rawDockerfile;
-                buildContextPath = string.IsNullOrWhiteSpace(rawContext) ? "." : rawContext;
-            }
+            (dockerfilePath, buildContextPath) = ResolveAndValidateBuildPaths(
+                sourcePath,
+                projectDirectory,
+                rawDockerfile,
+                rawContext);
         }
 
         var features = new List<string>();
@@ -224,6 +226,104 @@ public static class DevContainerImporter
         var input = $"{projectId}:{spec.DockerfilePath ?? ""}:{spec.BuildContextPath ?? ""}";
         var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(input)))[..12];
         return $"octopus-dc-{hash}:latest";
+    }
+
+    private static (string? DockerfilePath, string? BuildContextPath) ResolveAndValidateBuildPaths(
+        string sourcePath,
+        string? projectDirectory,
+        string? rawDockerfile,
+        string? rawContext)
+    {
+        var effectiveContext = string.IsNullOrWhiteSpace(rawContext) ? "." : rawContext;
+        var baseDir = Path.GetDirectoryName(sourcePath);
+
+        if (!string.IsNullOrWhiteSpace(baseDir) && Path.IsPathRooted(sourcePath))
+        {
+            var fullBaseDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(baseDir));
+            var projectRoot = ResolveProjectRoot(fullBaseDir, projectDirectory);
+
+            if (!SandboxSecurityBuilder.IsPathWithinDirectory(fullBaseDir, projectRoot))
+            {
+                throw new InvalidOperationException(
+                    $"DevContainer config directory '{fullBaseDir}' escapes project root '{projectRoot}'.");
+            }
+
+            var contextFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(fullBaseDir, effectiveContext)));
+            if (!SandboxSecurityBuilder.IsPathWithinDirectory(contextFull, projectRoot))
+            {
+                throw new InvalidOperationException(
+                    $"DevContainer build.context '{effectiveContext}' escapes project root '{projectRoot}'.");
+            }
+
+            if (string.IsNullOrWhiteSpace(rawDockerfile))
+            {
+                return (null, null);
+            }
+
+            var dockerfileFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(fullBaseDir, rawDockerfile)));
+            if (!SandboxSecurityBuilder.IsPathWithinDirectory(dockerfileFull, projectRoot))
+            {
+                throw new InvalidOperationException(
+                    $"DevContainer build.dockerfile '{rawDockerfile}' escapes project root '{projectRoot}'.");
+            }
+
+            return (dockerfileFull, contextFull);
+        }
+
+        // Relative sourcePath (e.g. ParseJson unit tests without a rooted path): validate lexically against a virtual root.
+        var virtualRoot = Path.Combine(Path.GetPathRoot(Path.GetFullPath(".")) ?? "/", "octopus-dc-virtual-root");
+        var virtualBase = string.IsNullOrWhiteSpace(baseDir)
+            ? virtualRoot
+            : Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(virtualRoot, baseDir)));
+        if (!IsLexicallyWithin(virtualBase, virtualRoot))
+        {
+            throw new InvalidOperationException($"DevContainer source path '{sourcePath}' escapes project root.");
+        }
+
+        if (Path.IsPathRooted(effectiveContext)
+            || !IsLexicallyWithin(Path.GetFullPath(Path.Combine(virtualBase, effectiveContext)), virtualRoot))
+        {
+            throw new InvalidOperationException(
+                $"DevContainer build.context '{effectiveContext}' escapes project root.");
+        }
+
+        if (string.IsNullOrWhiteSpace(rawDockerfile))
+        {
+            return (null, null);
+        }
+
+        if (Path.IsPathRooted(rawDockerfile)
+            || !IsLexicallyWithin(Path.GetFullPath(Path.Combine(virtualBase, rawDockerfile)), virtualRoot))
+        {
+            throw new InvalidOperationException(
+                $"DevContainer build.dockerfile '{rawDockerfile}' escapes project root.");
+        }
+
+        return (rawDockerfile, effectiveContext);
+    }
+
+    private static string ResolveProjectRoot(string fullBaseDir, string? projectDirectory)
+    {
+        if (!string.IsNullOrWhiteSpace(projectDirectory))
+        {
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectDirectory));
+        }
+
+        // Standard .devcontainer/devcontainer.json places config one folder below project root.
+        if (string.Equals(Path.GetFileName(fullBaseDir), ".devcontainer", StringComparison.OrdinalIgnoreCase))
+        {
+            return Path.TrimEndingDirectorySeparator(Path.GetDirectoryName(fullBaseDir) ?? fullBaseDir);
+        }
+
+        return fullBaseDir;
+    }
+
+    private static bool IsLexicallyWithin(string candidateFullPath, string rootFullPath)
+    {
+        var candidate = Path.TrimEndingDirectorySeparator(candidateFullPath).Replace('\\', '/');
+        var root = Path.TrimEndingDirectorySeparator(rootFullPath).Replace('\\', '/');
+        var cmp = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        return candidate.Equals(root, cmp) || candidate.StartsWith(root + "/", cmp);
     }
 
     private static string? TryGetString(JsonElement root, string property) =>

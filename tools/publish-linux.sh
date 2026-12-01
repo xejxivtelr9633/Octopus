@@ -68,7 +68,11 @@ rm -rf /tmp/publish
 dotnet publish src/Octopus.App -c Release -r linux-x64 \
   -p:Version="$VERSION" -p:DebugType=None -p:DebugSymbols=false \
   "$@" -o /tmp/publish
-rm -f /tmp/publish/*.dbg /tmp/publish/*.pdb /tmp/publish/*.xml
+# Remove stripped symbol files, PDBs, XML docs and link-time static archives recursively.
+find /tmp/publish -type f \( -name '*.dbg' -o -name '*.pdb' -o -name '*.xml' -o -name '*.a' \) -delete
+# Third-party native libraries (e.g. libSkiaSharp.so, libHarfBuzzSharp.so, libe_sqlite3.so) ship unstripped;
+# strip debug/local symbols while preserving exported dynamic symbols needed by DllImport.
+find /tmp/publish -type f -name '*.so' -exec strip --strip-unneeded {} +
 
 bash /work/tools/check-linux-glibc.sh /tmp/publish "$MAX_GLIBC" "$MAX_GLIBCXX"
 

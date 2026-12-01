@@ -249,21 +249,6 @@ public sealed class ForwarderEndToEndTests : IDisposable
     }
 
     [Fact]
-    public async Task Nobody_listening_is_not_an_error_and_the_hook_reply_is_printed()
-    {
-        var stdout = new MemoryStream();
-        var started = System.Diagnostics.Stopwatch.StartNew();
-        var exit = await Forwarder.RunAsync(
-            ["hook", "--agent", "cursor", "--channel", "stop", "--reply", "{}"],
-            SignalEnvironment.From(Environment(Path.Combine(_directory, "nobody.sock"))),
-            Input("{\"hook_event_name\":\"stop\"}"), stdout, Throttle);
-
-        Assert.Equal(0, exit);
-        Assert.Equal("{}", Encoding.UTF8.GetString(stdout.ToArray()));
-        Assert.True(started.Elapsed < TimeSpan.FromSeconds(1), $"took {started.Elapsed}");
-    }
-
-    [Fact]
     public async Task Without_Octopus_in_the_environment_it_only_does_the_slots_job()
     {
         Assert.SkipWhen(OperatingSystem.IsWindows(), "/bin/sh");

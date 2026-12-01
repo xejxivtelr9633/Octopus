@@ -14,9 +14,10 @@
                 VerticalAlignment="Top" Background="{arc:ArcDesignTokenResource Accent}" />
         <Border x:Name="AfterLine" IsVisible="False" Width="30" Height="2" CornerRadius="1" Margin="0,0,0,-3"
                 VerticalAlignment="Bottom" Background="{arc:ArcDesignTokenResource Accent}" />
-        <Border IsVisible="{Binding IsCurrent}" BorderThickness="2"
+        <Border x:Name="ActiveRing" IsVisible="False" IsHitTestVisible="False" BorderThickness="2"
                 BorderBrush="{arc:ArcDesignTokenResource Accent}"
-                CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" />
+                CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}"
+                RenderTransformOrigin="0.5,0.5" />
         <!-- Neutral backing behind inactive colored tiles so a group capsule's tint does not bleed into their color. -->
         <Border IsVisible="{Binding ShowDimBackdrop}" IsHitTestVisible="False"
                 Width="{DynamicResource OctopusProjectChipSize}" Height="{DynamicResource OctopusProjectChipSize}"
@@ -25,7 +26,10 @@
         <Button x:Name="ChipButton" Classes="chip" Width="{DynamicResource OctopusProjectChipSize}" Height="{DynamicResource OctopusProjectChipSize}" Command="{Binding SelectCommand}"
                 Background="{Binding Background}"
                 arc:Tooltip.Tip="{Binding Tip}" arc:Tooltip.Side="Right"
-                AutomationProperties.Name="{Binding Name}" Opacity="{Binding ChipOpacity}">
+                AutomationProperties.Name="{Binding AccessibleName}"
+                AutomationProperties.HelpText="{Binding AccessibleHelpText}"
+                AutomationProperties.LiveSetting="Polite"
+                Opacity="{Binding ChipOpacity}">
             <Panel>
                 <TextBlock IsVisible="{Binding ShowInitial}" Text="{Binding Initial}" Foreground="White" FontWeight="Bold"
                            FontSize="{arc:ArcDesignTokenResource TypeSM}"
@@ -40,7 +44,7 @@
                        RenderOptions.BitmapInterpolationMode="HighQuality" />
             </Panel>
         </Button>
-        <!-- A turn finished while the user was elsewhere: a green dot, under the ring and the yellow dot. -->
+        <!-- A turn finished while the user was elsewhere: a green dot, under the error dot, the ring and the yellow dot. -->
         <Border IsVisible="{Binding IsDone}" IsHitTestVisible="False" Width="{DynamicResource OctopusStatusBadgeSize}" Height="{DynamicResource OctopusStatusBadgeSize}" CornerRadius="{DynamicResource OctopusStatusBadgeCorner}"
                 HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,1,1"
                 Background="{arc:ArcDesignTokenResource Background}"
@@ -48,13 +52,22 @@
             <Ellipse Width="7" Height="7" HorizontalAlignment="Center" VerticalAlignment="Center"
                      Fill="{arc:ArcDesignTokenResource Success}" />
         </Border>
-        <!-- An agent of the project is working: a loading ring in the corner (the top right stays free for a count). -->
+        <!-- An agent of the project ended with an error: a red dot. -->
+        <Border IsVisible="{Binding HasError}" IsHitTestVisible="False" Width="{DynamicResource OctopusStatusBadgeSize}" Height="{DynamicResource OctopusStatusBadgeSize}" CornerRadius="{DynamicResource OctopusStatusBadgeCorner}"
+                HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,1,1"
+                Background="{arc:ArcDesignTokenResource Background}"
+                BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1">
+            <Ellipse Width="7" Height="7" HorizontalAlignment="Center" VerticalAlignment="Center"
+                     Fill="{arc:ArcDesignTokenResource Danger}" />
+        </Border>
+        <!-- An agent of the project is working: calm orbital loading arc in the bottom-right status badge. -->
         <Border IsVisible="{Binding IsWorking}" IsHitTestVisible="False" Width="{DynamicResource OctopusStatusBadgeSize}" Height="{DynamicResource OctopusStatusBadgeSize}" CornerRadius="{DynamicResource OctopusStatusBadgeCorner}"
                 HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,1,1"
                 Background="{arc:ArcDesignTokenResource Background}"
                 BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1">
-            <arc:ArcSpinner Width="9" Height="9" HorizontalAlignment="Center" VerticalAlignment="Center"
-                            Foreground="{arc:ArcDesignTokenResource Accent}" />
+            <common:CalmActivityIndicator Mode="Ring" Width="10" Height="10"
+                                          HorizontalAlignment="Center" VerticalAlignment="Center"
+                                          Foreground="{arc:ArcDesignTokenResource Accent}" />
         </Border>
         <!-- An agent of the project waits for the user: a yellow dot, over the ring. -->
         <Border IsVisible="{Binding NeedsInput}" IsHitTestVisible="False" Width="{DynamicResource OctopusStatusBadgeSize}" Height="{DynamicResource OctopusStatusBadgeSize}" CornerRadius="{DynamicResource OctopusStatusBadgeCorner}"

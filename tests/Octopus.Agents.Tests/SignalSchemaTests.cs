@@ -6,8 +6,8 @@ namespace Octopus.Agents.Tests;
 
 public class SignalSchemaTests
 {
-    private static readonly string[] SignalAgents = ["claude", "codebuddy", "codex", "grok", "cursor", "opencode", "agy", "qoder", "qoder-cn"];
-    private static readonly string[] ProbeOnlyAgents = ["copilot", "devin"];
+    private static readonly string[] SignalAgents = ["claude", "codebuddy", "codex", "grok", "cursor", "opencode", "agy", "qoder", "qoder-cn", "copilot"];
+    private static readonly string[] ProbeOnlyAgents = ["devin"];
 
     [Fact]
     public void The_signal_agents_declare_signals_and_the_others_do_not()
@@ -93,6 +93,32 @@ public class SignalSchemaTests
         Assert.Equal(["permission-request"], signals.Status.Waiting);
         Assert.Equal(["stop", "final-stop"], signals.Status.Done);
         // Notification also fires for an authentication refresh, which must not ask for the user.
+        Assert.DoesNotContain("notification", signals.Channels.Keys);
+    }
+
+    [Fact]
+    public void Copilot_reports_its_run_state_through_a_hooks_file_of_its_own()
+    {
+        var signals = Builtins.Get("copilot").Signals!;
+        Assert.Equal("1.0.117", signals.MinVersion);
+        // Copilot's own event names; the dialect is its id, since it reads neither Claude's nor anyone else's files.
+        Assert.Null(signals.Dialect);
+        // The hooks file goes into the account's own configuration directory, like the CLI's other files.
+        Assert.Equal("COPILOT_HOME", signals.Account!.Env);
+        Assert.Equal("~/.copilot", signals.Account.Default);
+        var attach = signals.Attach.Single();
+        Assert.Null(attach.Args);
+        Assert.Equal("{forwarder}", attach.Env!["OCTOPUS_SIGNAL_FORWARDER"]);
+        Assert.Equal("{signalHooks}", attach.Env!["OCTOPUS_SIGNAL_HOOKS"]);
+        Assert.Equal("userPromptSubmitted", signals.Channels["prompt-submit"].Event);
+        Assert.Equal("preToolUse", signals.Channels["tool-call"].Event);
+        Assert.Equal("agentStop", signals.Channels["stop"].Event);
+        // Autopilot's turns are not prompts and its continuations stay inside one run: the tool calls show it is
+        // working, and the turn's end is the only end there is (Copilot has no final stop).
+        Assert.Equal(["prompt-submit", "tool-call"], signals.Status!.Working);
+        Assert.Equal(["stop"], signals.Status.Done);
+        // PermissionRequest fires for every tool call, approved or not, so it cannot mean "waiting for the user".
+        Assert.Empty(signals.Status.Waiting);
         Assert.DoesNotContain("notification", signals.Channels.Keys);
     }
 

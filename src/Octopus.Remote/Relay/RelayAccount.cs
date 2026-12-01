@@ -10,7 +10,23 @@ using Octopus.Remote.Security;
 namespace Octopus.Remote.Relay;
 
 /// <summary>Who is signed in at a relay, as the relay names them.</summary>
-public sealed record RelayAccountInfo(string Id, string Name, string? Email);
+public sealed record RelayAccountInfo(string Id, string Name, string? Email, string? AvatarUrl = null)
+{
+    /// <summary>The longest picture address that is kept.</summary>
+    public const int MaxAvatarUrlLength = 512;
+
+    /// <summary>
+    /// A picture address from a relay, or null when it is not one worth fetching. Only absolute http(s) addresses
+    /// without credentials qualify: the relay's own pictures come that way, and so do a sign-in provider's.
+    /// </summary>
+    public static string? CleanAvatarUrl(string? value) =>
+        value is { Length: > 0 and <= MaxAvatarUrlLength }
+        && Uri.TryCreate(value, UriKind.Absolute, out var uri)
+        && uri.Scheme is "http" or "https"
+        && string.IsNullOrEmpty(uri.UserInfo)
+            ? uri.AbsoluteUri
+            : null;
+}
 
 /// <summary>
 /// What a relay gives a device that is signed in (the relay's design/03-账号与登录.md §5): a short-lived access token
@@ -49,6 +65,13 @@ public sealed record RelayDevice(
     IReadOnlyList<string>? Features = null,
     string? PublicKey = null,
     RelayDeviceCloudInfo? Cloud = null);
+
+/// <summary>Preview URL metadata of a cloud machine (design/cloud/01 §6.2): the slug and the origin template.</summary>
+/// <param name="OriginTemplate">Of the form <c>https://{port}-x7k2p9m4q1.octo-preview.app</c>; <c>{port}</c> is the only placeholder.</param>
+public sealed record RelayCloudMachinePreview(string Slug, string OriginTemplate);
+
+/// <summary>A cloud machine of the account, as the relay describes it at <c>GET /v1/cloud/machines/{id}</c>.</summary>
+public sealed record RelayCloudMachine(string Id, string State, string Stage, RelayCloudMachinePreview? Preview);
 
 public enum RelayLoginStatus
 {
@@ -270,6 +293,7 @@ internal sealed class RelayAccountBody
     public string? Id { get; set; }
     public string? Name { get; set; }
     public string? Email { get; set; }
+    public string? AvatarUrl { get; set; }
 }
 
 internal sealed class RelayTokenResponse
@@ -308,16 +332,37 @@ internal sealed class RelayDevicesResponse
     public List<RelayDeviceBody>? Devices { get; set; }
 }
 
+internal sealed class RelayCloudMachinePreviewBody
+{
+    public string? Slug { get; set; }
+    public string? OriginTemplate { get; set; }
+}
+
+internal sealed class RelayCloudMachineBody
+{
+    public string? Id { get; set; }
+    public string? State { get; set; }
+    public string? Stage { get; set; }
+    public RelayCloudMachinePreviewBody? Preview { get; set; }
+}
+
+internal sealed class RelayCloudMachineEnvelope
+{
+    public RelayCloudMachineBody? Machine { get; set; }
+}
+
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(RelayInfoResponse))]
 [JsonSerializable(typeof(RelayKeyChallengeResponse))]
 [JsonSerializable(typeof(RelayKeyLoginRequest))]
 [JsonSerializable(typeof(RelayCloudEnrollRequest))]
 [JsonSerializable(typeof(RelayDevicesResponse))]
+[JsonSerializable(typeof(RelayCloudMachineEnvelope))]
 [JsonSerializable(typeof(RelayDeviceLoginRequest))]
 [JsonSerializable(typeof(RelayDeviceLoginResponse))]
 [JsonSerializable(typeof(RelayTokenRequest))]
 [JsonSerializable(typeof(RelayTokenResponse))]
+[JsonSerializable(typeof(RelayAccountBody))]
 internal sealed partial class RelayAccountJsonContext : JsonSerializerContext;
 
 /// <summary>What a device says about itself when it signs in, for the account's list of devices (the relay's design/04-设备管理.md §6).</summary>
@@ -602,6 +647,85 @@ public static class RelayAccountClient
                 d.Cloud is { MachineId.Length: > 0, State.Length: > 0 } c ? new RelayDeviceCloudInfo(c.MachineId!, c.State!, c.Stage ?? "") : null))];
     }
 
+    /// <summary>
+    /// One cloud machine of the account (<c>GET /v1/cloud/machines/{id}</c>), for the preview metadata a cloud host
+    /// renders into agent skills. Null when the machine does not exist (any more). Throws <see cref="RelayException"/>:
+    /// <see cref="RelayFailure.Unauthorized"/> when the token is not accepted.
+    /// </summary>
+    public static async Task<RelayCloudMachine?> GetCloudMachineAsync(RelayEndpoint relay, string machineId, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(machineId)) return null;
+        using var request = new HttpRequestMessage(HttpMethod.Get, relay.Http("v1/cloud/machines/" + Uri.EscapeDataString(machineId)));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", relay.Token);
+        HttpStatusCode status;
+        byte[] bytes;
+        try
+        {
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            status = response.StatusCode;
+            bytes = response.Content.Headers.ContentLength > 1024 * 1024 ? [] : await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is HttpRequestException or IOException || e is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            throw new RelayException(RelayFailure.Unreachable, e is OperationCanceledException ? "The relay did not answer in time." : $"The relay cannot be reached: {RelayHttp.DescribeError(e)}", e);
+        }
+        if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden) throw new RelayException(RelayFailure.Unauthorized, "The relay does not accept the access token.");
+        if (status == HttpStatusCode.NotFound) return null;
+        if (status == HttpStatusCode.TooManyRequests) throw new RelayException(RelayFailure.Busy, "The relay is busy; try again later.");
+        var answer = status == HttpStatusCode.OK ? Parse(bytes, RelayAccountJsonContext.Default.RelayCloudMachineEnvelope) : null;
+        if (answer?.Machine is not { Id.Length: > 0 } machine) throw new RelayException(RelayFailure.Protocol, $"The relay answered {(int)status} to the request for the cloud machine.");
+        return new RelayCloudMachine(machine.Id!, machine.State ?? "", machine.Stage ?? "",
+            machine.Preview is { Slug.Length: > 0, OriginTemplate.Length: > 0 } preview
+                ? new RelayCloudMachinePreview(preview.Slug!, preview.OriginTemplate!)
+                : null);
+    }
+
+    /// <summary>The most bytes the relay takes for an account picture. Larger files are not sent at all.</summary>
+    public const int MaxAvatarBytes = 2 * 1024 * 1024;
+
+    /// <summary>
+    /// Sets the signed-in account's picture to <paramref name="image"/> (PNG, JPEG, WebP or GIF, at most
+    /// <see cref="MaxAvatarBytes"/>); the relay crops and compresses it. Returns the account as the relay now has it.
+    /// A <see cref="RelayFailure.Rejected"/> failure carries the relay's reason in <see cref="RelayException.Code"/>.
+    /// </summary>
+    public static Task<RelayAccountInfo> UploadAvatarAsync(RelayEndpoint relay, byte[] image, CancellationToken cancellationToken = default) =>
+        image.Length > MaxAvatarBytes
+            ? throw new RelayException(RelayFailure.Rejected, "The picture is larger than the relay takes.") { Code = "avatar_too_large" }
+            : SendAvatarAsync(HttpMethod.Put, relay, image, cancellationToken);
+
+    /// <summary>Takes the account's uploaded picture away, so that the logo (or its sign-in provider's picture) shows again.</summary>
+    public static Task<RelayAccountInfo> RemoveAvatarAsync(RelayEndpoint relay, CancellationToken cancellationToken = default) =>
+        SendAvatarAsync(HttpMethod.Delete, relay, null, cancellationToken);
+
+    private static async Task<RelayAccountInfo> SendAvatarAsync(HttpMethod method, RelayEndpoint relay, byte[]? image, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(method, relay.Http("v1/me/avatar"));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", relay.Token);
+        if (image is not null) request.Content = new ByteArrayContent(image) { Headers = { ContentType = new MediaTypeHeaderValue("application/octet-stream") } };
+        HttpStatusCode status;
+        byte[] bytes;
+        try
+        {
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            status = response.StatusCode;
+            bytes = response.Content.Headers.ContentLength > MaxAnswerBytes ? [] : await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is HttpRequestException or IOException || e is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            throw new RelayException(RelayFailure.Unreachable, e is OperationCanceledException ? "The relay did not answer in time." : $"The relay cannot be reached: {RelayHttp.DescribeError(e)}", e);
+        }
+        if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden) throw new RelayException(RelayFailure.Unauthorized, "The relay does not accept the access token.");
+        if (status == HttpStatusCode.TooManyRequests) throw new RelayException(RelayFailure.Busy, "The relay is busy; try again later.");
+        if (status is HttpStatusCode.BadRequest or HttpStatusCode.RequestEntityTooLarge or HttpStatusCode.UnsupportedMediaType)
+        {
+            var code = Parse(bytes, RelayAccountJsonContext.Default.RelayTokenResponse)?.Error;
+            throw new RelayException(RelayFailure.Rejected, $"The relay did not take the picture ({code ?? ((int)status).ToString()}).") { Code = code };
+        }
+        var account = status == HttpStatusCode.OK ? Parse(bytes, RelayAccountJsonContext.Default.RelayAccountBody) : null;
+        if (account is not { Id.Length: > 0 } body) throw new RelayException(RelayFailure.Protocol, $"The relay answered {(int)status} to the picture request.");
+        return new RelayAccountInfo(body.Id!, string.IsNullOrWhiteSpace(body.Name) ? body.Id! : body.Name!, string.IsNullOrWhiteSpace(body.Email) ? null : body.Email, RelayAccountInfo.CleanAvatarUrl(body.AvatarUrl));
+    }
+
     /// <summary>Signs this device out at the relay. Best effort: a relay that cannot be reached is not waited for.</summary>
     public static async Task RevokeAsync(Uri relay, string refreshToken, CancellationToken cancellationToken = default)
     {
@@ -635,7 +759,7 @@ public static class RelayAccountClient
     private static RelayTokens? Tokens(RelayTokenResponse? answer) =>
         answer is { AccessToken: { Length: > 0 and <= 1024 } access, RefreshToken: { Length: > 0 and <= 512 } refresh, Account: { Id: { Length: > 0 } id } account }
             ? new RelayTokens(access, refresh, DateTimeOffset.UtcNow + TimeSpan.FromSeconds(Math.Clamp(answer.ExpiresIn, 30, 7 * 86400)),
-                new RelayAccountInfo(id, string.IsNullOrWhiteSpace(account.Name) ? id : account.Name!, string.IsNullOrWhiteSpace(account.Email) ? null : account.Email))
+                new RelayAccountInfo(id, string.IsNullOrWhiteSpace(account.Name) ? id : account.Name!, string.IsNullOrWhiteSpace(account.Email) ? null : account.Email, RelayAccountInfo.CleanAvatarUrl(account.AvatarUrl)))
             : null;
 
     private static async Task<(HttpStatusCode Status, byte[] Body)> PostAsync(Uri address, byte[] body, CancellationToken cancellationToken)

@@ -274,14 +274,24 @@ public sealed class CollabStructuredResultTests
     }
 
     [Fact]
-    public void Reply_contract_exposes_delivery_id_and_opt_in_idempotency_key_without_cursor_read()
+    public void Reply_contract_exposes_delivery_id_opt_in_idempotency_key_and_cursor_read()
     {
         var tool = new Octopus.App.Collab.Tools.ReplyThreadTool();
         Assert.True(tool.InputSchema["properties"]!.AsObject().ContainsKey("idempotency_key"));
         Assert.Contains("idempotency_key", tool.Description, StringComparison.Ordinal);
         Assert.True(tool.InputSchema["properties"]!.AsObject().ContainsKey("delivery_id"));
         var awaitTool = new Octopus.App.Collab.Tools.AwaitEventsTool();
-        Assert.False(awaitTool.InputSchema["properties"]!.AsObject().ContainsKey("after_seq"));
+        Assert.True(awaitTool.InputSchema["properties"]!.AsObject().ContainsKey("after_seq"));
+        Assert.Contains("after_seq", awaitTool.Description, StringComparison.Ordinal);
+        Assert.Contains("exact ids filter shape", awaitTool.Description, StringComparison.Ordinal);
+        Assert.Contains("bounded and global", awaitTool.Description, StringComparison.Ordinal);
+        Assert.Contains("only retained events", awaitTool.Description, StringComparison.Ordinal);
+        Assert.Contains("does not prove", awaitTool.Description, StringComparison.Ordinal);
+        var afterSeqDescription = awaitTool.InputSchema["properties"]!["after_seq"]!["description"]!.GetValue<string>();
+        Assert.Contains("exact ids filter shape", afterSeqDescription, StringComparison.Ordinal);
+        Assert.Contains("bounded and global", afterSeqDescription, StringComparison.Ordinal);
+        Assert.Contains("only retained events", afterSeqDescription, StringComparison.Ordinal);
+        Assert.Contains("does not prove", afterSeqDescription, StringComparison.Ordinal);
     }
 
     [AvaloniaFact, FreshApp]

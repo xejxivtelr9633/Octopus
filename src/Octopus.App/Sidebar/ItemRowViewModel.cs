@@ -49,10 +49,14 @@ public sealed partial class ItemRowViewModel : ObservableObject
     public string? ModelName { get; }
     public bool HasModel => !string.IsNullOrEmpty(ModelName);
 
-    [ObservableProperty] public partial bool IsActive { get; set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsFocusedWorking), nameof(IsBackgroundWorking))]
+    public partial bool IsActive { get; set; }
     [ObservableProperty] public partial bool IsRenaming { get; set; }
-    /// <summary>The agent is working on a turn: the row shows a spinner.</summary>
-    [ObservableProperty] public partial bool IsWorking { get; set; }
+    /// <summary>The agent is working on a turn.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsFocusedWorking), nameof(IsBackgroundWorking))]
+    public partial bool IsWorking { get; set; }
     /// <summary>The agent stopped to ask the user (a question, a permission request): a yellow dot.</summary>
     [ObservableProperty] public partial bool IsWaiting { get; set; }
     /// <summary>The agent's turn failed: a red dot.</summary>
@@ -60,6 +64,11 @@ public sealed partial class ItemRowViewModel : ObservableObject
     /// <summary>A turn finished while the user was elsewhere: a green dot until the tab is viewed.</summary>
     [ObservableProperty] public partial bool IsDone { get; set; }
     public bool NeedsAttention => IsWaiting || HasError;
+    /// <summary>Tier 1: the currently focused session is actively working.</summary>
+    public bool IsFocusedWorking => IsWorking && IsActive;
+    /// <summary>Tier 2: a non-focused session is quietly working in the background (rendered with a calm bar, no spinner).</summary>
+    public bool IsBackgroundWorking => IsWorking && !IsActive;
+    public string BackgroundWorkingTip => Plugins.PluginText.Get("后台静默运行中", "Working in background");
     /// <summary>The subagents the session started (Claude Code's Agent tool); null for an item that never had one.</summary>
     [ObservableProperty] public partial SubagentListViewModel? Subagents { get; set; }
 

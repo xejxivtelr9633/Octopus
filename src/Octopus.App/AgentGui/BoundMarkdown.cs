@@ -37,7 +37,10 @@ public sealed class BoundMarkdown : Decorator
         if (change.Property == BlockProperty)
         {
             UpdateSubscription(change.GetNewValue<MarkdownBlockViewModel?>());
-            SyncSource();
+            if (_attached)
+            {
+                SyncSource();
+            }
         }
     }
 

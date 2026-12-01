@@ -153,6 +153,7 @@
   // in the process environment instead of the file. Shipped since #57 and covered by CollabCredentialsTests.
   "cliMcp": {
     "mode": "claudeConfig",
+    "approveArgs": ["--allowedTools=mcp__octopus-collab,mcp__octopus_collab"],
     "note": "--mcp-config with a private session file; Claude Code expands ${VAR} from the process environment. Offline tests only."
   },
   "acp": {

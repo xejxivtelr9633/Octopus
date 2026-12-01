@@ -1,4 +1,9 @@
+using System.ComponentModel;
+using Avalonia;
+using Avalonia.Automation;
+using Avalonia.Automation.Peers;
 using Avalonia.Controls;
+using Avalonia.Media;
 using CommunityToolkit.Mvvm.Input;
 using Octopus.App.Common;
 using Octopus.App.Composition;
@@ -10,11 +15,21 @@ using Octopus.App.Settings.Sandboxes;
 using Octopus.App.Shell;
 using TKCode.Arc;
 using TKCode.Arc.Icons.Lucide;
+using TKCode.Arc.Motion;
 
 namespace Octopus.App.Sidebar;
 
 public partial class ProjectChipView : UserControl
 {
+    private ProjectChipViewModel? _chip;
+    private MotionValue<double>? _ringProgress;
+    private ScaleTransform? _ringScale;
+    private int _ringGeneration;
+    private bool _ringAnimateScale;
+    private bool _isRingAnimating;
+    private string _lastAccessibleName = "";
+    private string _lastHelpText = "";
+
     public ProjectChipView() => InitializeComponent();
 
     /// <summary>Shows where a dragged square would go: into a group with this one, or before or after it.</summary>
@@ -25,18 +40,162 @@ public partial class ProjectChipView : UserControl
         AfterLine.IsVisible = mark == DropMark.After;
     }
 
+    public void FocusChip() => ChipButton.Focus();
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        var current = _chip?.IsCurrent == true;
+        _ringProgress = new MotionValue<double>(this, current ? 1.0 : 0.0, MotionVectors.Double);
+        _ringProgress.Changed += ApplyRingFrame;
+        RestRing(current);
+        if (_chip is not null)
+        {
+            _chip.PropertyChanged -= OnChipPropertyChanged;
+            _chip.PropertyChanged += OnChipPropertyChanged;
+        }
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnDetachedFromVisualTree(e);
+        _ringGeneration++;
+        _isRingAnimating = false;
+        if (_ringProgress is not null)
+        {
+            _ringProgress.Changed -= ApplyRingFrame;
+            _ringProgress.Dispose();
+            _ringProgress = null;
+        }
+        RestRing(_chip?.IsCurrent == true);
+        _chip?.PropertyChanged -= OnChipPropertyChanged;
+    }
+
     protected override void OnDataContextChanged(EventArgs e)
     {
         base.OnDataContextChanged(e);
-        if (DataContext is not ProjectChipViewModel chip)
+        _chip?.PropertyChanged -= OnChipPropertyChanged;
+        _chip = DataContext as ProjectChipViewModel;
+        if (_chip is not { } chip)
         {
+            _ringGeneration++;
+            _isRingAnimating = false;
+            _ringProgress?.Jump(0.0);
+            RestRing(false);
             return;
         }
+        _lastAccessibleName = chip.AccessibleName;
+        _lastHelpText = chip.AccessibleHelpText;
+        chip.PropertyChanged += OnChipPropertyChanged;
         if (chip.IconKind is { } kind)
         {
             ChipIcon.Kind = kind;
         }
         MenuFactory.Attach(ChipButton, ContextMenuEntriesOf(chip));
+        _ringGeneration++;
+        _isRingAnimating = false;
+        _ringProgress?.Jump(chip.IsCurrent ? 1.0 : 0.0);
+        RestRing(chip.IsCurrent);
+    }
+
+    private void OnChipPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_chip is null) return;
+        if (e.PropertyName == nameof(ProjectChipViewModel.IsCurrent))
+        {
+            AnimateRing(_chip.IsCurrent);
+        }
+        if (e.PropertyName is nameof(ProjectChipViewModel.AccessibleName)
+            or nameof(ProjectChipViewModel.AccessibleHelpText)
+            or nameof(ProjectChipViewModel.ActivityStatusText))
+        {
+            var peer = ControlAutomationPeer.FromElement(ChipButton) ?? ControlAutomationPeer.CreatePeerForElement(ChipButton);
+            var nextName = _chip.AccessibleName;
+            if (!string.Equals(_lastAccessibleName, nextName, StringComparison.Ordinal))
+            {
+                var prev = _lastAccessibleName;
+                _lastAccessibleName = nextName;
+                peer?.RaisePropertyChangedEvent(AutomationElementIdentifiers.NameProperty, prev, nextName);
+            }
+            var nextHelp = _chip.AccessibleHelpText;
+            if (!string.Equals(_lastHelpText, nextHelp, StringComparison.Ordinal))
+            {
+                var prev = _lastHelpText;
+                _lastHelpText = nextHelp;
+                peer?.RaisePropertyChangedEvent(AutomationElementIdentifiers.HelpTextProperty, prev, nextHelp);
+            }
+        }
+        if (e.PropertyName is nameof(ProjectChipViewModel.CanMoveUp) or nameof(ProjectChipViewModel.CanMoveDown))
+        {
+            MenuFactory.Attach(ChipButton, ContextMenuEntriesOf(_chip));
+        }
+    }
+
+    private async void AnimateRing(bool current)
+    {
+        var level = ArcMotion.GetEffectiveLevel(this);
+        if (_ringProgress is not { } progress || level == ArcMotionLevel.Off)
+        {
+            _ringGeneration++;
+            _isRingAnimating = false;
+            _ringProgress?.Jump(current ? 1.0 : 0.0);
+            RestRing(current);
+            return;
+        }
+
+        var full = level == ArcMotionLevel.Full;
+        _ringAnimateScale = full;
+        ActiveRing.IsVisible = true;
+        if (full)
+        {
+            _ringScale ??= new ScaleTransform(1, 1);
+            ActiveRing.RenderTransform = _ringScale;
+        }
+        else
+        {
+            ActiveRing.RenderTransform = null;
+        }
+
+        _isRingAnimating = true;
+        ApplyRingFrame(progress.Value);
+        var generation = ++_ringGeneration;
+        var spec = full
+            ? MotionSpec.Spring(current ? ArcSpring.Snappy : ArcSpring.Quick)
+            : MotionSpec.Tween(ProjectSwitchMotion.ReducedDuration, ArcEasings.Enter);
+        var arrived = await progress.AnimateTo(current ? 1.0 : 0.0, spec);
+        if (arrived && generation == _ringGeneration)
+        {
+            _isRingAnimating = false;
+            RestRing(current);
+        }
+    }
+
+    private void ApplyRingFrame(double value)
+    {
+        if (!_isRingAnimating)
+        {
+            return;
+        }
+        var opacity = Math.Clamp(value, 0.0, 1.0);
+        ActiveRing.Opacity = opacity;
+        if (_ringAnimateScale && _ringScale is not null)
+        {
+            var scale = 0.86 + 0.14 * value;
+            _ringScale.ScaleX = scale;
+            _ringScale.ScaleY = scale;
+        }
+    }
+
+    private void RestRing(bool current)
+    {
+        ActiveRing.IsVisible = current;
+        ActiveRing.Opacity = current ? 1.0 : 0.0;
+        ActiveRing.RenderTransform = null;
+        if (_ringScale is not null)
+        {
+            _ringScale.ScaleX = 1.0;
+            _ringScale.ScaleY = 1.0;
+        }
     }
 
     public static List<MenuFactory.Entry> ContextMenuEntriesOf(ProjectChipViewModel chip)
@@ -53,6 +212,11 @@ public partial class ProjectChipView : UserControl
         if (Allowed(WorkbenchLayoutService.ProjectMenuGroup))
         {
             entries.Add(new(AppLangResources.Get(AppLangResourceKind.MoveToGroup), null, Glyph: ArcIcons.Folder) { Children = GroupMenuOf(chip) });
+        }
+        if (!chip.IsHidden && (chip.CanMoveUp || chip.CanMoveDown))
+        {
+            entries.Add(new(ProjectRailAccessibilityText.Get("上移", "Move Up"), chip.MoveUpCommand, SeparatorBefore: entries.Count > 0, Glyph: Lucide.Geometry(LucideIconKind.ArrowUp)));
+            entries.Add(new(ProjectRailAccessibilityText.Get("下移", "Move Down"), chip.MoveDownCommand, Glyph: Lucide.Geometry(LucideIconKind.ArrowDown)));
         }
         if (chip.CanConfigureSandbox)
         {

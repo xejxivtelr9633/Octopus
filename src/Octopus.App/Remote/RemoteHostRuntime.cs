@@ -400,9 +400,9 @@ public sealed class RemoteHostRuntime : IDisposable
     internal readonly record struct LanCandidate(IPAddress Address, string Name, string Description, NetworkInterfaceType InterfaceType, bool HasGateway);
 
     /// <summary>
-    /// Ranks reachable physical LAN interfaces ahead of virtual bridges/tunnels (Docker, VMware, WSL, VPN) and drops
-    /// link-local or virtual-only addresses when real LAN interfaces are available, keeping pairing QR codes compact
-    /// and avoiding dead-NIC timeouts.
+    /// Ranks reachable physical LAN interfaces ahead of Tailscale mesh addresses and other virtual bridges/tunnels
+    /// (Docker, VMware, WSL, VPN), preserving Tailscale/CGNAT addresses alongside physical LAN addresses while
+    /// dropping link-local or unrelated virtual-only addresses when real LAN/Tailscale interfaces are available.
     /// </summary>
     internal static IReadOnlyList<string> SelectLanAddresses(IEnumerable<LanCandidate> candidates, int port, int maxAddresses = 4)
     {
@@ -417,6 +417,17 @@ public sealed class RemoteHostRuntime : IDisposable
             Span<byte> b = stackalloc byte[4];
             return ip.TryWriteBytes(b, out _) && b[0] == 169 && b[1] == 254;
         }
+
+        static bool IsCgnat(IPAddress ip)
+        {
+            Span<byte> b = stackalloc byte[4];
+            return ip.TryWriteBytes(b, out _) && b[0] == 100 && (b[1] & 0xC0) == 64;
+        }
+
+        static bool IsTailscale(LanCandidate c) =>
+            IsCgnat(c.Address)
+            || ContainsAny(c.Name, "tailscale")
+            || ContainsAny(c.Description, "tailscale");
 
         static bool IsVirtual(LanCandidate c)
         {
@@ -440,14 +451,15 @@ public sealed class RemoteHostRuntime : IDisposable
         {
             var score = 0;
             if (!IsVirtual(c)) score += 100;
+            else if (IsTailscale(c)) score += 20;
             if (c.HasGateway) score += 50;
             if (!IsLinkLocal(c.Address)) score += 25;
             if (c.InterfaceType is NetworkInterfaceType.Wireless80211 or NetworkInterfaceType.Ethernet) score += 10;
             return score;
         }
 
-        var physical = list.Where(c => !IsVirtual(c) && !IsLinkLocal(c.Address)).ToList();
-        var pool = physical.Count > 0 ? physical : list;
+        var preferred = list.Where(c => (!IsVirtual(c) || IsTailscale(c)) && !IsLinkLocal(c.Address)).ToList();
+        var pool = preferred.Count > 0 ? preferred : list;
         return pool
             .OrderByDescending(Rank)
             .ThenBy(c => c.Address.ToString(), StringComparer.Ordinal)

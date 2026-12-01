@@ -2,6 +2,7 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:arc="https://github.com/AIDotNet/TKCode.Arc"
              xmlns:lucide="https://github.com/AIDotNet/TKCode.Arc/lucide"
+             xmlns:common="using:Octopus.App.Common"
              xmlns:vm="using:Octopus.App.Sidebar"
              x:Class="Octopus.App.Sidebar.ProjectGroupView"
              x:DataType="vm:ProjectGroupViewModel">
@@ -25,7 +26,9 @@
                     <Button x:Name="FolderButton" Classes="chip" Width="{DynamicResource OctopusProjectChipSize}" Height="{DynamicResource OctopusProjectChipSize}" Command="{Binding ToggleCommand}"
                             Background="{Binding FolderBackground}" Opacity="{Binding FolderOpacity}"
                             arc:Tooltip.Tip="{Binding Tip}" arc:Tooltip.Side="Right"
-                            AutomationProperties.Name="{Binding Name}">
+                            AutomationProperties.Name="{Binding AccessibleName}"
+                            AutomationProperties.HelpText="{Binding AccessibleHelpText}"
+                            AutomationProperties.LiveSetting="Polite">
                         <ItemsControl ItemsSource="{Binding Previews}" Width="{DynamicResource OctopusGroupPreviewSize}" Height="{DynamicResource OctopusGroupPreviewSize}">
                             <ItemsControl.ItemsPanel>
                                 <ItemsPanelTemplate>
@@ -50,13 +53,14 @@
                         <Ellipse Width="7" Height="7" HorizontalAlignment="Center" VerticalAlignment="Center"
                                  Fill="{arc:ArcDesignTokenResource Success}" />
                     </Border>
-                    <!-- A project in the closed group is working: a loading ring in the corner (the top right stays free for a count). -->
+                    <!-- A project in the closed group is working: calm orbital loading arc in the bottom-right status badge. -->
                     <Border IsVisible="{Binding IsWorking}" IsHitTestVisible="False" Width="{DynamicResource OctopusStatusBadgeSize}" Height="{DynamicResource OctopusStatusBadgeSize}" CornerRadius="{DynamicResource OctopusStatusBadgeCorner}"
                             HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,1,1"
                             Background="{arc:ArcDesignTokenResource Background}"
                             BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1">
-                        <arc:ArcSpinner Width="9" Height="9" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                        Foreground="{arc:ArcDesignTokenResource Accent}" />
+                        <common:CalmActivityIndicator Mode="Ring" Width="10" Height="10"
+                                                      HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                      Foreground="{arc:ArcDesignTokenResource Accent}" />
                     </Border>
                     <!-- An agent of the project waits for the user: a yellow dot, over the ring. -->
                     <Border IsVisible="{Binding NeedsInput}" IsHitTestVisible="False" Width="{DynamicResource OctopusStatusBadgeSize}" Height="{DynamicResource OctopusStatusBadgeSize}" CornerRadius="{DynamicResource OctopusStatusBadgeCorner}"
@@ -78,7 +82,9 @@
                         <Button x:Name="HeaderButton" Classes="row" Width="{DynamicResource OctopusProjectChipSize}" Height="{DynamicResource OctopusGroupHeaderHeight}" HorizontalAlignment="Center"
                                 HorizontalContentAlignment="Center" Command="{Binding ToggleCommand}"
                                 arc:Tooltip.Tip="{Binding Tip}" arc:Tooltip.Side="Right"
-                                AutomationProperties.Name="{Binding Name}">
+                                AutomationProperties.Name="{Binding AccessibleName}"
+                                AutomationProperties.HelpText="{Binding AccessibleHelpText}"
+                                AutomationProperties.LiveSetting="Polite">
                             <lucide:LucideIcon Kind="FolderOpen" Size="{DynamicResource OctopusProjectChipIconSize}" Foreground="{Binding Tint}" />
                         </Button>
                         <ItemsControl ItemsSource="{Binding Chips}">

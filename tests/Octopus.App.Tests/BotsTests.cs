@@ -1,6 +1,7 @@
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media;
+using Avalonia.VisualTree;
 using Octopus.App.Bots;
 using Octopus.App.Common;
 using Octopus.App.Composition;
@@ -887,6 +888,15 @@ public sealed class BotsTests
         Assert.Null(BotCatalog.ResolveMcpUrl(tencentMap));
         Assert.Equal("https://mcp.map.qq.com/mcp?key=qq-key-789&format=0", BotCatalog.ResolveMcpUrl(tencentMap, "qq-key-789"));
 
+        var luckin = BotCatalog.FindConnectorApp("luckin")!;
+        Assert.Equal("https://gwmcp.lkcoffee.com/order/user/mcp", BotCatalog.ResolveMcpUrl(luckin));
+        Assert.Equal("http", luckin.Transport);
+        Assert.Equal("bearer", luckin.AuthMode);
+        Assert.Equal("瑞幸咖啡", luckin.DisplayName(isZh: true));
+        Assert.Contains("queryProductDetailInfo", luckin.AgentInstructions!);
+        Assert.Contains("couponCodeList", luckin.AgentInstructions!);
+        Assert.Contains("payOrderQrCodeUrl", luckin.AgentInstructions!);
+
         // 2. Verify Feishu-style POST-only 401 WWW-Authenticate discovery + cross-origin path issuer metadata
         var handler = new StubHttpHandler((req, _) =>
         {
@@ -939,5 +949,80 @@ public sealed class BotsTests
         public void Reveal(string path) { }
         public void Open(string path) { }
         public bool OpenUrl(string url) => onOpenUrl(url);
+    }
+
+    [AvaloniaFact]
+    public void BotNotificationSwitches_ControlPermissionCompletedAndFailedNotifications()
+    {
+        var window = new MainWindow();
+        window.Show();
+        Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+        try
+        {
+            var bots = AppHost.Get<IBotService>();
+            var activity = AppHost.Get<Octopus.App.Activity.IItemActivityService>();
+            var notifier = AppHost.Get<Octopus.App.Activity.AgentAttentionNotifier>();
+            var right = AppHost.Get<BotRightPanelViewModel>();
+
+            var delivered = new List<Octopus.App.Activity.BotNotificationRecord>();
+            notifier.BotNotificationShown += delivered.Add;
+            notifier.Start();
+
+            var bot = bots.CreateBot(new NewBotRequest("通知测试", "claude", "#2f9e63", "blank", "通知测试"));
+            var chatId = bot.HomeChatId!;
+
+            // Move user out of bot mode so notifications are not suppressed as "currently viewed".
+            bots.SetBotMode(false);
+            right.Refresh();
+
+            // 1. All three switches enabled (default): Waiting, Done, Error each notify.
+            activity.ReportStatus(chatId, Octopus.App.Activity.ItemActivity.Waiting);
+            Frames.Pump();
+            Assert.Single(delivered, d => d.Kind == Octopus.App.Activity.BotNotificationKind.NeedsPermission && d.TargetId == chatId);
+            Assert.Contains(
+                ToastHost.GetStack(window)!.GetVisualDescendants().OfType<TextBlock>(),
+                t => t.Text?.Contains("通知测试") == true);
+
+            activity.ReportStatus(chatId, Octopus.App.Activity.ItemActivity.Working);
+            activity.ReportStatus(chatId, Octopus.App.Activity.ItemActivity.Idle);
+            Assert.Single(delivered, d => d.Kind == Octopus.App.Activity.BotNotificationKind.TaskCompleted && d.TargetId == chatId);
+
+            activity.ReportStatus(chatId, Octopus.App.Activity.ItemActivity.Working);
+            activity.ReportStatus(chatId, Octopus.App.Activity.ItemActivity.Error);
+            Assert.Single(delivered, d => d.Kind == Octopus.App.Activity.BotNotificationKind.UnableToComplete && d.TargetId == chatId);
+
+            // Cancelled turn should NOT fire TaskCompleted even when NotifyTaskCompleted is true.
+            delivered.Clear();
+            activity.ReportStatus(chatId, Octopus.App.Activity.ItemActivity.Working);
+            activity.ReportCancelled(chatId);
+            Assert.DoesNotContain(delivered, d => d.Kind == Octopus.App.Activity.BotNotificationKind.TaskCompleted);
+
+            // 2. Disable each switch via BotRightPanelViewModel and verify none of them deliver.
+            right.NotifyNeedsPermission = false;
+            right.NotifyTaskCompleted = false;
+            right.NotifyUnableToComplete = false;
+            delivered.Clear();
+
+            activity.ReportStatus(chatId, Octopus.App.Activity.ItemActivity.Waiting);
+            activity.ReportStatus(chatId, Octopus.App.Activity.ItemActivity.Working);
+            activity.ReportStatus(chatId, Octopus.App.Activity.ItemActivity.Idle);
+            activity.ReportStatus(chatId, Octopus.App.Activity.ItemActivity.Working);
+            activity.ReportStatus(chatId, Octopus.App.Activity.ItemActivity.Error);
+            Assert.Empty(delivered);
+
+            // 3. Re-enable selectively: only the enabled one fires.
+            right.NotifyTaskCompleted = true;
+            activity.ReportStatus(chatId, Octopus.App.Activity.ItemActivity.Waiting);
+            activity.ReportStatus(chatId, Octopus.App.Activity.ItemActivity.Working);
+            activity.ReportStatus(chatId, Octopus.App.Activity.ItemActivity.Idle);
+            activity.ReportStatus(chatId, Octopus.App.Activity.ItemActivity.Working);
+            activity.ReportStatus(chatId, Octopus.App.Activity.ItemActivity.Error);
+            var only = Assert.Single(delivered);
+            Assert.Equal(Octopus.App.Activity.BotNotificationKind.TaskCompleted, only.Kind);
+        }
+        finally
+        {
+            window.Close();
+        }
     }
 }

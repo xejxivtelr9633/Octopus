@@ -1,5 +1,7 @@
 using System.ComponentModel;
 using Avalonia;
+using Avalonia.Automation;
+using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -28,8 +30,16 @@ public partial class ProjectGroupView : UserControl
     private MotionValue<double>? _openness;
     private double _openHeight;
     private int _generation;
+    private string _lastAccessibleName = "";
+    private string _lastHelpText = "";
 
     public ProjectGroupView() => InitializeComponent();
+
+    public void FocusGroup()
+    {
+        if (_model?.IsExpanded == true) HeaderButton.Focus();
+        else FolderButton.Focus();
+    }
 
     /// <summary>Shows where a dragged thing would go: a square into this group, a folder before or after this one.</summary>
     public void ShowDropMark(DropMark mark)
@@ -50,6 +60,8 @@ public partial class ProjectGroupView : UserControl
         {
             return;
         }
+        _lastAccessibleName = _model.AccessibleName;
+        _lastHelpText = _model.AccessibleHelpText;
         _model.PropertyChanged += OnModelChanged;
         // The same menu on the closed folder and on the open capsule's folder icon.
         MenuFactory.Attach(FolderButton, MenuOf(_model));
@@ -98,9 +110,36 @@ public partial class ProjectGroupView : UserControl
 
     private void OnModelChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(ProjectGroupViewModel.IsExpanded) && _model is not null)
+        if (_model is null) return;
+        if (e.PropertyName == nameof(ProjectGroupViewModel.IsExpanded))
         {
             Animate(_model.IsExpanded, fromOtherState: false);
+        }
+        if (e.PropertyName is nameof(ProjectGroupViewModel.AccessibleName)
+            or nameof(ProjectGroupViewModel.AccessibleHelpText)
+            or nameof(ProjectGroupViewModel.ActivityStatusText))
+        {
+            var button = _model.IsExpanded ? HeaderButton : FolderButton;
+            var peer = ControlAutomationPeer.FromElement(button) ?? ControlAutomationPeer.CreatePeerForElement(button);
+            var nextName = _model.AccessibleName;
+            if (!string.Equals(_lastAccessibleName, nextName, StringComparison.Ordinal))
+            {
+                var prev = _lastAccessibleName;
+                _lastAccessibleName = nextName;
+                peer?.RaisePropertyChangedEvent(AutomationElementIdentifiers.NameProperty, prev, nextName);
+            }
+            var nextHelp = _model.AccessibleHelpText;
+            if (!string.Equals(_lastHelpText, nextHelp, StringComparison.Ordinal))
+            {
+                var prev = _lastHelpText;
+                _lastHelpText = nextHelp;
+                peer?.RaisePropertyChangedEvent(AutomationElementIdentifiers.HelpTextProperty, prev, nextHelp);
+            }
+        }
+        if (e.PropertyName is nameof(ProjectGroupViewModel.CanMoveUp) or nameof(ProjectGroupViewModel.CanMoveDown))
+        {
+            MenuFactory.Attach(FolderButton, MenuOf(_model));
+            MenuFactory.Attach(HeaderButton, MenuOf(_model));
         }
     }
 
@@ -150,26 +189,35 @@ public partial class ProjectGroupView : UserControl
         Capsule.Opacity = 1;
     }
 
-    internal static List<MenuFactory.Entry> MenuOf(ProjectGroupViewModel group) =>
-    [
-        new(AppLangResources.Get(AppLangResourceKind.RenameGroup), group.RenameCommand, Glyph: ArcIcons.Pencil),
-        new(AppLangResources.Get(AppLangResourceKind.GroupColor), null, Glyph: ArcIcons.Palette)
+    internal static List<MenuFactory.Entry> MenuOf(ProjectGroupViewModel group)
+    {
+        var entries = new List<MenuFactory.Entry>
         {
-            Children = ProjectRailViewModel.GroupColors
-                .Select(c => new MenuFactory.Entry(AppLangResources.Get(c.Name), group.SetColorCommand)
-                {
-                    CommandParameter = c.Value,
-                    Icon = Swatch(c.Value, string.Equals(c.Value, group.Color, StringComparison.OrdinalIgnoreCase)),
-                })
-                .ToList(),
-        },
-        new(AppLangResources.Get(AppLangResourceKind.GroupMergeWorkspaces), group.ToggleMergeWorkspacesCommand, SeparatorBefore: true)
+            new(AppLangResources.Get(AppLangResourceKind.RenameGroup), group.RenameCommand, Glyph: ArcIcons.Pencil),
+            new(AppLangResources.Get(AppLangResourceKind.GroupColor), null, Glyph: ArcIcons.Palette)
+            {
+                Children = ProjectRailViewModel.GroupColors
+                    .Select(c => new MenuFactory.Entry(AppLangResources.Get(c.Name), group.SetColorCommand)
+                    {
+                        CommandParameter = c.Value,
+                        Icon = Swatch(c.Value, string.Equals(c.Value, group.Color, StringComparison.OrdinalIgnoreCase)),
+                    })
+                    .ToList(),
+            },
+        };
+        if (group.CanMoveUp || group.CanMoveDown)
+        {
+            entries.Add(new(ProjectRailAccessibilityText.Get("上移", "Move Up"), group.MoveUpCommand, SeparatorBefore: true, Glyph: Lucide.Geometry(LucideIconKind.ArrowUp)));
+            entries.Add(new(ProjectRailAccessibilityText.Get("下移", "Move Down"), group.MoveDownCommand, Glyph: Lucide.Geometry(LucideIconKind.ArrowDown)));
+        }
+        entries.Add(new(AppLangResources.Get(AppLangResourceKind.GroupMergeWorkspaces), group.ToggleMergeWorkspacesCommand, SeparatorBefore: true)
         {
             IsChecked = group.MergeWorkspaces,
             IsCheckBox = true,
-        },
-        new(AppLangResources.Get(AppLangResourceKind.RemoveGroup), group.RemoveCommand, IsDestructive: true, SeparatorBefore: true, Glyph: ArcIcons.Trash2),
-    ];
+        });
+        entries.Add(new(AppLangResources.Get(AppLangResourceKind.RemoveGroup), group.RemoveCommand, IsDestructive: true, SeparatorBefore: true, Glyph: ArcIcons.Trash2));
+        return entries;
+    }
 
     /// <summary>A small square of the color; the group's own color carries a check (a row with an icon shows no check of its own).</summary>
     private static Control Swatch(string color, bool isCurrent)

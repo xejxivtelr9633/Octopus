@@ -1,3 +1,5 @@
+using Octopus.Platform.Unix;
+
 namespace Octopus.Platform.MacOS;
 
 /// <summary>Data lives under <c>~/.octopus</c>; disposable caches stay under <c>~/Library/Caches/Octopus</c>.</summary>
@@ -33,7 +35,7 @@ public sealed class MacAppPaths : IAppPaths
                     }
                 }
             }
-            return Directory.CreateDirectory(_data).FullName;
+            return UnixFile.EnsurePrivateDirectory(_data);
         }
     }
 

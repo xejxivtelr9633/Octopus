@@ -27,6 +27,8 @@ public sealed partial class ProjectGroupViewModel : ObservableObject
     private readonly Action<ProjectGroupViewModel> _remove;
     private readonly Action<ProjectGroupViewModel, string> _setColor;
     private readonly Action<ProjectGroupViewModel, bool> _setMergeWorkspaces;
+    private readonly Action<ProjectGroupViewModel>? _moveUp;
+    private readonly Action<ProjectGroupViewModel>? _moveDown;
 
     public ProjectGroupViewModel(
         ProjectGroup group,
@@ -36,13 +38,21 @@ public sealed partial class ProjectGroupViewModel : ObservableObject
         Func<ProjectGroupViewModel, Task> rename,
         Action<ProjectGroupViewModel> remove,
         Action<ProjectGroupViewModel, string> setColor,
-        Action<ProjectGroupViewModel, bool> setMergeWorkspaces)
+        Action<ProjectGroupViewModel, bool> setMergeWorkspaces,
+        Action<ProjectGroupViewModel>? moveUp = null,
+        Action<ProjectGroupViewModel>? moveDown = null,
+        bool canMoveUp = false,
+        bool canMoveDown = false)
     {
         _toggle = toggle;
         _rename = rename;
         _remove = remove;
         _setColor = setColor;
         _setMergeWorkspaces = setMergeWorkspaces;
+        _moveUp = moveUp;
+        _moveDown = moveDown;
+        CanMoveUp = canMoveUp;
+        CanMoveDown = canMoveDown;
         Id = group.Id;
         Name = group.Name;
         Color = group.Color;
@@ -74,7 +84,7 @@ public sealed partial class ProjectGroupViewModel : ObservableObject
     public bool MergeWorkspaces { get; }
     /// <summary>Open on the rail. Changed in place when another group opens, so the view can animate the change.</summary>
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(IsCollapsed), nameof(HasCurrent), nameof(FolderOpacity), nameof(Tip))]
+    [NotifyPropertyChangedFor(nameof(IsCollapsed), nameof(HasCurrent), nameof(FolderOpacity), nameof(Tip), nameof(AccessibleName), nameof(AccessibleHelpText))]
     public partial bool IsExpanded { get; set; }
 
     public bool IsCollapsed => !IsExpanded;
@@ -95,13 +105,43 @@ public sealed partial class ProjectGroupViewModel : ObservableObject
     public bool HasCurrent => !IsExpanded && Chips.Any(c => c.IsCurrent);
 
     /// <summary>A project of the group is working: the closed folder carries the loading ring for it.</summary>
-    [ObservableProperty] public partial bool IsWorking { get; set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ActivityStatusText), nameof(AccessibleName), nameof(AccessibleHelpText))]
+    public partial bool IsWorking { get; set; }
 
     /// <summary>A project in the group has an agent that asks the user: a yellow dot on the folder.</summary>
-    [ObservableProperty] public partial bool NeedsInput { get; set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ActivityStatusText), nameof(AccessibleName), nameof(AccessibleHelpText))]
+    public partial bool NeedsInput { get; set; }
+
+    /// <summary>A project in the group has an agent that ended with an error.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ActivityStatusText), nameof(AccessibleName), nameof(AccessibleHelpText))]
+    public partial bool HasError { get; set; }
 
     /// <summary>A project in the group has a finished turn nobody looked at yet: a green dot on the folder.</summary>
-    [ObservableProperty] public partial bool IsDone { get; set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ActivityStatusText), nameof(AccessibleName), nameof(AccessibleHelpText))]
+    public partial bool IsDone { get; set; }
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(MoveUpCommand))]
+    [NotifyPropertyChangedFor(nameof(AccessibleHelpText))]
+    public partial bool CanMoveUp { get; set; }
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(MoveDownCommand))]
+    [NotifyPropertyChangedFor(nameof(AccessibleHelpText))]
+    public partial bool CanMoveDown { get; set; }
+
+    public string ActivityStatusText =>
+        ProjectRailAccessibilityText.FormatActivityStatus(NeedsInput, HasError, IsWorking, IsDone);
+
+    public string AccessibleName =>
+        ProjectRailAccessibilityText.FormatGroupAccessibleName(Name, Chips.Count, IsExpanded, NeedsInput, HasError, IsWorking, IsDone);
+
+    public string AccessibleHelpText =>
+        ProjectRailAccessibilityText.FormatGroupHelpText(IsExpanded, CanMoveUp, CanMoveDown);
 
     /// <summary>Dimmed like a project square that is not current.</summary>
     public double FolderOpacity => HasCurrent ? 1 : 0.72;
@@ -111,6 +151,8 @@ public sealed partial class ProjectGroupViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(HasCurrent));
         OnPropertyChanged(nameof(FolderOpacity));
+        OnPropertyChanged(nameof(AccessibleName));
+        OnPropertyChanged(nameof(AccessibleHelpText));
     }
 
     /// <summary>The group's color (data, like a project's color): the open folder icon.</summary>
@@ -132,4 +174,6 @@ public sealed partial class ProjectGroupViewModel : ObservableObject
     [RelayCommand] private void Remove() => _remove(this);
     [RelayCommand] private void SetColor(string color) => _setColor(this, color);
     [RelayCommand] private void ToggleMergeWorkspaces() => _setMergeWorkspaces(this, !MergeWorkspaces);
+    [RelayCommand(CanExecute = nameof(CanMoveUp))] private void MoveUp() => _moveUp?.Invoke(this);
+    [RelayCommand(CanExecute = nameof(CanMoveDown))] private void MoveDown() => _moveDown?.Invoke(this);
 }

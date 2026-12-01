@@ -91,5 +91,168 @@
                             SelectedValue="{Binding ImageCacheMaxMb, Mode=TwoWay}" />
             </arc:SettingsRow>
         </arc:SettingsGroup>
+
+        <arc:SettingsGroup Appearance="Plain" Header="Backup &amp; Restore">
+            <arc:SettingsRow Header="Configuration backup"
+                             settings:SettingHelp.Tip="Exports projects, agents, providers, bots, sandboxes, plugins, and preferences without API keys, tokens, private keys, or session histories.">
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <arc:Button x:Name="ExportBackupButton"
+                                Size="Small"
+                                Variant="Secondary"
+                                IsEnabled="{Binding CanManageBackup}"
+                                Command="{Binding ExportBackupCommand}">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <lucide:LucideIcon Kind="Download" Size="14" />
+                            <TextBlock Text="Export Backup" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </arc:Button>
+                    <arc:Button x:Name="ImportBackupButton"
+                                Size="Small"
+                                Variant="Primary"
+                                IsEnabled="{Binding CanManageBackup}"
+                                Command="{Binding SelectBackupForImportCommand}">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <lucide:LucideIcon Kind="Upload" Size="14" />
+                            <TextBlock Text="Import Backup" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </arc:Button>
+                </StackPanel>
+            </arc:SettingsRow>
+        </arc:SettingsGroup>
+
+        <arc:Alert x:Name="BackupErrorAlert"
+                   Tone="Danger"
+                   IsVisible="{Binding HasBackupError}"
+                   Content="{Binding BackupError}" />
+
+        <arc:Alert x:Name="BackupNoticeAlert"
+                   Tone="Success"
+                   IsVisible="{Binding HasBackupNotice}"
+                   Content="{Binding BackupNotice}" />
+
+        <!-- Import Preview & Merge/Overwrite Confirmation -->
+        <Border x:Name="ImportPreviewCard"
+                IsVisible="{Binding HasPendingBackup}"
+                Background="{arc:ArcDesignTokenResource Surface}"
+                BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
+                BorderThickness="1"
+                CornerRadius="10"
+                Padding="14">
+            <StackPanel Spacing="10">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                    <StackPanel Spacing="2">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <lucide:LucideIcon Kind="PackageCheck" Size="15" VerticalAlignment="Center" Foreground="{arc:ArcDesignTokenResource AccentStrong}" />
+                            <TextBlock Classes="name" Text="Backup Preview" VerticalAlignment="Center" />
+                            <arc:Badge Size="Small" Tone="Success" Content="SHA-256 Verified" VerticalAlignment="Center" />
+                        </StackPanel>
+                        <TextBlock x:Name="BackupPreviewPathText"
+                                   Classes="mono"
+                                   Text="{Binding PendingBackupPath}"
+                                   TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                    <arc:Button Grid.Column="1"
+                                x:Name="CancelImportButton"
+                                Size="Small"
+                                Variant="Ghost"
+                                Command="{Binding CancelImportCommand}"
+                                Content="Cancel" />
+                </Grid>
+
+                <TextBlock x:Name="BackupPreviewMetaText"
+                           Classes="hint"
+                           Text="{Binding PendingBackupMetaText}" />
+                <TextBlock x:Name="BackupPreviewCountsText"
+                           Classes="hint"
+                           Text="{Binding PendingBackupCountsText}" />
+
+                <arc:Alert Tone="Info"
+                           IsVisible="{Binding HasPendingLocalPaths}"
+                           Title="Machine-local paths detected"
+                           Content="{Binding PendingLocalPathsText}" />
+
+                <arc:Alert Tone="Info"
+                           IsVisible="{Binding HasPendingDeviceIds}"
+                           Title="Remote / SSH device IDs"
+                           Content="{Binding PendingDeviceIdsText}" />
+
+                <arc:Alert Tone="Warning"
+                           IsVisible="{Binding HasPendingReauth}"
+                           Title="Re-authorization required after restore"
+                           Content="{Binding PendingReauthSummaryText}" />
+
+                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+                    <TextBlock Classes="name" Text="Restore mode" VerticalAlignment="Center" />
+                    <arc:Select x:Name="RestoreModeSelect"
+                                Grid.Column="1"
+                                Size="Small"
+                                AutoScrollToSelectedItem="False"
+                                ItemsSource="{Binding RestoreModeOptions}"
+                                SelectedValue="{Binding SelectedRestoreMode, Mode=TwoWay}"
+                                HorizontalAlignment="Stretch" />
+                    <arc:Button x:Name="ConfirmRestoreButton"
+                                Grid.Column="2"
+                                Size="Small"
+                                Variant="Primary"
+                                IsEnabled="{Binding CanManageBackup}"
+                                Command="{Binding ConfirmRestoreCommand}"
+                                Content="Restore Configuration" />
+                </Grid>
+
+                <arc:Alert Tone="Warning"
+                           IsVisible="{Binding IsOverwriteRestoreMode}"
+                           Content="Overwrite mode replaces your current projects, providers, accounts, bots, sandboxes, plugins, custom agents, and settings with the backup contents." />
+            </StackPanel>
+        </Border>
+
+        <!-- Post-Restore Re-authorization Checklist -->
+        <Border x:Name="PostRestoreChecklistCard"
+                IsVisible="{Binding HasPostRestoreChecklist}"
+                Background="{arc:ArcDesignTokenResource Surface}"
+                BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
+                BorderThickness="1"
+                CornerRadius="10"
+                Padding="14">
+            <StackPanel Spacing="10">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                    <StackPanel Spacing="2">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <lucide:LucideIcon Kind="ShieldAlert" Size="15" VerticalAlignment="Center" Foreground="{arc:ArcDesignTokenResource AccentStrong}" />
+                            <TextBlock Classes="name" Text="Post-Restore Re-Authorization Checklist" VerticalAlignment="Center" />
+                        </StackPanel>
+                        <TextBlock x:Name="PostRestoreSummaryText"
+                                   Classes="hint"
+                                   Text="{Binding PostRestoreSummary}" />
+                    </StackPanel>
+                    <arc:Button Grid.Column="1"
+                                x:Name="DismissChecklistButton"
+                                Size="Small"
+                                Variant="Ghost"
+                                Command="{Binding DismissPostRestoreChecklistCommand}"
+                                Content="Dismiss" />
+                </Grid>
+
+                <ItemsControl x:Name="PostRestoreChecklistItems" ItemsSource="{Binding PostRestoreChecklist}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="general:BackupReauthChecklistItem">
+                            <Border BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
+                                    BorderThickness="0,1,0,0"
+                                    Padding="0,8">
+                                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+                                    <CheckBox IsChecked="{Binding IsDone, Mode=TwoWay}" VerticalAlignment="Top" />
+                                    <StackPanel Grid.Column="1" Spacing="2">
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <arc:Badge Size="Small" Tone="Neutral" Content="{Binding Category}" VerticalAlignment="Center" />
+                                            <TextBlock Classes="name" Text="{Binding DisplayName}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                        <TextBlock Classes="hint" Text="{Binding Reason}" />
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </StackPanel>
+        </Border>
     </StackPanel>
 </UserControl>

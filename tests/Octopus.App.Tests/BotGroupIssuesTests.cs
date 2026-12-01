@@ -3,6 +3,9 @@ using System.Text.Json;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
+using TKCode.Arc;
+using TKCode.Arc.Icons.Lucide;
 using Octopus.Acp.Protocol;
 using Octopus.Agents;
 using Octopus.App.Bots;
@@ -603,6 +606,51 @@ public sealed class BotGroupIssuesTests : IDisposable
 
         await groups.DeleteGroupAsync(group.Id);
         bots.DeleteBot(bot.Id);
+    }
+
+    [AvaloniaFact]
+    public async Task BotGroupRoomView_OwnerMessage_MatchesAgentTimelineUserTurnBubbleAndActions()
+    {
+        using var harness = CreateHarness();
+        var bot = harness.CreateBot("发布助手");
+        var group = harness.Groups.CreateGroup(new CreateBotGroupRequest("发布群", [bot.Id]));
+        await harness.Groups.SendMessageAsync(group.Id, group.Revision, "@发布助手 帮我发布新版本", cancellationToken: CancellationToken.None);
+
+        using var roomVm = harness.CreateRoomViewModel();
+        roomVm.Refresh();
+
+        var view = new BotGroupRoomView { DataContext = roomVm };
+        var window = new Window
+        {
+            Width = 960,
+            Height = 700,
+            Content = view,
+        };
+        window.Show();
+        try
+        {
+            Frames.Pump();
+
+            var ownerTurn = Assert.Single(view.GetVisualDescendants().OfType<StackPanel>(), p => p.Classes.Contains("userTurn") && p.IsVisible);
+            var bubble = Assert.Single(ownerTurn.GetVisualDescendants().OfType<Border>(), b => b.Classes.Contains("userBubble"));
+            Assert.Equal(new Avalonia.CornerRadius(9), bubble.CornerRadius);
+            Assert.NotNull(Assert.Single(bubble.GetVisualDescendants().OfType<ExpandableContent>()));
+
+            var actions = Assert.Single(ownerTurn.GetVisualDescendants().OfType<StackPanel>(), p => p.Classes.Contains("turnActions"));
+            Assert.Equal(0, actions.Opacity);
+            Assert.Single(actions.GetVisualDescendants().OfType<LucideIcon>(), i => i.Kind == LucideIconKind.Pencil);
+            var copy = Assert.Single(actions.GetVisualDescendants().OfType<CopyButton>());
+            Assert.Equal("@发布助手 帮我发布新版本", copy.Value);
+
+            var ownerMsg = Assert.Single(roomVm.Messages, m => m.IsOwner);
+            ownerMsg.ReusePromptCommand.Execute(null);
+            Assert.Equal("@发布助手 帮我发布新版本", roomVm.ComposerText);
+        }
+        finally
+        {
+            window.Close();
+            Dispatcher.UIThread.RunJobs();
+        }
     }
 
     // ---- helpers ----

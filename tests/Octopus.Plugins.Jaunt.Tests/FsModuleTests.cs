@@ -193,11 +193,12 @@ public sealed class FsModuleTests : IAsyncDisposable
             import { commands, fs, path } from 'octopus';
             export function activate(ctx) {
               ctx.subscriptions.push(commands.register('test.fs.run', async () => {
+                const sub = path.join(ctx.dataPath, 'sub');
+                // Linux registers watches for new subdirectories asynchronously.
+                await fs.createDirectory(sub);
                 const events = [];
                 const watch = fs.watch(ctx.dataPath, { recursive: true }, e => events.push(e));
-                await new Promise(r => setTimeout(r, 100));
-                await fs.createDirectory(path.join(ctx.dataPath, 'sub'));
-                await fs.writeText(path.join(ctx.dataPath, 'sub', 'w.md'), 'x');
+                await fs.writeText(path.join(sub, 'w.md'), 'x');
                 await fs.writeText(path.join(ctx.dataPath, 'other.txt'), 'y');
                 for (let i = 0; i < 150 && !events.some(e => e.path.endsWith('w.md')); i++) await new Promise(r => setTimeout(r, 20));
                 watch.dispose();

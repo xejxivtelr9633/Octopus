@@ -97,6 +97,7 @@ public sealed partial class FileMentionSuggestion : ObservableObject
 public sealed partial class ComposerChoiceItem : ObservableObject
 {
     private readonly Action<string> _select;
+    private readonly Action<string>? _togglePin;
 
     public ComposerChoiceItem(
         string id,
@@ -107,7 +108,8 @@ public sealed partial class ComposerChoiceItem : ObservableObject
         LucideIconKind? icon = null,
         bool isDanger = false,
         string? modelIconKey = null,
-        string? providerTag = null)
+        string? providerTag = null,
+        Action<string>? togglePin = null)
     {
         Id = id;
         Label = label;
@@ -118,6 +120,7 @@ public sealed partial class ComposerChoiceItem : ObservableObject
         ModelIconKey = modelIconKey;
         ProviderTag = providerTag;
         _select = select;
+        _togglePin = togglePin;
     }
 
     public string Id { get; }
@@ -135,11 +138,17 @@ public sealed partial class ComposerChoiceItem : ObservableObject
     public string DisplayTag => !string.IsNullOrWhiteSpace(Meta) ? Meta! : (ProviderTag ?? "");
     public bool HasDisplayTag => !string.IsNullOrEmpty(DisplayTag);
     public bool IsDanger { get; }
+    public bool CanPin => _togglePin is not null;
 
     [ObservableProperty] public partial bool IsSelected { get; set; }
+    [ObservableProperty] public partial bool IsKeyboardFocused { get; set; }
+    [ObservableProperty] public partial bool IsPinned { get; set; }
 
     [RelayCommand]
     private void Select() => _select(Id);
+
+    [RelayCommand]
+    private void TogglePin() => _togglePin?.Invoke(Id);
 }
 
 /// <summary>One provider filter pill displayed in the composer Model Picker popover (#48).</summary>
@@ -241,6 +250,8 @@ public sealed partial class CustomConfigOptionViewModel : ObservableObject
 /// </summary>
 public sealed partial class AgentComposerCapabilities : ObservableObject
 {
+    private static readonly Dictionary<string, List<string>> PinnedModelIdsByAgent = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly AgentDefinition _definition;
     private readonly IAcpDialect _dialect;
     private readonly Func<string, Task>? _onModeChanged;
@@ -259,6 +270,8 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
     private bool _hasLiveEffort;
     private bool _hasSessionModels;
     private bool _syncing;
+    private int _highlightedModelIndex = -1;
+    private IReadOnlyList<string> _effortStepLabels = [];
     private List<(string Id, string Label, string? Description, string? Meta)> _sessionModelItems = [];
     private List<(string Id, string Label, string? Description, string? Meta)> _discoveredModelItems = [];
     private readonly List<(string Id, string Label, string? Description, string? Meta)> _customModelItems = [];
@@ -301,8 +314,12 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
     // Dynamic toolbar selectors (shown ONLY when the active agent supports them)
     [ObservableProperty] public partial bool ShowModeSelector { get; private set; }
     [ObservableProperty] public partial bool ShowPermissionSelector { get; private set; }
-    [ObservableProperty] public partial bool ShowModelSelector { get; private set; }
-    [ObservableProperty] public partial bool ShowEffortSelector { get; private set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowSplitEffortInCapsule), nameof(ShowStandaloneEffortSelector))]
+    public partial bool ShowModelSelector { get; private set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowSplitEffortInCapsule), nameof(ShowStandaloneEffortSelector), nameof(EffortCycleTip))]
+    public partial bool ShowEffortSelector { get; private set; }
     [ObservableProperty] public partial bool ShowFastToggle { get; private set; }
     [ObservableProperty] public partial bool ShowThinkingToggle { get; private set; }
     [ObservableProperty] public partial bool ShowCustomOptionsButton { get; private set; }
@@ -318,6 +335,7 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
     public ObservableCollection<ComposerChoiceItem> PermissionChoices { get; } = [];
     public ObservableCollection<ComposerChoiceItem> ModelChoices { get; } = [];
     public ObservableCollection<ComposerChoiceItem> FilteredModelChoices { get; } = [];
+    public ObservableCollection<ComposerChoiceItem> PinnedModelChoices { get; } = [];
     public ObservableCollection<ModelProviderTagItem> ModelProviderTags { get; } = [];
     public ObservableCollection<ComposerChoiceItem> EffortChoices { get; } = [];
     public ObservableCollection<CustomConfigOptionViewModel> CustomConfigOptions { get; } = [];
@@ -391,6 +409,226 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
     public string SelectedEffortLabel =>
         EffortChoices.FirstOrDefault(c => c.Id == SelectedEffortId)?.Label
         ?? AppLangResources.Get(AppLangResourceKind.AgentGuiEffortLabel);
+
+    /// <summary>When both model and effort selectors are active, combine them into the sleek split capsule.</summary>
+    public bool ShowSplitEffortInCapsule => ShowModelSelector && ShowEffortSelector;
+
+    /// <summary>Fallback standalone effort trigger when an agent exposes reasoning effort without a model picker.</summary>
+    public bool ShowStandaloneEffortSelector => !ShowModelSelector && ShowEffortSelector;
+
+    public string? SelectedModelProviderTagBadge
+    {
+        get
+        {
+            var chosen = ModelChoices.FirstOrDefault(c => c.Id == SelectedModelId);
+            var tag = chosen?.ProviderTag ?? chosen?.Meta;
+            return !string.IsNullOrWhiteSpace(tag) && !string.Equals(tag, chosen?.Label, StringComparison.OrdinalIgnoreCase)
+                ? tag
+                : null;
+        }
+    }
+
+    public bool HasSelectedModelProviderTag => !string.IsNullOrEmpty(SelectedModelProviderTagBadge);
+
+    public bool HasPinnedModels => PinnedModelChoices.Count > 0;
+
+    public IReadOnlyList<string> EffortStepLabels => _effortStepLabels;
+
+    public int SelectedEffortIndex
+    {
+        get
+        {
+            if (EffortChoices.Count == 0) return 0;
+            for (var i = 0; i < EffortChoices.Count; i++)
+            {
+                if (string.Equals(EffortChoices[i].Id, SelectedEffortId, StringComparison.Ordinal))
+                {
+                    return i;
+                }
+            }
+            return 0;
+        }
+        set
+        {
+            if (EffortChoices.Count == 0) return;
+            var clamped = Math.Clamp(value, 0, EffortChoices.Count - 1);
+            var nextId = EffortChoices[clamped].Id;
+            if (!string.Equals(SelectedEffortId, nextId, StringComparison.Ordinal))
+            {
+                SelectedEffortId = nextId;
+            }
+        }
+    }
+
+    /// <summary>1..4 visual bar level for the compact reasoning-effort meter inside the split capsule.</summary>
+    public int EffortBarLevel => ComputeEffortBarLevel(SelectedEffortIndex, EffortChoices.Count);
+
+    public bool IsEffortBar1On => EffortBarLevel >= 1;
+    public bool IsEffortBar2On => EffortBarLevel >= 2;
+    public bool IsEffortBar3On => EffortBarLevel >= 3;
+    public bool IsEffortBar4On => EffortBarLevel >= 4;
+
+    public string EffortSliderHint => PluginText.Get("· 拖拽或左右键", "· Drag or ←/→");
+    public string PinnedModelsLabel => PluginText.Get("常用", "Pinned");
+    public string ModelPopoverShortcutHint => OperatingSystem.IsMacOS() ? "⌘M · ↑↓ · ⏎" : "Ctrl+M · ↑↓ · ⏎";
+    public string EffortCycleTip => ShowEffortSelector
+        ? PluginText.Get($"推理深度：{SelectedEffortLabel}（点击快速切换）", $"Reasoning Effort: {SelectedEffortLabel} (click to cycle)")
+        : AppLangResources.Get(AppLangResourceKind.AgentGuiEffortLabel);
+
+    internal static int ComputeEffortBarLevel(int index, int count)
+    {
+        if (count <= 0) return 0;
+        if (count == 1) return 2;
+        var ratio = Math.Clamp(index / (double)(count - 1), 0.0, 1.0);
+        return Math.Clamp((int)Math.Round(1 + ratio * 3), 1, 4);
+    }
+
+    [RelayCommand]
+    private void CycleEffort()
+    {
+        if (EffortChoices.Count <= 1) return;
+        SelectedEffortIndex = (SelectedEffortIndex + 1) % EffortChoices.Count;
+    }
+
+    /// <summary>Steps reasoning effort left/right by <paramref name="delta"/> (clamped); returns true if changed.</summary>
+    public bool StepEffort(int delta)
+    {
+        if (!ShowEffortSelector || EffortChoices.Count <= 1 || delta == 0) return false;
+        var next = Math.Clamp(SelectedEffortIndex + Math.Sign(delta), 0, EffortChoices.Count - 1);
+        if (next == SelectedEffortIndex) return false;
+        SelectedEffortIndex = next;
+        return true;
+    }
+
+    /// <summary>Moves keyboard focus highlight up/down through <see cref="FilteredModelChoices"/>.</summary>
+    public bool MoveModelHighlight(int delta)
+    {
+        if (FilteredModelChoices.Count == 0 || delta == 0) return false;
+        var count = FilteredModelChoices.Count;
+        var current = _highlightedModelIndex;
+        if (current < 0 || current >= count)
+        {
+            current = -1;
+            for (var i = 0; i < count; i++)
+            {
+                if (FilteredModelChoices[i].IsSelected)
+                {
+                    current = i;
+                    break;
+                }
+            }
+            if (current < 0) current = delta > 0 ? -1 : 0;
+        }
+        var next = (current + Math.Sign(delta) + count) % count;
+        SetHighlightedModelIndex(next);
+        return true;
+    }
+
+    /// <summary>Commits the keyboard-highlighted model row if active, otherwise falls back to <see cref="CommitModelSearch"/>.</summary>
+    public bool CommitHighlightedOrSearchModel()
+    {
+        if (_highlightedModelIndex >= 0 && _highlightedModelIndex < FilteredModelChoices.Count)
+        {
+            SelectModel(FilteredModelChoices[_highlightedModelIndex].Id);
+            return true;
+        }
+        return CommitModelSearch();
+    }
+
+    public void TogglePinModel(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return;
+        bool nowPinned;
+        lock (PinnedModelIdsByAgent)
+        {
+            if (!PinnedModelIdsByAgent.TryGetValue(_definition.Id, out var list))
+            {
+                list = [];
+                PinnedModelIdsByAgent[_definition.Id] = list;
+            }
+            var existingIdx = list.FindIndex(x => string.Equals(x, id, StringComparison.OrdinalIgnoreCase));
+            if (existingIdx >= 0)
+            {
+                list.RemoveAt(existingIdx);
+                nowPinned = false;
+            }
+            else
+            {
+                list.Insert(0, id);
+                if (list.Count > 6) list.RemoveRange(6, list.Count - 6);
+                nowPinned = true;
+            }
+        }
+        foreach (var c in ModelChoices)
+        {
+            if (string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase))
+            {
+                c.IsPinned = nowPinned;
+            }
+        }
+        RebuildPinnedModelChoices();
+    }
+
+    private bool IsModelPinned(string id)
+    {
+        lock (PinnedModelIdsByAgent)
+        {
+            return PinnedModelIdsByAgent.TryGetValue(_definition.Id, out var list)
+                && list.Any(x => string.Equals(x, id, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    private void RebuildPinnedModelChoices()
+    {
+        List<string> pinnedIds;
+        lock (PinnedModelIdsByAgent)
+        {
+            pinnedIds = PinnedModelIdsByAgent.TryGetValue(_definition.Id, out var list) ? [.. list] : [];
+        }
+        var desired = new List<ComposerChoiceItem>(pinnedIds.Count);
+        foreach (var id in pinnedIds)
+        {
+            var match = ModelChoices.FirstOrDefault(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
+            if (match is not null)
+            {
+                match.IsPinned = true;
+                desired.Add(match);
+            }
+        }
+        var unchanged = PinnedModelChoices.Count == desired.Count;
+        if (unchanged)
+        {
+            for (var i = 0; i < desired.Count; i++)
+            {
+                if (!ReferenceEquals(PinnedModelChoices[i], desired[i]))
+                {
+                    unchanged = false;
+                    break;
+                }
+            }
+        }
+        if (!unchanged)
+        {
+            PinnedModelChoices.Clear();
+            foreach (var item in desired) PinnedModelChoices.Add(item);
+        }
+        OnPropertyChanged(nameof(HasPinnedModels));
+    }
+
+    private void SetHighlightedModelIndex(int index)
+    {
+        _highlightedModelIndex = index;
+        for (var i = 0; i < FilteredModelChoices.Count; i++)
+        {
+            FilteredModelChoices[i].IsKeyboardFocused = i == index;
+        }
+    }
+
+    private void ClearModelHighlight()
+    {
+        _highlightedModelIndex = -1;
+        foreach (var item in ModelChoices) item.IsKeyboardFocused = false;
+    }
 
     [RelayCommand]
     private void ToggleFast() => FastMode = !FastMode;
@@ -518,10 +756,14 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
         {
             var iconKey = ModelIcons.KeyFor(id, id, null, _definition.Id);
             var tag = ResolveModelProviderTag(id, id, null, null, iconKey);
-            ModelChoices.Insert(0, new ComposerChoiceItem(id, id, SelectModel, modelIconKey: iconKey, providerTag: tag));
+            ModelChoices.Insert(0, new ComposerChoiceItem(id, id, SelectModel, modelIconKey: iconKey, providerTag: tag, togglePin: TogglePinModel)
+            {
+                IsPinned = IsModelPinned(id),
+            });
             ModelOptions = [.. ModelChoices.Select(c => new SelectOption(c.Id, c.Label))];
             ShowModelSelector = true;
             RebuildModelProviderTags();
+            RebuildPinnedModelChoices();
             ApplyModelFilter();
             OnPropertyChanged(nameof(ShowModelSearch));
         }
@@ -789,7 +1031,13 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
                 _hasLiveEffort = false;
                 EffortOptions = [];
                 EffortChoices.Clear();
+                if (_effortStepLabels.Count > 0)
+                {
+                    _effortStepLabels = [];
+                    OnPropertyChanged(nameof(EffortStepLabels));
+                }
                 ShowEffortSelector = false;
+                NotifyEffortPresentationChanged();
             }
             else
             {
@@ -973,9 +1221,13 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
             ModelOptions = [];
             ModelChoices.Clear();
             FilteredModelChoices.Clear();
+            PinnedModelChoices.Clear();
             ModelProviderTags.Clear();
             SelectedModelProviderTag = null;
             ShowModelSelector = false;
+            OnPropertyChanged(nameof(HasPinnedModels));
+            OnPropertyChanged(nameof(SelectedModelProviderTagBadge));
+            OnPropertyChanged(nameof(HasSelectedModelProviderTag));
             OnPropertyChanged(nameof(ShowModelSearch));
             OnPropertyChanged(nameof(ShowModelProviderTags));
             OnPropertyChanged(nameof(HasFilteredModels));
@@ -1089,18 +1341,23 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
                     item.Description,
                     item.CleanMeta,
                     modelIconKey: item.IconKey,
-                    providerTag: item.ProviderTag)
+                    providerTag: item.ProviderTag,
+                    togglePin: TogglePinModel)
                 {
                     IsSelected = item.Id == SelectedModelId,
+                    IsPinned = IsModelPinned(item.Id),
                 });
             }
         }
 
         RebuildModelProviderTags();
+        RebuildPinnedModelChoices();
         ApplyModelFilter();
         OnPropertyChanged(nameof(ShowModelSearch));
         OnPropertyChanged(nameof(SelectedModelLabel));
         OnPropertyChanged(nameof(SelectedModelIconKey));
+        OnPropertyChanged(nameof(SelectedModelProviderTagBadge));
+        OnPropertyChanged(nameof(HasSelectedModelProviderTag));
     }
 
     private void RebuildModelProviderTags()
@@ -1296,7 +1553,25 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
                 EffortChoices.Add(new ComposerChoiceItem(id, label, SelectEffort, desc) { IsSelected = id == SelectedEffortId });
             }
         }
+        var nextLabels = EffortChoices.Select(c => c.Label).ToList();
+        if (!_effortStepLabels.SequenceEqual(nextLabels, StringComparer.Ordinal))
+        {
+            _effortStepLabels = nextLabels;
+            OnPropertyChanged(nameof(EffortStepLabels));
+        }
+        NotifyEffortPresentationChanged();
+    }
+
+    private void NotifyEffortPresentationChanged()
+    {
         OnPropertyChanged(nameof(SelectedEffortLabel));
+        OnPropertyChanged(nameof(SelectedEffortIndex));
+        OnPropertyChanged(nameof(EffortBarLevel));
+        OnPropertyChanged(nameof(IsEffortBar1On));
+        OnPropertyChanged(nameof(IsEffortBar2On));
+        OnPropertyChanged(nameof(IsEffortBar3On));
+        OnPropertyChanged(nameof(IsEffortBar4On));
+        OnPropertyChanged(nameof(EffortCycleTip));
     }
 
     private void ApplyModelFilter()
@@ -1338,6 +1613,7 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
             FilteredModelChoices.Clear();
             foreach (var item in next) FilteredModelChoices.Add(item);
         }
+        ClearModelHighlight();
 
         OnPropertyChanged(nameof(HasFilteredModels));
         OnPropertyChanged(nameof(CanUseCustomModelQuery));
@@ -1357,7 +1633,9 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
         OnPropertyChanged(nameof(IsPermissionDanger));
         OnPropertyChanged(nameof(SelectedModelLabel));
         OnPropertyChanged(nameof(SelectedModelIconKey));
-        OnPropertyChanged(nameof(SelectedEffortLabel));
+        OnPropertyChanged(nameof(SelectedModelProviderTagBadge));
+        OnPropertyChanged(nameof(HasSelectedModelProviderTag));
+        NotifyEffortPresentationChanged();
     }
 
     private void SelectMode(string id)
@@ -1439,6 +1717,7 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
         }
         else
         {
+            ClearModelHighlight();
             if (!string.IsNullOrEmpty(ModelSearchQuery)) ModelSearchQuery = "";
             if (SelectedModelProviderTag is not null) SelectedModelProviderTag = null;
         }
@@ -1513,6 +1792,8 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
         foreach (var c in ModelChoices) c.IsSelected = c.Id == value;
         OnPropertyChanged(nameof(SelectedModelLabel));
         OnPropertyChanged(nameof(SelectedModelIconKey));
+        OnPropertyChanged(nameof(SelectedModelProviderTagBadge));
+        OnPropertyChanged(nameof(HasSelectedModelProviderTag));
         if (_syncing || string.IsNullOrEmpty(value)) return;
         if (!_sessionInitialized && !_hasLiveEffort)
         {
@@ -1533,7 +1814,7 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
     partial void OnSelectedEffortIdChanged(string? value)
     {
         foreach (var c in EffortChoices) c.IsSelected = c.Id == value;
-        OnPropertyChanged(nameof(SelectedEffortLabel));
+        NotifyEffortPresentationChanged();
         if (_syncing || string.IsNullOrEmpty(value)) return;
         if (_effortConfigId is not null && _onConfigSelectChanged is not null)
         {

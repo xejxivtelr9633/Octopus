@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
 using Avalonia;
+using Avalonia.Logging;
 using Avalonia.Threading;
 using Octopus.App.Appearance;
 using Octopus.Core.Plugins;
@@ -24,7 +26,7 @@ public sealed record PluginThemeOption(string Key, string PluginId, string Label
 /// the previous colors stay. Accent, density and corners stay the user's (the appearance page), unless a theme declares
 /// an explicit corner scale.
 /// </summary>
-public sealed class PluginThemes
+public sealed class PluginThemes : IDisposable
 {
     public const string PresetName = "octopus.plugin-theme";
     /// <summary>Sentinel value for <see cref="PluginThemeChoice.TerminalLight"/> / <see cref="PluginThemeChoice.TerminalDark"/> forcing Octopus's built-in terminal palette regardless of the active UI theme.</summary>
@@ -32,7 +34,10 @@ public sealed class PluginThemes
 
     private static ComposedTheme? s_lightTheme;
     private static ComposedTheme? s_darkTheme;
-    private static bool s_trackingAppearance;
+    private static readonly ConditionalWeakTable<MascotEffect, ThemeMascotAsset> Mascots = new();
+
+    internal static ThemeMascotAsset? CurrentMascotAsset => CurrentEffects?.Mascot is { } mascot
+        && Mascots.TryGetValue(mascot, out var asset) ? asset : null;
     private static double? s_appliedCornerScale;
     private static bool s_isNativeGlassBackdropActive;
     private static bool s_isWindowActive = true;
@@ -95,23 +100,42 @@ public sealed class PluginThemes
     private readonly ConcurrentDictionary<string, PluginThemeOption> _registered = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ThemeDefinition> _overrides = new(StringComparer.Ordinal);
     private bool _applyQueued;
+    private bool _disposed;
+    private readonly ArcThemeManager _appearanceManager;
+    private readonly List<string> _mascotWarnings = [];
 
     public PluginThemes(IPluginCatalog catalog, IPluginStateStore state)
     {
         _catalog = catalog;
         _state = state;
-        _catalog.Changed += (_, _) => QueueApply();
-        _state.Changed += (_, _) => QueueApply();
-        if (!s_trackingAppearance)
+        _catalog.Changed += OnContributionsChanged;
+        _state.Changed += OnContributionsChanged;
+        _appearanceManager = ArcTheme.Manager;
+        _appearanceManager.StateChanged += OnAppearanceChanged;
+    }
+
+    private void OnAppearanceChanged(object? sender, ArcThemeChangedEventArgs e) =>
+        Dispatcher.UIThread.Post(() =>
         {
-            s_trackingAppearance = true;
-            ArcTheme.Manager.StateChanged += (_, _) => Dispatcher.UIThread.Post(() =>
-            {
-                SyncCornerScale();
-                WorkbenchThemeResources.Apply(Application.Current, ActiveComposed);
-                ActiveEffectsChanged?.Invoke(null, EventArgs.Empty);
-            });
-        }
+            if (_disposed) return;
+            SyncCornerScale();
+            WorkbenchThemeResources.Apply(Application.Current, ActiveComposed);
+            ActiveEffectsChanged?.Invoke(null, EventArgs.Empty);
+        });
+
+    private void OnContributionsChanged(object? sender, EventArgs e) => QueueApply();
+
+    /// <summary>Release this host's subscriptions and discard its queued theme work.</summary>
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _catalog.Changed -= OnContributionsChanged;
+        _state.Changed -= OnContributionsChanged;
+        _appearanceManager.StateChanged -= OnAppearanceChanged;
+        s_lightTheme = null;
+        s_darkTheme = null;
+        s_appliedCornerScale = null;
     }
 
     /// <summary>Why the last theme was refused or partly applied; null when it applied cleanly.</summary>
@@ -131,12 +155,36 @@ public sealed class PluginThemes
                     var path = Path.Combine(package.Directory, theme.Path);
                     list.Add(new PluginThemeOption($"{package.Id}/{theme.Id}", package.Id,
                         theme.Localized.Pick(PluginText.Language, "label") ?? theme.Label, theme.Appearance,
-                        () => ThemeReader.ReadFile(path).Theme));
+                        () => LoadPackageTheme(path, package.Directory)));
                 }
             }
             list.AddRange(_registered.Values);
             return list;
         }
+    }
+
+    private ThemeDefinition? LoadPackageTheme(string path, string packageDirectory)
+    {
+        var result = ThemeReader.ReadFile(path);
+        foreach (var issue in result.Issues.Where(i => i.Path.StartsWith("$.effects.mascot", StringComparison.Ordinal)))
+        {
+            _mascotWarnings.Add(issue.Message);
+            Logger.TryGet(LogEventLevel.Warning, "Theme")?.Log(null, "{Path}: {Message}", path, issue.Message);
+        }
+        if (result.Theme?.Effects?.Mascot is { } mascot)
+        {
+            var asset = ThemeMascotAsset.Resolve(packageDirectory, path, mascot.Lottie, out var warning);
+            if (asset is not null)
+            {
+                Mascots.Add(mascot, asset);
+            }
+            else
+            {
+                _mascotWarnings.Add("Mascot ignored: " + warning);
+                Logger.TryGet(LogEventLevel.Warning, "Theme")?.Log(null, "Mascot ignored: {Message}", warning);
+            }
+        }
+        return result.Theme;
     }
 
     public PluginThemeChoice Choice => _state.Current.Themes;
@@ -201,7 +249,7 @@ public sealed class PluginThemes
 
     private void QueueApply()
     {
-        if (_applyQueued) return;
+        if (_disposed || _applyQueued) return;
         _applyQueued = true;
         Dispatcher.UIThread.Post(() =>
         {
@@ -213,6 +261,8 @@ public sealed class PluginThemes
     /// <summary>Composes and applies the chosen themes now (UI thread).</summary>
     public void Apply()
     {
+        if (_disposed) return;
+        _mascotWarnings.Clear();
         var available = Available;
         ThemeDefinition? Load(string? key) => key is null ? null : available.FirstOrDefault(o => o.Key == key)?.Load();
         var light = ThemeComposer.Compose(ThemeAppearance.Light, Load(Choice.Light), UserAppearance.FollowTheme, [.. _overrides.Values], BaseColors(false));
@@ -241,7 +291,7 @@ public sealed class PluginThemes
                 if (!empty) b.Preset(Preset(light, dark, withControls: true));
                 b.Corners(ArcCornerStyle.Scale(desiredCorners));
             });
-            Problem = null;
+            Problem = _mascotWarnings.Count == 0 ? null : string.Join("; ", _mascotWarnings);
         }
         catch (ArcThemeException e)
         {

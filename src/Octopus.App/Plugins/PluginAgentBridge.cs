@@ -48,6 +48,8 @@ public sealed class PluginAgentBridge(
     public event EventHandler<JsonObject>? SessionStarted;
     /// <summary>Raised when an ACP agent session closes/disposes.</summary>
     public event EventHandler<JsonObject>? SessionEnded;
+    /// <summary>Raised when an ACP agent session changes state, workflow phase, or pending approval status.</summary>
+    public event EventHandler<JsonObject>? SessionStateChanged;
     /// <summary>Raised when a prompt turn starts in an agent session.</summary>
     public event EventHandler<JsonObject>? TurnStarted;
     /// <summary>Raised when a prompt turn completes or is cancelled.</summary>
@@ -74,6 +76,26 @@ public sealed class PluginAgentBridge(
             ["itemId"] = itemId,
             ["agentId"] = agentId,
             ["reason"] = reason,
+            ["timestamp"] = DateTimeOffset.UtcNow.ToString("O"),
+        });
+
+    public void NotifySessionStateChanged(
+        string itemId,
+        string agentId,
+        string state,
+        string? phase = null,
+        string? statusDetail = null,
+        string? activeTool = null,
+        bool isWaitingApproval = false) =>
+        SessionStateChanged?.Invoke(this, new JsonObject
+        {
+            ["itemId"] = itemId,
+            ["agentId"] = agentId,
+            ["state"] = state,
+            ["phase"] = phase,
+            ["statusDetail"] = statusDetail,
+            ["activeTool"] = activeTool,
+            ["isWaitingApproval"] = isWaitingApproval,
             ["timestamp"] = DateTimeOffset.UtcNow.ToString("O"),
         });
 
@@ -120,7 +142,25 @@ public sealed class PluginAgentBridge(
         foreach (var vm in tabs.GetOpenAgentGuis())
         {
             var itemId = ((ICollabSessionBridge)vm).ItemId;
-            arr.Add((JsonNode)SessionJson(vm, string.Equals(itemId, activeItemId, StringComparison.Ordinal)));
+            JsonNode node;
+            try
+            {
+                node = SessionJson(vm, string.Equals(itemId, activeItemId, StringComparison.Ordinal));
+            }
+            catch (Exception ex)
+            {
+                // One broken session must not blank the whole dashboard: show it with whatever is safe to read.
+                node = new JsonObject
+                {
+                    ["itemId"] = itemId,
+                    ["agentId"] = vm.AgentId,
+                    ["agentName"] = vm.AgentName,
+                    ["title"] = vm.AgentName,
+                    ["state"] = "error",
+                    ["statusDetail"] = ex.Message,
+                };
+            }
+            arr.Add(node);
         }
         return arr;
     }
@@ -152,6 +192,12 @@ public sealed class PluginAgentBridge(
     private static JsonObject SessionJson(AgentGuiTabViewModel vm, bool isActive)
     {
         var bridge = (ICollabSessionBridge)vm;
+        var workflowTotal = vm.WorkflowTasks.Count;
+        var workflowDone = workflowTotal == 0 ? 0 : vm.WorkflowTasks.Count(static t => t.IsCompleted);
+        var subagentCount = vm.Subagents.Count;
+        var runningSubagents = subagentCount == 0 ? 0 : vm.Subagents.Count(static s => s.IsRunning);
+        var shellCount = vm.BackgroundShells.Count;
+        var runningShells = shellCount == 0 ? 0 : vm.BackgroundShells.Count(static s => s.IsRunning);
         return new JsonObject
         {
             ["itemId"] = bridge.ItemId,
@@ -162,6 +208,35 @@ public sealed class PluginAgentBridge(
             ["workingDirectory"] = vm.WorkingDirectory,
             ["isActive"] = isActive,
             ["isTurnActive"] = vm.IsTurnActive,
+            ["projectId"] = vm.DashboardProjectId,
+            ["projectName"] = vm.DashboardProjectName,
+            ["branch"] = vm.DashboardBranch,
+            ["modelId"] = vm.DashboardModelId,
+            ["phase"] = vm.CurrentPhase.ToString().ToLowerInvariant(),
+            ["phaseLabel"] = vm.CurrentPhaseLabel,
+            ["statusDetail"] = vm.StatusDetail,
+            ["turnStartedAt"] = vm.DashboardTurnStartedAt?.ToUnixTimeMilliseconds(),
+            ["turnCount"] = vm.SessionTurnCount,
+            ["durationMs"] = vm.SessionDurationMs,
+            ["activeTool"] = vm.DashboardActiveTool,
+            ["toolCalls"] = vm.SessionToolCalls,
+            ["failedToolCalls"] = vm.SessionFailedToolCalls,
+            ["workflowDone"] = workflowDone,
+            ["workflowTotal"] = workflowTotal,
+            ["activeWorkflowTask"] = vm.ActiveWorkflowTaskTitle,
+            ["subagentCount"] = subagentCount,
+            ["runningSubagentCount"] = runningSubagents,
+            ["backgroundShellCount"] = shellCount,
+            ["runningBackgroundShellCount"] = runningShells,
+            ["collabTaskId"] = vm.DashboardCollabTaskId,
+            ["collabThreadId"] = vm.DashboardCollabThreadId,
+            ["hasCollabTopology"] = vm.HasCollabTopology,
+            ["bubbledApprovalCount"] = vm.BubbledApprovals.Count,
+            ["pendingApproval"] = vm.DashboardPendingApprovalJson(),
+            ["totalTokens"] = vm.SessionTotalTokens,
+            ["estimatedCostUsd"] = vm.SessionCostUsd,
+            ["contextUsed"] = vm.ContextUsed,
+            ["contextSize"] = vm.ContextSize,
         };
     }
 

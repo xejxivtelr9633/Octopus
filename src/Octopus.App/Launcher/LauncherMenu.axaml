@@ -81,6 +81,9 @@
             <StackPanel Margin="8,3" Spacing="2" IsVisible="{Binding ShowNoAgents}">
                 <TextBlock Classes="body" Text="{l:AppLangResource NoAgentsFound}" />
                 <TextBlock Classes="hint" TextWrapping="Wrap" Text="{l:AppLangResource NoAgentsFoundHint}" />
+                <arc:Button Margin="0,4,0,0" HorizontalAlignment="Left" Variant="Secondary" Size="Small"
+                            IsVisible="{Binding CanOpenOnboarding}"
+                            Content="{l:AppLangResource OnboardingOpen}" Command="{Binding OpenOnboardingCommand}" />
             </StackPanel>
             <TextBlock Classes="hint" Margin="8,3" TextWrapping="Wrap" Text="{l:AppLangResource NoAgentsInSshProject}"
                        IsVisible="{Binding ShowRemoteNote}" />

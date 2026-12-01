@@ -72,6 +72,117 @@ public class AcpClientHandlersTests
     }
 
     [Fact]
+    public async Task FileSystemHandler_blocks_symlink_traversal_outside_allowed_roots()
+    {
+        var baseDir = Directory.CreateTempSubdirectory("octopus-acp-fs-sym-").FullName;
+        try
+        {
+            var rootDir = Path.Combine(baseDir, "allowed");
+            var siblingPrefixDir = Path.Combine(baseDir, "allowed2");
+            var outsideDir = Path.Combine(baseDir, "outside");
+            Directory.CreateDirectory(rootDir);
+            Directory.CreateDirectory(Path.Combine(rootDir, "validSub"));
+            Directory.CreateDirectory(siblingPrefixDir);
+            Directory.CreateDirectory(outsideDir);
+
+            var validFile = Path.Combine(rootDir, "valid.txt");
+            await File.WriteAllTextAsync(validFile, "inside-valid");
+            var validSubFile = Path.Combine(rootDir, "validSub", "ok.txt");
+            await File.WriteAllTextAsync(validSubFile, "inside-sub");
+
+            var siblingSecret = Path.Combine(siblingPrefixDir, "secret.txt");
+            await File.WriteAllTextAsync(siblingSecret, "sibling-secret");
+
+            var outsideSecret = Path.Combine(outsideDir, "secret.txt");
+            await File.WriteAllTextAsync(outsideSecret, "outside-secret");
+            var outsideExisting = Path.Combine(outsideDir, "existing.txt");
+            await File.WriteAllTextAsync(outsideExisting, "outside-existing");
+
+            // Escape symlinks (existing file, existing dir, relative link, dangling file & dangling dir).
+            var linkToFile = Path.Combine(rootDir, "link_to_file.txt");
+            File.CreateSymbolicLink(linkToFile, outsideSecret);
+
+            var linkToDir = Path.Combine(rootDir, "link_to_dir");
+            Directory.CreateSymbolicLink(linkToDir, outsideDir);
+
+            var relativeEscape = Path.Combine(rootDir, "relative_escape.txt");
+            File.CreateSymbolicLink(relativeEscape, Path.Combine("..", "outside", "secret.txt"));
+
+            var danglingFile = Path.Combine(rootDir, "dangling_file.txt");
+            File.CreateSymbolicLink(danglingFile, Path.Combine(outsideDir, "new-secret.txt"));
+
+            var danglingDir = Path.Combine(rootDir, "dangling_dir");
+            Directory.CreateSymbolicLink(danglingDir, Path.Combine(outsideDir, "new-dir"));
+
+            // Valid internal symlinks (must remain accessible).
+            var internalFileLink = Path.Combine(rootDir, "internal_link.txt");
+            File.CreateSymbolicLink(internalFileLink, validFile);
+
+            var internalDirLink = Path.Combine(rootDir, "internal_dir_link");
+            Directory.CreateSymbolicLink(internalDirLink, Path.Combine(rootDir, "validSub"));
+
+            var handler = new AcpFileSystemHandler(allowedRoots: [rootDir]);
+
+            // Path-segment boundary check rejects sibling prefix directory (/allowed2 vs /allowed).
+            var siblingReadEx = await Assert.ThrowsAsync<AcpRpcException>(() =>
+                handler.ReadTextFileAsync("s1", siblingSecret));
+            Assert.Equal(-32001, siblingReadEx.Code);
+
+            var siblingWriteEx = await Assert.ThrowsAsync<AcpRpcException>(() =>
+                handler.WriteTextFileAsync("s1", Path.Combine(siblingPrefixDir, "new.txt"), "x"));
+            Assert.Equal(-32001, siblingWriteEx.Code);
+
+            // Symlink read escapes are blocked.
+            Assert.Equal(-32001, (await Assert.ThrowsAsync<AcpRpcException>(() =>
+                handler.ReadTextFileAsync("s1", linkToFile))).Code);
+            Assert.Equal(-32001, (await Assert.ThrowsAsync<AcpRpcException>(() =>
+                handler.ReadTextFileAsync("s1", Path.Combine(linkToDir, "secret.txt")))).Code);
+            Assert.Equal(-32001, (await Assert.ThrowsAsync<AcpRpcException>(() =>
+                handler.ReadTextFileAsync("s1", relativeEscape))).Code);
+
+            // Symlink write escapes (existing file, file under symlinked dir, nested new dir, dangling links) are blocked.
+            Assert.Equal(-32001, (await Assert.ThrowsAsync<AcpRpcException>(() =>
+                handler.WriteTextFileAsync("s1", linkToFile, "pwned"))).Code);
+            Assert.Equal("outside-secret", await File.ReadAllTextAsync(outsideSecret));
+
+            Assert.Equal(-32001, (await Assert.ThrowsAsync<AcpRpcException>(() =>
+                handler.WriteTextFileAsync("s1", Path.Combine(linkToDir, "existing.txt"), "pwned"))).Code);
+            Assert.Equal("outside-existing", await File.ReadAllTextAsync(outsideExisting));
+
+            var outsideNewFile = Path.Combine(outsideDir, "newfile.txt");
+            Assert.Equal(-32001, (await Assert.ThrowsAsync<AcpRpcException>(() =>
+                handler.WriteTextFileAsync("s1", Path.Combine(linkToDir, "newfile.txt"), "pwned"))).Code);
+            Assert.False(File.Exists(outsideNewFile));
+
+            var outsideNestedDir = Path.Combine(outsideDir, "nested");
+            Assert.Equal(-32001, (await Assert.ThrowsAsync<AcpRpcException>(() =>
+                handler.WriteTextFileAsync("s1", Path.Combine(linkToDir, "nested", "newfile.txt"), "pwned"))).Code);
+            Assert.False(Directory.Exists(outsideNestedDir));
+
+            Assert.Equal(-32001, (await Assert.ThrowsAsync<AcpRpcException>(() =>
+                handler.WriteTextFileAsync("s1", danglingFile, "pwned"))).Code);
+            Assert.False(File.Exists(Path.Combine(outsideDir, "new-secret.txt")));
+
+            Assert.Equal(-32001, (await Assert.ThrowsAsync<AcpRpcException>(() =>
+                handler.WriteTextFileAsync("s1", Path.Combine(danglingDir, "newfile.txt"), "pwned"))).Code);
+            Assert.False(Directory.Exists(Path.Combine(outsideDir, "new-dir")));
+
+            // Valid non-escaped paths and valid internal symlinks continue to work.
+            Assert.Equal("inside-valid", await handler.ReadTextFileAsync("s1", validFile));
+            Assert.Equal("inside-valid", await handler.ReadTextFileAsync("s1", internalFileLink));
+            Assert.Equal("inside-sub", await handler.ReadTextFileAsync("s1", Path.Combine(internalDirLink, "ok.txt")));
+
+            var internalWrittenPath = Path.Combine(internalDirLink, "written.txt");
+            await handler.WriteTextFileAsync("s1", internalWrittenPath, "ok-written");
+            Assert.Equal("ok-written", await File.ReadAllTextAsync(Path.Combine(rootDir, "validSub", "written.txt")));
+        }
+        finally
+        {
+            try { Directory.Delete(baseDir, true); } catch { }
+        }
+    }
+
+    [Fact]
     public async Task TerminalHandler_runs_waits_snapshots_truncates_utf8_kills_and_releases()
     {
         var tempDir = Directory.CreateTempSubdirectory("octopus-acp-term-").FullName;

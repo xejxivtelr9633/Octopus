@@ -383,6 +383,9 @@ public sealed partial class AgentRowViewModel : ObservableObject, IDisposable
         Refresh();
     }
 
+    /// <summary>The global default model a profile without its own follows now (null when unset).</summary>
+    public string? EffectiveGlobalModel() => _services.Settings.Current.Agents.DefaultModel;
+
     /// <summary>The permission mode a profile without its own would really use now (null when the agent has none).</summary>
     public string? EffectiveGlobalPermission() =>
         _services.Compiler.ResolvePermission(Definition, new AgentProfile(), _services.Settings.Current.Agents.DefaultPermission);
@@ -398,7 +401,8 @@ public sealed partial class AgentRowViewModel : ObservableObject, IDisposable
     }
 
     public IEnumerable<(string Id, string Label)> EffortItems() =>
-        AgentFieldFactory.EffortItems(_services.Compiler.EffortOptionsFor(Definition, Profile.Model));
+        AgentFieldFactory.EffortItems(_services.Compiler.EffortOptionsFor(
+            Definition, string.IsNullOrWhiteSpace(Profile.Model) ? EffectiveGlobalModel() : Profile.Model));
 
     /// <summary>The model changed: the effort levels it allows may be fewer, and a level it dropped goes back to default.</summary>
     internal void OnModelChanged() => EffortField?.SetItems(EffortItems());
@@ -408,7 +412,7 @@ public sealed partial class AgentRowViewModel : ObservableObject, IDisposable
     {
         var agents = _services.Settings.Current.Agents;
         CommandPreview = _services.Compiler.Preview(
-            new AgentCompileRequest(Definition, agents.ProfileOf(Id), null, agents.DefaultPermission, Installation?.Path));
+            new AgentCompileRequest(Definition, agents.ProfileOf(Id), null, agents.DefaultPermission, Installation?.Path, DefaultModel: agents.DefaultModel));
         IsDefault = agents.DefaultAgentId == Id;
         IsCommandOverridden = !string.IsNullOrWhiteSpace(agents.ProfileOf(Id).Command);
         OnPropertyChanged(nameof(EnabledKey));

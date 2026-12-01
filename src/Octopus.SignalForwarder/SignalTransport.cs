@@ -13,11 +13,12 @@ internal static class SignalTransport
 
     public static async Task<bool> TrySendAsync(string endpoint, byte[] envelope, TimeSpan timeout)
     {
-        using var cts = new CancellationTokenSource(timeout);
+        using var cts = new CancellationTokenSource();
         try
         {
             if (endpoint.StartsWith(PipePrefix, StringComparison.Ordinal))
             {
+                cts.CancelAfter(timeout);
                 await using var pipe = new NamedPipeClientStream(".", endpoint[PipePrefix.Length..], PipeDirection.Out);
                 await pipe.ConnectAsync(cts.Token);
                 await pipe.WriteAsync(envelope, cts.Token);
@@ -25,7 +26,10 @@ internal static class SignalTransport
                 return true;
             }
             using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-            await socket.ConnectAsync(new UnixDomainSocketEndPoint(endpoint), cts.Token);
+            // The first socket call can initialize the runtime. Start the IPC deadline once the connect begins.
+            var connecting = socket.ConnectAsync(new UnixDomainSocketEndPoint(endpoint), cts.Token);
+            cts.CancelAfter(timeout);
+            await connecting;
             var sent = 0;
             while (sent < envelope.Length)
             {

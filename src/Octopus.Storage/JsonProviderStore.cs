@@ -101,6 +101,10 @@ public sealed class JsonProviderStore(IAppPaths paths) : IProviderStore
             provider.BaseUrl = (provider.BaseUrl ?? "").Trim().TrimEnd('/');
             if (string.IsNullOrWhiteSpace(provider.AuthEnvPreference)) provider.AuthEnvPreference = null;
             else provider.AuthEnvPreference = provider.AuthEnvPreference.Trim();
+            if (string.IsNullOrWhiteSpace(provider.ExternalId)) provider.ExternalId = null;
+            else provider.ExternalId = provider.ExternalId.Trim();
+            if (string.IsNullOrWhiteSpace(provider.Source)) provider.Source = null;
+            else provider.Source = provider.Source.Trim();
 
             provider.Headers ??= [];
             foreach (var key in provider.Headers.Keys.Where(k => string.IsNullOrWhiteSpace(k)).ToList())

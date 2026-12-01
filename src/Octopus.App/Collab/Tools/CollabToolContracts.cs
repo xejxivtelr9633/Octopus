@@ -37,10 +37,25 @@ public interface ICollabOperations
     Task<JsonObject> DelegateTaskAsync(string callerItemId, CollabDelegateRequest request, CancellationToken ct);
     Task<JsonObject> SendMessageAsync(string callerItemId, CollabSendRequest request, CancellationToken ct);
     Task<JsonObject> ReplyThreadAsync(string callerItemId, CollabReplyRequest request, CancellationToken ct);
-    Task<JsonObject> AwaitEventsAsync(string callerItemId, IReadOnlyCollection<string> ids, int timeoutSeconds, CancellationToken ct);
+    Task<JsonObject> AwaitEventsAsync(string callerItemId, IReadOnlyCollection<string> ids, int timeoutSeconds, CancellationToken ct, long? afterSeq = null);
     Task<JsonObject> CancelDelegatedTaskAsync(string callerItemId, string taskId, string? reason, CancellationToken ct);
+    /// <summary>Opens an opt-in batch owned by the caller; member tasks join it through <c>delegate_task</c>.</summary>
+    Task<JsonObject> BatchOpenAsync(string callerItemId, CollabBatchOpenRequest request, CancellationToken ct);
+    /// <summary>Freezes an open batch's membership, persists the seal, and sends its one settlement wake if already met.</summary>
+    Task<JsonObject> BatchSealAsync(string callerItemId, string batchId, int? expectedCount, string? idempotencyKey, CancellationToken ct);
     /// <summary>Read-only report of the orchestration guarantees this bus provides (one boolean, pinned by tests).</summary>
     JsonObject DescribeCapabilities();
+}
+
+/// <summary>What <c>batch_open</c> asks for. Policies apply only to this batch, never as a global default.</summary>
+public sealed record CollabBatchOpenRequest
+{
+    public string? Title { get; init; }
+    /// <summary>Only <c>all</c> is accepted by this build.</summary>
+    public string JoinPolicy { get; init; } = "all";
+    /// <summary>Only <c>idle_only</c> is accepted by this build; other policies are rejected.</summary>
+    public string WakePolicy { get; init; } = "idle_only";
+    public string? IdempotencyKey { get; init; }
 }
 
 /// <summary>What <c>delegate_task</c> asks for. Empty <see cref="Target"/> / <see cref="Goal"/> are rejected by the operation.</summary>
@@ -68,6 +83,8 @@ public sealed record CollabDelegateRequest(string Target, string Goal)
     public IReadOnlyList<string> RemoteGuarantees { get; init; } = [];
     /// <summary>An account id from the agent's configured accounts; null keeps the user's default selection.</summary>
     public string? Account { get; init; }
+    /// <summary>An opt-in local batch opened by this caller; the task becomes one of its members.</summary>
+    public string? BatchId { get; init; }
 }
 
 /// <summary>What <c>send_message</c> asks for.</summary>
@@ -113,6 +130,8 @@ public readonly struct CollabToolArgs(JsonObject? args)
 
     /// <summary>True when the argument object explicitly carries <paramref name="key"/>, including a JSON null.</summary>
     public bool HasKey(string key) => args is not null && args.ContainsKey(key);
+
+    public bool IsNull(string key) => args is not null && args.ContainsKey(key) && args[key] is null;
 
     /// <summary>
     /// Reads a string argument while keeping omission distinct from a present value of another JSON type.
@@ -177,6 +196,43 @@ public readonly struct CollabToolArgs(JsonObject? args)
 
     public int? Int(string key) =>
         args is not null && args.TryGetPropertyValue(key, out var node) && node is JsonValue v && v.TryGetValue<int>(out var n) ? n : null;
+
+    public long? Long(string key) =>
+        args is not null && args.TryGetPropertyValue(key, out var node) && node is JsonValue v && TryReadInt64(v, out var n) ? n : null;
+
+    /// <summary>
+    /// Reads an optional non-negative 64-bit integer argument while keeping omission distinct from a malformed or
+    /// negative value (null, string, boolean, fraction, array, object, or &lt; 0).
+    /// </summary>
+    public bool TryOptionalNonNegativeLong(string key, out long? value, out string? error)
+    {
+        value = null;
+        error = null;
+        if (args is null || !args.TryGetPropertyValue(key, out var node))
+        {
+            return true;
+        }
+        if (node is JsonValue v && TryReadInt64(v, out var n) && n >= 0)
+        {
+            value = n;
+            return true;
+        }
+        error = $"'{key}' must be a non-negative integer when present.";
+        return false;
+    }
+
+    private static bool TryReadInt64(JsonValue value, out long result)
+    {
+        if (value.TryGetValue<long>(out result)) return true;
+        if (value.TryGetValue<int>(out var i32)) { result = i32; return true; }
+        if (value.TryGetValue<uint>(out var u32)) { result = u32; return true; }
+        if (value.TryGetValue<short>(out var i16)) { result = i16; return true; }
+        if (value.TryGetValue<ushort>(out var u16)) { result = u16; return true; }
+        if (value.TryGetValue<byte>(out var u8)) { result = u8; return true; }
+        if (value.TryGetValue<sbyte>(out var i8)) { result = i8; return true; }
+        result = 0;
+        return false;
+    }
 
     public bool? Bool(string key) =>
         args is not null && args.TryGetPropertyValue(key, out var node) && node is JsonValue v && v.TryGetValue<bool>(out var b) ? b : null;
@@ -279,6 +335,8 @@ public sealed class CollabToolRegistry
         new ReplyThreadTool(),
         new AwaitEventsTool(),
         new CancelTaskTool(),
+        new BatchOpenTool(),
+        new BatchSealTool(),
         new OrchestratorCapabilitiesTool(),
     ];
 

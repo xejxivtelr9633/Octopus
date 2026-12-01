@@ -1,5 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Octopus.Core.Agents;
 using Octopus.Platform;
 
@@ -27,6 +29,7 @@ public sealed class SignalAttachPlanner : ISignalAttachPlanner
     public const int HookTimeoutSeconds = 10;
 
     internal const string AttachDirectoryName = "signal-attach";
+    internal const string CopilotDirectoriesFileName = "copilot-hook-directories.json";
 
     private readonly IAppPaths _paths;
 
@@ -79,16 +82,40 @@ public sealed class SignalAttachPlanner : ISignalAttachPlanner
         return new SignalAttachment(arguments, environment);
     }
 
-    /// <summary>Writes <paramref name="content"/> unless the file already holds exactly that; null when it cannot.</summary>
+    /// <summary>Writes <paramref name="content"/> under the attach directory unless the file already holds exactly that.</summary>
     private string? EnsureFile(string relativePath, string content)
     {
         try
         {
-            var root = AttachDirectory();
-            var path = Path.Combine(root, relativePath);
-            if (File.Exists(path) && File.ReadAllText(path) == content)
+            return EnsureFileAt(Path.Combine(AttachDirectory(), relativePath), content);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Writes <paramref name="path"/> unless the file already holds exactly <paramref name="content"/>; null when it
+    /// cannot. For a file the agent reads from a directory of its own, outside Octopus' cache. When
+    /// <paramref name="requiredOwnerMarker"/> is set and an existing file does not contain it, leaves that file alone
+    /// and returns null.
+    /// </summary>
+    private string? EnsureFileAt(string path, string content, string? requiredOwnerMarker = null)
+    {
+        try
+        {
+            if (File.Exists(path))
             {
-                return path;
+                var existing = File.ReadAllText(path);
+                if (existing == content)
+                {
+                    return path;
+                }
+                if (requiredOwnerMarker is not null && !existing.Contains(requiredOwnerMarker, StringComparison.Ordinal))
+                {
+                    return null;
+                }
             }
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -99,6 +126,54 @@ public sealed class SignalAttachPlanner : ISignalAttachPlanner
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return null;
+        }
+    }
+
+    /// <summary>
+    /// Records a Copilot configuration directory where Octopus installed its hooks file so uninstall cleanup can
+    /// remove it even when it is not the default directory or the uninstaller's <c>COPILOT_HOME</c>. Best-effort:
+    /// an I/O failure never stops hook attachment.
+    /// </summary>
+    private void RememberCopilotHookDirectory(string directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            return;
+        }
+        try
+        {
+            var normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+            var indexPath = Path.Combine(AttachDirectory(), CopilotDirectoriesFileName);
+            var comparer = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+            var entries = new List<string>();
+            var seen = new HashSet<string>(comparer);
+            if (File.Exists(indexPath) && JsonNode.Parse(File.ReadAllText(indexPath)) is JsonArray existing)
+            {
+                foreach (var node in existing)
+                {
+                    if (node is JsonValue value && value.TryGetValue<string>(out var entry) && entry.Length > 0 && seen.Add(entry))
+                    {
+                        entries.Add(entry);
+                    }
+                }
+            }
+            if (!seen.Add(normalized))
+            {
+                return;
+            }
+            entries.Add(normalized);
+            var array = new JsonArray();
+            foreach (var entry in entries)
+            {
+                array.Add((JsonNode?)JsonValue.Create(entry));
+            }
+            var temp = indexPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            File.WriteAllText(temp, array.ToJsonString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(temp, indexPath, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            // Best-effort tracking only.
         }
     }
 
@@ -252,7 +327,12 @@ public sealed class SignalAttachPlanner : ISignalAttachPlanner
                 _ => null,
             },
             "{signalNotify}" => Notify(),
-            "{signalHooks}" => Dialect == "agy" ? AgyHooks() : null,
+            "{signalHooks}" => Dialect switch
+            {
+                "agy" => AgyHooks(),
+                "copilot" => CopilotHooksFile(),
+                _ => null,
+            },
             _ => null,
         };
 
@@ -403,6 +483,41 @@ public sealed class SignalAttachPlanner : ISignalAttachPlanner
             {
                 return null;
             }
+        }
+
+        /// <summary>
+        /// Copilot CLI runs the hooks of every <c>*.json</c> in <c>$COPILOT_HOME/hooks</c>, whether or not the folder is
+        /// trusted, and has no argument that loads a hook file for one session: its <c>--plugin-dir</c> plugins' hooks
+        /// are skipped until the folder is trusted. Octopus keeps one file of its own beside the user's; its commands
+        /// run the forwarder the session's <c>OCTOPUS_SIGNAL_FORWARDER</c> points at and do nothing in a session that is
+        /// not Octopus'. The file's path is returned so the launch can carry it, like agy's; the user's files are
+        /// neither read nor changed.
+        /// </summary>
+        private string? CopilotHooksFile()
+        {
+            var hooks = new List<SignalAttachContent.CopilotHook>();
+            foreach (var (name, channel) in _signals.Channels.OrderBy(c => c.Key, StringComparer.Ordinal))
+            {
+                if (channel.Via == SignalVia.Hook && !string.IsNullOrEmpty(channel.Event))
+                {
+                    hooks.Add(new SignalAttachContent.CopilotHook(channel.Event, name));
+                }
+            }
+            var directory = AccountDirectory;
+            if (hooks.Count == 0 || directory.Length == 0)
+            {
+                return null;
+            }
+            var content = SignalAttachContent.CopilotHooks(_definition.Id, hooks, HookTimeoutSeconds);
+            var path = planner.EnsureFileAt(
+                Path.Combine(directory, "hooks", SignalAttachContent.CopilotHooksFileName),
+                content,
+                requiredOwnerMarker: SignalAttachContent.ForwarderVariable);
+            if (path is not null)
+            {
+                planner.RememberCopilotHookDirectory(directory);
+            }
+            return path;
         }
 
         private string? GrokOverlay()

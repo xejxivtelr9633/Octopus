@@ -25,8 +25,16 @@ namespace Octopus.App.Settings;
 /// <summary>The settings shell: the navigation groups and the page that is open.</summary>
 public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 {
+    private readonly Dictionary<string, SettingsSectionViewModel> _sectionsByKey;
+
     [ObservableProperty]
     private SettingsSectionViewModel _selected;
+
+    [ObservableProperty]
+    private string _searchQuery = "";
+
+    [ObservableProperty]
+    private IReadOnlyList<SettingsSearchResult> _searchResults = [];
 
     public SettingsViewModel(IServiceProvider services)
     {
@@ -61,6 +69,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             new("experiments", LucideIconKind.FlaskConical, AppLangResourceKind.SettingsNavExperiments, () => ActivatorUtilities.CreateInstance<ExperimentsSettingsViewModel>(services)),
             new("about", LucideIconKind.Info, AppLangResourceKind.SettingsNavAbout, () => ActivatorUtilities.CreateInstance<AboutSettingsViewModel>(services)),
         ];
+        _sectionsByKey = All.ToDictionary(s => s.Key, StringComparer.Ordinal);
         foreach (var section in All)
         {
             section.SelectCommand = SelectCommand;
@@ -69,6 +78,27 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _selected.IsSelected = true;
         ArcLanguage.Changed += OnLanguageChanged;
     }
+
+    /// <summary>Raised when a search result is clicked/activated so the view can navigate and scroll to the target option.</summary>
+    public event EventHandler<SettingsSearchResult>? SearchTargetActivated;
+
+    public bool IsSearching => !string.IsNullOrWhiteSpace(SearchQuery);
+
+    public bool HasSearchResults => SearchResults.Count > 0;
+
+    public bool ShowNoSearchResults => IsSearching && SearchResults.Count == 0;
+
+    public string SearchPlaceholder => SettingsText.Get("搜索设置…", "Search settings…");
+
+    public string SearchNoResultsTitle => SettingsText.Get("没有找到匹配的设置", "No matching settings");
+
+    public string SearchNoResultsHint => SettingsText.Get("试试更换中英文关键词", "Try another Chinese or English keyword");
+
+    public string SearchClearLabel => SettingsText.Get("清空搜索", "Clear search");
+
+    public string SearchResultCountText => SettingsText.Get(
+        $"{SearchResults.Count} 个匹配项",
+        SearchResults.Count == 1 ? "1 match" : $"{SearchResults.Count} matches");
 
     public IReadOnlyList<SettingsSectionViewModel> Ai { get; }
 
@@ -118,6 +148,31 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
     }
 
+    [RelayCommand]
+    public void ClearSearch() => SearchQuery = "";
+
+    [RelayCommand]
+    public void ActivateSearchResult(SettingsSearchResult? result)
+    {
+        if (result is null)
+        {
+            return;
+        }
+        Show(result.SectionKey);
+        SearchTargetActivated?.Invoke(this, result);
+    }
+
+    partial void OnSearchQueryChanged(string value) => UpdateSearchResults();
+
+    private void UpdateSearchResults()
+    {
+        SearchResults = SettingsSearchCatalog.Search(SearchQuery, _sectionsByKey, result => ActivateSearchResult(result));
+        OnPropertyChanged(nameof(IsSearching));
+        OnPropertyChanged(nameof(HasSearchResults));
+        OnPropertyChanged(nameof(ShowNoSearchResults));
+        OnPropertyChanged(nameof(SearchResultCountText));
+    }
+
     partial void OnSelectedChanged(SettingsSectionViewModel? oldValue, SettingsSectionViewModel newValue)
     {
         if (oldValue is not null)
@@ -134,6 +189,18 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         foreach (var section in All)
         {
             section.RefreshTitle();
+        }
+        OnPropertyChanged(nameof(SearchPlaceholder));
+        OnPropertyChanged(nameof(SearchNoResultsTitle));
+        OnPropertyChanged(nameof(SearchNoResultsHint));
+        OnPropertyChanged(nameof(SearchClearLabel));
+        if (IsSearching)
+        {
+            UpdateSearchResults();
+        }
+        else
+        {
+            OnPropertyChanged(nameof(SearchResultCountText));
         }
     }
 

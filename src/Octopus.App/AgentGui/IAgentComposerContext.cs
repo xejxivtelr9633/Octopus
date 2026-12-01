@@ -35,6 +35,7 @@ public interface IAgentConversationContext : IAgentComposerContext
     string AgentId { get; }
     string AgentName { get; }
     string SourceLabel { get; }
+    string AcpProtocolBadgeText => "ACP";
     string WorkingDirectoryName { get; }
     string WorkingDirectory { get; }
     string StatusText { get; }

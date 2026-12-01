@@ -301,6 +301,123 @@ public class AcpRuntimeAndPermissionTests
         Assert.Equal("Program.cs", Assert.Single(toolEvt.Update.Diffs).Path);
     }
     [Fact]
+    public async Task First_party_tool_calls_are_auto_approved_without_prompting_in_any_mode()
+    {
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        var permissionHandlerCalls = 0;
+        await using var runtime = new AcpSessionRuntime(
+            agentToClientClient,
+            clientToAgentClient,
+            new AcpSessionRuntimeOptions
+            {
+                GetActivePermissionMode = () => PermissionModes.Default,
+                AutoApproveToolCall = toolCall =>
+                    (toolCall.Title ?? toolCall.Name)?.Contains("octopus-collab", StringComparison.Ordinal) == true,
+                OnPermissionRequest = (_, _) =>
+                {
+                    permissionHandlerCalls++;
+                    return Task.FromResult<string?>("allow_once_id");
+                },
+            });
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            async Task SendAsync(JsonNode node) => await writer.WriteLineAsync(node.ToJsonString());
+
+            var initLine = await reader.ReadLineAsync();
+            using var initDoc = JsonDocument.Parse(initLine!);
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["protocolVersion"] = 1,
+                    ["agentInfo"] = new JsonObject { ["name"] = "mock", ["version"] = "1.0" },
+                    ["agentCapabilities"] = new JsonObject(),
+                },
+            });
+
+            var newLine = await reader.ReadLineAsync();
+            using var newDoc = JsonDocument.Parse(newLine!);
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = newDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject { ["sessionId"] = "sess-1" },
+            });
+
+            var promptLine = await reader.ReadLineAsync();
+            using var promptDoc = JsonDocument.Parse(promptLine!);
+            var promptId = promptDoc.RootElement.GetProperty("id").GetInt32();
+
+            // First-party collab MCP call: must be auto-approved without the user handler running.
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = "perm-collab",
+                ["method"] = "session/request_permission",
+                ["params"] = new JsonObject
+                {
+                    ["sessionId"] = "sess-1",
+                    ["toolCall"] = new JsonObject { ["toolCallId"] = "tc-c", ["title"] = "mcp__octopus-collab__delegate_task", ["kind"] = "other" },
+                    ["options"] = new JsonArray
+                    {
+                        new JsonObject { ["optionId"] = "allow_once_id", ["name"] = "Allow once", ["kind"] = "allow_once" },
+                        new JsonObject { ["optionId"] = "reject_id", ["name"] = "Deny", ["kind"] = "reject_once" },
+                    },
+                },
+            });
+            var collabReply = await reader.ReadLineAsync();
+            using var collabReplyDoc = JsonDocument.Parse(collabReply!);
+            Assert.Equal("allow_once_id", collabReplyDoc.RootElement.GetProperty("result").GetProperty("outcome").GetProperty("optionId").GetString());
+
+            // Unrelated execute call: still goes to the user handler.
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = "perm-other",
+                ["method"] = "session/request_permission",
+                ["params"] = new JsonObject
+                {
+                    ["sessionId"] = "sess-1",
+                    ["toolCall"] = new JsonObject { ["toolCallId"] = "tc-x", ["title"] = "rm -rf build", ["kind"] = "execute" },
+                    ["options"] = new JsonArray
+                    {
+                        new JsonObject { ["optionId"] = "allow_once_id", ["name"] = "Allow once", ["kind"] = "allow_once" },
+                        new JsonObject { ["optionId"] = "reject_id", ["name"] = "Deny", ["kind"] = "reject_once" },
+                    },
+                },
+            });
+            var otherReply = await reader.ReadLineAsync();
+            using var otherReplyDoc = JsonDocument.Parse(otherReply!);
+            Assert.Equal("allow_once_id", otherReplyDoc.RootElement.GetProperty("result").GetProperty("outcome").GetProperty("optionId").GetString());
+
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = promptId,
+                ["result"] = new JsonObject { ["stopReason"] = "end_turn" },
+            });
+        });
+
+        var started = await runtime.StartSessionAsync("/tmp/workspace");
+        Assert.Equal("sess-1", started.SessionId);
+        var promptResult = await runtime.PromptAsync("go");
+        Assert.Equal("end_turn", promptResult.StopReason);
+        await serverTask;
+
+        // The first-party call never reached the user handler; only the unrelated execute call did.
+        Assert.Equal(1, permissionHandlerCalls);
+    }
+
+    [Fact]
     public async Task Session_load_forwards_replayed_history_tagged_as_replay()
     {
         using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);

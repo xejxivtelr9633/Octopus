@@ -66,4 +66,32 @@ public sealed class PickerService(IWindowAccessor windows) : IPickerService
         });
         return files.Count == 0 ? null : files[0].TryGetLocalPath();
     }
+
+    public async Task<string?> SaveFileAsync(
+        string suggestedFileName,
+        string? title = null,
+        string? defaultExtension = null,
+        IReadOnlyList<(string Name, IReadOnlyList<string> Patterns)>? filters = null)
+    {
+        var storage = windows.Window?.StorageProvider;
+        if (storage is null)
+        {
+            return null;
+        }
+        var options = new FilePickerSaveOptions
+        {
+            Title = string.IsNullOrWhiteSpace(title) ? AppLangResources.Get(AppLangResourceKind.Save) : title,
+            SuggestedFileName = suggestedFileName,
+            DefaultExtension = defaultExtension,
+            ShowOverwritePrompt = true,
+        };
+        if (filters is { Count: > 0 })
+        {
+            options.FileTypeChoices = filters
+                .Select(f => new FilePickerFileType(f.Name) { Patterns = f.Patterns })
+                .ToList();
+        }
+        var file = await storage.SaveFilePickerAsync(options);
+        return file?.TryGetLocalPath();
+    }
 }

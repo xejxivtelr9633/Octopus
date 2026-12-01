@@ -108,10 +108,15 @@ public static class MobileHost
     public static void HandleDeepLink(Uri uri)
     {
         if (!string.Equals(uri.Scheme, "octopus", StringComparison.OrdinalIgnoreCase)) return;
-        MobileDiagnostics.Info("LINK", $"Deep link received: {uri}");
+        MobileDiagnostics.Info("LINK", $"Deep link received: {Octopus.Core.Common.DeepLinkRedactor.RedactUri(uri)}");
         if (string.Equals(uri.Host, "auth-done", StringComparison.OrdinalIgnoreCase))
         {
             if (Account.IsSignedIn) Workspace.RefreshAsync().SafeFireAndForget("AUTH");
+            return;
+        }
+        if (Octopus.Core.Agents.ProviderImportLink.IsProviderImportUri(uri))
+        {
+            MobileDiagnostics.Info("LINK", "Provider import deep links are managed on Octopus Desktop (Settings -> Model Providers -> Import Link).");
             return;
         }
         if (string.Equals(uri.Host, "pair", StringComparison.OrdinalIgnoreCase)

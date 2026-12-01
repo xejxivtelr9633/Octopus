@@ -1,11 +1,12 @@
 using Avalonia.Input;
+using Octopus.Storage;
 
 namespace Octopus.App.Shell.Keymap;
 
 /// <summary>macOS: the command key (Meta in Avalonia).</summary>
 public sealed class MacAppKeymap : AppKeymapBase
 {
-    public MacAppKeymap()
+    public MacAppKeymap(ISettingsStore? settings = null) : base(settings)
     {
         const KeyModifiers cmd = KeyModifiers.Meta;
         Add(AppCommand.ToggleSidebar, Key.B, cmd);
@@ -23,6 +24,8 @@ public sealed class MacAppKeymap : AppKeymapBase
         Add(AppCommand.SplitRight, Key.OemBackslash, cmd);
         Add(AppCommand.SplitRight, Key.OemPipe, cmd);
         Add(AppCommand.OpenSettings, Key.OemComma, cmd);
+        Add(AppCommand.QuickOpen, Key.P, cmd);
+        Add(AppCommand.CommandPalette, Key.P, cmd | KeyModifiers.Shift);
         Add(AppCommand.TogglePluginMarketplace, Key.X, cmd | KeyModifiers.Shift);
         Add(AppCommand.PreviousTab, Key.OemOpenBrackets, cmd | KeyModifiers.Shift);
         Add(AppCommand.NextTab, Key.OemCloseBrackets, cmd | KeyModifiers.Shift);

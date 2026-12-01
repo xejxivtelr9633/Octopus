@@ -16,8 +16,8 @@ public sealed class JsonBotStore(IAppPaths paths) : IBotStore, IDisposable
     private static readonly TimeSpan WriteDelay = TimeSpan.FromMilliseconds(400);
 
     private readonly string _path = Path.Combine(paths.DataDirectory, "bots.json");
-    private readonly object _gate = new();
-    private readonly object _writeGate = new();
+    private readonly Lock _gate = new();
+    private readonly Lock _writeGate = new();
     private Timer? _timer;
     private volatile bool _loaded;
     private bool _dirty;
@@ -48,7 +48,14 @@ public sealed class JsonBotStore(IAppPaths paths) : IBotStore, IDisposable
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
-    public void Update(Action<BotsDocument> mutate)
+    public void Update(Action<BotsDocument> mutate) =>
+        TryUpdate(doc =>
+        {
+            mutate(doc);
+            return true;
+        });
+
+    public bool TryUpdate(Func<BotsDocument, bool> mutate)
     {
         var writeNow = false;
         lock (_gate)
@@ -58,7 +65,10 @@ public sealed class JsonBotStore(IAppPaths paths) : IBotStore, IDisposable
                 Current = Read();
                 _loaded = true;
             }
-            mutate(Current);
+            if (!mutate(Current))
+            {
+                return false;
+            }
             Current = Normalize(Current);
             _dirty = true;
             if (_disposed)
@@ -76,6 +86,7 @@ public sealed class JsonBotStore(IAppPaths paths) : IBotStore, IDisposable
             WritePending();
         }
         Changed?.Invoke(this, EventArgs.Empty);
+        return true;
     }
 
     public void Flush()

@@ -121,6 +121,34 @@
               "reason": "用量历史：只读每轮的时间、模型、token 数和费用，不读对话内容。"
             }
           }
+        },
+        {
+          "agent": "devin",
+          "include": [
+            "sessions.db"
+          ],
+          "access": "read",
+          "optional": true,
+          "reason": "Usage history: time, model, token counts and working directory of each reply (never the conversation).",
+          "localized": {
+            "zh-CN": {
+              "reason": "用量历史：只读每次回复的时间、模型、token 数和工作目录，不读对话内容。"
+            }
+          }
+        },
+        {
+          "agent": "opencode",
+          "include": [
+            "opencode.db"
+          ],
+          "access": "read",
+          "optional": true,
+          "reason": "Usage history: time, model, token counts, cost and working directory of each reply (never the conversation).",
+          "localized": {
+            "zh-CN": {
+              "reason": "用量历史：只读每次回复的时间、模型、token 数、费用和工作目录，不读对话内容。"
+            }
+          }
         }
       ]
     },

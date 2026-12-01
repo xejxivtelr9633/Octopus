@@ -187,6 +187,7 @@ internal sealed class TerminalCollabSession(
 
     public async Task<bool> DeliverCollabPromptAsync(CollabDeliveryRequest request, CancellationToken cancellationToken = default)
     {
+        if (request.RequireIdle && IsBusy) return false;
         if (request.ShouldCommit is not null && !request.ShouldCommit()) return false;
 
         CancellationToken disposeToken;
@@ -206,6 +207,7 @@ internal sealed class TerminalCollabSession(
             await _pasteGate.WaitAsync(linkedToken).ConfigureAwait(false);
             gateAcquired = true;
 
+            if (request.RequireIdle && IsBusy) return false;
             if (_disposed || (request.ShouldCommit is not null && !request.ShouldCommit())) return false;
             if (terminals.Find(itemId) is not { IsRunning: true } term) return false;
             var generation = term.Generation;

@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Text.RegularExpressions;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -338,7 +339,10 @@ public sealed partial class AccountDevicesSettingsViewModel : ObservableObject, 
     public bool IsCloudRunning => CloudMachine is { State: "running" };
     public bool IsCloudHibernated => CloudMachine is { State: "hibernated" };
     public bool IsCloudTransitioning => CloudMachine is { State: "provisioning" or "starting" or "stopping" };
+    public bool IsCloudFailed => string.Equals(CloudMachine?.State, "failed", StringComparison.OrdinalIgnoreCase);
     public bool IsCloudThrottled => CloudMachine is { Throttled: true };
+    public string? CloudMachineErrorText => FormatCloudLastError(CloudMachine);
+    public bool HasCloudMachineError => !string.IsNullOrEmpty(CloudMachineErrorText);
     public bool CanStartCloud => !IsCloudBusy && CloudMachine is { State: "hibernated" };
     public bool CanStopCloud => !IsCloudBusy && CloudMachine is { State: "running" };
     public bool CanOpenCloudWorkspace => CloudMachine is { DeviceId.Length: > 0 } && _projects is not null;
@@ -400,7 +404,10 @@ public sealed partial class AccountDevicesSettingsViewModel : ObservableObject, 
         OnPropertyChanged(nameof(IsCloudRunning));
         OnPropertyChanged(nameof(IsCloudHibernated));
         OnPropertyChanged(nameof(IsCloudTransitioning));
+        OnPropertyChanged(nameof(IsCloudFailed));
         OnPropertyChanged(nameof(IsCloudThrottled));
+        OnPropertyChanged(nameof(CloudMachineErrorText));
+        OnPropertyChanged(nameof(HasCloudMachineError));
         OnPropertyChanged(nameof(CanStartCloud));
         OnPropertyChanged(nameof(CanStopCloud));
         OnPropertyChanged(nameof(CanOpenCloudWorkspace));
@@ -856,6 +863,56 @@ public sealed partial class AccountDevicesSettingsViewModel : ObservableObject, 
             Show([.. Devices.Select(row => row.Device)]);
         }
     });
+
+    private const int MaxCloudLastErrorLength = 240;
+    private const string RedactedPlaceholder = "[REDACTED]";
+
+    [GeneratedRegex(@"(?i)\b((?:Bearer|Basic)\s+)[A-Za-z0-9\-._~+/=]{4,}", RegexOptions.CultureInvariant)]
+    private static partial Regex AuthHeaderSecretRegex();
+
+    [GeneratedRegex(@"(https?://)([^/\s:@]+:[^/\s@]+@)", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    private static partial Regex UrlUserInfoRegex();
+
+    [GeneratedRegex(@"(?i)([?&](?:token|access_token|refresh_token|secret|key|api_key|code|password|sig|signature)=)[^&\s""'<>]+", RegexOptions.CultureInvariant)]
+    private static partial Regex UrlSecretQueryRegex();
+
+    [GeneratedRegex(@"(?i)([""']?(?:access[_-]?token|refresh[_-]?token|id[_-]?token|relay[_-]?token|sandbox[_-]?token|token|api[_-]?key|apikey|password|passwd|secret|private[_-]?key|authorization|cookie|set-cookie)[""']?\s*[:=]\s*[""']?)(?!Bearer\b|Basic\b|\[REDACTED\])([^\s""',;&\r\n\}]+)", RegexOptions.CultureInvariant)]
+    private static partial Regex SecretKeyValueRegex();
+
+    [GeneratedRegex(@"\b([A-Z][A-Z0-9_]{2,}=)([^\s""',;&\r\n\}]+)", RegexOptions.CultureInvariant)]
+    private static partial Regex EnvAssignmentRegex();
+
+    [GeneratedRegex(@"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|octo_[A-Za-z0-9_-]{6,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{12,})\b", RegexOptions.CultureInvariant)]
+    private static partial Regex KnownTokenPrefixRegex();
+
+    [GeneratedRegex(@"\s+", RegexOptions.CultureInvariant)]
+    private static partial Regex MultiWhitespaceRegex();
+
+    internal static string? FormatCloudLastError(CloudMachineInfo? machine)
+    {
+        if (machine is null
+            || !string.Equals(machine.State, "failed", StringComparison.OrdinalIgnoreCase)
+            || string.IsNullOrWhiteSpace(machine.LastError))
+        {
+            return null;
+        }
+
+        var text = MultiWhitespaceRegex().Replace(machine.LastError, " ").Trim();
+        text = AuthHeaderSecretRegex().Replace(text, "$1" + RedactedPlaceholder);
+        text = UrlUserInfoRegex().Replace(text, "$1" + RedactedPlaceholder + "@");
+        text = UrlSecretQueryRegex().Replace(text, "$1" + RedactedPlaceholder);
+        text = SecretKeyValueRegex().Replace(text, "$1" + RedactedPlaceholder);
+        text = EnvAssignmentRegex().Replace(text, "$1" + RedactedPlaceholder);
+        text = KnownTokenPrefixRegex().Replace(text, RedactedPlaceholder);
+        text = text.Trim();
+
+        if (text.Length == 0) return null;
+        if (text.Length > MaxCloudLastErrorLength)
+        {
+            text = text[..(MaxCloudLastErrorLength - 1)].TrimEnd() + "…";
+        }
+        return string.Format(AppLangResources.Get(AppLangResourceKind.AccountCloudLastErrorPrefix), text);
+    }
 
     private void Post(Action action)
     {

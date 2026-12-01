@@ -40,46 +40,309 @@
             <Setter Property="Background" Value="{arc:ArcDesignTokenResource BorderSubtle}" />
             <Setter Property="Margin" Value="12,0" />
         </Style>
+
+        <Style Selector="Button.filter-chip">
+            <Setter Property="Height" Value="22" />
+            <Setter Property="MinHeight" Value="0" />
+            <Setter Property="Padding" Value="8,0" />
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource SurfaceMuted}" />
+            <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource BorderSubtle}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="999" />
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextSecondary}" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Border Name="PART_Chip"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="{TemplateBinding CornerRadius}"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter Content="{TemplateBinding Content}" VerticalContentAlignment="Center" />
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+            <Style Selector="^.selected /template/ Border#PART_Chip">
+                <Setter Property="Background" Value="{arc:ArcDesignTokenResource AccentSubtle}" />
+                <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Accent}" />
+            </Style>
+            <Style Selector="^.selected">
+                <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource AccentStrong}" />
+            </Style>
+        </Style>
+
+        <Style Selector="Button.ins-bot-pill">
+            <Setter Property="Height" Value="24" />
+            <Setter Property="MinHeight" Value="0" />
+            <Setter Property="Padding" Value="4,0,8,0" />
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource SurfaceMuted}" />
+            <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource BorderSubtle}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="999" />
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextSecondary}" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Border Name="PART_Pill"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="{TemplateBinding CornerRadius}"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter Content="{TemplateBinding Content}" VerticalContentAlignment="Center" />
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+            <Style Selector="^.selected /template/ Border#PART_Pill">
+                <Setter Property="Background" Value="{arc:ArcDesignTokenResource AccentSubtle}" />
+                <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Accent}" />
+            </Style>
+            <Style Selector="^.selected">
+                <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource AccentStrong}" />
+            </Style>
+        </Style>
     </UserControl.Styles>
 
-    <Grid Background="{DynamicResource OctopusThemePanelBackground}" RowDefinitions="Auto,Auto,Auto,*">
+    <Grid Background="{DynamicResource OctopusThemePanelBackground}" RowDefinitions="Auto,Auto,*">
         <!-- Top drag bar aligned with window chrome -->
         <Border x:Name="TopBar" Height="{DynamicResource OctopusTopRowHeight}" Background="Transparent"
                 PointerPressed="OnTopBarPointerPressed" />
 
-        <!-- 2 tabs: Overview | Work Items -->
+        <!-- 3 Cockpit Tabs: Team | Files | Settings (hidden while inline Inspector is active) -->
         <ex:ExplorerTabGroup x:Name="Tabs" Size="Small" Margin="8,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center"
-                             IsVisible="{Binding HasGroup}"
+                             IsVisible="{Binding ShowCockpitChrome}"
                              SelectedValue="{Binding TabKey, Mode=TwoWay}"
                              Label="{l:AppLangResource BotGroupSectionGroups}" />
 
-        <TextBlock Grid.Row="2" Text="{Binding OperationErrorText}" IsVisible="{Binding HasOperationError}"
+        <TextBlock Grid.Row="1" Text="{Binding OperationErrorText}" IsVisible="{Binding HasOperationError}"
                    Margin="12,6" TextWrapping="Wrap" Foreground="{arc:ArcDesignTokenResource Danger}" />
 
         <!-- No group selected -->
-        <arc:EmptyState Grid.Row="3" IsVisible="{Binding HasNoGroup}" VerticalAlignment="Top" Margin="12,24"
+        <arc:EmptyState Grid.Row="2" IsVisible="{Binding HasNoGroup}" VerticalAlignment="Top" Margin="12,24"
                         Title="{l:AppLangResource BotGroupRightEmptyTitle}"
                         Description="{l:AppLangResource BotGroupRightEmptyDescription}"
                         Icon="{x:Static arc:ArcIcons.Sparkles}" />
 
-        <!-- Tab 1: Overview & Members -->
-        <arc:ScrollArea Grid.Row="3" IsVisible="{Binding IsOverviewTab}" IsEnabled="{Binding CanOperate}" OverlayScrollbarMode="Auto" FadeLength="0">
-            <StackPanel Margin="12,8,12,20" Spacing="16">
+        <!-- ==================== TAB 1: LIVE TEAM ==================== -->
+        <arc:ScrollArea Grid.Row="2" IsVisible="{Binding IsTeamTab}" IsEnabled="{Binding CanOperate}" OverlayScrollbarMode="Auto" FadeLength="0">
+            <StackPanel Margin="12,8,12,20" Spacing="12">
+                <!-- Live member cards -->
+                <ItemsControl ItemsSource="{Binding Members}">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <StackPanel Spacing="8" />
+                        </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="grp:BotGroupRightMemberViewModel">
+                            <Border Classes="bot-card">
+                                <StackPanel Spacing="8">
+                                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+                                        <Border Width="26" Height="26" CornerRadius="7" Background="{Binding Avatar.AvatarBrush}"
+                                                ClipToBounds="True" VerticalAlignment="Center">
+                                            <Panel>
+                                                <Image IsVisible="{Binding Avatar.HasAvatarImage}" Source="{Binding Avatar.AvatarImage}"
+                                                       Width="26" Height="26" Stretch="UniformToFill" />
+                                                <lucide:LucideIcon IsVisible="{Binding Avatar.HasAvatarIcon}" Kind="{Binding Avatar.AvatarIcon}"
+                                                                   Size="13" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                <TextBlock IsVisible="{Binding Avatar.ShowInitial}" Text="{Binding Avatar.Initial}"
+                                                           Foreground="White" FontSize="11" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                            </Panel>
+                                        </Border>
+
+                                        <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
+                                            <TextBlock Classes="body" FontWeight="SemiBold" Text="{Binding Name}"
+                                                       TextTrimming="CharacterEllipsis" />
+                                            <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                                <Ellipse Width="6" Height="6" Fill="{Binding AgentAccent}" VerticalAlignment="Center" />
+                                                <TextBlock Classes="hint" FontSize="11" Text="{Binding AgentName}" TextTrimming="CharacterEllipsis" />
+                                            </StackPanel>
+                                            <TextBlock Classes="hint" FontSize="11" Text="{Binding HostName}" TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
+
+                                        <!-- Live status badge -->
+                                        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                            <arc:ArcSpinner Width="10" Height="10" IsVisible="{Binding IsRunning}"
+                                                            Foreground="{arc:ArcDesignTokenResource Accent}" VerticalAlignment="Center" />
+                                            <Ellipse Width="6" Height="6" IsVisible="{Binding IsIdle}"
+                                                     Fill="{arc:ArcDesignTokenResource Success}" VerticalAlignment="Center" />
+                                            <Ellipse Width="6" Height="6" IsVisible="{Binding HasPendingApproval}"
+                                                     Fill="{arc:ArcDesignTokenResource Warning}" VerticalAlignment="Center" />
+                                            <TextBlock Classes="hint" FontSize="11" Text="{Binding StatusLabel}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <!-- Live tool line -->
+                                    <Border IsVisible="{Binding HasLiveTool}" Padding="7,4" CornerRadius="6"
+                                            Background="{arc:ArcDesignTokenResource SurfaceMuted}"
+                                            BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1">
+                                        <TextBlock Classes="hint" FontSize="11"
+                                                   FontFamily="{arc:ArcDesignTokenResource MonoFontFamily}"
+                                                   Foreground="{arc:ArcDesignTokenResource AccentStrong}"
+                                                   Text="{Binding LiveToolText}" TextTrimming="CharacterEllipsis" />
+                                    </Border>
+
+                                    <!-- Actions: @Mention + Inline Trace Inspector -->
+                                    <Grid ColumnDefinitions="*,*" ColumnSpacing="6">
+                                        <arc:Button Variant="Secondary" Size="Small" HorizontalAlignment="Stretch"
+                                                    Command="{Binding MentionCommand}"
+                                                    Content="{Binding MentionButtonLabel}" />
+                                        <arc:Button Grid.Column="1" Variant="Secondary" Size="Small" HorizontalAlignment="Stretch"
+                                                    Command="{Binding InspectProcessCommand}"
+                                                    Content="{Binding InspectButtonLabel}" />
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <!-- Aggregated member work items (shown when non-empty) -->
+                <StackPanel IsVisible="{Binding HasWorkItems}" Spacing="8" Margin="0,6,0,0">
+                    <TextBlock Classes="caption" Margin="2,0" Text="{Binding WorkItemsSectionTitle}" />
+                    <ItemsControl ItemsSource="{Binding WorkItems}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <StackPanel Spacing="8" />
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="grp:BotGroupWorkItemCardViewModel">
+                                <Border Classes="bot-card">
+                                    <StackPanel Spacing="6">
+                                        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="6">
+                                            <Border Padding="6,1" CornerRadius="999" Background="{arc:ArcDesignTokenResource SurfaceMuted}"
+                                                    BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1">
+                                                <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                                    <Ellipse Width="6" Height="6" Fill="{Binding BotBrush}" VerticalAlignment="Center" />
+                                                    <TextBlock Classes="hint" FontSize="10.5" FontWeight="SemiBold" Text="{Binding BotName}" VerticalAlignment="Center" />
+                                                </StackPanel>
+                                            </Border>
+                                            <TextBlock Grid.Column="1" Classes="hint" Text="{Binding NumberText}" VerticalAlignment="Center" />
+                                            <Border Grid.Column="2" Padding="5,1" CornerRadius="999"
+                                                    Background="{arc:ArcDesignTokenResource BorderSubtle}">
+                                                <TextBlock Classes="hint" FontSize="10" Text="{Binding StatusLabel}" />
+                                            </Border>
+                                        </Grid>
+
+                                        <TextBlock Classes="body" FontWeight="SemiBold" Text="{Binding Title}" TextWrapping="Wrap" />
+                                        <TextBlock Classes="hint" TextWrapping="Wrap" IsVisible="{Binding HasQuestion}" Text="{Binding Question}" />
+
+                                        <ItemsControl ItemsSource="{Binding Options}" IsVisible="{Binding IsNeedsYou}">
+                                            <ItemsControl.ItemsPanel>
+                                                <ItemsPanelTemplate>
+                                                    <WrapPanel Orientation="Horizontal" ItemSpacing="6" LineSpacing="6" />
+                                                </ItemsPanelTemplate>
+                                            </ItemsControl.ItemsPanel>
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate x:DataType="bots:BotWorkItemOptionViewModel">
+                                                    <arc:Button Variant="Secondary" Size="Small" Content="{Binding Label}" Command="{Binding ChooseCommand}" />
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
+            </StackPanel>
+        </arc:ScrollArea>
+
+        <!-- ==================== TAB 2: TEAM IMPACTED FILES ==================== -->
+        <arc:ScrollArea Grid.Row="2" IsVisible="{Binding IsFilesTab}" IsEnabled="{Binding CanOperate}" OverlayScrollbarMode="Auto" FadeLength="0">
+            <StackPanel Margin="12,8,12,20" Spacing="10">
+                <StackPanel IsVisible="{Binding HasNoImpactedFiles}" HorizontalAlignment="Center" Margin="12,36,12,18" Spacing="8" MaxWidth="260">
+                    <lucide:LucideIcon Kind="FileDiff" Size="24" Foreground="{arc:ArcDesignTokenResource TextMuted}" HorizontalAlignment="Center" />
+                    <TextBlock Classes="body" FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Center"
+                               Text="{Binding FilesEmptyTitle}" />
+                    <TextBlock Classes="hint" TextWrapping="Wrap" TextAlignment="Center"
+                               Text="{Binding FilesEmptyDescription}" />
+                </StackPanel>
+
+                <!-- Filter chips by Bot -->
+                <ItemsControl IsVisible="{Binding HasImpactedFiles}" ItemsSource="{Binding FileBotFilters}">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <WrapPanel Orientation="Horizontal" ItemSpacing="5" LineSpacing="5" />
+                        </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="grp:BotGroupFileFilterChipViewModel">
+                            <Button Classes="filter-chip" Classes.selected="{Binding IsSelected}" Command="{Binding SelectCommand}">
+                                <TextBlock FontSize="11" FontWeight="Medium" Text="{Binding Label}" VerticalAlignment="Center" />
+                            </Button>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <!-- Impacted file cards -->
+                <ItemsControl IsVisible="{Binding HasImpactedFiles}" ItemsSource="{Binding FilteredImpactedFiles}">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <StackPanel Spacing="6" />
+                        </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="grp:BotGroupImpactedFileItemViewModel">
+                            <Border Classes="bot-card" Padding="6,5">
+                                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="4">
+                                    <Button Grid.Column="0" Classes="row" Padding="4,4"
+                                            Command="{Binding InspectCommand}"
+                                            IsEnabled="{Binding CanInspect}"
+                                            arc:Tooltip.Tip="{Binding Path}">
+                                        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="7">
+                                            <lucide:LucideIcon Grid.Column="0" Kind="{Binding KindIcon}" Size="13"
+                                                               Foreground="{arc:ArcDesignTokenResource TextSecondary}" VerticalAlignment="Center" />
+                                            <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
+                                                <TextBlock Classes="body" FontSize="12" FontWeight="Medium"
+                                                           Text="{Binding FileName}" TextTrimming="CharacterEllipsis" />
+                                                <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                                    <Ellipse Width="5.5" Height="5.5" Fill="{Binding BotBrush}" VerticalAlignment="Center" />
+                                                    <TextBlock Classes="hint" FontSize="10.5" Text="{Binding BotName}" VerticalAlignment="Center" />
+                                                    <TextBlock Classes="hint" FontSize="10.5" IsVisible="{Binding HasDirectoryHint}"
+                                                               Text="{Binding DirectoryHint}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                </StackPanel>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="3" IsVisible="{Binding HasLineStats}" VerticalAlignment="Center">
+                                                <TextBlock FontSize="10.5" FontFamily="{arc:ArcDesignTokenResource MonoFontFamily}"
+                                                           Foreground="{arc:ArcDesignTokenResource Success}"
+                                                           IsVisible="{Binding HasAddedLines}" Text="{Binding AddedText}" />
+                                                <TextBlock FontSize="10.5" FontFamily="{arc:ArcDesignTokenResource MonoFontFamily}"
+                                                           Foreground="{arc:ArcDesignTokenResource Danger}"
+                                                           IsVisible="{Binding HasRemovedLines}" Text="{Binding RemovedText}" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </Button>
+                                    <arc:CopyButton Grid.Column="1" IsIconOnly="True" VerticalAlignment="Center"
+                                                    Opacity="0.7" Value="{Binding Path}" />
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </StackPanel>
+        </arc:ScrollArea>
+
+        <!-- ==================== TAB 3: GROUP SETTINGS ==================== -->
+        <arc:ScrollArea Grid.Row="2" IsVisible="{Binding IsSettingsTab}" IsEnabled="{Binding CanOperate}" OverlayScrollbarMode="Auto" FadeLength="0">
+            <StackPanel Margin="12,8,12,20" Spacing="14">
                 <!-- Group Identity Header -->
                 <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
-                    <Border Width="42" Height="42" CornerRadius="11"
+                    <Border Width="40" Height="40" CornerRadius="10"
                             Background="{arc:ArcDesignTokenResource Surface}"
                             BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
                             BorderThickness="1" Padding="2" ClipToBounds="True" VerticalAlignment="Center">
                         <Panel>
-                            <Border IsVisible="{Binding HasSingleAvatar}" CornerRadius="8"
+                            <Border IsVisible="{Binding HasSingleAvatar}" CornerRadius="7"
                                     Background="{Binding SingleAvatar.AvatarBrush}" ClipToBounds="True">
                                 <Panel>
                                     <Image IsVisible="{Binding SingleAvatar.HasAvatarImage}" Source="{Binding SingleAvatar.AvatarImage}" Stretch="UniformToFill" />
                                     <TextBlock IsVisible="{Binding SingleAvatar.ShowInitial}" Text="{Binding SingleAvatar.Initial}"
-                                               Foreground="White" FontSize="16" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                               Foreground="White" FontSize="15" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     <lucide:LucideIcon IsVisible="{Binding SingleAvatar.HasAvatarIcon}" Kind="{Binding SingleAvatar.AvatarIcon}"
-                                                       Size="18" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                       Size="17" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                 </Panel>
                             </Border>
                             <ItemsControl IsVisible="{Binding HasMultiAvatar}" ItemsSource="{Binding GroupAvatars}">
@@ -90,7 +353,7 @@
                                 </ItemsControl.ItemsPanel>
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate x:DataType="grp:BotGroupAvatarTile">
-                                        <Border Margin="1" CornerRadius="4" Background="{Binding AvatarBrush}" ClipToBounds="True">
+                                        <Border Margin="1" CornerRadius="3.5" Background="{Binding AvatarBrush}" ClipToBounds="True">
                                             <Panel>
                                                 <Image IsVisible="{Binding HasAvatarImage}" Source="{Binding AvatarImage}" Stretch="UniformToFill" />
                                                 <TextBlock IsVisible="{Binding !HasAvatarImage}" Text="{Binding Initial}"
@@ -105,7 +368,7 @@
                     </Border>
 
                     <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                        <TextBlock Classes="body" FontSize="15" FontWeight="SemiBold" Text="{Binding GroupName}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Classes="body" FontSize="14.5" FontWeight="SemiBold" Text="{Binding GroupName}" TextTrimming="CharacterEllipsis" />
                         <TextBlock Classes="hint" Text="{Binding MemberCountText}" TextTrimming="CharacterEllipsis" />
                     </StackPanel>
 
@@ -125,7 +388,7 @@
                     </arc:Button>
                 </Grid>
 
-                <!-- Room Settings Card -->
+                <!-- Persistent Room Settings Card -->
                 <StackPanel Spacing="6">
                     <TextBlock Classes="caption" Margin="2,0" Text="{l:AppLangResource BotGroupRightSectionSettings}" />
                     <Border Classes="bot-settings-group">
@@ -156,11 +419,20 @@
                                                          ItemsSource="{Binding MaxHopsOptions}"
                                                          SelectedValue="{Binding SelectedMaxHopsKey, Mode=TwoWay}" />
                             </Grid>
+                            <Border Classes="bot-settings-sep" />
+                            <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="10" Margin="12,7">
+                                <lucide:LucideIcon Kind="Shield" Size="15" Foreground="{arc:ArcDesignTokenResource TextSecondary}" VerticalAlignment="Center" />
+                                <TextBlock Grid.Column="1" Classes="body" Text="{Binding PermissionModeLabel}" VerticalAlignment="Center" />
+                                <common:SearchableSelect Grid.Column="2" HorizontalAlignment="Stretch" MinWidth="104"
+                                                         EnableSearch="True" Alignment="End" PopupMinWidth="190"
+                                                         ItemsSource="{Binding PermissionModeOptions}"
+                                                         SelectedValue="{Binding SelectedPermissionModeKey, Mode=TwoWay}" />
+                            </Grid>
                         </StackPanel>
                     </Border>
                 </StackPanel>
 
-                <!-- Members List -->
+                <!-- Members Quick Management -->
                 <StackPanel Spacing="6">
                     <TextBlock Classes="caption" Margin="2,0" Text="{l:AppLangResource BotGroupRightSectionMembers}" />
                     <Border Classes="bot-settings-group">
@@ -168,49 +440,30 @@
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="grp:BotGroupRightMemberViewModel">
                                     <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="8" Margin="10,7">
-                                        <!-- Member avatar -->
-                                        <Border Width="26" Height="26" CornerRadius="7" Background="{Binding Avatar.AvatarBrush}"
+                                        <Border Width="24" Height="24" CornerRadius="6" Background="{Binding Avatar.AvatarBrush}"
                                                 ClipToBounds="True" VerticalAlignment="Center">
                                             <Panel>
                                                 <Image IsVisible="{Binding Avatar.HasAvatarImage}" Source="{Binding Avatar.AvatarImage}"
-                                                       Width="26" Height="26" Stretch="UniformToFill" />
+                                                       Width="24" Height="24" Stretch="UniformToFill" />
                                                 <lucide:LucideIcon IsVisible="{Binding Avatar.HasAvatarIcon}" Kind="{Binding Avatar.AvatarIcon}"
-                                                                   Size="13" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                                   Size="12" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                                 <TextBlock IsVisible="{Binding Avatar.ShowInitial}" Text="{Binding Avatar.Initial}"
-                                                           Foreground="White" FontSize="11" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                           Foreground="White" FontSize="10" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                             </Panel>
                                         </Border>
-
-                                        <!-- Name + agent + paused tag -->
                                         <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
-                                            <StackPanel Orientation="Horizontal" Spacing="5">
-                                                <TextBlock Classes="body" FontWeight="SemiBold" Text="{Binding Name}"
-                                                           TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                                <Border IsVisible="{Binding IsPaused}" Padding="4,0" CornerRadius="4"
-                                                        Background="{arc:ArcDesignTokenResource BorderSubtle}" VerticalAlignment="Center">
-                                                    <TextBlock Classes="hint" FontSize="10" Text="{l:AppLangResource BotPausedTag}" />
-                                                </Border>
-                                            </StackPanel>
-                                            <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                                                <Ellipse Width="6" Height="6" Fill="{Binding AgentAccent}" VerticalAlignment="Center" />
-                                                <TextBlock Classes="hint" FontSize="11" Text="{Binding AgentName}" TextTrimming="CharacterEllipsis" />
-                                            </StackPanel>
+                                            <TextBlock Classes="body" FontWeight="SemiBold" Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                                            <TextBlock Classes="hint" FontSize="11" Text="{Binding AgentName}" TextTrimming="CharacterEllipsis" />
                                             <TextBlock Classes="hint" FontSize="11" Text="{Binding HostName}" TextTrimming="CharacterEllipsis" />
                                         </StackPanel>
-
-                                        <!-- Jump to bot -->
                                         <arc:Button Grid.Column="2" Classes="ex-icon" Variant="Ghost" VerticalAlignment="Center"
                                                     Command="{Binding JumpToBotCommand}"
-                                                    AutomationProperties.Name="{l:AppLangResource BotGroupRightJumpToBot}"
                                                     arc:Tooltip.Tip="{l:AppLangResource BotGroupRightJumpToBot}">
                                             <lucide:LucideIcon Kind="ArrowUpRight" Size="14" />
                                         </arc:Button>
-
-                                        <!-- Remove member (if > 1) -->
                                         <arc:Button Grid.Column="3" Classes="ex-icon" Variant="Ghost" VerticalAlignment="Center"
                                                     IsVisible="{Binding CanRemove}"
                                                     Command="{Binding RemoveCommand}"
-                                                    AutomationProperties.Name="{l:AppLangResource BotGroupRightRemoveMember}"
                                                     arc:Tooltip.Tip="{l:AppLangResource BotGroupRightRemoveMember}">
                                             <lucide:LucideIcon Kind="X" Size="13" />
                                         </arc:Button>
@@ -221,7 +474,7 @@
                     </Border>
                 </StackPanel>
 
-                <!-- Quick action buttons -->
+                <!-- Quick actions -->
                 <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
                     <arc:Button Variant="Secondary" Size="Small" HorizontalAlignment="Stretch"
                                 Command="{Binding ManageMembersCommand}">
@@ -241,64 +494,140 @@
             </StackPanel>
         </arc:ScrollArea>
 
-        <!-- Tab 2: Aggregated Work Items -->
-        <arc:ScrollArea Grid.Row="3" IsVisible="{Binding IsItemsTab}" IsEnabled="{Binding CanOperate}" OverlayScrollbarMode="Auto" FadeLength="0">
-            <StackPanel Margin="12,8,12,20" Spacing="10">
-                <StackPanel IsVisible="{Binding HasNoWorkItems}" HorizontalAlignment="Center" Margin="12,36,12,18" Spacing="8" MaxWidth="260">
-                    <lucide:LucideIcon Kind="ListChecks" Size="24" Foreground="{arc:ArcDesignTokenResource TextMuted}" HorizontalAlignment="Center" />
-                    <TextBlock Classes="body" FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Center"
-                               Text="{l:AppLangResource BotGroupRightItemsEmptyTitle}" />
-                    <TextBlock Classes="hint" TextWrapping="Wrap" TextAlignment="Center"
-                               Text="{l:AppLangResource BotGroupRightItemsEmptyDescription}" />
-                </StackPanel>
+        <!-- ==================== SLIDE-OVER: INLINE ACP PROCESS INSPECTOR ==================== -->
+        <Grid Grid.Row="2"
+              IsVisible="{Binding IsInspectingMember}"
+              RowDefinitions="Auto,Auto,*,Auto">
+            <!-- Inspector Header -->
+            <Border Grid.Row="0" Padding="8,4,8,8"
+                    BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="0,0,0,1">
+                <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto" ColumnSpacing="7">
+                    <arc:Button Classes="ex-icon" Variant="Ghost" VerticalAlignment="Center"
+                                Command="{Binding CloseInspectorCommand}"
+                                arc:Tooltip.Tip="{Binding InspectorBackTooltip}">
+                        <lucide:LucideIcon Kind="ChevronLeft" Size="15" />
+                    </arc:Button>
 
-                <ItemsControl IsVisible="{Binding HasWorkItems}" ItemsSource="{Binding WorkItems}">
+                    <Border Grid.Column="1" Width="22" Height="22" CornerRadius="6"
+                            Background="{Binding InspectorAvatar.AvatarBrush}" ClipToBounds="True" VerticalAlignment="Center">
+                        <Panel>
+                            <Image IsVisible="{Binding InspectorAvatar.HasAvatarImage}" Source="{Binding InspectorAvatar.AvatarImage}" Stretch="UniformToFill" />
+                            <TextBlock IsVisible="{Binding InspectorAvatar.ShowInitial}" Text="{Binding InspectorAvatar.Initial}"
+                                       Foreground="White" FontSize="10" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Panel>
+                    </Border>
+
+                    <StackPanel Grid.Column="2" Spacing="0" VerticalAlignment="Center">
+                        <TextBlock Classes="body" FontSize="12.5" FontWeight="SemiBold"
+                                   Text="{Binding InspectorBotName}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Classes="hint" FontSize="10.5"
+                                   Text="{Binding InspectorSubtitle}" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+
+                    <arc:Button Grid.Column="3" Classes="ex-icon" Variant="Ghost" VerticalAlignment="Center"
+                                Command="{Binding RefreshInspectorCommand}">
+                        <lucide:LucideIcon Kind="RefreshCw" Size="13" />
+                    </arc:Button>
+
+                    <arc:Button Grid.Column="4" Classes="ex-icon" Variant="Ghost" VerticalAlignment="Center"
+                                IsVisible="{Binding CanOpenFullInspectorSession}"
+                                Command="{Binding OpenFullInspectorSessionCommand}"
+                                arc:Tooltip.Tip="{Binding InspectorOpenFullLabel}">
+                        <lucide:LucideIcon Kind="ExternalLink" Size="13" />
+                    </arc:Button>
+                </Grid>
+            </Border>
+
+            <!-- Quick member switcher pills -->
+            <Border Grid.Row="1" Padding="10,7"
+                    BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="0,0,0,1">
+                <ItemsControl ItemsSource="{Binding Members}">
                     <ItemsControl.ItemsPanel>
                         <ItemsPanelTemplate>
-                            <StackPanel Spacing="8" />
+                            <WrapPanel Orientation="Horizontal" ItemSpacing="5" LineSpacing="4" />
                         </ItemsPanelTemplate>
                     </ItemsControl.ItemsPanel>
                     <ItemsControl.ItemTemplate>
-                        <DataTemplate x:DataType="grp:BotGroupWorkItemCardViewModel">
-                            <Border Classes="bot-card">
-                                <StackPanel Spacing="6">
-                                    <!-- Bot tag + item number + status -->
-                                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="6">
-                                        <Border Padding="6,1" CornerRadius="999" Background="{arc:ArcDesignTokenResource SurfaceMuted}"
-                                                BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1">
-                                            <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                                                <Ellipse Width="6" Height="6" Fill="{Binding BotBrush}" VerticalAlignment="Center" />
-                                                <TextBlock Classes="hint" FontSize="10.5" FontWeight="SemiBold" Text="{Binding BotName}" VerticalAlignment="Center" />
-                                            </StackPanel>
-                                        </Border>
-                                        <TextBlock Grid.Column="1" Classes="hint" Text="{Binding NumberText}" VerticalAlignment="Center" />
-                                        <Border Grid.Column="2" Padding="5,1" CornerRadius="999"
-                                                Background="{arc:ArcDesignTokenResource BorderSubtle}">
-                                            <TextBlock Classes="hint" FontSize="10" Text="{Binding StatusLabel}" />
-                                        </Border>
-                                    </Grid>
-
-                                    <TextBlock Classes="body" FontWeight="SemiBold" Text="{Binding Title}" TextWrapping="Wrap" />
-                                    <TextBlock Classes="hint" TextWrapping="Wrap" IsVisible="{Binding HasQuestion}" Text="{Binding Question}" />
-
-                                    <ItemsControl ItemsSource="{Binding Options}" IsVisible="{Binding IsNeedsYou}">
-                                        <ItemsControl.ItemsPanel>
-                                            <ItemsPanelTemplate>
-                                                <WrapPanel Orientation="Horizontal" ItemSpacing="6" LineSpacing="6" />
-                                            </ItemsPanelTemplate>
-                                        </ItemsControl.ItemsPanel>
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate x:DataType="bots:BotWorkItemOptionViewModel">
-                                                <arc:Button Variant="Secondary" Size="Small" Content="{Binding Label}" Command="{Binding ChooseCommand}" />
-                                            </DataTemplate>
-                                        </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
+                        <DataTemplate x:DataType="grp:BotGroupRightMemberViewModel">
+                            <Button Classes="ins-bot-pill" Classes.selected="{Binding IsInspectSelected}"
+                                    Command="{Binding InspectProcessCommand}">
+                                <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                    <Border Width="16" Height="16" CornerRadius="5"
+                                            Background="{Binding Avatar.AvatarBrush}" ClipToBounds="True">
+                                        <TextBlock Text="{Binding Avatar.Initial}" Foreground="White" FontSize="8.5" FontWeight="Bold"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock FontSize="11.5" FontWeight="Medium" Text="{Binding Name}" VerticalAlignment="Center" />
                                 </StackPanel>
-                            </Border>
+                            </Button>
                         </DataTemplate>
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
-            </StackPanel>
-        </arc:ScrollArea>
+            </Border>
+
+            <!-- Live ACP Trace Steps -->
+            <arc:ScrollArea Grid.Row="2" OverlayScrollbarMode="Auto" FadeLength="0">
+                <StackPanel Margin="10,10,10,16" Spacing="8">
+                    <StackPanel IsVisible="{Binding HasNoInspectorSteps}" HorizontalAlignment="Center" Margin="10,28,10,16" Spacing="8" MaxWidth="250">
+                        <lucide:LucideIcon Kind="Activity" Size="22" Foreground="{arc:ArcDesignTokenResource TextMuted}" HorizontalAlignment="Center" />
+                        <TextBlock Classes="body" FontSize="13.5" FontWeight="SemiBold" HorizontalAlignment="Center"
+                                   Text="{Binding InspectorEmptyTitle}" />
+                        <TextBlock Classes="hint" TextWrapping="Wrap" TextAlignment="Center"
+                                   Text="{Binding InspectorEmptyDescription}" />
+                        <arc:Button Variant="Secondary" Size="Small" HorizontalAlignment="Center"
+                                    IsVisible="{Binding CanOpenFullInspectorSession}"
+                                    Command="{Binding OpenFullInspectorSessionCommand}"
+                                    Content="{Binding InspectorOpenFullLabel}" />
+                    </StackPanel>
+
+                    <ItemsControl IsVisible="{Binding HasInspectorSteps}" ItemsSource="{Binding InspectorSteps}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <StackPanel Spacing="7" />
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="grp:BotGroupTraceStepViewModel">
+                                <Border Classes="bot-card" Padding="0">
+                                    <StackPanel>
+                                        <Button Classes="row" Padding="9,7" Command="{Binding ToggleExpandedCommand}">
+                                            <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="6">
+                                                <lucide:LucideIcon Grid.Column="0" Kind="{Binding ChevronIcon}" Size="12"
+                                                                   IsVisible="{Binding HasBody}"
+                                                                   Foreground="{arc:ArcDesignTokenResource TextMuted}" VerticalAlignment="Center" />
+                                                <lucide:LucideIcon Grid.Column="1" Kind="{Binding Icon}" Size="12.5"
+                                                                   Foreground="{arc:ArcDesignTokenResource AccentStrong}" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="2" Classes="body" FontSize="11.5" FontWeight="SemiBold"
+                                                           Text="{Binding Title}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="3" Classes="hint" FontSize="10"
+                                                           FontFamily="{arc:ArcDesignTokenResource MonoFontFamily}"
+                                                           Text="{Binding StatusLabel}" VerticalAlignment="Center" />
+                                            </Grid>
+                                        </Button>
+                                        <Border IsVisible="{Binding IsExpanded}" Padding="9,0,9,9">
+                                            <Border IsVisible="{Binding HasBody}" Padding="8,6" CornerRadius="6"
+                                                    Background="{arc:ArcDesignTokenResource SurfaceMuted}"
+                                                    BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1">
+                                                <SelectableTextBlock Classes="hint" FontSize="11" TextWrapping="Wrap"
+                                                                     FontFamily="{arc:ArcDesignTokenResource MonoFontFamily}"
+                                                                     Text="{Binding Body}" />
+                                            </Border>
+                                        </Border>
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
+            </arc:ScrollArea>
+
+            <!-- Inspector Footer -->
+            <Border Grid.Row="3" Padding="10,8"
+                    BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="0,1,0,0">
+                <arc:Button Variant="Secondary" Size="Small" HorizontalAlignment="Stretch"
+                            Command="{Binding MentionInspectedBotCommand}"
+                            Content="{Binding InspectorMentionLabel}" />
+            </Border>
+        </Grid>
     </Grid>
 </UserControl>

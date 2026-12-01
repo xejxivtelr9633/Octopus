@@ -14,6 +14,7 @@ public sealed class UsageModule : IPluginApiModule
     private readonly UsageRegistry _registry;
     private readonly IUsageBudgetGuard? _budgetGuard;
     private readonly ConcurrentDictionary<PluginHost, byte> _listeners = new();
+    private readonly ConcurrentDictionary<PluginHost, byte> _budgetListeners = new();
 
     public UsageModule(UsageRegistry registry, IUsageBudgetGuard? budgetGuard = null)
     {
@@ -23,6 +24,11 @@ public sealed class UsageModule : IPluginApiModule
         {
             var payload = new JsonObject { ["agentId"] = change.AgentId, ["account"] = change.Account };
             foreach (var plugin in _listeners.Keys) plugin.Emit("usage.changed", payload);
+        };
+        _budgetGuard?.Changed += (_, status) =>
+        {
+            var payload = new JsonObject { ["enabled"] = status.Enabled, ["isTripped"] = status.IsTripped };
+            foreach (var plugin in _budgetListeners.Keys) plugin.Emit("usage.budgetChanged", payload);
         };
     }
 
@@ -104,6 +110,42 @@ public sealed class UsageModule : IPluginApiModule
             }
             _budgetGuard.ReportSpend(new UsageSpendSnapshot(today, week, month, perAgent, perProject, UpdatedAt: DateTimeOffset.UtcNow));
         });
+        router.Sync("usage.budget", call =>
+        {
+            if (_budgetGuard is null || call.Plugin.Manifest.Contributes.UsageProviders.Count == 0) return "null";
+            var settings = _budgetGuard.CurrentSettings;
+            var status = _budgetGuard.CurrentStatus;
+            var agentLimits = new JsonObject();
+            foreach (var (k, v) in settings.PerAgentDailyLimits)
+            {
+                if (v > 0) agentLimits[k] = v;
+            }
+            var projectLimits = new JsonObject();
+            foreach (var (k, v) in settings.PerProjectDailyLimits)
+            {
+                if (v > 0) projectLimits[k] = v;
+            }
+            return new JsonObject
+            {
+                ["enabled"] = settings.Enabled,
+                ["dailyLimitUsd"] = settings.DailyLimitUsd is > 0 ? settings.DailyLimitUsd : null,
+                ["weeklyLimitUsd"] = settings.WeeklyLimitUsd is > 0 ? settings.WeeklyLimitUsd : null,
+                ["monthlyLimitUsd"] = settings.MonthlyLimitUsd is > 0 ? settings.MonthlyLimitUsd : null,
+                ["action"] = settings.EffectiveAction(),
+                ["perAgentDailyLimits"] = agentLimits,
+                ["perProjectDailyLimits"] = projectLimits,
+                ["status"] = new JsonObject
+                {
+                    ["isTripped"] = status.IsTripped,
+                    ["scope"] = status.Scope,
+                    ["scopeKey"] = status.ScopeKey,
+                    ["todayUsd"] = status.TodayUsd,
+                    ["weekUsd"] = status.WeekUsd,
+                    ["monthUsd"] = status.MonthUsd,
+                    ["forecastTodayUsd"] = status.ForecastTodayUsd,
+                },
+            }.ToJsonString();
+        });
     }
 
     private static double ReadDouble(JsonNode? node) =>
@@ -112,11 +154,13 @@ public sealed class UsageModule : IPluginApiModule
     public void Subscribed(PluginHost plugin, PluginSubscription subscription)
     {
         if (subscription.Event == "usage.changed") _listeners[plugin] = 0;
+        else if (subscription.Event == "usage.budgetChanged") _budgetListeners[plugin] = 0;
     }
 
     public void Reset(PluginHost plugin)
     {
         _listeners.TryRemove(plugin, out _);
+        _budgetListeners.TryRemove(plugin, out _);
         _registry.Release(plugin.Id);
     }
 

@@ -110,13 +110,14 @@ public sealed class AgentBackendResolver(
         AgentProfile profile,
         Project? project = null,
         AgentLaunchOptions? launch = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? defaultModel = null)
     {
         if (launch?.TunnelProvider is { } tunnelSpec
             && !string.IsNullOrWhiteSpace(launch.TunnelLoopbackBaseUrl)
             && definition.SupportsManagedProviders)
         {
-            var chosenModel = !string.IsNullOrWhiteSpace(launch.Model) ? launch.Model : profile.Model;
+            var chosenModel = ChosenModel(launch, profile, defaultModel);
             var materialized = materializer.MaterializeTunnel(definition, tunnelSpec, launch.TunnelLoopbackBaseUrl!, chosenModel);
             var syntheticProvider = new ModelProviderRecord
             {
@@ -161,7 +162,7 @@ public sealed class AgentBackendResolver(
                     secret = await providers.ReadSecretAsync(provider.Id, cancellationToken).ConfigureAwait(false);
                 }
 
-                var chosenModel = !string.IsNullOrWhiteSpace(launch?.Model) ? launch.Model : profile.Model;
+                var chosenModel = ChosenModel(launch, profile, defaultModel);
                 var mat = materializer.Materialize(definition, provider, secret, chosenModel, baseUrlOverride: baseUrlOverride);
                 return new ResolvedAgentBackend(
                     BackendRef: AgentBackendRefs.Provider(provider.Id),
@@ -238,6 +239,13 @@ public sealed class AgentBackendResolver(
         }
         return ResolvePreferredBackendRef(definition, profile, project);
     }
+
+    /// <summary>The model a launch really uses: the launch's, else the profile's, else the global default.</summary>
+    public static string? ChosenModel(AgentLaunchOptions? launch, AgentProfile profile, string? defaultModel) =>
+        !string.IsNullOrWhiteSpace(launch?.Model) ? launch!.Model!
+        : !string.IsNullOrWhiteSpace(profile.Model) ? profile.Model!
+        : !string.IsNullOrWhiteSpace(defaultModel) ? defaultModel!
+        : null;
 
     private bool IsUsableBackend(AgentDefinition definition, string? backendRef)
     {

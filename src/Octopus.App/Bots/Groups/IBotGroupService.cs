@@ -51,6 +51,25 @@ public sealed record BotGroupImpactedFile(
     int RemovedLines,
     DateTimeOffset UpdatedAt);
 
+/// <summary>Live execution snapshot for a single member bot inside an active group room or thread.</summary>
+public sealed record BotGroupMemberLiveActivity(
+    string BotId,
+    string ChatId,
+    bool IsRunning,
+    string? CurrentToolTitle,
+    int ToolCallCount,
+    bool HasPendingApproval);
+
+/// <summary>One thinking/tool/plan step captured from a member bot's live ACP session for inline inspection.</summary>
+public sealed record BotGroupTraceStep(
+    string Id,
+    bool IsThought,
+    string Title,
+    string StatusLabel,
+    string Body,
+    bool IsRunning,
+    bool IsFailed);
+
 public sealed record BotGroupRoomPage(
     BotGroupDefinition Group,
     string? ThreadId,
@@ -143,6 +162,12 @@ public interface IBotGroupService
 
     /// <summary>Opens the backing member chat tab so the user can inspect the bot's detailed tool/thinking transcript.</summary>
     void OpenMemberSessionInspector(string botId, string chatId);
+
+    /// <summary>Returns the live tool/approval status of a member bot in the specified room or thread.</summary>
+    BotGroupMemberLiveActivity? GetMemberLiveActivity(string groupId, string? threadId, string botId);
+
+    /// <summary>Extracts recent ACP thinking/tool steps from a member bot's live room session for inline inspection.</summary>
+    IReadOnlyList<BotGroupTraceStep> GetMemberTraceSteps(string groupId, string? threadId, string botId);
 
     /// <summary>Resolves the requester bot's reply content for a mention handoff (including legacy messages persisted without <see cref="BotGroupMessage.HandoffContent"/>).</summary>
     string? ResolveHandoffContent(string groupId, BotGroupMessage message);

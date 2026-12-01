@@ -290,12 +290,15 @@ async function refreshCopilot({ force = false } = {}) {
 }
 
 async function refreshCursor({ force = false } = {}) {
-  if (!permissions.has('agents.probes.cursor.account')) return;
+  if (!state.get('cursor')?.installed || !permissions.has('agents.probes.cursor.account')) return;
   if (!force && isFresh('cursor', '', CURSOR_FRESH)) return;
   const result = await agents.runProbe('cursor', 'account');
-  if (result.ok) publish('cursor', '', adapters.cursorFromAbout(result.data), result.completedAt);
-  else {
-    state.get('cursor').error = result.message ?? result.error;
+  const entry = state.get('cursor');
+  if (result.ok) {
+    entry.error = undefined;
+    publish('cursor', '', adapters.cursorFromAbout(result.data), result.completedAt);
+  } else {
+    entry.error = result.message ?? result.error;
     // `retry`: this is not an answer, so the next start asks again instead of trusting it for a day.
     publish('cursor', '', { ...adapters.cursorFromAbout(undefined), plan: undefined, retry: true });
   }
@@ -305,9 +308,12 @@ async function refreshDevin({ force = false } = {}) {
   if (!state.get('devin')?.installed || !permissions.has('agents.probes.devin.account')) return;
   if (!force && isFresh('devin', '', DEVIN_FRESH)) return;
   const result = await agents.runProbe('devin', 'account');
-  if (result.ok) publish('devin', '', adapters.devinFromAccount(result.data), result.completedAt);
-  else {
-    state.get('devin').error = result.message ?? result.error;
+  const entry = state.get('devin');
+  if (result.ok) {
+    entry.error = undefined;
+    publish('devin', '', adapters.devinFromAccount(result.data), result.completedAt);
+  } else {
+    entry.error = result.message ?? result.error;
     publish('devin', '', { ...adapters.devinFromAccount(undefined), plan: undefined, retry: true });
   }
 }

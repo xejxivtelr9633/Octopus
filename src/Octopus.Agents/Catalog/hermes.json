@@ -16,11 +16,6 @@
   },
   "capabilities": {
     "baseArgs": ["--tui"],
-    "model": {
-      "args": ["--model", "{value}"],
-      "allowCustom": true,
-      "discover": { "kind": "hermes" }
-    },
     "permission": {
       "default": "default",
       "modes": {
@@ -31,6 +26,7 @@
     },
     "prompt": { "mode": "positional" },
     "model": {
+      "args": ["--model", "{value}"],
       "allowCustom": false,
       "discover": { "kind": "acp" }
     },

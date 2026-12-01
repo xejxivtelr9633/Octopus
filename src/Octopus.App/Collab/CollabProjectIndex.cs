@@ -52,7 +52,29 @@ public sealed class CollabProjectIndex : IDisposable
     /// <summary>Takes a fresh snapshot now (for changes made without a <see cref="IProjectService.Changed"/> event).</summary>
     public void Refresh() => Volatile.Write(ref _snapshot, Build());
 
-    private void OnProjectsChanged(object? sender, ProjectChangedEventArgs e) => Refresh();
+    private void OnProjectsChanged(object? sender, ProjectChangedEventArgs e)
+    {
+        switch (e.Kind)
+        {
+            case ProjectChangeKind.CurrentProject:
+            case ProjectChangeKind.Device:
+                Volatile.Write(ref _snapshot, Volatile.Read(ref _snapshot) with { Current = _projects.Current });
+                return;
+            case ProjectChangeKind.Layout:
+            case ProjectChangeKind.GroupExpanded:
+            case ProjectChangeKind.Tunnels:
+            case ProjectChangeKind.ProjectAccounts:
+            case ProjectChangeKind.ProjectSandbox:
+            case ProjectChangeKind.RunConfigurations:
+            case ProjectChangeKind.ItemTitle:
+            case ProjectChangeKind.Active:
+                // Project/Item references are shared (scalar properties read live), so structural snapshot is unchanged.
+                return;
+            default:
+                Refresh();
+                break;
+        }
+    }
 
     private Snapshot Build()
     {

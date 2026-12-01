@@ -23,7 +23,13 @@ internal sealed class HostConnection : IAsyncDisposable
     private readonly Func<HostConnection, P2pHandshakeMessage, CancellationToken, Task<P2pHandshakeMessage>>? _onP2pHandshake;
     private readonly RemoteLlmLoopbackProxy? _llmProxy;
     private readonly Action? _onUserInput;
+    private readonly Lock _workspaceNotifyLock = new();
+    private Timer? _workspaceNotifyTimer;
+    private bool _workspaceNotifyCooldown;
+    private bool _workspaceNotifyPending;
+    private bool _released;
     private volatile HelloMessage? _theirs;
+    private volatile bool _supportsAcpV2;
 
     public HostConnection(
         RemoteConnection connection,
@@ -52,7 +58,11 @@ internal sealed class HostConnection : IAsyncDisposable
     public void Start()
     {
         var json = RemoteJsonContext.Default;
-        RemoteHello.Answer(_connection, _hello, theirs => _theirs = theirs);
+        RemoteHello.Answer(_connection, _hello, theirs =>
+        {
+            _theirs = theirs;
+            _supportsAcpV2 = RemoteHello.Shared(_hello, theirs).Contains(RemoteMethods.CapabilityAcpV2);
+        });
         _connection.Handle(RemoteMethods.HostInfo, json.Nothing, json.HostInfoMessage, (_, _) => Task.FromResult(_workspace.Info));
         _connection.Handle(RemoteMethods.ProjectList, json.Nothing, json.ProjectListMessage, async (_, _) =>
         {
@@ -172,6 +182,14 @@ internal sealed class HostConnection : IAsyncDisposable
 
     private void Release()
     {
+        lock (_workspaceNotifyLock)
+        {
+            _released = true;
+            _workspaceNotifyCooldown = false;
+            _workspaceNotifyPending = false;
+            _workspaceNotifyTimer?.Dispose();
+            _workspaceNotifyTimer = null;
+        }
         _llmProxy?.OnConnectionClosed(_connection);
         _workspace.Changed -= OnWorkspaceChanged;
         _workspace.AgentCatalogChanged -= OnAgentCatalogChanged;
@@ -301,7 +319,9 @@ internal sealed class HostConnection : IAsyncDisposable
         _connection.Handle(RemoteMethods.AcpPrompt, json.AcpPromptMessage, json.Nothing, async (request, _) =>
         {
             _onUserInput?.Invoke();
-            await _workspace.PromptAsync(request).ConfigureAwait(false);
+            var peer = _connection.PeerDescription;
+            var sender = new PromptSenderContext(_connection.Peer.DeviceId, peer.Name);
+            await _workspace.PromptAsync(request, sender).ConfigureAwait(false);
             return new Nothing();
         });
         _connection.Handle(RemoteMethods.AcpCancel, json.AcpCancelMessage, json.Nothing, async (request, _) =>
@@ -504,8 +524,7 @@ internal sealed class HostConnection : IAsyncDisposable
     }
 
     /// <summary>True when both this host and the connected peer negotiated <see cref="RemoteMethods.CapabilityAcpV2"/>.</summary>
-    private bool SupportsAcpV2 =>
-        _theirs is not null && RemoteHello.Shared(_hello, _theirs).Contains(RemoteMethods.CapabilityAcpV2);
+    private bool SupportsAcpV2 => _supportsAcpV2;
 
     /// <summary>
     /// What one attached GUI conversation sends to the device: the snapshot as the answer to <c>acp/attach</c>, then
@@ -994,7 +1013,58 @@ internal sealed class HostConnection : IAsyncDisposable
         }
     }
 
-    private void OnWorkspaceChanged() => _ = NotifyAsync(RemoteMethods.WorkspaceChanged, new Nothing(), RemoteJsonContext.Default.Nothing);
+    private static readonly TimeSpan WorkspaceChangedCoalesceDelay = TimeSpan.FromMilliseconds(120);
+
+    private void OnWorkspaceChanged()
+    {
+        bool sendNow;
+        lock (_workspaceNotifyLock)
+        {
+            if (_released) return;
+            if (!_workspaceNotifyCooldown)
+            {
+                // Leading edge: deliver the first change immediately, then coalesce any burst within the cooldown window.
+                _workspaceNotifyCooldown = true;
+                _workspaceNotifyPending = false;
+                _workspaceNotifyTimer ??= new Timer(static state => ((HostConnection)state!).OnWorkspaceNotifyCooldownElapsed(), this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                _workspaceNotifyTimer.Change(WorkspaceChangedCoalesceDelay, Timeout.InfiniteTimeSpan);
+                sendNow = true;
+            }
+            else
+            {
+                _workspaceNotifyPending = true;
+                sendNow = false;
+            }
+        }
+        if (sendNow)
+        {
+            _ = NotifyAsync(RemoteMethods.WorkspaceChanged, new Nothing(), RemoteJsonContext.Default.Nothing);
+        }
+    }
+
+    private void OnWorkspaceNotifyCooldownElapsed()
+    {
+        bool sendTrailing;
+        lock (_workspaceNotifyLock)
+        {
+            if (_released) return;
+            if (_workspaceNotifyPending)
+            {
+                _workspaceNotifyPending = false;
+                _workspaceNotifyTimer?.Change(WorkspaceChangedCoalesceDelay, Timeout.InfiniteTimeSpan);
+                sendTrailing = true;
+            }
+            else
+            {
+                _workspaceNotifyCooldown = false;
+                sendTrailing = false;
+            }
+        }
+        if (sendTrailing)
+        {
+            _ = NotifyAsync(RemoteMethods.WorkspaceChanged, new Nothing(), RemoteJsonContext.Default.Nothing);
+        }
+    }
 
     private void OnAgentCatalogChanged()
     {

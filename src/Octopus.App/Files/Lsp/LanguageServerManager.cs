@@ -359,18 +359,20 @@ public sealed class LanguageServerManager : ILanguageServerManager
         private readonly Action _disposeCore;
         private readonly TimeSpan _idleDelay;
         private readonly Action<RunningServer> _onIdle;
+        private readonly TimeProvider _timeProvider;
         private int _activeAttachments;
-        private Timer? _idleTimer;
+        private ITimer? _idleTimer;
+        private long _idleTimerGeneration;
         private bool _closing;
         private int _disposed;
 
         public RunningServer(LanguageClient client, Process process, TimeSpan idleDelay, Action<RunningServer> onIdle)
-            : this(client, () => client.IsRunning, () => DisposeServer(client, process), idleDelay, onIdle)
+            : this(client, () => client.IsRunning, () => DisposeServer(client, process), idleDelay, onIdle, TimeProvider.System)
         {
         }
 
-        internal RunningServer(Func<bool> isAlive, TimeSpan idleDelay, Action<RunningServer> onIdle, Action disposeCore)
-            : this(null!, isAlive, disposeCore, idleDelay, onIdle)
+        internal RunningServer(Func<bool> isAlive, TimeSpan idleDelay, Action<RunningServer> onIdle, Action disposeCore, TimeProvider timeProvider)
+            : this(null!, isAlive, disposeCore, idleDelay, onIdle, timeProvider)
         {
         }
 
@@ -379,14 +381,16 @@ public sealed class LanguageServerManager : ILanguageServerManager
             Func<bool> isAlive,
             Action disposeCore,
             TimeSpan idleDelay,
-            Action<RunningServer> onIdle)
+            Action<RunningServer> onIdle,
+            TimeProvider timeProvider)
         {
             Client = client;
             _isAlive = isAlive;
             _disposeCore = disposeCore;
             _idleDelay = idleDelay;
             _onIdle = onIdle;
-            if (idleDelay > TimeSpan.Zero && idleDelay != Timeout.InfiniteTimeSpan)
+            _timeProvider = timeProvider;
+            lock (_gate)
             {
                 ArmIdleTimerLocked();
             }
@@ -435,14 +439,16 @@ public sealed class LanguageServerManager : ILanguageServerManager
         {
             if (_closing || _idleDelay <= TimeSpan.Zero || _idleDelay == Timeout.InfiniteTimeSpan) return;
             _idleTimer?.Dispose();
-            _idleTimer = new Timer(static state => ((RunningServer)state!).OnIdleElapsed(), this, _idleDelay, Timeout.InfiniteTimeSpan);
+            var generation = ++_idleTimerGeneration;
+            _idleTimer = _timeProvider.CreateTimer(_ => OnIdleElapsed(generation), null, _idleDelay, Timeout.InfiniteTimeSpan);
         }
 
-        private void OnIdleElapsed()
+        private void OnIdleElapsed(long generation)
         {
             lock (_gate)
             {
-                if (_closing || _activeAttachments > 0) return;
+                // A disposed timer can still have a callback pending when the next idle period starts.
+                if (_closing || _activeAttachments > 0 || generation != _idleTimerGeneration) return;
                 _closing = true;
                 _idleTimer?.Dispose();
                 _idleTimer = null;

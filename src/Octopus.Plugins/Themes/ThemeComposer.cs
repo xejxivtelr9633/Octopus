@@ -120,7 +120,8 @@ public static class ThemeComposer
                         e.ChromeGlow ?? effects.ChromeGlow,
                         e.AmbientGrid ?? effects.AmbientGrid,
                         e.HudCorners || effects.HudCorners,
-                        e.Glass ?? effects.Glass);
+                        e.Glass ?? effects.Glass,
+                        e.Mascot ?? effects.Mascot);
             }
         }
 

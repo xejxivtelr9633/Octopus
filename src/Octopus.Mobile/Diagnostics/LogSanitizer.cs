@@ -20,8 +20,8 @@ public static partial class LogSanitizer
     [GeneratedRegex(@"(?i)([""']?(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|api[_-]?key|password|passwd|secret|private[_-]?key|authorization|cookie|set-cookie)[""']?\s*[:=]\s*[""']?)(?!Bearer\b|\[REDACTED\])([^\s""',;&\r\n\}]{3,})", RegexOptions.CultureInvariant)]
     private static partial Regex SecretKeyValueRegex();
 
-    // Sensitive octopus:// deep-link query payloads (pairing secrets, relay tokens, bot import payloads).
-    [GeneratedRegex(@"(?i)\boctopus://(pair|relay|bot(?:/[a-z0-9_-]+)?)\?[^\s""'<>]+", RegexOptions.CultureInvariant)]
+    // Sensitive octopus:// deep-link query payloads (pairing secrets, relay tokens, bot & provider import payloads).
+    [GeneratedRegex(@"(?i)\boctopus://(pair|relay|(?:bot|provider|plugin)(?:/[a-z0-9_-]+)?)[?#][^\s""'<>]+", RegexOptions.CultureInvariant)]
     private static partial Regex OctopusDeepLinkRegex();
 
     // Query parameters carrying tokens/secrets in HTTP(S) URLs.

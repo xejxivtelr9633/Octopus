@@ -47,6 +47,8 @@ public static class AppHost
         ConfigureOverrides?.Invoke(services);
         var provider = services.BuildServiceProvider();
         provider.GetRequiredService<ISettingsStore>().Load();
+        // Restore enablement, grants and theme choices before any catalog read or state update.
+        provider.GetRequiredService<IPluginStateStore>().Load();
         return provider;
     }
 }

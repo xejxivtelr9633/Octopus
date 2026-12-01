@@ -116,6 +116,52 @@ internal static class SignalAttachContent
     /// </summary>
     public const string AgyHookName = "octopus";
 
+    /// <summary>
+    /// The file Octopus keeps in Copilot CLI's personal hooks directory (<c>$COPILOT_HOME/hooks</c>). Copilot runs
+    /// every <c>*.json</c> there, so ours is a file of its own beside the user's, not an entry to merge into theirs.
+    /// </summary>
+    public const string CopilotHooksFileName = "octopus-signal.json";
+
+    /// <summary>One hook of the Copilot file: the event that fires it and the channel the forwarder reports.</summary>
+    internal sealed record CopilotHook(string Event, string Channel);
+
+    /// <summary>
+    /// Copilot's hook file:
+    /// <c>{"version":1,"hooks":{"preToolUse":[{"type":"command","bash":…,"powershell":…,"timeoutSec":10}]}}</c>. Every
+    /// command runs the forwarder named by <see cref="ForwarderVariable"/>, which only sessions Octopus started have;
+    /// anywhere else it does nothing and still exits 0, because a failing <c>preToolUse</c> hook denies the tool call.
+    /// </summary>
+    public static string CopilotHooks(string agentId, IReadOnlyList<CopilotHook> hooks, int timeoutSeconds)
+    {
+        return Write(Indented, writer =>
+        {
+            writer.WriteStartObject();
+            writer.WriteNumber("version", 1);
+            writer.WriteStartObject("hooks");
+            foreach (var group in hooks.GroupBy(h => h.Event, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal))
+            {
+                writer.WriteStartArray(group.Key);
+                foreach (var hook in group)
+                {
+                    writer.WriteStartObject();
+                    writer.WriteString("type", "command");
+                    writer.WriteString("bash", CopilotHookCommand(agentId, hook.Channel, windows: false));
+                    writer.WriteString("powershell", CopilotHookCommand(agentId, hook.Channel, windows: true));
+                    writer.WriteNumber("timeoutSec", timeoutSeconds);
+                    writer.WriteEndObject();
+                }
+                writer.WriteEndArray();
+            }
+            writer.WriteEndObject();
+            writer.WriteEndObject();
+        });
+    }
+
+    /// <summary>The command of one Copilot hook: the session's forwarder, or nothing (exit 0) outside an Octopus session.</summary>
+    public static string CopilotHookCommand(string agentId, string channel, bool windows) => windows
+        ? $"if ($env:{ForwarderVariable}) {{ & $env:{ForwarderVariable} hook --agent {agentId} --channel {channel} }}; exit 0"
+        : $"if [ -n \"${ForwarderVariable}\" ]; then \"${ForwarderVariable}\" hook --agent {agentId} --channel {channel}; fi; exit 0";
+
     /// <summary>The variable the hook commands read the forwarder's path from, so the file does not go stale when the app moves.</summary>
     public const string ForwarderVariable = "OCTOPUS_SIGNAL_FORWARDER";
 

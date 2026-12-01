@@ -185,4 +185,73 @@ public class TabStripAddButtonTests
         Assert.Empty(window.GetVisualDescendants().OfType<StripAddButton>());
         Assert.NotEmpty(window.GetVisualDescendants().OfType<EmptyProjectView>());
     }
+
+    [AvaloniaFact]
+    public void Pane_context_menu_hides_ellipsis_placeholders_and_collapses_iconless_submenu_gutter()
+    {
+        var window = Open();
+        ProjectWithTabs(2);
+        Settle(window);
+
+        var group = Assert.Single(GroupViews(window));
+        var more = group.GetVisualDescendants().OfType<Control>().First(c => c.Name == "PART_More");
+        more.RaiseEvent(new RoutedEventArgs(Avalonia.Controls.Button.ClickEvent));
+        Frames.Pump();
+
+        IEnumerable<MenuSurface> FindOpenMenus()
+        {
+            foreach (var surface in window.GetVisualDescendants().OfType<MenuSurface>())
+            {
+                if (surface.IsOpen) yield return surface;
+            }
+            foreach (var owned in window.OwnedWindows)
+            {
+                foreach (var surface in owned.GetVisualDescendants().OfType<MenuSurface>())
+                {
+                    if (surface.IsOpen) yield return surface;
+                }
+            }
+        }
+
+        MenuSurface? menu = null;
+        Assert.True(Frames.Until(() => (menu = FindOpenMenus().FirstOrDefault()) is not null), "Expected pane menu to open.");
+        Assert.DoesNotContain("no-icons", menu!.Classes);
+
+        var entries = menu.Items.OfType<MenuEntry>().ToList();
+        var close = entries.First(e => ReferenceEquals(e.Icon, ArcIcons.X));
+        var closeIcon = close.GetVisualDescendants().OfType<ArcGlyph>().First(g => g.Name == "PART_Icon");
+        Assert.True(closeIcon.IsVisible);
+
+        var iconless = entries.Where(e => e.Icon is null).ToList();
+        Assert.NotEmpty(iconless);
+        foreach (var entry in iconless)
+        {
+            var glyph = entry.GetVisualDescendants().OfType<ArcGlyph>().First(g => g.Name == "PART_Icon");
+            var slot = entry.GetVisualDescendants().OfType<Panel>().First(p => p.Name == "PART_IconSlot");
+            Assert.False(glyph.IsVisible, $"Expected placeholder icon to be hidden for '{entry.Header}'");
+            Assert.True(slot.Bounds.Width > 0, $"Expected icon slot width to stay aligned for '{entry.Header}'");
+        }
+
+        // Open the real icon-less "Move to" submenu and verify its rows hide placeholders and collapse the empty gutter.
+        var moveTo = entries.First(e => e.HasSubmenu);
+        moveTo.PerformClick();
+        Frames.Pump();
+
+        MenuSurface? submenu = null;
+        Assert.True(
+            Frames.Until(() => (submenu = FindOpenMenus().FirstOrDefault(s => !ReferenceEquals(s, menu))) is not null),
+            "Expected Move To submenu to open.");
+
+        Assert.Contains("no-icons", submenu!.Classes);
+        var subEntries = submenu.Items.OfType<MenuEntry>().ToList();
+        Assert.NotEmpty(subEntries);
+        foreach (var entry in subEntries)
+        {
+            var glyph = entry.GetVisualDescendants().OfType<ArcGlyph>().First(g => g.Name == "PART_Icon");
+            var slot = entry.GetVisualDescendants().OfType<Panel>().First(p => p.Name == "PART_IconSlot");
+            Assert.False(glyph.IsVisible, $"Expected placeholder icon to be hidden in submenu for '{entry.Header}'");
+            Assert.Equal(0.0, slot.Bounds.Width, 2);
+        }
+        menu.Close(returnFocus: false);
+    }
 }

@@ -288,6 +288,7 @@ public sealed class SecureChannel : IAsyncDisposable
         await _sending.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (Volatile.Read(ref _disposed) != 0) throw new IOException("The channel is closed.");
             // Sealed and sent under the same lock: the counter of a record is its place on the wire.
             await _transport.SendAsync(_send.Seal(message.Span, default), cancellationToken).ConfigureAwait(false);
         }
@@ -330,7 +331,15 @@ public sealed class SecureChannel : IAsyncDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         await _transport.DisposeAsync().ConfigureAwait(false);
-        _send.Dispose();
+        await _sending.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            _send.Dispose();
+        }
+        finally
+        {
+            _sending.Release();
+        }
         _receive.Dispose();
     }
 

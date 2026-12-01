@@ -83,6 +83,32 @@ public class CompilerTests
     }
 
     [Fact]
+    public void Global_default_model_applies_when_launch_and_profile_have_none()
+    {
+        Assert.Equal(["--model", "sonnet"], CompileWithDefaultModel("claude", "sonnet").Arguments);
+    }
+
+    [Fact]
+    public void Profile_model_wins_over_global_default_and_launch_wins_over_both()
+    {
+        var profile = new AgentProfile { Model = "opus" };
+        Assert.Equal(["--model", "opus"], CompileWithDefaultModel("claude", "sonnet", profile).Arguments);
+        var launch = new AgentLaunchOptions { Model = "haiku" };
+        Assert.Equal(["--model", "haiku"], CompileWithDefaultModel("claude", "sonnet", profile, launch).Arguments);
+    }
+
+    [Fact]
+    public void Blank_launch_model_explicitly_clears_the_global_default()
+    {
+        var launch = new AgentLaunchOptions { Model = "" };
+        Assert.Empty(CompileWithDefaultModel("claude", "sonnet", null, launch).Arguments);
+    }
+
+    private static AgentCommand CompileWithDefaultModel(string id, string defaultModel, AgentProfile? profile = null, AgentLaunchOptions? launch = null) =>
+        Compiler.Compile(new AgentCompileRequest(
+            Builtins.Get(id), profile ?? new AgentProfile(), launch, PermissionModes.Default, null, DefaultModel: defaultModel));
+
+    [Fact]
     public void Global_permission_applies_and_profile_overrides_it()
     {
         Assert.Equal(["--permission-mode", "plan"], Compile("claude", global: PermissionModes.Plan).Arguments);
@@ -261,6 +287,8 @@ public class CompilerTests
         Assert.Equal(["--model", "opus", "--continue"], Compile("claude", new AgentProfile { Model = "opus" }, launch).Arguments);
         // Codex: resume is a subcommand and `codex -m x resume --last` is valid (resume accepts all options too).
         Assert.Equal(["-m", "x", "resume", "--last"], Compile("codex", new AgentProfile { Model = "x" }, launch).Arguments);
+        Assert.Equal(["--continue"], Compile("opencode", launch: launch).Arguments);
+        Assert.Equal(["--continue"], Compile("devin", launch: launch).Arguments);
         // No resume block: nothing appended and the prompt is kept out as well only when resume works.
         Assert.Equal(["hello"], Compile("droid", launch: new AgentLaunchOptions { Resume = true, Prompt = "hello" }).Arguments);
     }
@@ -282,6 +310,8 @@ public class CompilerTests
         Assert.Equal("/home/u/.work-claude", claude.Environment["CLAUDE_CONFIG_DIR"]);
         Assert.Equal("1", claude.Environment["KEEP"]);
         Assert.Equal(["resume", "0c3e55f2"], Compile("codex", launch: launch).Arguments);
+        Assert.Equal(["--session", "0c3e55f2"], Compile("opencode", launch: launch).Arguments);
+        Assert.Equal(["--resume", "0c3e55f2"], Compile("devin", launch: launch).Arguments);
         // An agent that cannot resume by id starts as it would have without one.
         Assert.Equal(["--continue"], Compile("auggie", launch: launch).Arguments);
     }

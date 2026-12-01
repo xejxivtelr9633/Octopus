@@ -48,6 +48,8 @@ public sealed class Project
     public Dictionary<string, string> AgentBackends { get; set; } = [];
     /// <summary>Project-level sandbox execution configuration and per-worktree isolation mode (design/22-沙盒与Worktree隔离执行环境.md §3.1).</summary>
     public Sandboxes.ProjectSandboxConfig? Sandbox { get; set; }
+    /// <summary>Named Run/Test command configurations for this project, launched relative to the active worktree.</summary>
+    public List<ProjectRunConfiguration> RunConfigurations { get; set; } = [];
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 }
 
@@ -113,6 +115,16 @@ public sealed class ProjectItem
     public string? ViewId { get; set; }
     /// <summary>Plugin and file opened by a plugin: what the plugin saved to come back to (JSON, at most 64 KB).</summary>
     public string? ViewState { get; set; }
+
+    /// <summary>Transient runtime metadata for a launched Run/Test configuration; never persisted to disk.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? RunConfigurationId { get; set; }
+    /// <summary>Transient command line executed when this Run/Test terminal starts; never persisted to disk.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? RunCommand { get; set; }
+    /// <summary>Transient resolved environment (including secret values from <c>ISecretStore</c>); never persisted to disk.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Dictionary<string, string>? RunEnvironment { get; set; }
 
     public string DisplayTitle => string.IsNullOrWhiteSpace(CustomTitle) ? Title : CustomTitle!;
 }

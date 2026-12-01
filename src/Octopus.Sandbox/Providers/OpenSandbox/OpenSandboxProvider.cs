@@ -13,25 +13,30 @@ namespace Octopus.Sandbox.Providers.OpenSandbox;
 /// Self-hosted OpenSandbox provider supporting BOTH single-node <c>OpenSandbox.Server</c> (<c>/v1/sandboxes</c>)
 /// and multi-node <c>OpenSandbox.ControlPlane</c> (<c>/api/v1/instances</c>), with WebSocket PTY and signed preview URLs.
 /// </summary>
-public sealed class OpenSandboxProvider : ISandboxProvider
+public sealed class OpenSandboxProvider : ISandboxProvider, IDisposable
 {
     private const string ApiKeyHeader = "OPEN-SANDBOX-API-KEY";
-    private readonly Func<HttpClient> _httpFactory;
+    private readonly HttpClient _http;
 
     public OpenSandboxProvider()
-        : this(() => new HttpClient { Timeout = TimeSpan.FromSeconds(60) })
+        : this(new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(10) })
+        {
+            Timeout = TimeSpan.FromSeconds(60),
+        })
     {
     }
 
     internal OpenSandboxProvider(HttpMessageHandler handler)
-        : this(() => new HttpClient(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(60) })
+        : this(new HttpClient(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(60) })
     {
     }
 
-    private OpenSandboxProvider(Func<HttpClient> httpFactory)
+    private OpenSandboxProvider(HttpClient http)
     {
-        _httpFactory = httpFactory;
+        _http = http;
     }
+
+    public void Dispose() => _http.Dispose();
 
     public SandboxProviderKind Kind => SandboxProviderKind.OpenSandbox;
 
@@ -55,7 +60,7 @@ public sealed class OpenSandboxProvider : ISandboxProvider
 
         try
         {
-            using var http = _httpFactory();
+            var http = _http;
             using var healthReq = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, "health"));
             using var healthRes = await http.SendAsync(healthReq, cancellationToken).ConfigureAwait(false);
             if (!healthRes.IsSuccessStatusCode)
@@ -100,7 +105,7 @@ public sealed class OpenSandboxProvider : ISandboxProvider
         CancellationToken cancellationToken = default)
     {
         var baseUri = RequireBaseUri(spec.Profile.Endpoint);
-        using var http = _httpFactory();
+        var http = _http;
         var isControlPlane = IsControlPlaneProfile(spec.Profile, baseUri);
 
         if (!string.IsNullOrWhiteSpace(spec.ExistingInstanceId))
@@ -152,7 +157,7 @@ public sealed class OpenSandboxProvider : ISandboxProvider
         CancellationToken cancellationToken = default)
     {
         var baseUri = RequireBaseUri(profile.Endpoint);
-        using var http = _httpFactory();
+        var http = _http;
         return IsControlPlaneProfile(profile, baseUri)
             ? await InspectControlPlaneAsync(http, baseUri, instanceId, apiKey, profile.ExposedPorts, profile.MountPolicy.ContainerWorkdir, cancellationToken).ConfigureAwait(false)
             : await InspectDataPlaneAsync(http, baseUri, instanceId, apiKey, profile.ExposedPorts, profile.MountPolicy.ContainerWorkdir, cancellationToken).ConfigureAwait(false);
@@ -165,7 +170,7 @@ public sealed class OpenSandboxProvider : ISandboxProvider
         CancellationToken cancellationToken = default)
     {
         var baseUri = RequireBaseUri(profile.Endpoint);
-        using var http = _httpFactory();
+        var http = _http;
         var path = IsControlPlaneProfile(profile, baseUri)
             ? $"api/v1/instances/{Uri.EscapeDataString(instanceId)}/stop"
             : $"v1/sandboxes/{Uri.EscapeDataString(instanceId)}/pause";
@@ -185,7 +190,7 @@ public sealed class OpenSandboxProvider : ISandboxProvider
         CancellationToken cancellationToken = default)
     {
         var baseUri = RequireBaseUri(profile.Endpoint);
-        using var http = _httpFactory();
+        var http = _http;
         var path = IsControlPlaneProfile(profile, baseUri)
             ? $"api/v1/instances/{Uri.EscapeDataString(instanceId)}"
             : $"v1/sandboxes/{Uri.EscapeDataString(instanceId)}";
@@ -208,7 +213,7 @@ public sealed class OpenSandboxProvider : ISandboxProvider
             return [];
         }
 
-        using var http = _httpFactory();
+        var http = _http;
         if (IsControlPlaneProfile(profile, baseUri))
         {
             using var cpReq = BuildRequest(HttpMethod.Get, new Uri(baseUri, "api/v1/instances"), apiKey);
@@ -315,7 +320,7 @@ public sealed class OpenSandboxProvider : ISandboxProvider
         {
             return "";
         }
-        using var http = _httpFactory();
+        var http = _http;
         var tail = Math.Clamp(tailLines, 1, 2000);
         var path = IsControlPlaneProfile(profile, baseUri)
             ? $"api/v1/instances/{Uri.EscapeDataString(instanceId)}/logs?tail={tail}"

@@ -972,10 +972,29 @@ public sealed class TerminalSession : ITerminalEffects, IAsyncDisposable
             }
             link = _link;
         }
-        if (link is not null)
-            _ = link.Connection.ResizeAsync(size.Columns, size.Rows, size.PixelWidth, size.PixelHeight).AsTask();
+        if (link is not null) ResizeConnection(link.Connection, size);
         RequestFlush();
         return true;
+    }
+
+    /// <summary>
+    /// Tells the connection the new size without letting a failure escape: this runs inside the UI layout pass, where
+    /// a throw aborts layout and rendering of the whole window, and a resize that loses the race with the process's
+    /// exit is harmless.
+    /// </summary>
+    private static void ResizeConnection(ITerminalConnection connection, TerminalSize size)
+    {
+        try
+        {
+            var pending = connection.ResizeAsync(size.Columns, size.Rows, size.PixelWidth, size.PixelHeight);
+            if (pending.IsCompletedSuccessfully) return;
+            pending.AsTask().ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+        catch (Exception) { }
     }
 
     /// <summary>
@@ -1243,7 +1262,7 @@ public sealed class TerminalSession : ITerminalEffects, IAsyncDisposable
             TaskScheduler.Default);
         link.WriteLoop = Task.Run(() => WriteLoopAsync(link));
         _ = Task.Run(() => PumpAsync(link));
-        _ = connection.ResizeAsync(size.Columns, size.Rows, size.PixelWidth, size.PixelHeight).AsTask();
+        ResizeConnection(connection, size);
         return true;
     }
 

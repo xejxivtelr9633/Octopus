@@ -29,6 +29,13 @@ internal static class SettingsNormalizer
         if (string.IsNullOrWhiteSpace(settings.StarPrompt.LastActiveDate))
             settings.StarPrompt.LastActiveDate = null;
         settings.CoWorkPrompt ??= new();
+        settings.Onboarding ??= new();
+        if (string.IsNullOrWhiteSpace(settings.Onboarding.ProjectId))
+            settings.Onboarding.ProjectId = null;
+        if (string.IsNullOrWhiteSpace(settings.Onboarding.AgentId))
+            settings.Onboarding.AgentId = null;
+        if (string.IsNullOrWhiteSpace(settings.Onboarding.BackendRef))
+            settings.Onboarding.BackendRef = null;
         settings.CoWorkPrompt.PromptCount = Math.Max(0, settings.CoWorkPrompt.PromptCount);
         if (string.IsNullOrWhiteSpace(settings.CoWorkPrompt.AccountId))
             settings.CoWorkPrompt.AccountId = null;
@@ -56,8 +63,19 @@ internal static class SettingsNormalizer
         foreach (var mcp in settings.Agents.AcpMcpServers)
         {
             mcp.Args ??= [];
-            mcp.Env ??= [];
-            mcp.Headers ??= [];
+            mcp.Env = NormalizeStringDictionary(mcp.Env);
+            mcp.Headers = NormalizeStringDictionary(mcp.Headers);
+        }
+        settings.Agents.McpServers ??= [];
+        settings.Agents.McpServers.RemoveAll(s => s is null);
+        foreach (var mcp in settings.Agents.McpServers)
+        {
+            if (string.IsNullOrWhiteSpace(mcp.Id)) mcp.Id = Guid.NewGuid().ToString("N")[..12];
+            else mcp.Id = mcp.Id.Trim();
+            mcp.Args ??= [];
+            mcp.Env = NormalizeStringDictionary(mcp.Env);
+            mcp.Headers = NormalizeStringDictionary(mcp.Headers);
+            mcp.AssignedAgentIds ??= [];
         }
         foreach (var key in settings.Agents.Profiles.Where(p => p.Value is null).Select(p => p.Key).ToList())
             settings.Agents.Profiles[key] = new();
@@ -70,7 +88,32 @@ internal static class SettingsNormalizer
         settings.Sidebar.Width = Clamp(settings.Sidebar.Width, 200, 480);
         settings.Terminal.FontSize = Clamp(settings.Terminal.FontSize, 8, 32);
         settings.Terminal.ScrollbackLines = (int)Clamp(settings.Terminal.ScrollbackLines, 100, 100_000);
+        settings.ShortcutOverrides = NormalizeShortcutOverrides(settings.ShortcutOverrides);
         return settings;
+    }
+
+    private static Dictionary<string, string> NormalizeShortcutOverrides(Dictionary<string, string>? source)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (source is null) return result;
+        foreach (var (key, value) in source)
+        {
+            if (string.IsNullOrWhiteSpace(key)) continue;
+            result[key.Trim()] = (value ?? "").Trim();
+        }
+        return result;
+    }
+
+    private static Dictionary<string, string> NormalizeStringDictionary(Dictionary<string, string>? source)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (source is null) return result;
+        foreach (var (key, value) in source)
+        {
+            if (string.IsNullOrWhiteSpace(key)) continue;
+            result[key] = value ?? "";
+        }
+        return result;
     }
 
     private static double Clamp(double value, double min, double max) =>

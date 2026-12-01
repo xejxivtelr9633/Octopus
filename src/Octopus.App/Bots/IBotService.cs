@@ -70,6 +70,9 @@ public interface IBotService
     void CloseChat(string botId, string chatId);
     void RenameChat(string botId, string chatId, string? customTitle);
     void DeleteChat(string botId, string chatId);
+    /// <summary>Persists the live or resumed agent session id of a bot chat and mirrors it into its backing item.</summary>
+    /// <returns>false when the id does not belong to a bot chat.</returns>
+    bool SetChatSessionId(string chatId, string? sessionId, bool isAcp = false);
 
     BotConnectorBinding? AddConnector(string botId, string appId);
     Task<BotConnectorBinding?> AddConnectorWithConfigAsync(string botId, string appId, string? variableValue = null, string? bearerToken = null, string? urlOverride = null, CancellationToken ct = default);

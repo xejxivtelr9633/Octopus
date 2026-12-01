@@ -19,7 +19,7 @@
                     <TextBlock Text="{Binding AgentName}" FontSize="{arc:ArcDesignTokenResource TypeSM}" FontWeight="SemiBold" VerticalAlignment="Center" />
                     <Border Padding="5,0" CornerRadius="4" Background="{arc:ArcDesignTokenResource SurfaceMuted}" VerticalAlignment="Center"
                             arc:Tooltip.Tip="{Binding SourceLabel}">
-                        <TextBlock Text="ACP" FontSize="10" FontWeight="SemiBold" Foreground="{arc:ArcDesignTokenResource AccentStrong}" />
+                        <TextBlock Text="{Binding AcpProtocolBadgeText}" FontSize="10" FontWeight="SemiBold" Foreground="{arc:ArcDesignTokenResource AccentStrong}" />
                     </Border>
                     <TextBlock Classes="hint" Text="·" VerticalAlignment="Center" />
                     <TextBlock Classes="hint" Text="{Binding WorkingDirectoryName}" VerticalAlignment="Center"

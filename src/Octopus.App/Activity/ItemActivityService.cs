@@ -26,28 +26,62 @@ public sealed class ItemActivityService : IItemActivityService, IDisposable
     private readonly HashSet<string> _sessionSwitched = [];
     private readonly Dictionary<string, long> _titleReadAt = [];
     private readonly ISignalHub? _signals;
+    private readonly Func<Bots.IBotService?>? _bots;
 
-    public ItemActivityService(IProjectService projects, IAgentCatalog catalog, ISignalHub? signals = null)
+    public ItemActivityService(
+        IProjectService projects,
+        IAgentCatalog catalog,
+        ISignalHub? signals = null,
+        Func<Bots.IBotService?>? bots = null)
     {
         _signals = signals;
         _projects = projects;
         _catalog = catalog;
-        // Signals arrive on a background thread; everything here runs on the UI thread.
-        _subscription = signals?.Subscribe(null, null, signal => UiContext.Run(() => OnSignal(signal)));
+        _bots = bots;
+        // Signals arrive on a background thread; drop empty-item and probe signals before marshalling to the UI thread.
+        _subscription = signals?.Subscribe(null, null, signal =>
+        {
+            if (signal.ItemId.Length == 0 || signal.Channel.StartsWith("probe:", StringComparison.Ordinal)) return;
+            UiContext.Run(() => OnSignal(signal));
+        });
         _projects.Changed += OnProjectsChanged;
     }
 
-    /// <summary>Whether the item is the tab on screen: the current project's active item.</summary>
-    private bool IsViewed(string itemId) =>
-        _projects.FindProjectOf(itemId) is { } project && _projects.Current?.Id == project.Id && project.ActiveItemId == itemId;
+    private ProjectItem? FindAnyItem(string itemId) =>
+        _projects.FindItem(itemId) ?? _bots?.Invoke()?.FindItem(itemId);
+
+    /// <summary>Whether the item is the tab on screen: the current project's active item or active bot chat.</summary>
+    private bool IsViewed(string itemId)
+    {
+        if (_projects.FindProjectOf(itemId) is { } project)
+        {
+            return _projects.Current?.Id == project.Id && project.ActiveItemId == itemId;
+        }
+        if (_bots?.Invoke() is { } botService && botService.FindBotByChatId(itemId) is { } bot)
+        {
+            var chat = bot.Chats.FirstOrDefault(c => string.Equals(c.Id, itemId, StringComparison.Ordinal));
+            if (chat is { Kind: Octopus.Core.Bots.BotChatKind.GroupMember })
+            {
+                return botService.IsBotMode
+                    && string.Equals(botService.ActiveGroupId, chat.GroupId, StringComparison.Ordinal)
+                    && string.Equals(botService.ActiveGroupThreadId, chat.GroupThreadId, StringComparison.Ordinal);
+            }
+            return botService.IsBotMode
+                && botService.ActiveGroupId is null
+                && botService.CurrentBot?.Id == bot.Id
+                && botService.CurrentChat?.Id == itemId;
+        }
+        return false;
+    }
 
     public event EventHandler<string>? Changed;
+    public event EventHandler<string>? TurnCancelled;
 
     public ItemActivity Of(string itemId) => _activity.GetValueOrDefault(itemId);
 
     public void ReportTitle(string itemId, string? rawTitle)
     {
-        var item = _projects.FindItem(itemId);
+        var item = FindAnyItem(itemId);
         if (item is null || item.Kind is not (ProjectItemKind.Agent or ProjectItemKind.Terminal))
         {
             return;
@@ -160,7 +194,7 @@ public sealed class ItemActivityService : IItemActivityService, IDisposable
                 if (stored.Title is null && stored.FallbackPrompt is null) return;
                 UiContext.Run(() =>
                 {
-                    if (_projects.FindItem(itemId) is not { } currentItem) return;
+                    if (FindAnyItem(itemId) is not { } currentItem) return;
                     if (expectedSessionId is { Length: > 0 }
                         && _sessionIds.TryGetValue(itemId, out var current)
                         && !string.Equals(current, expectedSessionId, StringComparison.Ordinal))
@@ -185,7 +219,7 @@ public sealed class ItemActivityService : IItemActivityService, IDisposable
 
     private void OnSignal(AgentSignal signal)
     {
-        if (signal.ItemId.Length == 0 || _projects.FindItem(signal.ItemId) is not { } item || _catalog.Find(signal.AgentId) is not { } definition)
+        if (signal.ItemId.Length == 0 || FindAnyItem(signal.ItemId) is not { } item || _catalog.Find(signal.AgentId) is not { } definition)
         {
             return;
         }
@@ -220,7 +254,7 @@ public sealed class ItemActivityService : IItemActivityService, IDisposable
             MarkSeen(shown);
         }
         // A removed item: forget it, so a tab reopened under the same id starts clean.
-        if (e.Kind == ProjectChangeKind.Items && e.Item is { } item && _projects.FindItem(item.Id) is null)
+        if (e.Kind == ProjectChangeKind.Items && e.Item is { } item && FindAnyItem(item.Id) is null)
         {
             Forget(item.Id);
         }
@@ -228,7 +262,7 @@ public sealed class ItemActivityService : IItemActivityService, IDisposable
         {
             // A removed project's items go without an event each.
             var ids = _activity.Keys.Concat(_titleWorking.Keys).Concat(_sessionNamed).Concat(_promptTitled).Concat(_sessionIds.Keys).Concat(_titleReadAt.Keys)
-                .Distinct().Where(id => _projects.FindItem(id) is null).ToList();
+                .Distinct().Where(id => FindAnyItem(id) is null).ToList();
             foreach (var id in ids) Forget(id);
         }
     }
@@ -248,6 +282,12 @@ public sealed class ItemActivityService : IItemActivityService, IDisposable
     public void ReportRemote(string itemId, ItemActivity activity) => Set(itemId, activity);
 
     public void ReportStatus(string itemId, ItemActivity activity) => Set(itemId, activity);
+
+    public void ReportCancelled(string itemId)
+    {
+        TurnCancelled?.Invoke(this, itemId);
+        Set(itemId, ItemActivity.Idle, finished: false);
+    }
 
     public void MarkSeen(string itemId)
     {

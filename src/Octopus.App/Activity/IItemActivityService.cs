@@ -27,6 +27,13 @@ public interface IItemActivityService
     /// <summary>Raised on the UI thread with the item id when its activity changed.</summary>
     event EventHandler<string>? Changed;
 
+    /// <summary>Raised on the UI thread with the item id right before a cancelled turn settles to Idle.</summary>
+    event EventHandler<string>? TurnCancelled
+    {
+        add { }
+        remove { }
+    }
+
     /// <summary>The terminal of the item set its title (OSC 0/2). Call on the UI thread.</summary>
     void ReportTitle(string itemId, string? rawTitle);
 
@@ -38,6 +45,9 @@ public interface IItemActivityService
 
     /// <summary>Reports activity state directly from a structured local session such as an ACP GUI tab. Call on the UI thread.</summary>
     void ReportStatus(string itemId, ItemActivity activity);
+
+    /// <summary>Reports that a working turn was cancelled by the user so it settles to Idle without marking Done. Call on the UI thread.</summary>
+    void ReportCancelled(string itemId) => ReportStatus(itemId, ItemActivity.Idle);
 
     /// <summary>The user looked at the item: a finished-turn mark goes away. Call on the UI thread.</summary>
     void MarkSeen(string itemId);

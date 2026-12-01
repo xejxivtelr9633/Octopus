@@ -76,10 +76,19 @@ gh run list --workflow release.yml --limit 1          # 拿到刚触发的运行
 gh run watch <id> --exit-status                       # 要等一阵，macOS 公证最慢
 ```
 
-构建期间可以去做别的，结束后再看。失败时：
+构建期间可以去做别的，结束后再看。
+
+每个平台任务（macOS arm64、macOS x64、Windows、Linux、Android）各自打包、各自发布：做完就把自己的包传到 GitHub Release 和 octoterm.si，
+并把自己的包合并进已签名的 `update.json`，不等别的平台，也不受别的平台失败影响。第一个做完的任务建出 Release，其余的往里追加。
+所以构建中途 Release 里只有部分产物是正常的；全部任务结束后才算发完。
+
+失败时：
 
 - `gh run view <id> --log-failed` 找原因，告诉用户。
-- **Release 还没建出来**（失败在 macos / windows / linux 任务里）：修好代码合进 main 后，删掉标签重打。删除标签前先问用户：
+- **只有个别平台失败**：其余平台已经发出去了。修好原因后只重跑失败的任务：`gh run rerun <id> --failed`。重跑是安全的：
+  GitHub 上同名文件会被覆盖，octoterm.si 上内容相同的文件会被接受，`update.json` 会重新合并。
+  若失败原因在代码里，不能靠重跑：已发布的版本不要覆盖，发一个新的、更大的版本号修正。
+- **所有任务都失败、Release 还没建出来**：修好代码合进 main 后，删掉标签重打。删除标签前先问用户：
   `git push --delete origin v<版本> && git tag -d v<版本>`
 - **Release 已经建出来了**：不要删除或覆盖已发布的 Release（已经有程序可能下载了它）。发一个新的、更大的版本号修正。
 
@@ -89,7 +98,7 @@ gh run watch <id> --exit-status                       # 要等一阵，macOS 公
 python3 -I .agents/skills/publish-release/scripts/release_version.py verify v<版本>
 ```
 
-它会检查：
+等所有平台任务都结束后再核对。它会检查：
 
 - 是不是草稿、"预发布"标记和版本类型对不对；
 - 11 个产物都在：两个 dmg、两个 macOS zip、Windows 安装包和 zip、Linux `.run` 和 tar.gz、手机端的 Android `.apk`、`update.json`、`update.json.sig`；

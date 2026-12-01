@@ -13,6 +13,8 @@ public enum AppCommand
     TogglePluginMarketplace,
     ToggleRightPanel,
     NewBot,
+    QuickOpen,
+    CommandPalette,
     /// <summary>Handled by the terminal itself; listed so the shortcuts page can show it.</summary>
     FindInTerminal,
     /// <summary>Handled by the focused code editor; listed so the shortcuts page can show them.</summary>

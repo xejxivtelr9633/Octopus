@@ -61,6 +61,20 @@
             <Setter Property="FontSize" Value="{arc:ArcDesignTokenResource TypeXS}" />
             <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextSecondary}" />
         </Style>
+        <Style Selector="Button.settings-search-result">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderBrush" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="Padding" Value="9,7" />
+            <Setter Property="HorizontalAlignment" Value="Stretch" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="Cursor" Value="Hand" />
+        </Style>
+        <Style Selector="Button.settings-search-result:pointerover">
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource Surface}" />
+            <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource BorderSubtle}" />
+        </Style>
     </UserControl.Styles>
 
     <UserControl.DataTemplates>
@@ -126,16 +140,14 @@
     <Panel>
         <appAppearance:ThemeGlassBackdrop CornerRadius="0" BlurSigma="26" SheenOpacity="0.45" />
         <Grid ColumnDefinitions="Auto,*" Background="{DynamicResource OctopusThemeSettingsBackground}">
-        <!-- Arc's sidebar: one section per group, filled from the view model's groups in SettingsView.axaml.cs. -->
-        <arc:Sidebar x:Name="Nav"
-                     Grid.Column="0"
-                     ExpandedWidth="230"
-                     Background="{DynamicResource OctopusThemeSettingsSideBarBackground}"
-                     IsCollapseButtonVisible="False"
-                     IsFilterVisible="False"
-                     SelectedKey="{Binding SelectedKey, Mode=TwoWay}">
-            <arc:Sidebar.Header>
-                <StackPanel>
+        <!-- Settings sidebar: persistent header (back + search) above Arc's section navigation or cross-section search results. -->
+        <Border Grid.Column="0"
+                Width="244"
+                Background="{DynamicResource OctopusThemeSettingsSideBarBackground}"
+                BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
+                BorderThickness="0,0,1,0">
+            <Grid RowDefinitions="Auto,*">
+                <StackPanel Grid.Row="0" Spacing="6" Margin="10,10,10,6">
                     <!-- macOS traffic lights float in the top band of the borderless window: keep BackButton clear of them. -->
                     <Border x:Name="MacTitleBarSpacer"
                             Height="30"
@@ -151,9 +163,101 @@
                             <TextBlock Text="{l:AppLangResource SettingsBackToApp}" VerticalAlignment="Center" />
                         </StackPanel>
                     </arc:Button>
+                    <arc:SearchField x:Name="SearchBox"
+                                     Size="Small"
+                                     IsLabelVisible="False"
+                                     Label="{Binding SearchPlaceholder}"
+                                     Placeholder="{Binding SearchPlaceholder}"
+                                     Text="{Binding SearchQuery, Mode=TwoWay}"
+                                     SearchSubmitted="OnSearchSubmitted" />
                 </StackPanel>
-            </arc:Sidebar.Header>
-        </arc:Sidebar>
+
+                <Panel Grid.Row="1">
+                    <arc:Sidebar x:Name="Nav"
+                                 ExpandedWidth="244"
+                                 Background="Transparent"
+                                 BorderThickness="0"
+                                 IsCollapseButtonVisible="False"
+                                 IsFilterVisible="False"
+                                 IsVisible="{Binding !IsSearching}"
+                                 SelectedKey="{Binding SelectedKey, Mode=TwoWay}" />
+
+                    <arc:ScrollArea x:Name="SearchResultsScroll"
+                                    IsVisible="{Binding IsSearching}"
+                                    OverlayScrollbarMode="Auto"
+                                    FadeLength="0"
+                                    HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel Spacing="6" Margin="10,4,10,14">
+                            <TextBlock Classes="group"
+                                       Margin="4,2,4,2"
+                                       Text="{Binding SearchResultCountText}"
+                                       IsVisible="{Binding HasSearchResults}" />
+                            <ItemsControl x:Name="SearchResultsList"
+                                          ItemsSource="{Binding SearchResults}"
+                                          IsVisible="{Binding HasSearchResults}">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <StackPanel Spacing="4" />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="local:SettingsSearchResult">
+                                        <Button Classes="settings-search-result"
+                                                Command="{Binding SelectCommand}">
+                                            <StackPanel Spacing="3">
+                                                <StackPanel Orientation="Horizontal" Spacing="5">
+                                                    <lucide:LucideIcon Kind="{Binding SectionIcon}"
+                                                                       Size="12"
+                                                                       Foreground="{arc:ArcDesignTokenResource AccentStrong}"
+                                                                       VerticalAlignment="Center" />
+                                                    <TextBlock FontSize="{arc:ArcDesignTokenResource TypeXS}"
+                                                               FontWeight="Medium"
+                                                               Foreground="{arc:ArcDesignTokenResource AccentStrong}"
+                                                               Text="{Binding SectionTitle}"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               VerticalAlignment="Center" />
+                                                </StackPanel>
+                                                <TextBlock Classes="name"
+                                                           Text="{Binding Title}"
+                                                           TextWrapping="Wrap" />
+                                                <TextBlock Classes="hint"
+                                                           Text="{Binding Description}"
+                                                           IsVisible="{Binding HasDescription}"
+                                                           MaxLines="2"
+                                                           TextTrimming="CharacterEllipsis" />
+                                            </StackPanel>
+                                        </Button>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+
+                            <StackPanel Spacing="8"
+                                        Margin="8,24,8,12"
+                                        HorizontalAlignment="Center"
+                                        IsVisible="{Binding ShowNoSearchResults}">
+                                <lucide:LucideIcon Kind="Search"
+                                                   Size="20"
+                                                   HorizontalAlignment="Center"
+                                                   Foreground="{arc:ArcDesignTokenResource TextMuted}" />
+                                <TextBlock Classes="name"
+                                           HorizontalAlignment="Center"
+                                           TextAlignment="Center"
+                                           Text="{Binding SearchNoResultsTitle}" />
+                                <TextBlock Classes="hint"
+                                           HorizontalAlignment="Center"
+                                           TextAlignment="Center"
+                                           Text="{Binding SearchNoResultsHint}" />
+                                <arc:Button Variant="Secondary"
+                                            Size="Small"
+                                            HorizontalAlignment="Center"
+                                            Content="{Binding SearchClearLabel}"
+                                            Command="{Binding ClearSearchCommand}" />
+                            </StackPanel>
+                        </StackPanel>
+                    </arc:ScrollArea>
+                </Panel>
+            </Grid>
+        </Border>
 
         <arc:ScrollArea x:Name="ContentScroll" Grid.Column="1">
             <Border MaxWidth="{DynamicResource OctopusSettingsContentMaxWidth}"

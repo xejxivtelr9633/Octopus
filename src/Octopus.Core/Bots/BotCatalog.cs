@@ -41,7 +41,8 @@ public sealed record ConnectorAppDefinition(
     string Transport = "http",
     string AuthMode = "oauth",
     ConnectorUrlVariable? UrlVariable = null,
-    string? NameZh = null)
+    string? NameZh = null,
+    string? AgentInstructions = null)
 {
     public string DisplayName(bool isZh) => isZh && !string.IsNullOrWhiteSpace(NameZh) ? NameZh! : Name;
 }
@@ -121,6 +122,7 @@ public static class BotCatalog
         new("mail", "邮件和会议", "Mail & Meetings", "Mail"),
         new("support", "销售和支持", "Sales & Support", "Store"),
         new("maps", "地图与位置", "Maps & Location", "MapPin"),
+        new("life", "生活服务", "Life", "Coffee"),
         new("composio", "通过 Composio", "Via Composio", "Plug"),
     ];
 
@@ -197,6 +199,18 @@ public static class BotCatalog
         new("tencentmap", "Tencent Maps", "maps", "腾讯位置服务地址解析、周边搜索与路径规划", "Tencent address parsing, nearby search and route planning", "#1e80ff", "TM", "MapPin",
             McpUrl: "https://mcp.map.qq.com/mcp?key={key}&format=0", Transport: "http", AuthMode: "apikey",
             UrlVariable: new("key", "腾讯位置服务 Key", "Tencent Maps Key", "", "腾讯位置服务控制台 Key"), NameZh: "腾讯地图"),
+
+        // Life (1)
+        new("luckin", "Luckin Coffee", "life", "查询附近门店、浏览菜单、预览并创建瑞幸订单；在瑞幸 AI 开放平台复制 Token", "Find nearby stores, browse drinks, preview and create Luckin Coffee orders; copy a token from the Luckin AI platform", "#0022ab", "LK", "Coffee",
+            McpUrl: "https://gwmcp.lkcoffee.com/order/user/mcp", Transport: "http", AuthMode: "bearer", NameZh: "瑞幸咖啡",
+            AgentInstructions: """
+                - Luckin MCP supports in-store self-pickup only. If the owner asks for delivery, explain that delivery is not supported and continue only after they accept self-pickup.
+                - Use `queryShopList` before ordering; it requires latitude and longitude, so ask the owner for a location or store name when neither is known. Confirm stores by name and address rather than exposing coordinates.
+                - Use `searchProductForMcp` to match drinks and `queryProductDetailInfo` before changing attributes; use `switchProduct` for size, temperature, sweetness, milk, beans, and other attributes. Follow the live tool schema when it differs from memory.
+                - Always call `previewOrder` before `createOrder`; show the itemized price and discount, get explicit owner confirmation, and pass any non-empty `couponCodeList` from the preview verbatim into `createOrder`. Never create an order or payment request without that confirmation.
+                - When product results contain `pictureUrl`, render each drink as a compact Markdown card with `![productName](pictureUrl)` and include the name, selected attributes, price, and tags. Do not paste raw JSON or tool names into the owner-facing reply.
+                - After `createOrder`, render `payOrderQrCodeUrl` as a Markdown image such as `![微信支付二维码](payOrderQrCodeUrl)` when present, include the payable amount and order ID, and provide the payment link as a clickable fallback. Never truncate payment URLs or invent a QR code; until payment is confirmed, do not present pickup codes or pickup QR codes as valid.
+                """),
     ];
 
     public static BotTemplateDefinition FindTemplate(string? id) =>

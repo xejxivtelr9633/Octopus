@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
+using Octopus.Sandbox.Security;
 using Octopus.Sandbox.Serialization;
 
 namespace Octopus.Sandbox.Providers.Docker;
@@ -244,6 +245,8 @@ internal sealed class DockerEngineClient : IDisposable
     private static readonly HashSet<string> SkippedBuildDirectories = new(StringComparer.OrdinalIgnoreCase)
     {
         ".git", "node_modules", "bin", "obj", ".vs", ".idea", ".venv", "__pycache__", ".next", "dist", "target",
+        // Credential and secret-bearing directories never belong in a build context, even inside the project.
+        ".ssh", ".aws", ".azure", ".gnupg", ".kube", ".docker", ".octopus", ".claude", ".codex", ".gemini",
     };
 
     public async Task BuildImageAsync(
@@ -258,6 +261,8 @@ internal sealed class DockerEngineClient : IDisposable
         {
             throw new DirectoryNotFoundException($"Build context directory '{contextDirectory}' does not exist.");
         }
+
+        ValidateDockerfileRelativePath(contextDirectory, dockerfileRelativePath);
 
         onProgress?.Invoke($"Packing build context from {contextDirectory}…");
         var archiveStream = await CreateBuildContextTarGzAsync(contextDirectory, cancellationToken).ConfigureAwait(false);
@@ -323,53 +328,136 @@ internal sealed class DockerEngineClient : IDisposable
         }
     }
 
+    // Hard cap on the uncompressed build-context payload. Contexts larger than this almost always
+    // indicate a misconfigured or malicious context path rather than a legitimate image build.
+    private const long MaxTotalContextBytes = 1024L * 1024 * 1024;
+
+    private sealed class BuildContextBudget(long remaining)
+    {
+        public long Remaining = remaining;
+    }
+
     internal static async Task<MemoryStream> CreateBuildContextTarGzAsync(string contextDirectory, CancellationToken cancellationToken)
     {
         const long maxSingleFileBytes = 50L * 1024 * 1024;
-        var root = Path.GetFullPath(contextDirectory);
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(contextDirectory));
+        if (SandboxSecurityBuilder.IsReparsePoint(root))
+        {
+            throw new InvalidOperationException($"Refusing to pack symlinked build context '{contextDirectory}'.");
+        }
+        var canonicalRoot = SandboxSecurityBuilder.ResolveCanonicalPath(root);
+        if (SandboxSecurityBuilder.IsSensitiveHostPath(canonicalRoot))
+        {
+            throw new InvalidOperationException($"Refusing to pack sensitive host directory '{contextDirectory}' as a build context.");
+        }
+
+        var dockerIgnore = DockerIgnoreMatcher.Load(canonicalRoot);
+        var budget = new BuildContextBudget(MaxTotalContextBytes);
         var output = new MemoryStream();
         await using (var gzip = new GZipStream(output, CompressionLevel.Fastest, leaveOpen: true))
         await using (var tar = new TarWriter(gzip, TarEntryFormat.Pax, leaveOpen: true))
         {
-            await AddDirectoryToTarAsync(tar, root, root, maxSingleFileBytes, cancellationToken).ConfigureAwait(false);
+            await AddDirectoryToTarAsync(tar, root, canonicalRoot, root, maxSingleFileBytes, dockerIgnore, budget, cancellationToken).ConfigureAwait(false);
         }
         output.Position = 0;
         return output;
     }
 
+    private static void ValidateDockerfileRelativePath(string contextDirectory, string dockerfileRelativePath)
+    {
+        if (string.IsNullOrWhiteSpace(dockerfileRelativePath) || Path.IsPathRooted(dockerfileRelativePath))
+        {
+            throw new InvalidOperationException($"Dockerfile path '{dockerfileRelativePath}' must be relative to the build context.");
+        }
+
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(contextDirectory));
+        var combined = Path.GetFullPath(Path.Combine(root, dockerfileRelativePath));
+        var rel = Path.GetRelativePath(root, combined);
+        if (rel.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(rel))
+        {
+            throw new InvalidOperationException($"Dockerfile path '{dockerfileRelativePath}' escapes build context '{contextDirectory}'.");
+        }
+
+        if (File.Exists(combined)
+            && (SandboxSecurityBuilder.IsReparsePoint(combined) || !SandboxSecurityBuilder.IsPathWithinDirectory(combined, root)))
+        {
+            throw new InvalidOperationException($"Dockerfile '{dockerfileRelativePath}' escapes build context '{contextDirectory}' via symbolic link.");
+        }
+    }
+
     private static async Task AddDirectoryToTarAsync(
         TarWriter tar,
         string rootDir,
+        string canonicalRootDir,
         string currentDir,
         long maxFileBytes,
+        DockerIgnoreMatcher? dockerIgnore,
+        BuildContextBudget budget,
         CancellationToken ct)
     {
         foreach (var entryPath in Directory.EnumerateFileSystemEntries(currentDir))
         {
             ct.ThrowIfCancellationRequested();
             var info = new FileInfo(entryPath);
-            if (info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            if (info.Attributes.HasFlag(FileAttributes.ReparsePoint)
+                || info.LinkTarget is not null
+                || SandboxSecurityBuilder.IsReparsePoint(entryPath))
             {
                 continue;
             }
 
-            if (Directory.Exists(entryPath))
+            string canonicalEntry;
+            try
+            {
+                canonicalEntry = SandboxSecurityBuilder.ResolveCanonicalPath(entryPath);
+                if (!SandboxSecurityBuilder.IsPathWithinDirectory(canonicalEntry, canonicalRootDir))
+                {
+                    continue;
+                }
+            }
+            catch (InvalidOperationException)
+            {
+                continue;
+            }
+
+            var entryRel = Path.GetRelativePath(rootDir, entryPath).Replace('\\', '/');
+            if (Directory.Exists(canonicalEntry))
             {
                 var name = Path.GetFileName(entryPath);
                 if (SkippedBuildDirectories.Contains(name))
                 {
                     continue;
                 }
-                await AddDirectoryToTarAsync(tar, rootDir, entryPath, maxFileBytes, ct).ConfigureAwait(false);
-            }
-            else if (File.Exists(entryPath))
-            {
-                if (info.Length > maxFileBytes)
+                // Excluded directories are pruned only when no negation pattern could re-include their contents.
+                if (dockerIgnore is not null && !dockerIgnore.HasNegations && dockerIgnore.IsExcluded(entryRel))
                 {
                     continue;
                 }
-                var relPath = Path.GetRelativePath(rootDir, entryPath).Replace('\\', '/');
-                await tar.WriteEntryAsync(entryPath, relPath, ct).ConfigureAwait(false);
+                await AddDirectoryToTarAsync(tar, rootDir, canonicalRootDir, entryPath, maxFileBytes, dockerIgnore, budget, ct).ConfigureAwait(false);
+            }
+            else if (File.Exists(canonicalEntry))
+            {
+                var canonicalInfo = new FileInfo(canonicalEntry);
+                if (canonicalInfo.Length > maxFileBytes)
+                {
+                    continue;
+                }
+                var relPath = entryRel;
+                if (relPath.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(relPath))
+                {
+                    continue;
+                }
+                if (dockerIgnore is not null && dockerIgnore.IsExcluded(relPath))
+                {
+                    continue;
+                }
+                budget.Remaining -= canonicalInfo.Length;
+                if (budget.Remaining < 0)
+                {
+                    throw new InvalidOperationException(
+                        $"Build context '{rootDir}' exceeds the maximum total size of {MaxTotalContextBytes / (1024 * 1024)} MiB.");
+                }
+                await tar.WriteEntryAsync(canonicalEntry, relPath, ct).ConfigureAwait(false);
             }
         }
     }

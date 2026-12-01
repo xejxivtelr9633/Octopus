@@ -6,7 +6,6 @@ using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.VisualTree;
 using Octopus.App.Explorer;
-using Octopus.App.Localization;
 using TKCode.Arc;
 using TKCode.Arc.DesignTokens;
 using TKCode.Arc.Icons.Lucide;
@@ -85,8 +84,9 @@ public partial class BotGroupRightPanelView : UserControl
         }
         var wanted = new List<ToggleGroupOption>
         {
-            TabOption("overview", LucideIconKind.Users, AppLangResourceKind.BotGroupRightTabOverview, m => m.IsOverviewTab),
-            TabOption("items", LucideIconKind.ListChecks, AppLangResourceKind.BotGroupRightTabItems, m => m.IsItemsTab, m => m.NeedsCountText, m => m.HasNeedsCount, ArcDesignTokenKind.Warning),
+            TabOption("team", LucideIconKind.Users, _model.TeamTabLabel, m => m.IsTeamTab, m => m.MemberCountShortText, m => m.HasMembersCount, ArcDesignTokenKind.TextMuted),
+            TabOption("files", LucideIconKind.FileDiff, _model.FilesTabLabel, m => m.IsFilesTab, m => m.ImpactedFilesCountText, m => m.HasImpactedFiles, ArcDesignTokenKind.AccentStrong),
+            TabOption("settings", LucideIconKind.SlidersHorizontal, _model.SettingsTabLabel, m => m.IsSettingsTab),
         };
         Tabs.ReplaceOptions(wanted, _model.TabKey);
         ScheduleTrailingInset();
@@ -95,13 +95,12 @@ public partial class BotGroupRightPanelView : UserControl
     private ToggleGroupOption TabOption(
         string value,
         LucideIconKind icon,
-        AppLangResourceKind label,
+        string name,
         Expression<Func<BotGroupRightPanelViewModel, bool>> isSelected,
         Expression<Func<BotGroupRightPanelViewModel, string>>? count = null,
         Expression<Func<BotGroupRightPanelViewModel, bool>>? hasCount = null,
         ArcDesignTokenKind countColor = ArcDesignTokenKind.TextMuted)
     {
-        var name = AppLangResources.Get(label);
         var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 0 };
         content.Children.Add(new LucideIcon { Kind = icon, Size = 15, VerticalAlignment = VerticalAlignment.Center });
         content.Children.Add(new TabLabelReveal

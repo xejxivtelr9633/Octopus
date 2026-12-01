@@ -10,7 +10,7 @@
     <UserControl.Styles>
         <Style Selector="Button.ext-market-card">
             <Setter Property="Background" Value="{arc:ArcDesignTokenResource Surface}" />
-            <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource BorderSubtle}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource OctopusThemeWorkspaceBorder}" />
             <Setter Property="BorderThickness" Value="1" />
             <Setter Property="Padding" Value="14,12" />
             <Setter Property="HorizontalAlignment" Value="Stretch" />
@@ -43,7 +43,7 @@
             </Setter>
             <Style Selector="^:pointerover /template/ Border#PART_Card">
                 <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Accent}" />
-                <Setter Property="Background" Value="{arc:ArcDesignTokenResource SurfaceMuted}" />
+                <Setter Property="Background" Value="{DynamicResource OctopusThemeComposerBackground}" />
             </Style>
             <Style Selector="^:pointerover">
                 <Setter Property="RenderTransform" Value="translateY(-1.5px)" />
@@ -55,7 +55,7 @@
         <!-- Top header bar aligned with OctopusTopRowHeight; reserves dynamic left/right chrome insets when sidebars collapse -->
         <Border Grid.Row="0" Height="{DynamicResource OctopusTopRowHeight}"
                 Background="{DynamicResource OctopusThemeTitleBarBackground}"
-                BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
+                BorderBrush="{DynamicResource OctopusThemeWorkspaceBorder}"
                 BorderThickness="0,0,0,1"
                 Padding="0">
             <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto">
@@ -65,7 +65,7 @@
                 <!-- Left title & back-to-overview navigation -->
                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center" Margin="10,0,8,0">
                     <Border x:Name="HeaderLeftDivider" Width="1" Height="16"
-                            Background="{arc:ArcDesignTokenResource BorderSubtle}"
+                            Background="{DynamicResource OctopusThemeWorkspaceBorder}"
                             IsVisible="False" VerticalAlignment="Center" Margin="0,0,2,0" />
                     <arc:Button Variant="Ghost" Size="Small"
                                 IsVisible="{Binding !ShowOverview}"
@@ -112,7 +112,7 @@
                     </arc:Button>
                 </StackPanel>
 
-                <!-- Dynamic clearance for floating TopRight (account capsule + right panel button + caption buttons) -->
+                <!-- Dynamic clearance for floating TopRight (right panel button + caption buttons) -->
                 <Border x:Name="HeaderRightSpacer" Grid.Column="4" Width="0" IsHitTestVisible="False" />
             </Grid>
         </Border>
@@ -481,6 +481,15 @@
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
+                            <arc:Button Variant="Secondary"
+                                        Size="Small"
+                                        HorizontalAlignment="Center"
+                                        Margin="0,4,0,0"
+                                        IsVisible="{Binding Plugins.HasMoreMarketItems}"
+                                        IsLoading="{Binding Plugins.IsLoadingMoreMarket}"
+                                        IsEnabled="{Binding Plugins.CanLoadMoreMarketItems}"
+                                        Content="{x:Static s:PluginStrings.MarketLoadMore}"
+                                        Command="{Binding Plugins.LoadMoreMarketplaceCommand}" />
                         </StackPanel>
                     </StackPanel>
                 </StackPanel>

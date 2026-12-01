@@ -116,25 +116,36 @@ public sealed class CrashLogTests : IDisposable
     [Fact]
     public void ShouldRecover_SwallowsOrdinaryUiExceptions()
     {
-        Assert.True(CrashLog.ShouldRecover(new InvalidOperationException("handler bug"), nowMs: 1_000));
-        Assert.True(CrashLog.ShouldRecover(new NullReferenceException(), nowMs: 1_001));
+        Assert.True(CrashLog.ShouldRecover(new InvalidOperationException("handler bug")));
+        Assert.True(CrashLog.ShouldRecover(new NullReferenceException()));
+        Assert.True(CrashLog.ShouldRecover(new System.ComponentModel.Win32Exception(232, "ResizePseudoConsole failed")));
     }
 
     [Fact]
     public void ShouldRecover_LetsCorruptingExceptionsTerminate()
     {
-        Assert.False(CrashLog.ShouldRecover(new OutOfMemoryException(), nowMs: 1_000));
-        Assert.False(CrashLog.ShouldRecover(new AccessViolationException(), nowMs: 1_000));
+        Assert.False(CrashLog.ShouldRecover(new OutOfMemoryException()));
+        Assert.False(CrashLog.ShouldRecover(new AccessViolationException()));
     }
 
+    /// <summary>
+    /// A failure on every layout pass keeps the app alive (it used to end the process after 20 in 10 s); only its crash
+    /// files are throttled, and the next one written says how many were skipped.
+    /// </summary>
     [Fact]
-    public void ShouldRecover_StopsRecoveringWhenFailuresRepeatInABurst_ThenAllowsAgainLater()
+    public void RepeatedRecoveredFailures_KeepRecovering_ButThrottleCrashFiles()
     {
         for (var i = 0; i < 20; i++)
         {
-            Assert.True(CrashLog.ShouldRecover(new InvalidOperationException(), nowMs: 1_000 + i));
+            Assert.True(CrashLog.TryTakeRecoveredLogSlot(1_000 + i, out var none));
+            Assert.Equal(0, none);
         }
-        Assert.False(CrashLog.ShouldRecover(new InvalidOperationException(), nowMs: 1_100));
-        Assert.True(CrashLog.ShouldRecover(new InvalidOperationException(), nowMs: 20_000));
+        for (var i = 0; i < 5; i++)
+        {
+            Assert.True(CrashLog.ShouldRecover(new InvalidOperationException()));
+            Assert.False(CrashLog.TryTakeRecoveredLogSlot(1_100 + i, out _));
+        }
+        Assert.True(CrashLog.TryTakeRecoveredLogSlot(20_000, out var suppressed));
+        Assert.Equal(5, suppressed);
     }
 }

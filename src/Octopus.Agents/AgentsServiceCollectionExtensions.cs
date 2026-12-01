@@ -66,6 +66,8 @@ public static class AgentsServiceCollectionExtensions
         services.AddSingleton<ISessionSource, ClaudeSessionSource>();
         services.AddSingleton<ISessionSource, CodexSessionSource>();
         services.AddSingleton<ISessionSource, AgySessionSource>();
+        services.AddSingleton<ISessionSource, DevinSessionSource>();
+        services.AddSingleton<ISessionSource, OpenCodeSessionSource>();
         services.AddSingleton<ISessionConverter, ClaudeAccountCopyConverter>(_ => new ClaudeAccountCopyConverter());
         services.AddSingleton<ISessionConverter, HandoffSessionConverter>(_ => new HandoffSessionConverter());
         services.AddSingleton<IAgentSessionService>(sp => new AgentSessionService(

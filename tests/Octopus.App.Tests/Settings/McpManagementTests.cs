@@ -265,6 +265,59 @@ public sealed class McpManagementTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task Issue130_McpSettingsViewModel_PersistsCredentialsInSecretStoreAndReloadsForInjection()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var root = Directory.CreateTempSubdirectory("octopus-mcp130-").FullName;
+        try
+        {
+            var paths = new FixedAppPaths(Path.Combine(root, "data"));
+            var secrets = new MemorySecretStore();
+            using var client = new McpJsonRpcClient();
+            var catalog = AppHost.Get<IAgentCatalog>();
+
+            using (var settings = new JsonSettingsStore(paths, secrets))
+            {
+                settings.Load();
+                using var vm = new McpSettingsViewModel(settings, client, catalog);
+                vm.OpenAddFormCommand.Execute(null);
+                vm.EditName = "private-docs";
+                vm.EditTransport = McpTransportKinds.Stdio;
+                vm.EditCommand = "npx";
+                vm.EditArgsText = "-y docs-mcp";
+                vm.EditEnvText = "DOCS_TOKEN=top-secret-token";
+                vm.SaveFormCommand.Execute(null);
+                settings.Flush();
+            }
+
+            var settingsPath = Path.Combine(paths.DataDirectory, "settings.json");
+            var diskJson = await File.ReadAllTextAsync(settingsPath, ct);
+            Assert.DoesNotContain("top-secret-token", diskJson);
+            Assert.Contains(McpSecretReference.Prefix, diskJson);
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(paths.DataDirectory));
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(settingsPath));
+            }
+
+            using var reloaded = new JsonSettingsStore(paths, secrets);
+            reloaded.Load();
+            var injector = new McpConfigInjector();
+            var attach = injector.PlanCliAttachment("claude", reloaded.Current.Agents.McpServers, "/work/repo", _cacheDir);
+            Assert.NotNull(attach);
+            Assert.Contains("top-secret-token", attach!.Environment.Values);
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(attach.Arguments[1]));
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch (IOException) { }
+        }
+    }
+
     private sealed class StubMcpHttpHandler : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

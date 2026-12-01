@@ -15,6 +15,9 @@ public static class StorageServiceCollectionExtensions
         services.AddSingleton<ISandboxStore, JsonSandboxStore>();
         services.AddSingleton<IBotStore, JsonBotStore>();
         services.AddSingleton<IBotGroupStore, JsonBotGroupStore>();
+        services.AddSingleton<ISessionStatsStore, SessionStatsStore>();
+        services.AddSingleton<IConfigBackupService, ConfigBackupService>();
+        services.AddSingleton(p => (ConfigBackupService)p.GetRequiredService<IConfigBackupService>());
         return services;
     }
 }

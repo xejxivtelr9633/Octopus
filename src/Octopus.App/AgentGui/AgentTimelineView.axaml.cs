@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
+using System.ComponentModel;
 using System.Windows.Input;
 using Avalonia;
 using Avalonia.Controls;
@@ -22,24 +23,71 @@ namespace Octopus.App.AgentGui;
 /// <summary>
 /// Shared, lightweight pure-text Agent message timeline control (Scheme C: zero-card work area,
 /// 5-line sliding live ticker, lazy-mounted tool details, frozen Markdown blocks, smart auto-scroll).
-/// Uses tail-windowed realization (<see cref="DefaultVisibleItems"/> = 32) so long conversations keep
-/// Avalonia visual-tree RAM and tab close/reopen latency strictly bounded while preserving jitter-free bottom streaming.
+/// Preserves non-virtualized streaming for active and recent turns while automatically freezing and
+/// collapsing completed historical turns beyond <see cref="RecentExpandedTurnCount"/> (#98).
 /// </summary>
 public partial class AgentTimelineView : UserControl
 {
     private const double BottomPinThreshold = 42.0;
-    internal const int DefaultVisibleItems = 32;
-    private const int ExpandWindowStep = 32;
-    private const int AutoTrimHysteresis = 16;
+    internal const int DefaultVisibleItems = 256;
+    internal const int DefaultRecentExpandedTurns = 6;
+    private const int ExpandWindowStep = 64;
+
+    private sealed record TimelineTurn(
+        int TurnIndex,
+        object AnchorItem,
+        List<AgentTimelineItem> Items,
+        UserTurnItem? UserTurn,
+        AssistantTurnItem? AssistantTurn,
+        bool IsCompleted);
 
     public static readonly StyledProperty<IEnumerable?> ItemsSourceProperty =
         AvaloniaProperty.Register<AgentTimelineView, IEnumerable?>(nameof(ItemsSource));
+
+    public static readonly StyledProperty<int> RecentExpandedTurnCountProperty =
+        AvaloniaProperty.Register<AgentTimelineView, int>(nameof(RecentExpandedTurnCount), DefaultRecentExpandedTurns);
+
+    public static readonly StyledProperty<bool> AutoCollapseHistoricalTurnsProperty =
+        AvaloniaProperty.Register<AgentTimelineView, bool>(nameof(AutoCollapseHistoricalTurns), true);
+
+    public static readonly StyledProperty<string?> SearchQueryProperty =
+        AvaloniaProperty.Register<AgentTimelineView, string?>(nameof(SearchQuery));
 
     public static readonly DirectProperty<AgentTimelineView, bool> HasHiddenEarlierProperty =
         AvaloniaProperty.RegisterDirect<AgentTimelineView, bool>(nameof(HasHiddenEarlier), o => o.HasHiddenEarlier);
 
     public static readonly DirectProperty<AgentTimelineView, string> HiddenEarlierLabelProperty =
         AvaloniaProperty.RegisterDirect<AgentTimelineView, string>(nameof(HiddenEarlierLabel), o => o.HiddenEarlierLabel);
+
+    public static readonly DirectProperty<AgentTimelineView, int> TotalTurnCountProperty =
+        AvaloniaProperty.RegisterDirect<AgentTimelineView, int>(nameof(TotalTurnCount), o => o.TotalTurnCount);
+
+    public static readonly DirectProperty<AgentTimelineView, int> CollapsedTurnCountProperty =
+        AvaloniaProperty.RegisterDirect<AgentTimelineView, int>(nameof(CollapsedTurnCount), o => o.CollapsedTurnCount);
+
+    public static readonly DirectProperty<AgentTimelineView, int> ExpandedTurnCountProperty =
+        AvaloniaProperty.RegisterDirect<AgentTimelineView, int>(nameof(ExpandedTurnCount), o => o.ExpandedTurnCount);
+
+    public static readonly DirectProperty<AgentTimelineView, bool> ShowHistoricalTurnsBarProperty =
+        AvaloniaProperty.RegisterDirect<AgentTimelineView, bool>(nameof(ShowHistoricalTurnsBar), o => o.ShowHistoricalTurnsBar);
+
+    public static readonly DirectProperty<AgentTimelineView, string> HistoricalTurnsSummaryTextProperty =
+        AvaloniaProperty.RegisterDirect<AgentTimelineView, string>(nameof(HistoricalTurnsSummaryText), o => o.HistoricalTurnsSummaryText);
+
+    public static readonly DirectProperty<AgentTimelineView, bool> CanExpandAllTurnsProperty =
+        AvaloniaProperty.RegisterDirect<AgentTimelineView, bool>(nameof(CanExpandAllTurns), o => o.CanExpandAllTurns);
+
+    public static readonly DirectProperty<AgentTimelineView, bool> CanCollapseOlderTurnsProperty =
+        AvaloniaProperty.RegisterDirect<AgentTimelineView, bool>(nameof(CanCollapseOlderTurns), o => o.CanCollapseOlderTurns);
+
+    public static readonly DirectProperty<AgentTimelineView, bool> IsSearchBarOpenProperty =
+        AvaloniaProperty.RegisterDirect<AgentTimelineView, bool>(nameof(IsSearchBarOpen), o => o.IsSearchBarOpen, (o, v) => o.IsSearchBarOpen = v);
+
+    public static readonly DirectProperty<AgentTimelineView, string> SearchMatchSummaryProperty =
+        AvaloniaProperty.RegisterDirect<AgentTimelineView, string>(nameof(SearchMatchSummary), o => o.SearchMatchSummary);
+
+    public static readonly DirectProperty<AgentTimelineView, string> TimelineDiagnosticSummaryProperty =
+        AvaloniaProperty.RegisterDirect<AgentTimelineView, string>(nameof(TimelineDiagnosticSummary), o => o.TimelineDiagnosticSummary);
 
     public static readonly StyledProperty<Thickness> StreamPaddingProperty =
         AvaloniaProperty.Register<AgentTimelineView, Thickness>(nameof(StreamPadding), new Thickness(14, 10, 14, 12));
@@ -68,17 +116,37 @@ public partial class AgentTimelineView : UserControl
     static AgentTimelineView()
     {
         ItemsSourceProperty.Changed.AddClassHandler<AgentTimelineView>((v, e) => v.OnItemsSourceChanged(e.NewValue as IEnumerable));
+        RecentExpandedTurnCountProperty.Changed.AddClassHandler<AgentTimelineView>((v, _) => v.RebuildVisibleWindow(v.ItemsSource));
+        AutoCollapseHistoricalTurnsProperty.Changed.AddClassHandler<AgentTimelineView>((v, _) => v.RebuildVisibleWindow(v.ItemsSource));
+        SearchQueryProperty.Changed.AddClassHandler<AgentTimelineView>((v, e) => v.OnSearchQueryChanged(e.NewValue as string));
         WorkingDirectoryProperty.Changed.AddClassHandler<AgentTimelineView>((v, _) => v.SyncMarkdownImageBase());
         RemoteHostIdProperty.Changed.AddClassHandler<AgentTimelineView>((v, _) => v.SyncMarkdownImageBase());
     }
 
     private readonly ObservableCollection<object> _visibleItems = [];
+    private readonly List<TimelineTurn> _turns = [];
+    private readonly HashSet<object> _manuallyExpandedAnchors = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<INotifyPropertyChanged> _watchedActiveItems = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<object, int> _turnVisibleIndices = new(ReferenceEqualityComparer.Instance);
+    private readonly List<int> _searchMatchTurnIndices = [];
     private INotifyCollectionChanged? _subscribedSource;
-    private int _visibleLimit = DefaultVisibleItems;
-    private int _windowStartIndex;
+    private int _visibleTurnLimit = DefaultVisibleItems;
+    private int _visibleStartTurnIndex;
     private int _hiddenEarlierCount;
     private bool _hasHiddenEarlier;
     private string _hiddenEarlierLabel = "";
+    private bool _expandAllActive;
+    private int _totalTurnCount;
+    private int _collapsedTurnCount;
+    private int _expandedTurnCount;
+    private bool _showHistoricalTurnsBar;
+    private string _historicalTurnsSummaryText = "";
+    private bool _canExpandAllTurns;
+    private bool _canCollapseOlderTurns;
+    private bool _isSearchBarOpen;
+    private string _searchMatchSummary = "";
+    private string _timelineDiagnosticSummary = "";
+    private int _activeSearchMatchPos = -1;
     private bool _isAttached;
 
     private ScrollArea? _timelineScroller;
@@ -96,8 +164,26 @@ public partial class AgentTimelineView : UserControl
         AddHandler(TKCode.Arc.Markdown.LinkClickedEvent, OnMarkdownLinkClicked);
     }
 
-    /// <summary>Bounded tail slice of <see cref="ItemsSource"/> currently realized in the visual tree.</summary>
+    /// <summary>Bounded realized slice of <see cref="ItemsSource"/> currently rendered in the visual tree.</summary>
     public ObservableCollection<object> VisibleItems => _visibleItems;
+
+    public int RecentExpandedTurnCount
+    {
+        get => GetValue(RecentExpandedTurnCountProperty);
+        set => SetValue(RecentExpandedTurnCountProperty, value);
+    }
+
+    public bool AutoCollapseHistoricalTurns
+    {
+        get => GetValue(AutoCollapseHistoricalTurnsProperty);
+        set => SetValue(AutoCollapseHistoricalTurnsProperty, value);
+    }
+
+    public string? SearchQuery
+    {
+        get => GetValue(SearchQueryProperty);
+        set => SetValue(SearchQueryProperty, value);
+    }
 
     public bool HasHiddenEarlier
     {
@@ -111,10 +197,74 @@ public partial class AgentTimelineView : UserControl
         private set => SetAndRaise(HiddenEarlierLabelProperty, ref _hiddenEarlierLabel, value);
     }
 
+    public int TotalTurnCount
+    {
+        get => _totalTurnCount;
+        private set => SetAndRaise(TotalTurnCountProperty, ref _totalTurnCount, value);
+    }
+
+    public int CollapsedTurnCount
+    {
+        get => _collapsedTurnCount;
+        private set => SetAndRaise(CollapsedTurnCountProperty, ref _collapsedTurnCount, value);
+    }
+
+    public int ExpandedTurnCount
+    {
+        get => _expandedTurnCount;
+        private set => SetAndRaise(ExpandedTurnCountProperty, ref _expandedTurnCount, value);
+    }
+
+    public bool ShowHistoricalTurnsBar
+    {
+        get => _showHistoricalTurnsBar;
+        private set => SetAndRaise(ShowHistoricalTurnsBarProperty, ref _showHistoricalTurnsBar, value);
+    }
+
+    public string HistoricalTurnsSummaryText
+    {
+        get => _historicalTurnsSummaryText;
+        private set => SetAndRaise(HistoricalTurnsSummaryTextProperty, ref _historicalTurnsSummaryText, value);
+    }
+
+    public bool CanExpandAllTurns
+    {
+        get => _canExpandAllTurns;
+        private set => SetAndRaise(CanExpandAllTurnsProperty, ref _canExpandAllTurns, value);
+    }
+
+    public bool CanCollapseOlderTurns
+    {
+        get => _canCollapseOlderTurns;
+        private set => SetAndRaise(CanCollapseOlderTurnsProperty, ref _canCollapseOlderTurns, value);
+    }
+
+    public bool IsSearchBarOpen
+    {
+        get => _isSearchBarOpen;
+        set => SetAndRaise(IsSearchBarOpenProperty, ref _isSearchBarOpen, value);
+    }
+
+    public string SearchMatchSummary
+    {
+        get => _searchMatchSummary;
+        private set => SetAndRaise(SearchMatchSummaryProperty, ref _searchMatchSummary, value);
+    }
+
+    /// <summary>Lightweight diagnostic summary of total turns, expanded/collapsed counts, and realized visual items.</summary>
+    public string TimelineDiagnosticSummary
+    {
+        get => _timelineDiagnosticSummary;
+        private set => SetAndRaise(TimelineDiagnosticSummaryProperty, ref _timelineDiagnosticSummary, value);
+    }
+
     private void OnItemsSourceChanged(IEnumerable? next)
     {
         UnsubscribeSource();
-        _visibleLimit = DefaultVisibleItems;
+        ClearWatchedActiveItems();
+        _manuallyExpandedAnchors.Clear();
+        _expandAllActive = false;
+        _visibleTurnLimit = DefaultVisibleItems;
         RebuildVisibleWindow(next);
         if (_isAttached && next is INotifyCollectionChanged incc)
         {
@@ -129,57 +279,539 @@ public partial class AgentTimelineView : UserControl
         _subscribedSource = null;
     }
 
-    private void RebuildVisibleWindow(IEnumerable? source)
+    private void ClearWatchedActiveItems()
     {
-        if (source is null)
+        foreach (var item in _watchedActiveItems)
         {
-            _visibleItems.Clear();
-            _windowStartIndex = 0;
-            UpdateHiddenEarlier(0);
-            return;
+            item.PropertyChanged -= OnWatchedActiveItemPropertyChanged;
         }
-
-        if (source is IList list)
-        {
-            var total = list.Count;
-            var start = Math.Max(0, total - _visibleLimit);
-            var desiredCount = total - start;
-            _windowStartIndex = start;
-            ReconcileVisibleSlice(list, start, desiredCount);
-            UpdateHiddenEarlier(start);
-            return;
-        }
-
-        var snapshot = new List<object>();
-        foreach (var item in source)
-        {
-            if (item is not null) snapshot.Add(item);
-        }
-        var snapStart = Math.Max(0, snapshot.Count - _visibleLimit);
-        _windowStartIndex = snapStart;
-        ReconcileVisibleSlice(snapshot, snapStart, snapshot.Count - snapStart);
-        UpdateHiddenEarlier(snapStart);
+        _watchedActiveItems.Clear();
     }
 
-    private void ReconcileVisibleSlice(IList source, int start, int count)
+    private void SyncWatchedActiveItems(IEnumerable<INotifyPropertyChanged> activeItems)
     {
-        var shared = Math.Min(_visibleItems.Count, count);
-        for (var i = 0; i < shared; i++)
+        var desired = new HashSet<INotifyPropertyChanged>(activeItems, ReferenceEqualityComparer.Instance);
+        var toRemove = new List<INotifyPropertyChanged>();
+        foreach (var existing in _watchedActiveItems)
         {
-            var next = source[start + i]!;
-            if (!ReferenceEquals(_visibleItems[i], next))
+            if (!desired.Contains(existing))
             {
-                _visibleItems[i] = next;
+                existing.PropertyChanged -= OnWatchedActiveItemPropertyChanged;
+                toRemove.Add(existing);
             }
         }
-        while (_visibleItems.Count > count)
+        for (var i = 0; i < toRemove.Count; i++)
         {
-            _visibleItems.RemoveAt(_visibleItems.Count - 1);
+            _watchedActiveItems.Remove(toRemove[i]);
         }
-        for (var i = shared; i < count; i++)
+        foreach (var next in desired)
         {
-            _visibleItems.Add(source[start + i]!);
+            if (_watchedActiveItems.Add(next))
+            {
+                next.PropertyChanged += OnWatchedActiveItemPropertyChanged;
+            }
         }
+    }
+
+    private void OnWatchedActiveItemPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(AssistantTurnItem.IsStreaming)
+            or nameof(PermissionCardItem.IsResolved)
+            or nameof(QuestionCardItem.IsResolved)
+            or nameof(UrlElicitationCardItem.IsResolved)
+            or nameof(PlanApprovalCardItem.IsResolved))
+        {
+            RebuildVisibleWindow(ItemsSource);
+        }
+    }
+
+    private void RebuildVisibleWindow(IEnumerable? source)
+    {
+        _turns.Clear();
+        _turnVisibleIndices.Clear();
+
+        if (source is null)
+        {
+            ClearWatchedActiveItems();
+            _visibleItems.Clear();
+            _visibleStartTurnIndex = 0;
+            UpdateHiddenEarlier(0);
+            UpdateTurnStats(0, 0, 0, 0);
+            return;
+        }
+
+        var rawList = new List<object>();
+        if (source is IList list)
+        {
+            rawList.Capacity = list.Count;
+            for (var i = 0; i < list.Count; i++)
+            {
+                if (list[i] is { } item) rawList.Add(item);
+            }
+        }
+        else
+        {
+            foreach (var item in source)
+            {
+                if (item is not null) rawList.Add(item);
+            }
+        }
+
+        var passThroughItems = new List<object>();
+        var activeWatchTargets = new List<INotifyPropertyChanged>();
+        BuildTurns(rawList, _turns, passThroughItems, activeWatchTargets);
+        SyncWatchedActiveItems(activeWatchTargets);
+
+        // If the source holds non-AgentTimelineItem objects (e.g. standalone MarkdownBlockViewModel), render them directly.
+        if (_turns.Count == 0 && passThroughItems.Count > 0)
+        {
+            var start = Math.Max(0, passThroughItems.Count - _visibleTurnLimit);
+            _visibleStartTurnIndex = 0;
+            ReconcileVisibleItems(passThroughItems.GetRange(start, passThroughItems.Count - start));
+            UpdateHiddenEarlier(start);
+            UpdateTurnStats(0, 0, 0, rawList.Count);
+            return;
+        }
+
+        var recentKeep = Math.Max(0, RecentExpandedTurnCount);
+        var collapseEnabled = AutoCollapseHistoricalTurns;
+
+        // Identify which completed turns fall within the recent expanded window (counted from the tail).
+        var completedKept = 0;
+        var isRecentOrActive = new bool[_turns.Count];
+        for (var i = _turns.Count - 1; i >= 0; i--)
+        {
+            if (!_turns[i].IsCompleted)
+            {
+                isRecentOrActive[i] = true;
+            }
+            else if (!collapseEnabled || completedKept < recentKeep)
+            {
+                isRecentOrActive[i] = true;
+                completedKept++;
+            }
+        }
+
+        var startTurn = Math.Max(0, _turns.Count - Math.Max(1, _visibleTurnLimit));
+        _visibleStartTurnIndex = startTurn;
+        var hiddenItemsCount = 0;
+        for (var i = 0; i < startTurn; i++)
+        {
+            hiddenItemsCount += _turns[i].Items.Count;
+        }
+
+        var desired = new List<object>(Math.Max(16, (_turns.Count - startTurn) * 2));
+        var collapsedCount = 0;
+        var expandedCount = 0;
+
+        for (var i = 0; i < _turns.Count; i++)
+        {
+            var turn = _turns[i];
+            var isHistorical = !isRecentOrActive[i];
+            var isManuallyExpanded = _expandAllActive || _manuallyExpandedAnchors.Contains(turn.AnchorItem);
+            var shouldCollapse = isHistorical && !isManuallyExpanded;
+
+            if (shouldCollapse)
+            {
+                collapsedCount++;
+                for (var j = 0; j < turn.Items.Count; j++)
+                {
+                    if (turn.Items[j] is AssistantTurnItem a)
+                    {
+                        a.FreezeForHistory();
+                    }
+                }
+            }
+            else
+            {
+                expandedCount++;
+            }
+
+            if (i < startTurn) continue;
+
+            if (shouldCollapse)
+            {
+                _turnVisibleIndices[turn.AnchorItem] = desired.Count;
+                desired.Add(new CollapsedTurnItem(
+                    turn.TurnIndex,
+                    turn.Items,
+                    turn.UserTurn,
+                    turn.AssistantTurn,
+                    OnCollapsedTurnExpandRequested));
+            }
+            else
+            {
+                _turnVisibleIndices[turn.AnchorItem] = desired.Count;
+                if (isHistorical)
+                {
+                    var snippet = turn.UserTurn?.DisplayText is { Length: > 0 } ut
+                        ? ToolCallItemViewModel.ToSingleLine(ut) ?? ""
+                        : ToolCallItemViewModel.ToSingleLine(turn.AssistantTurn?.MarkdownText) ?? "";
+                    if (snippet.Length > 64) snippet = string.Concat(snippet.AsSpan(0, 63), "…");
+                    var anchor = turn.AnchorItem;
+                    desired.Add(new ExpandedTurnBannerItem(turn.TurnIndex, snippet, () => CollapseTurnByAnchor(anchor)));
+                }
+                for (var j = 0; j < turn.Items.Count; j++)
+                {
+                    desired.Add(turn.Items[j]);
+                }
+            }
+        }
+
+        ReconcileVisibleItems(desired);
+        UpdateHiddenEarlier(hiddenItemsCount);
+        UpdateTurnStats(_turns.Count, collapsedCount, expandedCount, rawList.Count);
+    }
+
+    private static void BuildTurns(
+        List<object> rawList,
+        List<TimelineTurn> turns,
+        List<object> passThroughItems,
+        List<INotifyPropertyChanged> watchTargets)
+    {
+        List<AgentTimelineItem>? currentItems = null;
+        UserTurnItem? currentUser = null;
+        AssistantTurnItem? currentAssistant = null;
+
+        void FlushTurn()
+        {
+            if (currentItems is null || currentItems.Count == 0) return;
+            var hasAssistant = false;
+            var isCompleted = true;
+            for (var i = 0; i < currentItems.Count; i++)
+            {
+                switch (currentItems[i])
+                {
+                    case AssistantTurnItem a:
+                        hasAssistant = true;
+                        if (a.IsStreaming)
+                        {
+                            isCompleted = false;
+                            watchTargets.Add(a);
+                        }
+                        break;
+                    case PermissionCardItem p when !p.IsResolved:
+                        isCompleted = false;
+                        watchTargets.Add(p);
+                        break;
+                    case QuestionCardItem q when !q.IsResolved:
+                        isCompleted = false;
+                        watchTargets.Add(q);
+                        break;
+                    case UrlElicitationCardItem u when !u.IsResolved:
+                        isCompleted = false;
+                        watchTargets.Add(u);
+                        break;
+                    case PlanApprovalCardItem pl when !pl.IsResolved:
+                        isCompleted = false;
+                        watchTargets.Add(pl);
+                        break;
+                }
+            }
+            if (!hasAssistant) isCompleted = false;
+
+            turns.Add(new TimelineTurn(
+                turns.Count,
+                currentItems[0],
+                currentItems,
+                currentUser,
+                currentAssistant,
+                isCompleted));
+            currentItems = null;
+            currentUser = null;
+            currentAssistant = null;
+        }
+
+        for (var i = 0; i < rawList.Count; i++)
+        {
+            if (rawList[i] is not AgentTimelineItem item)
+            {
+                passThroughItems.Add(rawList[i]);
+                continue;
+            }
+
+            if (item is UserTurnItem user)
+            {
+                FlushTurn();
+                currentItems = [user];
+                currentUser = user;
+                currentAssistant = null;
+                continue;
+            }
+
+            currentItems ??= [];
+            currentItems.Add(item);
+            if (item is AssistantTurnItem assistant)
+            {
+                currentAssistant ??= assistant;
+            }
+        }
+        FlushTurn();
+    }
+
+    private void ReconcileVisibleItems(List<object> desired)
+    {
+        // Match unchanged prefix and suffix first so collapsing an older turn (2 items -> 1 item) or expanding one
+        // removes/inserts only the affected turn without shifting and tearing down all recent expanded turns' visuals
+        // and re-parsing their Markdown blocks.
+        var oldCount = _visibleItems.Count;
+        var newCount = desired.Count;
+
+        var prefix = 0;
+        var minCount = Math.Min(oldCount, newCount);
+        while (prefix < minCount && AreVisibleItemsEquivalent(_visibleItems[prefix], desired[prefix]))
+        {
+            prefix++;
+        }
+
+        var oldEnd = oldCount;
+        var newEnd = newCount;
+        while (oldEnd > prefix && newEnd > prefix && AreVisibleItemsEquivalent(_visibleItems[oldEnd - 1], desired[newEnd - 1]))
+        {
+            oldEnd--;
+            newEnd--;
+        }
+
+        // Reconcile only the changed middle slice [prefix..oldEnd) -> [prefix..newEnd).
+        var oldMid = oldEnd - prefix;
+        var newMid = newEnd - prefix;
+        var overlap = Math.Min(oldMid, newMid);
+        for (var i = 0; i < overlap; i++)
+        {
+            var idx = prefix + i;
+            if (!AreVisibleItemsEquivalent(_visibleItems[idx], desired[idx]))
+            {
+                _visibleItems[idx] = desired[idx];
+            }
+        }
+        if (oldMid > newMid)
+        {
+            for (var i = oldMid - 1; i >= newMid; i--)
+            {
+                _visibleItems.RemoveAt(prefix + i);
+            }
+        }
+        else if (newMid > oldMid)
+        {
+            for (var i = oldMid; i < newMid; i++)
+            {
+                _visibleItems.Insert(prefix + i, desired[prefix + i]);
+            }
+        }
+    }
+
+    private static bool AreVisibleItemsEquivalent(object cur, object next)
+    {
+        if (ReferenceEquals(cur, next)) return true;
+        return cur is CollapsedTurnItem c1
+            && next is CollapsedTurnItem c2
+            && c1.TurnIndex == c2.TurnIndex
+            && ReferenceEquals(c1.UserTurn, c2.UserTurn)
+            && ReferenceEquals(c1.AssistantTurn, c2.AssistantTurn)
+            && c1.ToolCallCount == c2.ToolCallCount
+            && c1.DurationText == c2.DurationText
+            && c1.StatusLabel == c2.StatusLabel
+            && c1.PromptSnippet == c2.PromptSnippet;
+    }
+
+    private void UpdateTurnStats(int totalTurns, int collapsedTurns, int expandedTurns, int rawCount)
+    {
+        TotalTurnCount = totalTurns;
+        CollapsedTurnCount = collapsedTurns;
+        ExpandedTurnCount = expandedTurns;
+        CanExpandAllTurns = collapsedTurns > 0;
+        CanCollapseOlderTurns = _expandAllActive || _manuallyExpandedAnchors.Count > 0;
+        ShowHistoricalTurnsBar = collapsedTurns > 0 || CanCollapseOlderTurns;
+        HistoricalTurnsSummaryText = collapsedTurns > 0
+            ? PluginText.Get(
+                $"已折叠 {collapsedTurns} 轮历史对话 · 展开 {expandedTurns} 轮",
+                $"{collapsedTurns} older turns collapsed · {expandedTurns} expanded")
+            : CanCollapseOlderTurns
+                ? PluginText.Get(
+                    $"已展开全部 {totalTurns} 轮对话",
+                    $"All {totalTurns} turns expanded")
+                : "";
+        TimelineDiagnosticSummary =
+            $"turns={totalTurns} (expanded={expandedTurns}, collapsed={collapsedTurns}), visibleItems={_visibleItems.Count}, rawItems={rawCount}, recentWindow={Math.Max(0, RecentExpandedTurnCount)}";
+    }
+
+    private void OnCollapsedTurnExpandRequested(CollapsedTurnItem item)
+    {
+        ExpandTurn(item.TurnIndex);
+    }
+
+    private void CollapseTurnByAnchor(object anchor)
+    {
+        _expandAllActive = false;
+        _manuallyExpandedAnchors.Remove(anchor);
+        RebuildVisibleWindow(ItemsSource);
+    }
+
+    /// <summary>Programmatically expands a collapsed historical turn by its 0-based turn index.</summary>
+    public bool ExpandTurn(int turnIndex)
+    {
+        if (turnIndex < 0 || turnIndex >= _turns.Count) return false;
+        var turn = _turns[turnIndex];
+        var changed = _manuallyExpandedAnchors.Add(turn.AnchorItem);
+        if (turnIndex < _visibleStartTurnIndex)
+        {
+            _visibleTurnLimit = Math.Max(_visibleTurnLimit, _turns.Count - turnIndex);
+            changed = true;
+        }
+        if (changed) RebuildVisibleWindow(ItemsSource);
+        return true;
+    }
+
+    /// <summary>Programmatically collapses a historical turn back into its summary header.</summary>
+    public bool CollapseTurn(int turnIndex)
+    {
+        if (turnIndex < 0 || turnIndex >= _turns.Count) return false;
+        var turn = _turns[turnIndex];
+        var changed = _manuallyExpandedAnchors.Remove(turn.AnchorItem);
+        if (_expandAllActive)
+        {
+            _expandAllActive = false;
+            changed = true;
+        }
+        if (changed) RebuildVisibleWindow(ItemsSource);
+        return true;
+    }
+
+    /// <summary>Expands all collapsed historical turns in the timeline.</summary>
+    public void ExpandAllTurns()
+    {
+        if (_turns.Count == 0) return;
+        _expandAllActive = true;
+        _visibleTurnLimit = Math.Max(_visibleTurnLimit, _turns.Count);
+        RebuildVisibleWindow(ItemsSource);
+    }
+
+    /// <summary>Re-collapses all historical turns older than <see cref="RecentExpandedTurnCount"/>.</summary>
+    public void CollapseOlderTurns()
+    {
+        _expandAllActive = false;
+        _manuallyExpandedAnchors.Clear();
+        RebuildVisibleWindow(ItemsSource);
+    }
+
+    /// <summary>
+    /// Ensures the specified 0-based turn is in the visible window, expands it if collapsed, and scrolls it into view.
+    /// </summary>
+    public int JumpToTurn(int turnIndex)
+    {
+        if (turnIndex < 0 || turnIndex >= _turns.Count) return -1;
+        IsPinnedToBottom = false;
+        ExpandTurn(turnIndex);
+        var anchor = _turns[turnIndex].AnchorItem;
+        if (_turnVisibleIndices.TryGetValue(anchor, out var visibleIndex) && visibleIndex >= 0 && visibleIndex < _visibleItems.Count)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (visibleIndex < _visibleItems.Count && TimelineList.ContainerFromIndex(visibleIndex) is Control container)
+                {
+                    container.BringIntoView();
+                }
+            }, DispatcherPriority.Loaded);
+        }
+        return turnIndex;
+    }
+
+    /// <summary>
+    /// Searches all turns in <see cref="ItemsSource"/> (including collapsed/off-window turns) for <paramref name="query"/>.
+    /// When <paramref name="expandMatches"/> is true, matching collapsed turns are expanded and the first match is jumped to.
+    /// </summary>
+    public IReadOnlyList<int> SearchTurns(string? query, bool expandMatches = false)
+    {
+        _searchMatchTurnIndices.Clear();
+        _activeSearchMatchPos = -1;
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            SearchMatchSummary = "";
+            return [];
+        }
+
+        var trimmed = query.Trim();
+        for (var i = 0; i < _turns.Count; i++)
+        {
+            if (TurnMatchesQuery(_turns[i], trimmed))
+            {
+                _searchMatchTurnIndices.Add(i);
+            }
+        }
+
+        if (_searchMatchTurnIndices.Count == 0)
+        {
+            SearchMatchSummary = PluginText.Get("无匹配", "0 matches");
+            return [];
+        }
+
+        _activeSearchMatchPos = 0;
+        SearchMatchSummary = $"1 / {_searchMatchTurnIndices.Count}";
+        if (expandMatches)
+        {
+            var minTurn = _searchMatchTurnIndices[0];
+            foreach (var idx in _searchMatchTurnIndices)
+            {
+                _manuallyExpandedAnchors.Add(_turns[idx].AnchorItem);
+            }
+            if (minTurn < _visibleStartTurnIndex)
+            {
+                _visibleTurnLimit = Math.Max(_visibleTurnLimit, _turns.Count - minTurn);
+            }
+            RebuildVisibleWindow(ItemsSource);
+            JumpToTurn(_searchMatchTurnIndices[0]);
+        }
+        return _searchMatchTurnIndices.ToArray();
+    }
+
+    private static bool TurnMatchesQuery(TimelineTurn turn, string query)
+    {
+        if (turn.UserTurn is { } u && u.DisplayText.Contains(query, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        for (var i = 0; i < turn.Items.Count; i++)
+        {
+            if (turn.Items[i] is AssistantTurnItem a)
+            {
+                if (a.MarkdownText.Contains(query, StringComparison.OrdinalIgnoreCase)) return true;
+                for (var t = 0; t < a.ToolCalls.Count; t++)
+                {
+                    var tool = a.ToolCalls[t];
+                    if (tool.DisplayTitle.Contains(query, StringComparison.OrdinalIgnoreCase)
+                        || (tool.PrimaryPath?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false)
+                        || (tool.CommandText?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private void OnSearchQueryChanged(string? query)
+    {
+        SearchTurns(query, expandMatches: !string.IsNullOrWhiteSpace(query));
+    }
+
+    private void OnExpandAllTurnsClick(object? sender, RoutedEventArgs e) => ExpandAllTurns();
+    private void OnCollapseOlderTurnsClick(object? sender, RoutedEventArgs e) => CollapseOlderTurns();
+    private void OnToggleSearchClick(object? sender, RoutedEventArgs e)
+    {
+        IsSearchBarOpen = !IsSearchBarOpen;
+        if (!IsSearchBarOpen)
+        {
+            SearchQuery = null;
+        }
+    }
+
+    private void OnNextSearchMatchClick(object? sender, RoutedEventArgs e)
+    {
+        if (_searchMatchTurnIndices.Count == 0) return;
+        _activeSearchMatchPos = (_activeSearchMatchPos + 1) % _searchMatchTurnIndices.Count;
+        SearchMatchSummary = $"{_activeSearchMatchPos + 1} / {_searchMatchTurnIndices.Count}";
+        JumpToTurn(_searchMatchTurnIndices[_activeSearchMatchPos]);
     }
 
     private void OnSourceCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
@@ -190,29 +822,21 @@ public partial class AgentTimelineView : UserControl
             return;
         }
 
-        // Fast path: appending new live turns at the tail of the timeline (99% of streaming updates).
+        // Fast path: appending an active streaming turn item at the tail without altering completed historical turns.
         if (e.Action == NotifyCollectionChangedAction.Add
-            && e.NewItems is { Count: > 0 } added
-            && e.NewStartingIndex == _windowStartIndex + _visibleItems.Count)
+            && e.NewItems is { Count: 1 } added
+            && e.NewStartingIndex == list.Count - 1
+            && _turns.Count > 0)
         {
-            for (var i = 0; i < added.Count; i++)
+            if (added[0] is AssistantTurnItem { IsStreaming: true } streamingAssistant
+                && !_turns[^1].IsCompleted)
             {
-                if (added[i] is { } item) _visibleItems.Add(item);
+                _turns[^1].Items.Add(streamingAssistant);
+                _visibleItems.Add(streamingAssistant);
+                SyncWatchedActiveItems(_watchedActiveItems.Append(streamingAssistant));
+                UpdateTurnStats(_turns.Count, _collapsedTurnCount, _expandedTurnCount, list.Count);
+                return;
             }
-
-            // While pinned at the bottom, trim old off-screen head items in batches once past hysteresis
-            // so a 200-turn live session stays bounded without churning on every single turn.
-            if (IsPinnedToBottom && _visibleItems.Count > _visibleLimit + AutoTrimHysteresis)
-            {
-                var drop = _visibleItems.Count - _visibleLimit;
-                for (var i = 0; i < drop; i++)
-                {
-                    _visibleItems.RemoveAt(0);
-                }
-                _windowStartIndex += drop;
-                UpdateHiddenEarlier(_windowStartIndex);
-            }
-            return;
         }
 
         RebuildVisibleWindow(list);
@@ -220,20 +844,13 @@ public partial class AgentTimelineView : UserControl
 
     private void OnLoadEarlierClick(object? sender, RoutedEventArgs e)
     {
-        if (ItemsSource is not IList list || _windowStartIndex <= 0) return;
+        if (ItemsSource is not IList || _visibleStartTurnIndex <= 0) return;
 
         var prevExtentY = _timelineScroller?.Extent.Height ?? 0;
         var prevOffsetY = _timelineScroller?.Offset.Y ?? 0;
 
-        var nextStart = Math.Max(0, _windowStartIndex - ExpandWindowStep);
-        var addedCount = _windowStartIndex - nextStart;
-        _visibleLimit += addedCount;
-        for (var i = 0; i < addedCount; i++)
-        {
-            _visibleItems.Insert(i, list[nextStart + i]!);
-        }
-        _windowStartIndex = nextStart;
-        UpdateHiddenEarlier(nextStart);
+        _visibleTurnLimit += ExpandWindowStep;
+        RebuildVisibleWindow(ItemsSource);
 
         // Preserve reading position after prepending earlier turns above the current viewport.
         if (_timelineScroller is { } scroller)
@@ -439,6 +1056,7 @@ public partial class AgentTimelineView : UserControl
         _isAttached = false;
         _pointerPressedInTimeline = false;
         UnsubscribeSource();
+        ClearWatchedActiveItems();
         _topLevel?.RemoveHandler(PointerReleasedEvent, OnTopLevelPointerReleased);
         _topLevel = null;
     }

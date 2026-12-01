@@ -167,6 +167,7 @@ internal static partial class WindowsImeGuard
             {
                 return null;
             }
+            Services.CrashBreadcrumbs.Record("ime:commit", $"bytes={byteCount}");
 
             var charCount = byteCount / sizeof(char);
             if (charCount <= 0)

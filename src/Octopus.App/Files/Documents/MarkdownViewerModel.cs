@@ -45,8 +45,8 @@ public sealed partial class MarkdownViewerModel : FileViewerModel
     public const string PreviewMode = "preview";
     public const string SourceMode = "source";
 
-    /// <summary>Below this many characters the unsaved state follows every keystroke exactly; above it, after a pause.</summary>
-    private const int ExactDirtyLimit = 64_000;
+    /// <summary>Below this many characters the unsaved state follows every keystroke exactly; above it, after a brief pause.</summary>
+    private const int ExactDirtyLimit = 4_096;
 
     private int _version;
     private int _dirtyVersion;
@@ -334,21 +334,36 @@ public sealed partial class MarkdownViewerModel : FileViewerModel
 
     // ---- loading ------------------------------------------------------------------------------------------------
 
+    private readonly record struct PreparedRead(FileRead Read, byte[]? Hash, bool IsUtf8, MarkdownFileText Document);
+
+    private static PreparedRead ReadAndPrepare(string path)
+    {
+        var read = FileReader.Read(path, MaxBytes);
+        if (read.Problem is not null || read.Bytes is not { } bytes)
+        {
+            return new PreparedRead(read, null, false, MarkdownFileText.Empty);
+        }
+        var hash = SHA256.HashData(bytes);
+        var utf8 = MarkdownFileText.TryDecode(bytes, out var document);
+        if (!utf8) document = MarkdownFileText.Empty with { Text = Encoding.UTF8.GetString(bytes) };
+        return new PreparedRead(read, hash, utf8, document);
+    }
+
     public override async Task LoadAsync()
     {
         var version = ++_version;
-        var read = await Task.Run(() => FileReader.Read(Path, MaxBytes));
+        var prepared = await Task.Run(() => ReadAndPrepare(Path));
         if (version != _version || Disposed) return;
-        Apply(read);
+        Apply(prepared);
     }
 
     /// <summary>The file changed on disk: its own write is ignored, a change over unsaved edits waits for a decision, any other is loaded.</summary>
     public override async Task OnFileChangedAsync()
     {
-        var read = await Task.Run(() => FileReader.Read(Path, MaxBytes));
+        var prepared = await Task.Run(() => ReadAndPrepare(Path));
         if (Disposed) return;
-        if (read.Bytes is { } bytes && bytes.Length == _diskLength && _diskHash is { } known
-            && CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes), known))
+        if (prepared.Read.Bytes is { } bytes && bytes.Length == _diskLength && _diskHash is { } known && prepared.Hash is { } hash
+            && CryptographicOperations.FixedTimeEquals(hash, known))
         {
             return;
         }
@@ -356,21 +371,35 @@ public sealed partial class MarkdownViewerModel : FileViewerModel
         if (!HasUnsavedChanges)
         {
             _version++;
-            Apply(read);
+            Apply(prepared);
             return;
         }
-        _pendingDisk = read;
+        _pendingDisk = prepared.Read;
         SetBanner(MarkdownBanner.DiskChanged, "");
     }
 
     /// <summary>Takes a read of the file as the new truth: text, verdict on editing, what the view shows. Edits are gone.</summary>
     private void Apply(FileRead read)
     {
+        byte[]? hash = null;
+        var utf8 = false;
+        var document = MarkdownFileText.Empty;
+        if (read.Problem is null && read.Bytes is { } bytes)
+        {
+            hash = SHA256.HashData(bytes);
+            utf8 = MarkdownFileText.TryDecode(bytes, out document);
+            if (!utf8) document = MarkdownFileText.Empty with { Text = Encoding.UTF8.GetString(bytes) };
+        }
+        Apply(new PreparedRead(read, hash, utf8, document));
+    }
+
+    private void Apply(PreparedRead prepared)
+    {
         // The views are fed once the verdict on editing is in: the preview of a file that opens in the editor gets nothing.
         _applying = true;
         try
         {
-            ApplyRead(read);
+            ApplyRead(prepared);
         }
         finally
         {
@@ -379,8 +408,9 @@ public sealed partial class MarkdownViewerModel : FileViewerModel
         }
     }
 
-    private void ApplyRead(FileRead read)
+    private void ApplyRead(PreparedRead prepared)
     {
+        var read = prepared.Read;
         _pendingDisk = null;
         _saveConfirmed = false;
         _sourceDirty = false;
@@ -402,19 +432,27 @@ public sealed partial class MarkdownViewerModel : FileViewerModel
         }
         Notice = null;
         var bytes = read.Bytes!;
-        _diskHash = SHA256.HashData(bytes);
+        _diskHash = prepared.Hash;
         _diskLength = bytes.Length;
         FileSize = bytes.Length;
-        var utf8 = MarkdownFileText.TryDecode(bytes, out var document);
+        var utf8 = prepared.IsUtf8;
         _isUtf8 = utf8;
         OnPropertyChanged(nameof(CanEditSource));
         OnPropertyChanged(nameof(IsSourceReadOnly));
-        if (!utf8) document = MarkdownFileText.Empty with { Text = Encoding.UTF8.GetString(bytes) };
+        var document = prepared.Document;
         _document = document;
         Text = document.Text;
         CanEdit = utf8 && bytes.Length <= MaxEditBytes && !Context.IsReadOnly;
-        Fidelity = CanEdit ? MarkdownFidelity.Assess(document.Text) : null;
-        _assessedText = document.Text;
+        if (!CanEdit)
+        {
+            Fidelity = null;
+            _assessedText = document.Text;
+        }
+        else if (Fidelity is null || !string.Equals(_assessedText, document.Text, StringComparison.Ordinal))
+        {
+            Fidelity = MarkdownFidelity.Assess(document.Text);
+            _assessedText = document.Text;
+        }
         IsEditing = CanEdit && (_forcedEdit || Fidelity is { HasLoss: false });
         NotifyEditableState();
         if (!CanEdit)
@@ -468,7 +506,7 @@ public sealed partial class MarkdownViewerModel : FileViewerModel
         // A large document is not exported at every keystroke: it counts as edited now and is compared after a pause.
         IsDirty = true;
         var version = ++_dirtyVersion;
-        _ = Task.Delay(400).ContinueWith(_ => UiContext.Run(() => { if (version == _dirtyVersion && !Disposed) UpdateDirty(); }), TaskScheduler.Default);
+        _ = Task.Delay(150).ContinueWith(_ => UiContext.Run(() => { if (version == _dirtyVersion && !Disposed) UpdateDirty(); }), TaskScheduler.Default);
     }
 
     private void UpdateDirty()

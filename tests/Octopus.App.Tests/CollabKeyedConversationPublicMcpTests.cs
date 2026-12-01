@@ -237,6 +237,17 @@ public sealed class CollabKeyedConversationPublicMcpTests
         Assert.Equal(unkeyedTaskBefore, TaskSnapshot(coordinator, unkeyedPair.Parent.Id, unkeyedTaskId));
         Assert.Equal(keyedTaskBefore, TaskSnapshot(coordinator, keyedPair.Parent.Id, keyedTaskId));
 
+        var inboxRpc = await mcp.CallToolAsync(
+            keyedPair.ParentToken,
+            "await_events",
+            new JsonObject { ["after_seq"] = 0 },
+            ct).ConfigureAwait(false);
+        var inbox = ToolBody(inboxRpc);
+        var exposed = Assert.Single(
+            inbox["events"]!.AsArray(),
+            e => e!["event_id"]!.GetValue<string>() == keyed["event_id"]!.GetValue<string>());
+        Assert.False(exposed!["payload"]!.AsObject().ContainsKey("pure_conversation"));
+
         var messagesBeforeReplay = coordinator.FindThread(keyedThreadId)!.Messages.Count;
         var wakesBeforeReplay = keyedPair.ParentBridge.DeliveredPrompts.Count;
         var replay = await ReplyOverMcpAsync(mcp, keyedPair, keyedThreadId, message, "conversation-active-1", ct);

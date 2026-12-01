@@ -1,4 +1,6 @@
 using Avalonia;
+using Avalonia.Automation;
+using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
@@ -54,10 +56,22 @@ public partial class ProjectRailView : UserControl
     private readonly TransformGroup _drawerTransform;
     private readonly ScaleTransform _drawerScale;
     private readonly TranslateTransform _drawerTranslate;
+    private readonly TranslateTransform _activePillTranslate = new(0, 0);
+    private MotionValue<double>? _activePillY;
+    private bool _activePillPlaced;
+    private bool _isPillGliding;
+    private int _pillGeneration;
+    private double _activePillTargetY;
+    private string? _lastActiveSelectionKey;
+    private bool _pillSyncPending;
+    private string? _pendingFocusProjectId;
+    private string? _pendingFocusGroupId;
+    private string _lastAnnouncement = "";
 
     public ProjectRailView()
     {
         InitializeComponent();
+        ActiveProjectPill.RenderTransform = _activePillTranslate;
         _drawerScale = new ScaleTransform(1, 1);
         _drawerTranslate = new TranslateTransform(0, 0);
         _drawerTransform = new TransformGroup { Children = [_drawerScale, _drawerTranslate] };
@@ -68,6 +82,7 @@ public partial class ProjectRailView : UserControl
         OverflowDockHost.PointerExited += OnOverflowPointerExited;
         OverflowDockHost.AddHandler(PointerPressedEvent, OnOverflowPointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
         ArcLanguage.Changed += OnLanguageChanged;
+        RailEntriesHost.SizeChanged += OnRailHostSizeChanged;
         // Squares and folders are buttons that take the press themselves: listen on the way down.
         AddHandler(PointerPressedEvent, OnPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
         AddHandler(PointerMovedEvent, OnMoved, RoutingStrategies.Tunnel, handledEventsToo: true);
@@ -76,6 +91,7 @@ public partial class ProjectRailView : UserControl
         AddHandler(DragDrop.DragOverEvent, OnDragOver);
         AddHandler(DragDrop.DragLeaveEvent, (_, _) => Mark(null, DropMark.None));
         AddHandler(DragDrop.DropEvent, OnDrop);
+        AddHandler(KeyDownEvent, OnRailKeyDown, RoutingStrategies.Tunnel);
     }
 
     private ProjectRailViewModel? Model => DataContext as ProjectRailViewModel;
@@ -87,6 +103,10 @@ public partial class ProjectRailView : UserControl
         _overflowOpenness = new MotionValue<double>(this, open ? 1 : 0, MotionVectors.Double);
         _overflowOpenness.Changed += ApplyOverflowFrame;
         RestOverflow(open);
+        _activePillY = new MotionValue<double>(this, 0, MotionVectors.Double);
+        _activePillY.Changed += y => _activePillTranslate.Y = y;
+        _activePillPlaced = false;
+        SchedulePillSync(animate: false);
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
@@ -97,21 +117,36 @@ public partial class ProjectRailView : UserControl
         _overflowOpenness?.Dispose();
         _overflowOpenness = null;
         RestOverflow(_boundModel?.IsOverflowOpen == true);
+        _pillGeneration++;
+        _isPillGliding = false;
+        _activePillY?.Dispose();
+        _activePillY = null;
+        _activePillPlaced = false;
+        ActiveProjectPill.IsVisible = false;
     }
 
     protected override void OnDataContextChanged(EventArgs e)
     {
         base.OnDataContextChanged(e);
         _boundModel?.PropertyChanged -= OnModelPropertyChanged;
+        _boundModel?.AccessibilityAnnouncementRequested -= OnAccessibilityAnnouncementRequested;
+        _boundModel?.ActiveSelectionChanged -= OnActiveSelectionChanged;
+        _boundModel?.Entries.CollectionChanged -= OnEntriesCollectionChanged;
         _boundDevices?.Changed -= OnDevicesChanged;
         _boundDevices = null;
         _boundModel = Model;
         if (_boundModel is not null)
         {
             _boundModel.PropertyChanged += OnModelPropertyChanged;
+            _boundModel.AccessibilityAnnouncementRequested += OnAccessibilityAnnouncementRequested;
+            _boundModel.ActiveSelectionChanged += OnActiveSelectionChanged;
+            _boundModel.Entries.CollectionChanged += OnEntriesCollectionChanged;
+            _lastAnnouncement = _boundModel.LiveAnnouncement;
             AttachMarketplaceMenus();
             _overflowOpenness?.Jump(_boundModel.IsOverflowOpen ? 1 : 0);
             RestOverflow(_boundModel.IsOverflowOpen);
+            _activePillPlaced = false;
+            SchedulePillSync(animate: false);
         }
         _boundDevices = Model?.Devices;
         if (_boundDevices is not null)
@@ -119,6 +154,113 @@ public partial class ProjectRailView : UserControl
             _boundDevices.Changed += OnDevicesChanged;
             AttachDeviceMenu();
         }
+    }
+
+    private void OnActiveSelectionChanged(object? sender, EventArgs e) => SchedulePillSync(animate: true);
+
+    private void OnEntriesCollectionChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e) =>
+        SchedulePillSync(animate: false);
+
+    private void OnRailHostSizeChanged(object? sender, SizeChangedEventArgs e)
+    {
+        if (!this.IsAttachedToVisualTree()) return;
+        SyncActivePill(animate: false);
+    }
+
+    private void SchedulePillSync(bool animate)
+    {
+        if (animate)
+        {
+            SyncActivePill(animate: true);
+            return;
+        }
+        if (_pillSyncPending) return;
+        _pillSyncPending = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            _pillSyncPending = false;
+            SyncActivePill(animate: false);
+        }, DispatcherPriority.Loaded);
+    }
+
+    private void SyncActivePill(bool animate)
+    {
+        if (!this.IsAttachedToVisualTree() || _activePillY is not { } pillY)
+        {
+            return;
+        }
+
+        var target = FindActivePillTarget();
+        if (target is null)
+        {
+            ActiveProjectPill.IsVisible = false;
+            _activePillPlaced = false;
+            _lastActiveSelectionKey = null;
+            return;
+        }
+
+        var (control, key) = target.Value;
+        if (control.Bounds.Height <= 0 || control.TranslatePoint(default, RailEntriesHost) is not { } origin)
+        {
+            return;
+        }
+
+        var targetY = origin.Y + (control.Bounds.Height - ActiveProjectPill.Height) / 2.0;
+        var keyChanged = !string.Equals(_lastActiveSelectionKey, key, StringComparison.Ordinal);
+        _lastActiveSelectionKey = key;
+        ActiveProjectPill.IsVisible = true;
+
+        var shouldGlide = (animate || keyChanged)
+            && _activePillPlaced
+            && Math.Abs(targetY - _activePillTargetY) > 0.5
+            && ArcMotion.GetEffectiveLevel(this) == ArcMotionLevel.Full;
+
+        _activePillTargetY = targetY;
+        if (shouldGlide)
+        {
+            GlidePillTo(pillY, targetY);
+        }
+        else if (!_activePillPlaced || (Math.Abs(pillY.Value - targetY) > 0.5 && !_isPillGliding))
+        {
+            _pillGeneration++;
+            _isPillGliding = false;
+            pillY.Jump(targetY);
+        }
+        _activePillPlaced = true;
+    }
+
+    private async void GlidePillTo(MotionValue<double> pillY, double targetY)
+    {
+        var generation = ++_pillGeneration;
+        _isPillGliding = true;
+        var arrived = await pillY.AnimateTo(targetY, MotionSpec.Spring(ProjectSwitchMotion.SwitchSpring));
+        if (arrived && generation == _pillGeneration)
+        {
+            _isPillGliding = false;
+        }
+    }
+
+    private (Control Control, string Key)? FindActivePillTarget()
+    {
+        foreach (var chipView in RailEntriesHost.GetVisualDescendants().OfType<ProjectChipView>())
+        {
+            if (chipView.DataContext is ProjectChipViewModel { IsCurrent: true } chip && chipView.IsEffectivelyVisible)
+            {
+                return (chipView, "chip:" + chip.Id);
+            }
+        }
+        foreach (var groupView in RailEntriesHost.GetVisualDescendants().OfType<ProjectGroupView>())
+        {
+            if (groupView.DataContext is ProjectGroupViewModel { HasCurrent: true } group && groupView.IsEffectivelyVisible)
+            {
+                var folder = groupView.FindControl<Grid>("Folder") ?? (Control)groupView;
+                if (folder.IsEffectivelyVisible)
+                {
+                    return (folder, "group:" + group.Id);
+                }
+            }
+        }
+        return null;
     }
 
     private void OnLanguageChanged(object? sender, LanguageChangedEventArgs e) =>
@@ -133,6 +275,105 @@ public partial class ProjectRailView : UserControl
         else if (e.PropertyName == nameof(ProjectRailViewModel.IsOverflowOpen) && _boundModel is not null)
         {
             AnimateOverflow(_boundModel.IsOverflowOpen);
+        }
+    }
+
+    private void OnAccessibilityAnnouncementRequested(object? sender, string announcement)
+    {
+        var peer = ControlAutomationPeer.FromElement(LiveAnnouncementText) ?? ControlAutomationPeer.CreatePeerForElement(LiveAnnouncementText);
+        var prev = _lastAnnouncement;
+        _lastAnnouncement = announcement;
+        peer?.RaisePropertyChangedEvent(AutomationElementIdentifiers.NameProperty, prev, announcement);
+    }
+
+    private void OnRailKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (Model is not { } model) return;
+        if (e.Key is not (Key.Up or Key.Down)) return;
+
+        var focused = TopLevel.GetTopLevel(this)?.FocusManager?.GetFocusedElement() as Visual
+            ?? e.Source as Visual;
+        if (focused is null) return;
+
+        var isReorder = e.KeyModifiers.HasFlag(KeyModifiers.Alt)
+            || (e.KeyModifiers.HasFlag(KeyModifiers.Control) && e.KeyModifiers.HasFlag(KeyModifiers.Shift));
+        var delta = e.Key == Key.Up ? -1 : 1;
+
+        if (isReorder)
+        {
+            if (focused.FindAncestorOfType<ProjectChipView>(includeSelf: true)?.DataContext is ProjectChipViewModel chip)
+            {
+                _pendingFocusProjectId = chip.Id;
+                _pendingFocusGroupId = null;
+                if (model.MoveProjectStep(chip.Id, delta))
+                {
+                    ScheduleRestoreFocus();
+                }
+                else
+                {
+                    _pendingFocusProjectId = null;
+                }
+                e.Handled = true;
+                return;
+            }
+            if (focused.FindAncestorOfType<ProjectGroupView>(includeSelf: true)?.DataContext is ProjectGroupViewModel group)
+            {
+                _pendingFocusGroupId = group.Id;
+                _pendingFocusProjectId = null;
+                if (model.MoveGroupStep(group.Id, delta))
+                {
+                    ScheduleRestoreFocus();
+                }
+                else
+                {
+                    _pendingFocusGroupId = null;
+                }
+                e.Handled = true;
+                return;
+            }
+        }
+        else if (e.KeyModifiers == KeyModifiers.None)
+        {
+            var buttons = this.GetVisualDescendants()
+                .OfType<Avalonia.Controls.Button>()
+                .Where(b => b.Focusable && b.IsEnabled && b.IsEffectivelyVisible)
+                .ToList();
+            var currentButton = focused as Avalonia.Controls.Button ?? focused.FindAncestorOfType<Avalonia.Controls.Button>();
+            var index = currentButton is null ? -1 : buttons.IndexOf(currentButton);
+            if (index >= 0)
+            {
+                var nextIndex = index + delta;
+                if (nextIndex >= 0 && nextIndex < buttons.Count)
+                {
+                    buttons[nextIndex].Focus();
+                    e.Handled = true;
+                }
+            }
+        }
+    }
+
+    private void ScheduleRestoreFocus()
+    {
+        Dispatcher.UIThread.Post(RestorePendingFocus, DispatcherPriority.Loaded);
+    }
+
+    private void RestorePendingFocus()
+    {
+        if (_pendingFocusProjectId is { } projectId)
+        {
+            _pendingFocusProjectId = null;
+            var view = this.GetVisualDescendants()
+                .OfType<ProjectChipView>()
+                .FirstOrDefault(v => v.DataContext is ProjectChipViewModel vm && vm.Id == projectId && v.IsEffectivelyVisible);
+            view?.FocusChip();
+        }
+        else if (_pendingFocusGroupId is { } groupId)
+        {
+            _pendingFocusGroupId = null;
+            var view = this.GetVisualDescendants()
+                .OfType<ProjectGroupView>()
+                .FirstOrDefault(v => v.DataContext is ProjectGroupViewModel vm && vm.Id == groupId && v.IsEffectivelyVisible);
+            view?.FocusGroup();
         }
     }
 

@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.VisualTree;
 
@@ -37,6 +38,24 @@ public partial class ProvidersPageView : UserControl
         if (width <= 0) return;
         ProviderCardColumns = width < 760 ? 1 : 2;
         GalleryColumns = width < 520 ? 1 : width < 820 ? 2 : 3;
+    }
+
+    private void OnProviderRowPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
+        if (e.Source is Visual visual &&
+            (visual.FindAncestorOfType<TKCode.Arc.Button>(includeSelf: true) is not null ||
+             visual.FindAncestorOfType<Button>(includeSelf: true) is not null ||
+             visual.FindAncestorOfType<TKCode.Arc.Switch>(includeSelf: true) is not null ||
+             visual.FindAncestorOfType<ToggleButton>(includeSelf: true) is not null))
+        {
+            return;
+        }
+        if (sender is Control { DataContext: ProviderCardViewModel card })
+        {
+            card.ConfigureCommand.Execute(null);
+            e.Handled = true;
+        }
     }
 
     private void OnTemplateCardPointerPressed(object? sender, PointerPressedEventArgs e)

@@ -32,6 +32,8 @@ internal sealed class FakeRelay : IAsyncDisposable
         public bool Denied;
     }
 
+    private readonly ConcurrentDictionary<string, string> _avatars = new();
+    private int _avatarVersion;
     private readonly HttpListener _listener = new();
     private readonly ConcurrentDictionary<string, (WebSocket Socket, string Account)> _hosts = new();
     private readonly ConcurrentDictionary<string, (TaskCompletionSource<WebSocket> Host, TaskCompletionSource<WebSocket> Device)> _tunnels = new();
@@ -201,6 +203,11 @@ internal sealed class FakeRelay : IAsyncDisposable
         else
         {
             Respond(context, 401, """{"error":"unauthorized"}""");
+            return;
+        }
+        if (path == "/v1/me/avatar" && context.Request.HttpMethod is "PUT" or "DELETE")
+        {
+            HandleAvatar(context, caller.Account);
             return;
         }
         if (path == "/v1/devices" && context.Request.HttpMethod == "GET")
@@ -450,8 +457,49 @@ internal sealed class FakeRelay : IAsyncDisposable
             ["refreshToken"] = refresh,
             ["expiresIn"] = AccessSeconds,
             ["deviceId"] = deviceId,
-            ["account"] = new Dictionary<string, string> { ["id"] = "id-" + account, ["name"] = char.ToUpperInvariant(account[0]) + account[1..], ["email"] = account + "@example.com" },
+            ["account"] = AccountBody(account),
         });
+    }
+
+    private Dictionary<string, string> AccountBody(string account)
+    {
+        var body = new Dictionary<string, string> { ["id"] = "id-" + account, ["name"] = char.ToUpperInvariant(account[0]) + account[1..], ["email"] = account + "@example.com" };
+        if (_avatars.TryGetValue(account, out var avatar)) body["avatarUrl"] = avatar;
+        return body;
+    }
+
+    /// <summary>Everything the relay was sent as a picture and kept: the account's picture address, or null.</summary>
+    public string? AvatarOf(string account) => _avatars.GetValueOrDefault(account);
+
+    /// <summary>Takes a picture the way the real relay does (size, format), without re-encoding it.</summary>
+    private void HandleAvatar(HttpListenerContext context, string account)
+    {
+        if (context.Request.HttpMethod == "DELETE")
+        {
+            _avatars.TryRemove(account, out _);
+            Respond(context, 200, JsonSerializer.Serialize(AccountBody(account)));
+            return;
+        }
+        using var body = new MemoryStream();
+        context.Request.InputStream.CopyTo(body);
+        var bytes = body.ToArray();
+        if (bytes.Length == 0)
+        {
+            Respond(context, 400, """{"error":"avatar_empty"}""");
+        }
+        else if (bytes.Length > 2 * 1024 * 1024)
+        {
+            Respond(context, 413, """{"error":"avatar_too_large"}""");
+        }
+        else if (bytes.Length < 8 || bytes[0] != 0x89 || bytes[1] != 0x50)
+        {
+            Respond(context, 415, """{"error":"unsupported_image"}""");
+        }
+        else
+        {
+            _avatars[account] = $"{Url}/api/avatars/id-{account}?v={Interlocked.Increment(ref _avatarVersion):x16}";
+            Respond(context, 200, JsonSerializer.Serialize(AccountBody(account)));
+        }
     }
 
     private static void Respond(HttpListenerContext context, int status, string json)

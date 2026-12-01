@@ -802,6 +802,60 @@ public sealed class BotService : IBotService
             isPermanentlyDeleted: id => FindBot(botId)?.Chats.All(c => c.Id != id) ?? true);
     }
 
+    public bool SetChatSessionId(string chatId, string? sessionId, bool isAcp = false)
+    {
+        EnsureLoaded();
+        if (_store.Current.Bots.All(b => b.Chats.All(c => c.Id != chatId))) return false;
+
+        var normalized = string.IsNullOrWhiteSpace(sessionId) ? null : sessionId.Trim();
+        _store.Update(d =>
+        {
+            var target = d.Bots.SelectMany(b => b.Chats).FirstOrDefault(c => c.Id == chatId);
+            if (target is null) return;
+            if (isAcp)
+            {
+                target.AcpSessionId = normalized;
+                if (normalized is null)
+                {
+                    target.SessionId = null;
+                }
+            }
+            else
+            {
+                target.SessionId = normalized;
+            }
+        });
+
+        if (FindItem(chatId) is { } item)
+        {
+            ApplySessionIdToBackingItem(item, normalized, isAcp);
+        }
+        return true;
+    }
+
+    private static void ApplySessionIdToBackingItem(ProjectItem item, string? sessionId, bool isAcp)
+    {
+        if (isAcp)
+        {
+            item.AcpSessionId = sessionId;
+            if (sessionId is null && item.Launch is not null)
+            {
+                item.Launch.SessionId = null;
+            }
+            return;
+        }
+
+        if (sessionId is not null)
+        {
+            item.Launch ??= new AgentLaunchOptions();
+            item.Launch.SessionId = sessionId;
+        }
+        else
+        {
+            item.Launch?.SessionId = null;
+        }
+    }
+
     public BotConnectorBinding? AddConnector(string botId, string appId)
     {
         EnsureLoaded();
@@ -1516,14 +1570,8 @@ public sealed class BotService : IBotService
     {
         EnsureLoaded();
         if (FindBot(botId) is null) return false;
-        var changed = false;
-        _store.Update(d =>
-        {
-            if (d.Bots.FirstOrDefault(b => b.Id == botId) is { } target)
-            {
-                changed = mutate(target.Schedules);
-            }
-        });
+        var changed = _store.TryUpdate(d =>
+            d.Bots.FirstOrDefault(b => b.Id == botId) is { } target && mutate(target.Schedules));
         if (changed)
         {
             Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Schedules, FindBot(botId)));

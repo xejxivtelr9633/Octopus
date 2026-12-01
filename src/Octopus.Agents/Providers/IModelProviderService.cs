@@ -116,10 +116,12 @@ public interface IAgentBackendResolver
         AgentLaunchOptions? launch = null);
 
     /// <summary>Resolves and materializes the effective backend for launching an agent process (Terminal or ACP).</summary>
+    /// <param name="defaultModel">The global default model, used when neither the launch nor the profile names one.</param>
     Task<ResolvedAgentBackend> ResolveAsync(
         AgentDefinition definition,
         AgentProfile profile,
         Project? project = null,
         AgentLaunchOptions? launch = null,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        string? defaultModel = null);
 }

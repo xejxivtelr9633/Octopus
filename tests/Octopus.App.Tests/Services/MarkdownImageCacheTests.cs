@@ -1,4 +1,7 @@
 using Avalonia.Headless.XUnit;
+using Avalonia.Threading;
+using Octopus.Acp.Protocol;
+using Octopus.App.AgentGui;
 using Octopus.App.Services;
 using Octopus.App.Settings.General;
 using Octopus.Core.Common;
@@ -70,6 +73,41 @@ public sealed class MarkdownImageCacheTests
     }
 
     [AvaloniaFact]
+    public async Task Inline_tool_image_cards_load_remote_https_images_through_shared_cache()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "octopus-inline-image-cache-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var handler = new StaticImageHttpHandler(OneByOnePng);
+            using var cache = new MarkdownImageCacheService(
+                new StubPaths(tempDir),
+                new InMemorySettingsStore(),
+                httpHandler: handler);
+            using var card = new ImageGenerationItemViewModel(
+                "luckin-product-image",
+                isReplay: true,
+                imageCache: cache);
+
+            card.ApplyDirectImage(new AcpImageContent
+            {
+                Uri = "https://cdn.lkcoffee.example/products/coconut.png",
+                MimeType = "image/png",
+                AltText = "生椰拿铁",
+            });
+
+            await WaitForUiAsync(() => card.Source is not null);
+
+            Assert.Null(card.ErrorMessage);
+            Assert.Equal("生椰拿铁", card.AltText);
+            Assert.Equal(1, handler.RequestCount);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [AvaloniaFact]
     public async Task General_settings_displays_cache_usage_updates_limit_and_clears_cache()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), "octopus-desktop-settings-cache-" + Guid.NewGuid().ToString("N"));
@@ -119,6 +157,36 @@ public sealed class MarkdownImageCacheTests
         finally
         {
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private static async Task WaitForUiAsync(Func<bool> condition, int timeoutMs = 5000)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (DateTime.UtcNow < deadline)
+        {
+            Dispatcher.UIThread.RunJobs();
+            if (condition()) return;
+            await Task.Delay(10);
+        }
+        Dispatcher.UIThread.RunJobs();
+        Assert.True(condition());
+    }
+
+    private sealed class StaticImageHttpHandler(byte[] bytes) : HttpMessageHandler
+    {
+        private int _requests;
+        public int RequestCount => Volatile.Read(ref _requests);
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _requests);
+            var response = new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(bytes),
+            };
+            response.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("image/png");
+            return Task.FromResult(response);
         }
     }
 

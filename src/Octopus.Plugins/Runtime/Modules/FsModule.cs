@@ -198,6 +198,39 @@ public sealed class FsModule : IPluginApiModule
                 .Append('}').ToString();
             return new PluginReply(json);
         }));
+        router.Request("fs.scanUsageDb", (call, ct) => Run(call, () =>
+        {
+            var realPath = Read(call, "path");
+            var kind = call.RequiredString("kind");
+            var afterCursor = call.Long("afterCursor") ?? 0;
+            var afterId = call.String("afterId");
+            var sinceMs = call.Long("sinceMs") ?? 0;
+            var limit = (int)Math.Clamp(call.Long("limit") ?? Agents.Sessions.AgentUsageDbScanner.DefaultLimit, 1, Agents.Sessions.AgentUsageDbScanner.MaxLimit);
+            var page = Agents.Sessions.AgentUsageDbScanner.Scan(realPath, kind, afterCursor, sinceMs, limit, afterId, ct);
+            var rows = new JsonArray();
+            foreach (var r in page.Rows)
+            {
+                rows.Add((JsonNode)new JsonArray
+                {
+                    (JsonNode)JsonValue.Create(r.Id)!,
+                    (JsonNode)JsonValue.Create(r.TimestampMs)!,
+                    (JsonNode)JsonValue.Create(r.Model)!,
+                    r.Cwd is not null ? (JsonNode)JsonValue.Create(r.Cwd)! : null,
+                    (JsonNode)JsonValue.Create(r.InputTokens)!,
+                    (JsonNode)JsonValue.Create(r.OutputTokens)!,
+                    (JsonNode)JsonValue.Create(r.CacheReadTokens)!,
+                    (JsonNode)JsonValue.Create(r.CacheWriteTokens)!,
+                    r.DirectCostUsd is { } cost ? (JsonNode)JsonValue.Create(cost)! : null,
+                });
+            }
+            return PluginReply.Of(new JsonObject
+            {
+                ["rows"] = rows,
+                ["nextCursor"] = page.NextCursor,
+                ["nextId"] = page.NextId,
+                ["done"] = page.Done,
+            });
+        }));
         router.Request("fs.statMany", (call, ct) => Run(call, () =>
         {
             if (call["paths"] is JsonArray list)

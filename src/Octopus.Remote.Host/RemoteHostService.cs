@@ -489,11 +489,15 @@ public sealed class RemoteHostService : IAsyncDisposable
                 {
                     try
                     {
-                        var p2pTransport = await endpoint.PunchAsync(remoteHandshake, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
-                        using var deadline = new CancellationTokenSource(HandshakeLimit);
+                        var punchLimit = TimeSpan.FromSeconds(8);
+                        using var deadline = new CancellationTokenSource(punchLimit + HandshakeLimit);
                         var policy = new ExpectedPeerDoor(connection.Peer);
-                        var newChannel = await SecureChannel.AcceptAsync(p2pTransport, _identity, _description(), policy, deadline.Token).ConfigureAwait(false);
-                        await connection.Connection.MigrateTransportAsync(newChannel, deadline.Token).ConfigureAwait(false);
+                        var description = _description();
+                        await connection.Connection.MigrateAfterHandshakeAsync(async token =>
+                        {
+                            var p2pTransport = await endpoint.PunchAsync(remoteHandshake, punchLimit, token).ConfigureAwait(false);
+                            return await SecureChannel.AcceptAsync(p2pTransport, _identity, description, policy, token).ConfigureAwait(false);
+                        }, deadline.Token).ConfigureAwait(false);
                     }
                     catch
                     {

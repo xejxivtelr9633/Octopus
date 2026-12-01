@@ -1,3 +1,5 @@
+using Octopus.Platform.Unix;
+
 namespace Octopus.Platform;
 
 /// <summary>
@@ -55,7 +57,7 @@ public static class LegacyDataMigration
                 return;
             }
 
-            Directory.CreateDirectory(targetFull);
+            UnixFile.EnsurePrivateDirectory(targetFull);
             CopyMissingRecursive(legacyFull, targetFull);
         }
         catch
@@ -80,7 +82,7 @@ public static class LegacyDataMigration
 
     private static void CopyMissingRecursive(string sourceDir, string targetDir)
     {
-        Directory.CreateDirectory(targetDir);
+        UnixFile.EnsurePrivateDirectory(targetDir);
 
         foreach (var file in Directory.EnumerateFiles(sourceDir))
         {
@@ -92,6 +94,7 @@ public static class LegacyDataMigration
                 if (!File.Exists(dest) && !Directory.Exists(dest))
                 {
                     File.Copy(file, dest, overwrite: false);
+                    UnixFile.StripGroupAndOtherPermissions(dest);
                 }
             }
             catch

@@ -1,8 +1,8 @@
-// Exporting the usage bill (issue #5): a dialog to pick the period, the models and the format, then the system's save
-// box. What the person picks in the box is the only place the plugin may write.
+// Exporting the usage bill (issue #5, #140): a dialog to pick the snapshot or period, the models and the format,
+// then the system's save box. What the person picks in the box is the only place the plugin may write.
 
 import { env, fs, ui } from 'octopus';
-import { buildBill, isDay, money, renderCsv, renderHtml } from './bill.js';
+import { buildBill, formatPriceVersion, isDay, money, renderCsv, renderHtml, summarizePricing } from './bill.js';
 
 const t = (zh, en) => ((env.language ?? '').startsWith('zh') ? zh : en);
 const DAY = 24 * 60 * 60_000;
@@ -10,6 +10,11 @@ const DAY = 24 * 60 * 60_000;
 const pad = n => String(n).padStart(2, '0');
 const dayOf = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const daysAgo = n => dayOf(new Date(Date.now() - n * DAY));
+const stampOf = ms => {
+  if (!Number.isFinite(ms)) return '—';
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
 
 const PRESETS = [
   { id: '7', label: () => t('近 7 天', 'Last 7 days'), range: () => [daysAgo(6), daysAgo(0)] },
@@ -19,19 +24,32 @@ const PRESETS = [
 ];
 
 /**
- * Opens the export dialog. `getRows` returns the history's rows (see bill.js) as they are now; they are read again on
- * every render, so a scan that finishes while the dialog is open shows up in it.
+ * Opens the export dialog. `getSnapshot` returns `{ rows, meta }` (or an array of rows for callers without metadata).
+ * Exported bills lock a snapshot record so re-exporting reproduces the exact same amounts even after price updates.
  */
-export async function openBillExport(getRows) {
+export async function openBillExport(getSnapshot, { listSnapshots, saveSnapshot } = {}) {
   const [from0, to0] = PRESETS[1].range();
-  // `rev` goes up when the script sets a value itself (a preset, All, None): the host keeps what a field holds until then.
-  const form = { from: from0, to: to0, format: 'html', picked: undefined, saving: false, rev: 0 };
+  let snapshots = [];
+  try {
+    snapshots = (await listSnapshots?.()) ?? [];
+  } catch {
+    snapshots = [];
+  }
+  // `rev` goes up when the script sets a value itself (a preset, All, None, snapshot switch): the host keeps what a field holds until then.
+  const form = { snapshotId: '__current__', from: from0, to: to0, format: 'html', picked: undefined, saving: false, rev: 0 };
 
   await ui.showDialog({
     title: t('导出账单', 'Export bill'),
     size: 'md',
     render: ({ close, invalidate }) => {
-      const rows = getRows();
+      const currentRaw = getSnapshot();
+      const currentRows = Array.isArray(currentRaw) ? currentRaw : (currentRaw?.rows ?? []);
+      const currentMeta = Array.isArray(currentRaw) ? undefined : currentRaw?.meta;
+
+      const savedSnap = form.snapshotId !== '__current__' ? snapshots.find(s => s.id === form.snapshotId) : undefined;
+      const rows = savedSnap ? savedSnap.rows : currentRows;
+      const meta = savedSnap ? savedSnap.meta : currentMeta;
+
       // Every model seen, in the order of their cost, so the ones that matter come first.
       const known = new Map();
       for (const r of rows) {
@@ -42,15 +60,31 @@ export async function openBillExport(getRows) {
         known.set(key, k);
       }
       const options = [...known.values()].filter(k => k.tokens > 0).sort((a, b) => b.cost - a.cost || b.tokens - a.tokens);
-      // Until the person chooses, every model is in; models that appear later (a scan going on) are in too.
-      const picked = form.picked ?? new Set(options.map(o => o.key));
-      const chosen = options.filter(o => picked.has(o.key));
-      const allModels = chosen.length === options.length;
 
-      const rangeError = !isDay(form.from) || !isDay(form.to)
+      let activeFrom = form.from;
+      let activeTo = form.to;
+      let picked;
+      let chosen;
+      let allModels;
+      if (savedSnap) {
+        activeFrom = savedSnap.from;
+        activeTo = savedSnap.to;
+        picked = new Set(savedSnap.models);
+        chosen = options.filter(o => picked.has(o.key));
+        allModels = !!savedSnap.allModels;
+      } else {
+        // Until the person chooses, every model is in; models that appear later (a scan going on) are in too.
+        picked = form.picked ?? new Set(options.map(o => o.key));
+        chosen = options.filter(o => picked.has(o.key));
+        allModels = chosen.length === options.length;
+      }
+
+      const rangeError = !isDay(activeFrom) || !isDay(activeTo)
         ? t('日期格式是 YYYY-MM-DD', 'Dates look like YYYY-MM-DD')
-        : form.from > form.to ? t('开始日期晚于结束日期', 'The start is after the end') : undefined;
-      const bill = rangeError ? undefined : buildBill(rows, { from: form.from, to: form.to, models: new Set(chosen.map(o => o.key)) });
+        : activeFrom > activeTo ? t('开始日期晚于结束日期', 'The start is after the end') : undefined;
+      const selection = new Set(chosen.map(o => o.key));
+      const bill = rangeError ? undefined : buildBill(rows, { from: activeFrom, to: activeTo, models: selection, pricing: meta });
+      const effectivePricing = bill?.pricing ?? summarizePricing(rows, meta);
       const nothing = !bill || bill.total.requests === 0;
 
       const setPicked = next => { form.picked = next; form.rev++; invalidate(); };
@@ -65,17 +99,54 @@ export async function openBillExport(getRows) {
         form.saving = true;
         invalidate();
         try {
-          const range = form.from === form.to ? form.from : `${form.from}_${form.to}`;
+          const range = activeFrom === activeTo ? activeFrom : `${activeFrom}_${activeTo}`;
           const target = await ui.pickSaveLocation({
             title: t('保存账单', 'Save bill'),
             defaultName: `octopus-usage-${range}.${form.format}`,
           });
           if (!target) return;
-          const selection = new Set(chosen.map(o => o.key));
+          const exportedAt = savedSnap ? savedSnap.exportedAt : Date.now();
+          const exportMeta = {
+            ...effectivePricing,
+            estimatedAt: effectivePricing.estimatedAt ?? exportedAt,
+          };
           const text = form.format === 'csv'
-            ? renderCsv(rows, { from: form.from, to: form.to, models: selection })
-            : renderHtml(bill, { language: env.language, modelCount: chosen.length, allModels });
+            ? renderCsv(rows, { from: activeFrom, to: activeTo, models: selection, pricing: exportMeta, estimatedAt: exportMeta.estimatedAt, language: env.language })
+            : renderHtml(bill, { language: env.language, modelCount: chosen.length, allModels, issuedAt: new Date(exportedAt), pricing: exportMeta });
           await fs.writeText(target, text);
+
+          if (!savedSnap && saveSnapshot) {
+            const matchedRows = rows
+              .filter(r => (!activeFrom || r.day >= activeFrom) && (!activeTo || r.day <= activeTo) && selection.has(`${r.agent}|${r.model}`) && r.input + r.output + r.cache > 0)
+              .map(r => ({
+                day: r.day,
+                agent: r.agent,
+                model: r.model,
+                requests: r.requests,
+                input: r.input,
+                output: r.output,
+                cache: r.cache,
+                cost: r.cost,
+                unpriced: r.unpriced,
+                priceSource: r.priceSource,
+                priceSyncedAt: r.priceSyncedAt,
+                estimatedAt: r.estimatedAt,
+              }));
+            const record = {
+              id: `${exportedAt}-${Math.random().toString(36).slice(2, 7)}`,
+              exportedAt,
+              from: activeFrom,
+              to: activeTo,
+              models: [...selection],
+              allModels,
+              meta: exportMeta,
+              totalCost: bill.total.cost,
+              requests: bill.total.requests,
+              rows: matchedRows,
+            };
+            snapshots = (await saveSnapshot(record)) ?? [record, ...snapshots];
+          }
+
           ui.toast(t(`账单已保存到 ${target}`, `Bill saved to ${target}`), { kind: 'success' });
           close(true);
         } catch (e) {
@@ -86,38 +157,77 @@ export async function openBillExport(getRows) {
         }
       };
 
-      return ui.scroll({}, ui.column({ gap: 3, padding: 2 }, [
-        ui.column({ gap: 1 }, [
-          ui.text(t('时间段', 'Period'), { variant: 'heading' }),
-          ui.row({ gap: 2, wrap: true }, PRESETS.map(p => ui.button({
-            label: p.label(), size: 'sm',
-            onClick: () => { [form.from, form.to] = p.range(); form.rev++; invalidate(); },
-          }))),
-          ui.row({ gap: 2, align: 'start' }, [
-            ui.column({ gap: 1, grow: 1 }, [
-              ui.text(t('开始', 'From'), { variant: 'caption', color: 'muted' }),
-              ui.datePicker({ key: 'from', value: form.from, rev: form.rev, onChange: v => { form.from = v; invalidate(); } }),
-            ]),
-            ui.column({ gap: 1, grow: 1 }, [
-              ui.text(t('结束', 'To'), { variant: 'caption', color: 'muted' }),
-              ui.datePicker({ key: 'to', value: form.to, rev: form.rev, onChange: v => { form.to = v; invalidate(); } }),
-            ]),
-          ]),
-        ]),
-        ui.column({ gap: 1 }, [
-          ui.row({ justify: 'between', align: 'center' }, [
-            ui.text(t(`模型（已选 ${chosen.length}/${options.length}）`, `Models (${chosen.length}/${options.length} selected)`), { variant: 'heading' }),
-            ui.row({ gap: 1 }, [
-              ui.button({ label: t('全选', 'All'), size: 'sm', variant: 'ghost', onClick: () => setPicked(new Set(options.map(o => o.key))) }),
-              ui.button({ label: t('清空', 'None'), size: 'sm', variant: 'ghost', onClick: () => setPicked(new Set()) }),
-            ]),
-          ]),
-          options.length === 0
-            ? ui.text(t('还没有扫描到用量记录。', 'No usage records have been scanned yet.'), { variant: 'caption', color: 'muted' })
-            : ui.column({ gap: 0 }, options.map(o => ui.checkbox({
-              key: o.key, label: `${o.model}  ·  ${o.agent}`, value: picked.has(o.key), rev: form.rev, onChange: on => toggle(o.key, on),
+      const children = [];
+      if (snapshots.length > 0) {
+        children.push(ui.column({ gap: 1 }, [
+          ui.text(t('账单快照', 'Bill snapshot'), { variant: 'heading' }),
+          ui.select({
+            key: 'snapshot',
+            value: form.snapshotId,
+            rev: form.rev,
+            options: [
+              {
+                value: '__current__',
+                label: t('当前历史快照', 'Current history snapshot'),
+                description: formatPriceVersion(currentMeta, env.language),
+              },
+              ...snapshots.map(s => ({
+                value: s.id,
+                label: `${s.from === s.to ? s.from : `${s.from} – ${s.to}`} · ${money(s.totalCost)} (${stampOf(s.exportedAt)})`,
+                description: formatPriceVersion(s.meta, env.language),
+              })),
+            ],
+            onChange: v => {
+              form.snapshotId = v || '__current__';
+              form.rev++;
+              invalidate();
+            },
+          }),
+        ]));
+      }
+
+      if (savedSnap) {
+        children.push(ui.column({ gap: 1 }, [
+          ui.text(t('已锁定快照详情', 'Locked snapshot details'), { variant: 'heading' }),
+          ui.text(t(`区间：${savedSnap.from === savedSnap.to ? savedSnap.from : `${savedSnap.from} – ${savedSnap.to}`} · 模型：${savedSnap.allModels ? '全部' : `${savedSnap.models.length} 个`}`, `Period: ${savedSnap.from === savedSnap.to ? savedSnap.from : `${savedSnap.from} – ${savedSnap.to}`} · Models: ${savedSnap.allModels ? 'All' : savedSnap.models.length}`), { variant: 'caption', color: 'muted' }),
+        ]));
+      } else {
+        children.push(
+          ui.column({ gap: 1 }, [
+            ui.text(t('时间段', 'Period'), { variant: 'heading' }),
+            ui.row({ gap: 2, wrap: true }, PRESETS.map(p => ui.button({
+              label: p.label(), size: 'sm',
+              onClick: () => { [form.from, form.to] = p.range(); form.rev++; invalidate(); },
             }))),
-        ]),
+            ui.row({ gap: 2, align: 'start' }, [
+              ui.column({ gap: 1, grow: 1 }, [
+                ui.text(t('开始', 'From'), { variant: 'caption', color: 'muted' }),
+                ui.datePicker({ key: 'from', value: form.from, rev: form.rev, onChange: v => { form.from = v; invalidate(); } }),
+              ]),
+              ui.column({ gap: 1, grow: 1 }, [
+                ui.text(t('结束', 'To'), { variant: 'caption', color: 'muted' }),
+                ui.datePicker({ key: 'to', value: form.to, rev: form.rev, onChange: v => { form.to = v; invalidate(); } }),
+              ]),
+            ]),
+          ]),
+          ui.column({ gap: 1 }, [
+            ui.row({ justify: 'between', align: 'center' }, [
+              ui.text(t(`模型（已选 ${chosen.length}/${options.length}）`, `Models (${chosen.length}/${options.length} selected)`), { variant: 'heading' }),
+              ui.row({ gap: 1 }, [
+                ui.button({ label: t('全选', 'All'), size: 'sm', variant: 'ghost', onClick: () => setPicked(new Set(options.map(o => o.key))) }),
+                ui.button({ label: t('清空', 'None'), size: 'sm', variant: 'ghost', onClick: () => setPicked(new Set()) }),
+              ]),
+            ]),
+            options.length === 0
+              ? ui.text(t('还没有扫描到用量记录。', 'No usage records have been scanned yet.'), { variant: 'caption', color: 'muted' })
+              : ui.column({ gap: 0 }, options.map(o => ui.checkbox({
+                key: o.key, label: `${o.model}  ·  ${o.agent}`, value: picked.has(o.key), rev: form.rev, onChange: on => toggle(o.key, on),
+              }))),
+          ]),
+        );
+      }
+
+      children.push(
         ui.column({ gap: 1 }, [
           ui.text(t('格式', 'Format'), { variant: 'heading' }),
           ui.segmented({
@@ -129,14 +239,27 @@ export async function openBillExport(getRows) {
         ui.text(
           rangeError ?? (nothing
             ? t('所选时间段和模型里没有用量。', 'No usage in the chosen period and models.')
-            : t(`${bill.total.requests} 次请求 · 合计 ${money(bill.total.cost)}（估算）`, `${bill.total.requests} requests · total ${money(bill.total.cost)} (est.)`)),
+            : t(`${bill.total.requests} 次请求 · 合计 ${money(bill.total.cost)}（API 价格估算）`, `${bill.total.requests} requests · total ${money(bill.total.cost)} (API est.)`)),
           { variant: 'caption', color: rangeError || nothing ? 'danger' : 'muted' },
+        ),
+        ui.text(
+          t(
+            `价格版本：${formatPriceVersion(effectivePricing, env.language)} · 估算时间：${stampOf(effectivePricing.estimatedAt ?? Date.now())}`,
+            `Price source: ${formatPriceVersion(effectivePricing, env.language)} · Estimated: ${stampOf(effectivePricing.estimatedAt ?? Date.now())}`,
+          ),
+          { variant: 'caption', color: 'muted' },
+        ),
+        ui.text(
+          t('API 价格估算，非供应商实付金额；订阅套餐不按 token 计费，按 API 公开价格等效估算。', 'API price estimate, not actual vendor billing; subscription plans are not billed per token and show API-equivalent estimates.'),
+          { variant: 'caption', color: 'muted' },
         ),
         ui.row({ justify: 'end', gap: 2 }, [
           ui.button({ label: t('取消', 'Cancel'), onClick: () => close(false) }),
           ui.button({ label: t('导出…', 'Export…'), variant: 'primary', icon: 'lucide:download', loading: form.saving, onClick: () => { if (!rangeError && !nothing && !form.saving) save(); } }),
         ]),
-      ]));
+      );
+
+      return ui.scroll({}, ui.column({ gap: 3, padding: 2 }, children));
     },
   });
 }

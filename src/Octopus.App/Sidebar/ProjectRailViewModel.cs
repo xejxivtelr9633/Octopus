@@ -427,6 +427,9 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
         IsAnyBotWorking = _bots.HasWorkingBots() || (_botGroups?.HasWorkingGroups() ?? false);
     }
 
+    /// <summary>Raised whenever the active project selection on the rail changes so the rail can glide its active indicator.</summary>
+    public event EventHandler? ActiveSelectionChanged;
+
     private void UpdateCurrentRings()
     {
         var current = IsBotMode || IsPluginMarketplaceMode ? null : _projects.Current?.Id;
@@ -438,6 +441,7 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
         {
             group.RefreshCurrent();
         }
+        ActiveSelectionChanged?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>Every project's square on the currently selected device, in or out of a group.</summary>
@@ -486,6 +490,18 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
         }
     }
 
+    /// <summary>Latest polite screen-reader announcement for project activity changes or keyboard reordering.</summary>
+    [ObservableProperty] public partial string LiveAnnouncement { get; private set; } = "";
+
+    public event EventHandler<string>? AccessibilityAnnouncementRequested;
+
+    private void Announce(string message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return;
+        LiveAnnouncement = message;
+        AccessibilityAnnouncementRequested?.Invoke(this, message);
+    }
+
     /// <summary>True while any terminal or agent of the project is working on a turn.</summary>
     private bool IsWorking(Project project) =>
         _activity is not null && project.Items.Any(i => _activity.Of(i.Id) == ItemActivity.Working);
@@ -493,6 +509,10 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
     /// <summary>True while any terminal or agent of the project waits for the user.</summary>
     private bool NeedsInput(Project project) =>
         _activity is not null && project.Items.Any(i => _activity.Of(i.Id) == ItemActivity.Waiting);
+
+    /// <summary>True while any terminal or agent of the project ended a turn with an error.</summary>
+    private bool IsError(Project project) =>
+        _activity is not null && project.Items.Any(i => _activity.Of(i.Id) == ItemActivity.Error);
 
     /// <summary>True while an agent or terminal of the project has a finished turn that was not looked at.</summary>
     private bool IsDone(Project project) =>
@@ -505,16 +525,23 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
         {
             return;
         }
+        var previousAccessibleName = chip.AccessibleName;
         chip.IsWorking = IsWorking(project);
         chip.NeedsInput = NeedsInput(project);
+        chip.HasError = IsError(project);
         chip.IsDone = IsDone(project);
         foreach (var group in Entries.OfType<ProjectGroupViewModel>())
         {
             group.IsWorking = group.Chips.Any(c => c.IsWorking);
             group.NeedsInput = group.Chips.Any(c => c.NeedsInput);
+            group.HasError = group.Chips.Any(c => c.HasError);
             group.IsDone = group.Chips.Any(c => c.IsDone);
         }
         RefreshHiddenActivity();
+        if (!string.Equals(previousAccessibleName, chip.AccessibleName, StringComparison.Ordinal))
+        {
+            Announce(chip.AccessibleName);
+        }
     }
 
     private void RefreshHiddenActivity()
@@ -530,6 +557,7 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
         var activeDeviceKey = _projects.ActiveDeviceKey;
         var choices = _projects.Groups.Select(g => new GroupChoice(g.Id, g.Name)).ToList();
         var members = _projects.Groups.ToDictionary(g => g.Id, _ => new List<ProjectChipViewModel>());
+        var ungrouped = new List<ProjectChipViewModel>();
         Chips.Clear();
         Entries.Clear();
         HiddenChips.Clear();
@@ -541,10 +569,12 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
             }
             var chip = new ProjectChipViewModel(
                 project, project.Id == current, Select, Rename, Reveal, RemoveAsync, ChangeIconAsync, _icons?.Load(project.Image),
-                choices, MoveToGroup, NewGroupAsync, BuildAgentAccountMenus(project), SetProjectAgentAccount, ConfigureSandboxAsync, SetProjectHidden)
+                choices, MoveToGroup, NewGroupAsync, BuildAgentAccountMenus(project), SetProjectAgentAccount, ConfigureSandboxAsync, SetProjectHidden,
+                MoveProjectUp, MoveProjectDown)
             {
                 IsWorking = IsWorking(project),
                 NeedsInput = NeedsInput(project),
+                HasError = IsError(project),
                 IsDone = IsDone(project),
             };
             Chips.Add(chip);
@@ -559,7 +589,21 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
             }
             else
             {
+                ungrouped.Add(chip);
                 Entries.Add(chip);
+            }
+        }
+        for (var i = 0; i < ungrouped.Count; i++)
+        {
+            ungrouped[i].CanMoveUp = i > 0;
+            ungrouped[i].CanMoveDown = i < ungrouped.Count - 1;
+        }
+        foreach (var list in members.Values)
+        {
+            for (var i = 0; i < list.Count; i++)
+            {
+                list[i].CanMoveUp = i > 0;
+                list[i].CanMoveDown = i < list.Count - 1;
             }
         }
         HiddenProjectCount = HiddenChips.Count;
@@ -569,6 +613,7 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
             IsOverflowOpen = false;
         }
         var expanded = _projects.ExpandedGroupId;
+        var visibleGroups = new List<ProjectGroupViewModel>();
         foreach (var group in _projects.Groups)
         {
             if (members[group.Id].Count == 0 && _projects.Projects.Any(p => p.GroupId == group.Id))
@@ -576,15 +621,24 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
                 continue;
             }
             var isExpanded = group.Id == expanded;
-            Entries.Add(new ProjectGroupViewModel(
-                group, isExpanded, members[group.Id], ToggleGroup, RenameGroupAsync, RemoveGroup, SetGroupColor, SetGroupMergeWorkspaces)
+            var groupVm = new ProjectGroupViewModel(
+                group, isExpanded, members[group.Id], ToggleGroup, RenameGroupAsync, RemoveGroup, SetGroupColor, SetGroupMergeWorkspaces,
+                MoveGroupUp, MoveGroupDown)
             {
                 // A group that opened or closed with this change (a new group opens as it is made) plays it.
                 AnimateOnAttach = _built && isExpanded != (group.Id == _shownExpanded),
                 IsWorking = members[group.Id].Any(c => c.IsWorking),
                 NeedsInput = members[group.Id].Any(c => c.NeedsInput),
+                HasError = members[group.Id].Any(c => c.HasError),
                 IsDone = members[group.Id].Any(c => c.IsDone),
-            });
+            };
+            visibleGroups.Add(groupVm);
+            Entries.Add(groupVm);
+        }
+        for (var i = 0; i < visibleGroups.Count; i++)
+        {
+            visibleGroups[i].CanMoveUp = i > 0;
+            visibleGroups[i].CanMoveDown = i < visibleGroups.Count - 1;
         }
         _shownExpanded = expanded;
         _built = true;
@@ -895,6 +949,62 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
     {
         EnsureUnhidden(projectId);
         _projects.MoveProject(projectId, anchorProjectId, after);
+    }
+
+    private void MoveProjectUp(ProjectChipViewModel chip) => MoveProjectStep(chip.Id, -1);
+
+    private void MoveProjectDown(ProjectChipViewModel chip) => MoveProjectStep(chip.Id, 1);
+
+    public bool MoveProjectStep(string projectId, int delta)
+    {
+        if (delta == 0) return false;
+        var chip = Chips.FirstOrDefault(c => c.Id == projectId);
+        if (chip is null || chip.IsHidden) return false;
+
+        var siblings = chip.GroupId is { } groupId
+            ? Entries.OfType<ProjectGroupViewModel>().FirstOrDefault(g => g.Id == groupId)?.Chips
+            : Entries.OfType<ProjectChipViewModel>().ToList();
+        if (siblings is null) return false;
+
+        var index = -1;
+        for (var i = 0; i < siblings.Count; i++)
+        {
+            if (siblings[i].Id == projectId)
+            {
+                index = i;
+                break;
+            }
+        }
+        if (index < 0) return false;
+        var targetIndex = index + (delta < 0 ? -1 : 1);
+        if (targetIndex < 0 || targetIndex >= siblings.Count) return false;
+
+        _projects.MoveProject(projectId, siblings[targetIndex].Id, after: delta > 0);
+        Announce(delta < 0
+            ? ProjectRailAccessibilityText.Get($"已将 {chip.Name} 上移到第 {targetIndex + 1} 位", $"Moved {chip.Name} up to position {targetIndex + 1} of {siblings.Count}")
+            : ProjectRailAccessibilityText.Get($"已将 {chip.Name} 下移到第 {targetIndex + 1} 位", $"Moved {chip.Name} down to position {targetIndex + 1} of {siblings.Count}"));
+        return true;
+    }
+
+    private void MoveGroupUp(ProjectGroupViewModel group) => MoveGroupStep(group.Id, -1);
+
+    private void MoveGroupDown(ProjectGroupViewModel group) => MoveGroupStep(group.Id, 1);
+
+    public bool MoveGroupStep(string groupId, int delta)
+    {
+        if (delta == 0) return false;
+        var groups = Entries.OfType<ProjectGroupViewModel>().ToList();
+        var index = groups.FindIndex(g => g.Id == groupId);
+        if (index < 0) return false;
+        var targetIndex = index + (delta < 0 ? -1 : 1);
+        if (targetIndex < 0 || targetIndex >= groups.Count) return false;
+
+        var group = groups[index];
+        _projects.MoveGroup(groupId, groups[targetIndex].Id, after: delta > 0);
+        Announce(delta < 0
+            ? ProjectRailAccessibilityText.Get($"已将项目组 {group.Name} 上移到第 {targetIndex + 1} 位", $"Moved group {group.Name} up to position {targetIndex + 1} of {groups.Count}")
+            : ProjectRailAccessibilityText.Get($"已将项目组 {group.Name} 下移到第 {targetIndex + 1} 位", $"Moved group {group.Name} down to position {targetIndex + 1} of {groups.Count}"));
+        return true;
     }
 
     private void EnsureUnhidden(string projectId)

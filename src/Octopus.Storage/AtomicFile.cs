@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
+using Octopus.Platform.Unix;
 
 namespace Octopus.Storage;
 
@@ -9,43 +10,39 @@ internal static class AtomicFile
 {
     private static readonly UTF8Encoding Utf8NoBom = new(false);
 
-    public static void WriteAllText(string path, string text)
+    public static void WriteAllText(string path, string text, bool privateMode = true)
     {
-        var directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
-        Directory.CreateDirectory(directory);
-        var temp = Path.Combine(directory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
-        try
+        WriteTempAndReplace(path, privateMode, stream =>
         {
-            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 65536))
-            using (var writer = new StreamWriter(stream, Utf8NoBom, bufferSize: 65536, leaveOpen: true))
-            {
-                writer.Write(text);
-                writer.Flush();
-                stream.Flush(flushToDisk: true);
-            }
-            File.Move(temp, path, overwrite: true);
-        }
-        catch
-        {
-            try { File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-            throw;
-        }
+            using var writer = new StreamWriter(stream, Utf8NoBom, bufferSize: 65536, leaveOpen: true);
+            writer.Write(text);
+            writer.Flush();
+        });
     }
 
     /// <summary>Writes raw bytes to a crash-safe temp file and atomically replaces <paramref name="path"/>.</summary>
-    public static void WriteAllBytes(string path, ReadOnlySpan<byte> bytes)
+    public static void WriteAllBytes(string path, ReadOnlySpan<byte> bytes, bool privateMode = true)
     {
-        var directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
-        Directory.CreateDirectory(directory);
-        var temp = Path.Combine(directory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
+        var fullPath = Path.GetFullPath(path);
+        var directory = Path.GetDirectoryName(fullPath)!;
+        if (privateMode)
+        {
+            UnixFile.EnsurePrivateDirectory(directory);
+        }
+        else
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        var temp = Path.Combine(directory, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
         try
         {
-            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 65536))
+            using (var stream = new FileStream(temp, CreateTempStreamOptions(privateMode)))
             {
                 stream.Write(bytes);
                 stream.Flush(flushToDisk: true);
             }
-            File.Move(temp, path, overwrite: true);
+            FinalizeAtomicReplace(temp, fullPath, privateMode);
         }
         catch
         {
@@ -55,24 +52,67 @@ internal static class AtomicFile
     }
 
     /// <summary>Streams JSON directly to a crash-safe temp file without allocating a giant intermediate string or UTF-8 byte array.</summary>
-    public static void WriteJson<T>(string path, T value, JsonTypeInfo<T> typeInfo)
+    public static void WriteJson<T>(string path, T value, JsonTypeInfo<T> typeInfo, bool privateMode = true)
     {
-        var directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
-        Directory.CreateDirectory(directory);
-        var temp = Path.Combine(directory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
+        WriteTempAndReplace(path, privateMode, stream => JsonSerializer.Serialize(stream, value, typeInfo));
+    }
+
+    private static void WriteTempAndReplace(string path, bool privateMode, Action<FileStream> write)
+    {
+        var fullPath = Path.GetFullPath(path);
+        var directory = Path.GetDirectoryName(fullPath)!;
+        if (privateMode)
+        {
+            UnixFile.EnsurePrivateDirectory(directory);
+        }
+        else
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        var temp = Path.Combine(directory, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
         try
         {
-            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 65536))
+            using (var stream = new FileStream(temp, CreateTempStreamOptions(privateMode)))
             {
-                JsonSerializer.Serialize(stream, value, typeInfo);
+                write(stream);
                 stream.Flush(flushToDisk: true);
             }
-            File.Move(temp, path, overwrite: true);
+            FinalizeAtomicReplace(temp, fullPath, privateMode);
         }
         catch
         {
             try { File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             throw;
+        }
+    }
+
+    private static FileStreamOptions CreateTempStreamOptions(bool privateMode)
+    {
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            BufferSize = 65536,
+        };
+        if (privateMode && !OperatingSystem.IsWindows())
+        {
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        }
+        return options;
+    }
+
+    private static void FinalizeAtomicReplace(string tempPath, string destinationPath, bool privateMode)
+    {
+        if (privateMode && !OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(tempPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        File.Move(tempPath, destinationPath, overwrite: true);
+        if (privateMode && !OperatingSystem.IsWindows() && new FileInfo(destinationPath).LinkTarget is null)
+        {
+            File.SetUnixFileMode(destinationPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         }
     }
 

@@ -2,10 +2,13 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
+using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.VisualTree;
 using Octopus.App.Appearance;
+using Octopus.App.Common;
 using TKCode.Arc;
+using TKCode.Arc.Motion;
 
 namespace Octopus.App.Workspace;
 
@@ -24,7 +27,7 @@ public partial class WorkspaceView : UserControl
     /// <summary>Space between the last tab and the "+", and between the "+" and whatever follows it.</summary>
     private const double AddGap = 2;
     /// <summary>Maximum number of project/bot dock layouts kept attached in <c>LayoutHost</c> to avoid visual-tree rebuilds on switch.</summary>
-    private const int MaxResidentLayouts = 6;
+    private const int MaxResidentLayouts = 12;
 
     private static readonly Type? DockTabType = Type.GetType("TKCode.Arc.DockTab, TKCode.Arc.Dock");
     private static readonly Type? DockGroupViewType = Type.GetType("TKCode.Arc.DockGroupView, TKCode.Arc.Dock");
@@ -32,6 +35,12 @@ public partial class WorkspaceView : UserControl
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<Grid, StripAddButton> _addButtons = [];
     private readonly List<Control> _residentLayouts = [];
     private Control? _currentHostedLayout;
+    private MotionValue<double>? _switchProgress;
+    private TranslateTransform? _incomingTranslate;
+    private int _switchGeneration;
+    private bool _isSwitchingLayout;
+    private bool _switchAnimateSpatial;
+    private double _incomingStartY;
     private WorkspaceViewModel? _model;
 
     /// <summary>
@@ -119,7 +128,7 @@ public partial class WorkspaceView : UserControl
         {
             ClearResidentLayouts();
         }
-        SyncCurrentLayout();
+        SyncCurrentLayout(allowAnimation: false);
         UpdateNonDockChrome();
         ApplyStrips();
     }
@@ -128,14 +137,14 @@ public partial class WorkspaceView : UserControl
     {
         if (string.IsNullOrEmpty(e.PropertyName))
         {
-            SyncCurrentLayout();
+            SyncCurrentLayout(allowAnimation: false);
             UpdateNonDockChrome();
             ApplyStrips();
             return;
         }
         if (e.PropertyName == nameof(WorkspaceViewModel.CurrentLayout))
         {
-            SyncCurrentLayout();
+            SyncCurrentLayout(allowAnimation: true);
             ApplyStrips();
         }
         else if (e.PropertyName is nameof(WorkspaceViewModel.ShowDockLayout)
@@ -143,6 +152,10 @@ public partial class WorkspaceView : UserControl
             or nameof(WorkspaceViewModel.IsBotMode)
             or nameof(WorkspaceViewModel.HasProject))
         {
+            if (_model is { ShowDockLayout: false })
+            {
+                FinishLayoutTransition();
+            }
             UpdateNonDockChrome();
             ApplyStrips();
         }
@@ -164,10 +177,13 @@ public partial class WorkspaceView : UserControl
 
     private void RemoveDisposedLayout(Control control)
     {
+        if (ReferenceEquals(_currentHostedLayout, control))
+        {
+            FinishLayoutTransition();
+        }
         _residentLayouts.Remove(control);
         LayoutHost?.Children.Remove(control);
-        control.IsVisible = true;
-        control.IsHitTestVisible = true;
+        ResetLayoutVisual(control, visible: true, hitTestVisible: true);
         if (ReferenceEquals(_currentHostedLayout, control))
         {
             _currentHostedLayout = null;
@@ -186,7 +202,7 @@ public partial class WorkspaceView : UserControl
             _model.PropertyChanged += OnModelPropertyChanged;
             _model.LayoutDisposed += OnLayoutDisposed;
         }
-        SyncCurrentLayout();
+        SyncCurrentLayout(allowAnimation: false);
         UpdateNonDockChrome();
         ApplyStrips();
     }
@@ -199,6 +215,7 @@ public partial class WorkspaceView : UserControl
             _model.PropertyChanged -= OnModelPropertyChanged;
             _model.LayoutDisposed -= OnLayoutDisposed;
         }
+        DisposeSwitchMotion();
         ClearResidentLayouts();
         // Not kept alive by this view; found again on the next layout pass.
         _found.Clear();
@@ -206,27 +223,28 @@ public partial class WorkspaceView : UserControl
 
     private void ClearResidentLayouts()
     {
+        FinishLayoutTransition();
         _currentHostedLayout = null;
         if (LayoutHost is not null)
         {
             foreach (var child in LayoutHost.Children)
             {
-                child.IsVisible = true;
-                child.IsHitTestVisible = true;
+                ResetLayoutVisual(child, visible: true, hitTestVisible: true);
             }
             LayoutHost.Children.Clear();
         }
         _residentLayouts.Clear();
     }
 
-    private void SyncCurrentLayout()
+    private void SyncCurrentLayout(bool allowAnimation)
     {
         if (LayoutHost is null)
         {
             return;
         }
+        var previous = _currentHostedLayout;
         var next = _model?.CurrentLayout as Control;
-        var changed = !ReferenceEquals(_currentHostedLayout, next);
+        var changed = !ReferenceEquals(previous, next);
 
         if (next is not null)
         {
@@ -237,12 +255,12 @@ public partial class WorkspaceView : UserControl
                     for (var i = 0; i < _residentLayouts.Count; i++)
                     {
                         var candidate = _residentLayouts[i];
-                        if (!ReferenceEquals(candidate, next))
+                        if (!ReferenceEquals(candidate, next)
+                            && !ReferenceEquals(candidate, previous))
                         {
                             _residentLayouts.RemoveAt(i);
                             LayoutHost.Children.Remove(candidate);
-                            candidate.IsVisible = true;
-                            candidate.IsHitTestVisible = true;
+                            ResetLayoutVisual(candidate, visible: true, hitTestVisible: true);
                             break;
                         }
                     }
@@ -256,8 +274,7 @@ public partial class WorkspaceView : UserControl
                 {
                     oldContent.Content = null;
                 }
-                next.IsVisible = true;
-                next.IsHitTestVisible = true;
+                ResetLayoutVisual(next, visible: true, hitTestVisible: true);
                 LayoutHost.Children.Add(next);
                 _residentLayouts.Add(next);
                 changed = true;
@@ -277,25 +294,171 @@ public partial class WorkspaceView : UserControl
             }
         }
 
+        if (!changed)
+        {
+            return;
+        }
+
+        var level = ArcMotion.GetEffectiveLevel(this);
+        var canAnimate = allowAnimation
+            && previous is not null
+            && next is not null
+            && !ReferenceEquals(previous, next)
+            && this.IsAttachedToVisualTree()
+            && LayoutHost.IsVisible
+            && LayoutHost.Children.Contains(previous)
+            && level != ArcMotionLevel.Off;
+
+        if (canAnimate)
+        {
+            StartLayoutTransition(previous!, next!, _model?.LastLayoutSwitchDirection ?? 0, level);
+        }
+        else
+        {
+            FinishLayoutTransition();
+            var children = LayoutHost.Children;
+            for (var i = 0; i < children.Count; i++)
+            {
+                var child = children[i];
+                var isCurrent = ReferenceEquals(child, next);
+                ResetLayoutVisual(child, visible: isCurrent, hitTestVisible: isCurrent);
+            }
+            _currentHostedLayout = next;
+        }
+
+        _found.Clear();
+    }
+
+    private void StartLayoutTransition(Control previous, Control next, int direction, ArcMotionLevel level)
+    {
+        // Hide the outgoing layout (and all non-active resident layouts) immediately so Skia never composites
+        // two full-screen DockLayout visual trees simultaneously through offscreen SaveLayer buffers.
         var children = LayoutHost.Children;
         for (var i = 0; i < children.Count; i++)
         {
             var child = children[i];
-            var isCurrent = ReferenceEquals(child, next);
-            if (child.IsVisible != isCurrent)
+            if (!ReferenceEquals(child, next))
             {
-                child.IsVisible = isCurrent;
-            }
-            if (child.IsHitTestVisible != isCurrent)
-            {
-                child.IsHitTestVisible = isCurrent;
+                ResetLayoutVisual(child, visible: false, hitTestVisible: false);
             }
         }
+        _ = previous;
 
         _currentHostedLayout = next;
-        if (changed)
+
+        if (_switchProgress is null)
         {
-            _found.Clear();
+            _switchProgress = new MotionValue<double>(this, 1.0, MotionVectors.Double);
+            _switchProgress.Changed += ApplySwitchFrame;
+        }
+
+        var full = level == ArcMotionLevel.Full;
+        var signedDirection = direction == 0 ? 1 : Math.Sign(direction);
+        _switchAnimateSpatial = full;
+        _incomingStartY = full ? signedDirection * ProjectSwitchMotion.WorkspaceEnterOffset : 0.0;
+
+        next.IsVisible = true;
+        next.IsHitTestVisible = true;
+        next.ZIndex = 0;
+
+        if (full)
+        {
+            _incomingTranslate ??= new TranslateTransform();
+            next.RenderTransform = _incomingTranslate;
+        }
+        else
+        {
+            next.RenderTransform = null;
+        }
+
+        var generation = ++_switchGeneration;
+        _isSwitchingLayout = true;
+        _switchProgress.Jump(0.0);
+        ApplySwitchFrame(0.0);
+
+        // Defer starting the spring/tween clock until Render priority so synchronous project-switch layout
+        // (sidebar rebuild + dock first-measure) never eats the opening frames of the transition.
+        var spec = full
+            ? MotionSpec.Spring(ProjectSwitchMotion.SwitchSpring)
+            : MotionSpec.Tween(ProjectSwitchMotion.ReducedDuration, ArcEasings.Enter);
+        Avalonia.Threading.Dispatcher.UIThread.Post(() => RunLayoutTransitionAsync(generation, spec), Avalonia.Threading.DispatcherPriority.Render);
+    }
+
+    private async void RunLayoutTransitionAsync(int generation, MotionSpec spec)
+    {
+        if (generation != _switchGeneration || !_isSwitchingLayout || _switchProgress is not { } progress)
+        {
+            return;
+        }
+        var arrived = await progress.AnimateTo(1.0, spec);
+        if (arrived && generation == _switchGeneration)
+        {
+            FinishLayoutTransition();
+        }
+    }
+
+    private void ApplySwitchFrame(double value)
+    {
+        if (!_isSwitchingLayout)
+        {
+            return;
+        }
+        var t = Math.Clamp(value, 0.0, 1.0);
+        if (_currentHostedLayout is { } incoming)
+        {
+            incoming.Opacity = t;
+            if (_switchAnimateSpatial && _incomingTranslate is not null)
+            {
+                _incomingTranslate.Y = _incomingStartY * (1.0 - t);
+            }
+        }
+    }
+
+    private void FinishLayoutTransition()
+    {
+        _switchGeneration++;
+        _isSwitchingLayout = false;
+        _switchProgress?.Stop();
+
+        if (_currentHostedLayout is { } incoming)
+        {
+            ResetLayoutVisual(incoming, visible: true, hitTestVisible: true);
+        }
+        _incomingTranslate?.Y = 0;
+    }
+
+    private void DisposeSwitchMotion()
+    {
+        FinishLayoutTransition();
+        if (_switchProgress is not null)
+        {
+            _switchProgress.Changed -= ApplySwitchFrame;
+            _switchProgress.Dispose();
+            _switchProgress = null;
+        }
+    }
+
+    private static void ResetLayoutVisual(Control control, bool visible, bool hitTestVisible)
+    {
+        if (control.IsVisible != visible)
+        {
+            control.IsVisible = visible;
+        }
+        if (control.IsHitTestVisible != hitTestVisible)
+        {
+            control.IsHitTestVisible = hitTestVisible;
+        }
+        if (Math.Abs(control.Opacity - 1.0) > 0.0001)
+        {
+            control.Opacity = 1.0;
+        }
+        if (control.RenderTransform is not null)
+        {
+            control.RenderTransform = null;
+        }
+        if (control.ZIndex != 0)
+        {
+            control.ZIndex = 0;
         }
     }
 
@@ -358,8 +521,9 @@ public partial class WorkspaceView : UserControl
                 continue;
             }
             var atTop = origin.Y < 1.5;
+            var hostWidth = _currentHostedLayout is { Bounds.Width: > 0 } hosted ? hosted.Bounds.Width : Bounds.Width;
             var left = atTop && origin.X < 1.5 ? LeftInset : 0;
-            var right = atTop && origin.X + group.Bounds.Width > Bounds.Width - 1.5 ? RightInset : 0;
+            var right = atTop && origin.X + group.Bounds.Width > hostWidth - 1.5 ? RightInset : 0;
             var margin = new Thickness(StripSide + left, 0, StripSide + right, 0);
             if (row.Margin != margin)
             {
@@ -398,7 +562,7 @@ public partial class WorkspaceView : UserControl
                 || !group.IsAttachedToVisualTree()
                 || !strip.IsAttachedToVisualTree()
                 || group.Bounds != bounds
-                || group.TranslatePoint(default, this) != origin)
+                || group.TranslatePoint(default, _currentHostedLayout) != origin)
             {
                 return false;
             }
@@ -414,7 +578,9 @@ public partial class WorkspaceView : UserControl
             foreach (var group in GroupViews(activeLayout))
             {
                 var row = FindStripRow(group);
-                _found.Add((group, row, FindStrip(row), group.Bounds, group.TranslatePoint(default, this)));
+                // Measure relative to activeLayout so a RenderTransform on activeLayout during a project-switch glide
+                // never shifts the strip's detected top/left/right inset or forces per-frame visual-tree walks.
+                _found.Add((group, row, FindStrip(row), group.Bounds, group.TranslatePoint(default, activeLayout)));
             }
         }
         _foundIn = Bounds;

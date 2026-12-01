@@ -234,12 +234,23 @@
     </UserControl.DataTemplates>
 
     <StackPanel Spacing="16">
-        <Grid ColumnDefinitions="*,Auto">
+        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
             <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                 <TextBlock Classes="title" Text="{l:AppLangResource SettingsAgentsTitle}" VerticalAlignment="Center" />
                 <settings:SettingHelpTip Tip="{Binding Subtitle}" />
             </StackPanel>
-            <arc:Button Grid.Column="1" Variant="Secondary" Size="Small" VerticalAlignment="Center"
+            <arc:Button x:Name="AcpRegistryHeaderButton"
+                        Grid.Column="1"
+                        Variant="Secondary"
+                        Size="Small"
+                        VerticalAlignment="Center"
+                        Command="{Binding OpenRegistryCommand}">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <lucide:LucideIcon Kind="Globe" Size="14" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding RegistryButtonText}" VerticalAlignment="Center" />
+                </StackPanel>
+            </arc:Button>
+            <arc:Button Grid.Column="2" Variant="Secondary" Size="Small" VerticalAlignment="Center"
                         IsVisible="{Binding CanEditAgents}" Command="{Binding AddAgentCommand}">
                 <StackPanel Orientation="Horizontal" Spacing="6">
                     <lucide:LucideIcon Kind="Plus" Size="14" VerticalAlignment="Center" />
@@ -376,31 +387,49 @@
                 BorderThickness="1"
                 CornerRadius="{arc:ArcDesignTokenResource RadiusControl}"
                 Padding="14,10">
-            <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="12">
-                <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                    <TextBlock Classes="name" Text="{l:AppLangResource SettingsDefaultPermission}" VerticalAlignment="Center" />
-                    <settings:SettingHelpTip Tip="{l:AppLangResource SettingsDefaultPermissionHint}" />
-                </StackPanel>
-                <common:SearchableSelect Grid.Column="1"
-                                         MinWidth="200"
-                                         VerticalAlignment="Center"
-                                         EnableSearch="True"
-                                         Alignment="End"
-                                         AutomationProperties.Name="{l:AppLangResource SettingsDefaultPermission}"
-                                         ItemsSource="{Binding PermissionOptions}"
-                                         SelectedValue="{Binding GlobalPermission, Mode=TwoWay}" />
-                <TextBlock Grid.Column="2"
-                           Classes="hint"
-                           VerticalAlignment="Center"
-                           Text="{Binding LastScanText}" />
-                <arc:Button Grid.Column="3"
-                            Variant="Secondary"
-                            Size="Small"
-                            VerticalAlignment="Center"
-                            IsLoading="{Binding IsScanning}"
-                            Content="{Binding RescanText}"
-                            Command="{Binding RescanCommand}" />
-            </Grid>
+            <StackPanel Spacing="10">
+                <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="12">
+                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                        <TextBlock Classes="name" Text="{l:AppLangResource SettingsDefaultPermission}" VerticalAlignment="Center" />
+                        <settings:SettingHelpTip Tip="{l:AppLangResource SettingsDefaultPermissionHint}" />
+                    </StackPanel>
+                    <common:SearchableSelect Grid.Column="1"
+                                             MinWidth="200"
+                                             VerticalAlignment="Center"
+                                             EnableSearch="True"
+                                             Alignment="End"
+                                             AutomationProperties.Name="{l:AppLangResource SettingsDefaultPermission}"
+                                             ItemsSource="{Binding PermissionOptions}"
+                                             SelectedValue="{Binding GlobalPermission, Mode=TwoWay}" />
+                    <TextBlock Grid.Column="2"
+                               Classes="hint"
+                               VerticalAlignment="Center"
+                               Text="{Binding LastScanText}" />
+                    <arc:Button Grid.Column="3"
+                                Variant="Secondary"
+                                Size="Small"
+                                VerticalAlignment="Center"
+                                IsLoading="{Binding IsScanning}"
+                                Content="{Binding RescanText}"
+                                Command="{Binding RescanCommand}" />
+                </Grid>
+                <Border Height="1" Background="{arc:ArcDesignTokenResource BorderSubtle}" />
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                        <TextBlock Classes="name" Text="{l:AppLangResource SettingsDefaultModel}" VerticalAlignment="Center" />
+                        <settings:SettingHelpTip Tip="{l:AppLangResource SettingsDefaultModelHint}" />
+                    </StackPanel>
+                    <arc:Input Grid.Column="1"
+                               MinWidth="260"
+                               Size="Small"
+                               IsLabelVisible="False"
+                               Label="{l:AppLangResource SettingsDefaultModel}"
+                               AutomationProperties.Name="{l:AppLangResource SettingsDefaultModel}"
+                               Text="{Binding GlobalModel, Mode=TwoWay}"
+                               Placeholder="{l:AppLangResource SettingsDefaultModelPlaceholder}"
+                               FontFamily="{arc:ArcDesignTokenResource MonoFontFamily}" />
+                </Grid>
+            </StackPanel>
         </Border>
 
         <Border BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
@@ -678,6 +707,157 @@
                         </DataTemplate>
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
+            </Border>
+        </StackPanel>
+
+        <!-- ACP Registry Discovery & One-Click Install -->
+        <StackPanel x:Name="AcpRegistrySection" Spacing="6">
+            <Button x:Name="AcpRegistryToggleButton"
+                    Classes="row"
+                    Margin="0,8,0,0"
+                    Padding="4,6"
+                    Command="{Binding ToggleRegistryCommand}"
+                    AutomationProperties.Name="{Binding RegistryTitleText}">
+                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <lucide:LucideIcon Classes="sectionChevron"
+                                       Classes.expanded="{Binding IsRegistryExpanded}"
+                                       Kind="ChevronRight"
+                                       Size="14"
+                                       Foreground="{arc:ArcDesignTokenResource TextSecondary}"
+                                       VerticalAlignment="Center" />
+                    <TextBlock Classes="group" Text="{Binding RegistryTitleText}" VerticalAlignment="Center" />
+                    <arc:Badge Size="Small"
+                               Tone="Neutral"
+                               Content="{Binding RegistryBrowser.CurrentTargetKey}"
+                               VerticalAlignment="Center" />
+                </StackPanel>
+            </Button>
+
+            <Border x:Name="AcpRegistryPanel"
+                    BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
+                    BorderThickness="1"
+                    CornerRadius="{arc:ArcDesignTokenResource RadiusControl}"
+                    Padding="14,12"
+                    IsVisible="{Binding IsRegistryExpanded}">
+                <StackPanel Spacing="10"
+                            DataContext="{Binding RegistryBrowser}"
+                            x:DataType="agents:AcpRegistryBrowserViewModel">
+                    <TextBlock Classes="hint" Text="{Binding SectionSubtitle}" />
+
+                    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="10">
+                        <arc:SearchField x:Name="AcpRegistrySearchField"
+                                         Size="Small"
+                                         IsLabelVisible="False"
+                                         Label="{Binding SearchPlaceholder}"
+                                         Placeholder="{Binding SearchPlaceholder}"
+                                         Text="{Binding SearchQuery, Mode=TwoWay}" />
+                        <arc:Checkbox Grid.Column="1"
+                                      VerticalAlignment="Center"
+                                      IsChecked="{Binding CompatibleOnly, Mode=TwoWay}"
+                                      Content="{Binding CompatibleOnlyLabel}" />
+                        <arc:Button Grid.Column="2"
+                                    Variant="Secondary"
+                                    Size="Small"
+                                    VerticalAlignment="Center"
+                                    IsLoading="{Binding IsLoading}"
+                                    Command="{Binding RefreshCommand}">
+                            <StackPanel Orientation="Horizontal" Spacing="5">
+                                <lucide:LucideIcon Kind="RefreshCw" Size="13" VerticalAlignment="Center" />
+                                <TextBlock Text="{Binding RefreshText}" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </arc:Button>
+                    </Grid>
+
+                    <arc:Alert Tone="Warning"
+                               Title="{Binding StatusBannerTitle}"
+                               Content="{Binding StatusBannerMessage}"
+                               IsVisible="{Binding HasStatusBanner}" />
+
+                    <arc:Alert Tone="Success"
+                               Title="{Binding FeedbackMessage}"
+                               IsVisible="{Binding HasFeedback}" />
+
+                    <TextBlock Classes="hint"
+                               Text="{Binding LoadingText}"
+                               IsVisible="{Binding IsLoading}" />
+
+                    <TextBlock Classes="hint"
+                               Text="{Binding EmptyText}"
+                               IsVisible="{Binding ShowEmptyState}" />
+
+                    <ItemsControl ItemsSource="{Binding FilteredEntries}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <StackPanel Spacing="8" />
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="agents:AcpRegistryEntryViewModel">
+                                <Border BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
+                                        BorderThickness="1"
+                                        CornerRadius="{arc:ArcDesignTokenResource RadiusControl}"
+                                        Padding="12,10">
+                                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                                        <StackPanel Spacing="4">
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <TextBlock Classes="name" Text="{Binding Name}" VerticalAlignment="Center" />
+                                                <TextBlock Classes="mono" Text="{Binding Id}" VerticalAlignment="Center" />
+                                                <arc:Badge Size="Small" Tone="Neutral" Content="{Binding VersionBadgeText}"
+                                                           IsVisible="{Binding HasVersion}" VerticalAlignment="Center" />
+                                                <arc:Badge Size="Small" Tone="Info" Content="{Binding CompatibilityBadgeText}"
+                                                           IsVisible="{Binding IsCompatible}" VerticalAlignment="Center" />
+                                                <arc:Badge Size="Small" Tone="Warning" Content="{Binding CompatibilityBadgeText}"
+                                                           IsVisible="{Binding !IsCompatible}" VerticalAlignment="Center" />
+                                                <arc:Badge Size="Small" Tone="Success" Content="{Binding AddedBadgeText}"
+                                                           IsVisible="{Binding IsAdded}" VerticalAlignment="Center" />
+                                            </StackPanel>
+
+                                            <TextBlock Classes="hint"
+                                                       Text="{Binding Description}"
+                                                       IsVisible="{Binding HasDescription}" />
+
+                                            <StackPanel Orientation="Horizontal" Spacing="12">
+                                                <TextBlock Classes="hint" Text="{Binding DistributionSummary}" VerticalAlignment="Center" />
+                                                <TextBlock Classes="hint" Text="{Binding RuntimeSummary}" VerticalAlignment="Center" />
+                                                <arc:Button Variant="Ghost"
+                                                            Size="Small"
+                                                            Padding="4,1"
+                                                            IsVisible="{Binding HasProjectUrl}"
+                                                            Command="{Binding OpenProjectUrlCommand}"
+                                                            AutomationProperties.Name="{Binding OpenProjectUrlTooltip}"
+                                                            arc:Tooltip.Tip="{Binding ProjectUrl}">
+                                                    <StackPanel Orientation="Horizontal" Spacing="4">
+                                                        <lucide:LucideIcon Kind="ExternalLink" Size="12" VerticalAlignment="Center" />
+                                                        <TextBlock FontSize="11" Text="{Binding ProjectUrl}" VerticalAlignment="Center" />
+                                                    </StackPanel>
+                                                </arc:Button>
+                                            </StackPanel>
+
+                                            <TextBlock Classes="hint"
+                                                       Text="{Binding StatusNote}"
+                                                       IsVisible="{Binding HasStatusNote}" />
+
+                                            <TextBlock Foreground="{arc:ArcDesignTokenResource Danger}"
+                                                       FontSize="12"
+                                                       TextWrapping="Wrap"
+                                                       Text="{Binding InstallError}"
+                                                       IsVisible="{Binding HasInstallError}" />
+                                        </StackPanel>
+
+                                        <arc:Button Grid.Column="1"
+                                                    Variant="Secondary"
+                                                    Size="Small"
+                                                    VerticalAlignment="Center"
+                                                    IsEnabled="{Binding CanAddAndInstall}"
+                                                    IsLoading="{Binding IsInstalling}"
+                                                    Command="{Binding AddAndInstallCommand}"
+                                                    Content="{Binding ActionButtonText}" />
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
             </Border>
         </StackPanel>
     </StackPanel>

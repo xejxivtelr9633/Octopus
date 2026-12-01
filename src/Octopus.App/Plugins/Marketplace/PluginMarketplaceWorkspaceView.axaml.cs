@@ -24,7 +24,7 @@ public partial class PluginMarketplaceWorkspaceView : UserControl
         }
     }
 
-    /// <summary>Room reserved on the right of the top header bar for the floating TopRight account capsule and window buttons.</summary>
+    /// <summary>Room reserved on the right of the top header bar for the floating TopRight controls (right panel switch and window buttons).</summary>
     public double RightInset
     {
         get => _rightInset;

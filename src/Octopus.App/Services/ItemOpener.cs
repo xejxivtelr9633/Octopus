@@ -25,7 +25,8 @@ public sealed class ItemOpener(
     Octopus.App.Remote.RemoteClientRuntime? remoteHosts = null,
     Octopus.App.Remote.RemoteProjectAccess? access = null,
     IAgentAccountService? accounts = null,
-    IAgentBackendResolver? backends = null) : IItemOpener
+    IAgentBackendResolver? backends = null,
+    ISecretStore? secrets = null) : IItemOpener
 {
     public ProjectItem? OpenTerminal(string? workspaceId = null, string? workingDirectory = null)
     {
@@ -50,6 +51,83 @@ public sealed class ItemOpener(
             Title = project.SshHost ?? (info ?? shells.GetDefaultShell()).Name,
             WorkspaceId = resolvedWorkspaceId,
             WorkingDirectory = resolvedCwd,
+        };
+        projects.AddItem(project, item);
+        return item;
+    }
+
+    public ProjectItem? OpenRunConfiguration(
+        ProjectRunConfiguration configuration,
+        string? workspaceId = null,
+        IReadOnlyDictionary<string, string>? resolvedEnvironment = null)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        var project = projects.Current;
+        if (project is null || !ProjectLocation.IsOnThisComputer(project))
+        {
+            return null;
+        }
+        if (string.IsNullOrWhiteSpace(configuration.Command))
+        {
+            throw new ArgumentException("Run configuration command cannot be empty.", nameof(configuration));
+        }
+        if (!RunConfigurationPaths.TryResolveForProject(
+            project,
+            workspaceId,
+            configuration.WorkingDirectory,
+            out var workspace,
+            out var resolvedCwd,
+            out var error))
+        {
+            throw new InvalidOperationException(error ?? "Invalid run configuration working directory.");
+        }
+
+        var env = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (configuration.Env is not null)
+        {
+            foreach (var (key, value) in configuration.Env)
+            {
+                if (!string.IsNullOrWhiteSpace(key))
+                {
+                    env[key.Trim()] = value ?? "";
+                }
+            }
+        }
+        if (resolvedEnvironment is not null)
+        {
+            foreach (var (key, value) in resolvedEnvironment)
+            {
+                if (!string.IsNullOrWhiteSpace(key))
+                {
+                    env[key.Trim()] = value ?? "";
+                }
+            }
+        }
+        else if (configuration.SecretEnvKeys is { Count: > 0 } secretKeys && secrets is { IsAvailable: true })
+        {
+            foreach (var rawKey in secretKeys)
+            {
+                if (string.IsNullOrWhiteSpace(rawKey)) continue;
+                var key = rawKey.Trim();
+                var secretValue = secrets.GetAsync(
+                    RunConfigSecrets.SecretServiceName,
+                    RunConfigSecrets.SecretName(project.Id, configuration.Id, key)).GetAwaiter().GetResult();
+                if (secretValue is not null)
+                {
+                    env[key] = secretValue;
+                }
+            }
+        }
+
+        var item = new ProjectItem
+        {
+            Kind = ProjectItemKind.Terminal,
+            Title = string.IsNullOrWhiteSpace(configuration.Name) ? configuration.Command.Trim() : configuration.Name.Trim(),
+            WorkspaceId = workspace?.Id,
+            WorkingDirectory = resolvedCwd,
+            RunConfigurationId = configuration.Id,
+            RunCommand = configuration.Command.Trim(),
+            RunEnvironment = env,
         };
         projects.AddItem(project, item);
         return item;

@@ -103,9 +103,12 @@ public static class FrameCodec
                 return output;
 
             case FrameCompressionKind.Deflate:
+            {
+                var rented = ArrayPool<byte>.Shared.Rent(compressed.Length);
                 try
                 {
-                    using var input = new MemoryStream(compressed.ToArray(), writable: false);
+                    compressed.CopyTo(rented);
+                    using var input = new MemoryStream(rented, 0, compressed.Length, writable: false);
                     using var deflate = new DeflateStream(input, CompressionMode.Decompress);
                     deflate.ReadExactly(output);
                     if (deflate.ReadByte() != -1) throw new IOException("A Deflate-compressed frame has trailing data.");
@@ -115,6 +118,11 @@ public static class FrameCodec
                 {
                     throw new IOException("A Deflate-compressed frame failed to decompress.", e);
                 }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
 
             default:
                 throw new IOException($"Unknown frame compression algorithm {(byte)kind}.");

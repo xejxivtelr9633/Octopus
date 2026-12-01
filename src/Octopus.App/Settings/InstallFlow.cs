@@ -13,6 +13,13 @@ namespace Octopus.App.Settings;
 /// <param name="Error">One line for the row when it failed; null otherwise.</param>
 internal sealed record InstallOutcome(bool Cancelled, bool Succeeded, bool NeedsAdmin, string? Error);
 
+/// <summary>What happened when an agent install was run and the machine scanned again (see <see cref="InstallFlow.InstallAgentAsync"/>).</summary>
+/// <param name="Cancelled">The user declined or closed the terminal: say nothing.</param>
+/// <param name="Installed">The scan now finds the agent.</param>
+/// <param name="NeedsAdmin">It failed for lack of rights: offer "Install as administrator".</param>
+/// <param name="Error">One line to show when it failed; null otherwise.</param>
+internal sealed record AgentInstallAttempt(bool Cancelled, bool Installed, bool NeedsAdmin, string? Error);
+
 /// <summary>
 /// The install button of the Agents and Language server pages. Asks first (showing the exact command), then runs it:
 /// in the background when no rights are needed; through UAC on Windows when they are; in an embedded terminal on
@@ -82,6 +89,30 @@ internal sealed class InstallFlow(
             ? AppLangResources.Get(AppLangResourceKind.SettingsInstallNeedsAdmin)
             : AppLangResources.Format(AppLangResourceKind.SettingsInstallAgentFailed, LastLine(result.Output));
         return new InstallOutcome(false, false, needsAdmin, error);
+    }
+
+    /// <summary>
+    /// Installs an agent (asking first, see <see cref="RunAsync"/>), then scans so the agent shows as installed. Shared by
+    /// the Agents settings page and the first-run guide. Never throws for a failing installer.
+    /// </summary>
+    public async Task<AgentInstallAttempt> InstallAgentAsync(
+        string agentId, string name, AgentInstallPlan plan, bool asAdmin, IAgentScanner scanner, Func<bool>? isCancelled = null)
+    {
+        try
+        {
+            var outcome = await RunAsync(name, plan, asAdmin);
+            if (outcome.Cancelled || isCancelled?.Invoke() == true) return new AgentInstallAttempt(true, false, false, null);
+            if (!outcome.Succeeded) return new AgentInstallAttempt(false, false, outcome.NeedsAdmin, outcome.Error);
+            await scanner.ScanAsync();
+            if (isCancelled?.Invoke() == true) return new AgentInstallAttempt(true, false, false, null);
+            return scanner.Find(agentId) is null
+                ? new AgentInstallAttempt(false, false, false, AppLangResources.Get(AppLangResourceKind.SettingsInstallAgentNotFound))
+                : new AgentInstallAttempt(false, true, false, null);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return new AgentInstallAttempt(false, false, false, AppLangResources.Format(AppLangResourceKind.SettingsInstallAgentFailed, ex.Message));
+        }
     }
 
     internal static string LastLine(string output)

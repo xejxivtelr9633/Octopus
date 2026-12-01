@@ -1,4 +1,7 @@
+using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
+using Avalonia.Interactivity;
+using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Octopus.Agents.Signals;
@@ -6,6 +9,7 @@ using Octopus.App.Activity;
 using Octopus.App.Composition;
 using Octopus.App.Services;
 using Octopus.App.Shell;
+using Octopus.App.Workspace;
 using Octopus.Core.Projects;
 using TKCode.Arc;
 using Xunit;
@@ -115,6 +119,7 @@ public class ItemActivityTests
             var panel = AppHost.Get<ShellViewModel>().Panel;
             var pane = window.GetVisualDescendants().OfType<DockLayout>().Single().Workspace.FindPane(agent.Id)!;
             var restIcon = pane.Icon;
+            Assert.Null(restIcon);
 
             // Working: the name without the mark, a spinner in the row and a turning ring on the tab.
             activity.ReportTitle(agent.Id, "⠂ Fix the login test");
@@ -492,5 +497,111 @@ public class ItemActivityTests
             """{"hook_event_name":"Stop","background_tasks":[{"id":"r12345678","type":"cloud session","status":"running","description":"Long running autofix-pr"}]}"""));
         Frames.Pump();
         Assert.Equal(ItemActivity.Idle, activity.Of(active.Id));
+    }
+
+    [AvaloniaFact, FreshApp]
+    public void Tab_loading_spinner_rotates_smoothly_in_both_tab_strip_and_overflow_dropdown()
+    {
+        var dir = Directory.CreateTempSubdirectory("octopus-tab-spinner-").FullName;
+        var window = new MainWindow { Width = 1000, Height = 700 };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        try
+        {
+            var projects = AppHost.Get<IProjectService>();
+            var project = projects.AddProject(dir);
+            ProjectItem? working = null;
+            for (var i = 0; i < 16; i++)
+            {
+                var item = new ProjectItem
+                {
+                    Kind = ProjectItemKind.Agent,
+                    AgentId = "claude",
+                    Title = i == 0 ? "Bot Group Input Box" : $"Session {i + 1}",
+                };
+                projects.AddItem(project, item);
+                if (i == 0)
+                {
+                    working = item;
+                }
+            }
+            projects.ActivateItem(working!.Id);
+            Frames.Pump();
+
+            var activity = AppHost.Get<IItemActivityService>();
+            var layout = window.GetVisualDescendants().OfType<DockLayout>().Single();
+            var pane = layout.Workspace.FindPane(working.Id)!;
+            var restIcon = pane.Icon;
+            Assert.Null(restIcon);
+
+            activity.ReportTitle(working.Id, "⠂ Bot Group Input Box");
+            Frames.Pump();
+
+            // Pane icon stays a single constant spinner geometry (no per-frame Icon churn).
+            Assert.Same(TabSpinnerMotion.Icon, pane.Icon);
+            Assert.NotSame(restIcon, pane.Icon);
+
+            var tabIcon = window.GetVisualDescendants()
+                .OfType<ArcGlyph>()
+                .First(g => ReferenceEquals(g.Data, TabSpinnerMotion.Icon));
+            var tabRotate = Assert.IsType<RotateTransform>(tabIcon.RenderTransform);
+            var tabStartAngle = tabRotate.Angle;
+            Assert.True(
+                Frames.Until(() => Math.Abs(tabRotate.Angle - tabStartAngle) > 5.0),
+                $"Expected tab spinner angle to advance from {tabStartAngle}, stayed at {tabRotate.Angle}");
+            Assert.Same(TabSpinnerMotion.Icon, pane.Icon);
+
+            // Open the overflow tab dropdown and verify the working tab's MenuEntry icon also spins.
+            var overflow = window.GetVisualDescendants()
+                .OfType<Control>()
+                .First(c => c.Name == "PART_Overflow");
+            Assert.True(overflow.IsVisible);
+            overflow.RaiseEvent(new RoutedEventArgs(Avalonia.Controls.Button.ClickEvent));
+            Frames.Pump();
+
+            IEnumerable<MenuEntry> FindOpenMenuEntries()
+            {
+                foreach (var entry in window.GetVisualDescendants().OfType<MenuEntry>())
+                {
+                    yield return entry;
+                }
+                foreach (var owned in window.OwnedWindows)
+                {
+                    foreach (var entry in owned.GetVisualDescendants().OfType<MenuEntry>())
+                    {
+                        yield return entry;
+                    }
+                }
+            }
+
+            MenuEntry? workingEntry = null;
+            Assert.True(
+                Frames.Until(() =>
+                {
+                    workingEntry = FindOpenMenuEntries().FirstOrDefault(e => ReferenceEquals(e.Icon, TabSpinnerMotion.Icon));
+                    return workingEntry is not null && workingEntry.GetVisualDescendants().OfType<ArcGlyph>().Any(g => ReferenceEquals(g.Data, TabSpinnerMotion.Icon));
+                }),
+                "Expected overflow dropdown to show a MenuEntry with the tab spinner icon.");
+
+            var menuIcon = workingEntry!.GetVisualDescendants()
+                .OfType<ArcGlyph>()
+                .First(g => ReferenceEquals(g.Data, TabSpinnerMotion.Icon));
+            var menuRotate = Assert.IsType<RotateTransform>(menuIcon.RenderTransform);
+            var menuStartAngle = menuRotate.Angle;
+            Assert.True(
+                Frames.Until(() => Math.Abs(menuRotate.Angle - menuStartAngle) > 5.0),
+                $"Expected overflow dropdown spinner angle to advance from {menuStartAngle}, stayed at {menuRotate.Angle}");
+
+            // Returning to idle restores the rest icon and removes the spin transform.
+            activity.ReportTitle(working.Id, "✳ Bot Group Input Box");
+            Frames.Pump();
+            Assert.Same(restIcon, pane.Icon);
+            Assert.Null(tabIcon.RenderTransform);
+        }
+        finally
+        {
+            window.Close();
+            Dispatcher.UIThread.RunJobs();
+        }
     }
 }

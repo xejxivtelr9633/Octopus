@@ -210,6 +210,110 @@ public sealed class SignalAttachPlannerTests : IDisposable
         Assert.Equal($"{Forwarder} hook --agent codebuddy --channel tool-call", toolCall.GetProperty("hooks")[0].GetProperty("command").GetString());
     }
 
+    // ---- Copilot CLI ----
+
+    private string CopilotHooksPath => Path.Combine(_home, ".copilot", "hooks", SignalAttachContent.CopilotHooksFileName);
+
+    [Fact]
+    public void Copilot_gets_a_hooks_file_of_its_own_in_its_personal_hooks_directory()
+    {
+        var copilot = Builtins.Get("copilot");
+        Assert.True(Plan(copilot, "1.0.116").IsEmpty);
+
+        var attachment = Plan(copilot, "1.0.117");
+        // Nothing is added to the launch: Copilot runs every *.json in its hooks directory by itself.
+        Assert.Empty(attachment.Arguments);
+        Assert.Equal(Forwarder, attachment.Environment["OCTOPUS_SIGNAL_FORWARDER"]);
+        Assert.Equal(CopilotHooksPath, attachment.Environment["OCTOPUS_SIGNAL_HOOKS"]);
+        Assert.Equal("tok123", attachment.Environment[SignalAttachPlanner.TokenVariable]);
+        Assert.Equal("COPILOT_HOME", attachment.Environment[SignalAttachPlanner.AccountVariable]);
+
+        var hooks = ReadJson(CopilotHooksPath).GetProperty("hooks");
+        Assert.Equal(["agentStop", "preToolUse", "userPromptSubmitted"], hooks.EnumerateObject().Select(p => p.Name).Order().ToList());
+
+        var toolCall = hooks.GetProperty("preToolUse").EnumerateArray().Single();
+        Assert.Equal("command", toolCall.GetProperty("type").GetString());
+        Assert.Equal(SignalAttachPlanner.HookTimeoutSeconds, toolCall.GetProperty("timeoutSec").GetInt32());
+        // Both shells: Copilot runs bash on macOS and Linux and PowerShell on Windows.
+        foreach (var shell in new[] { "bash", "powershell" })
+        {
+            var command = toolCall.GetProperty(shell).GetString()!;
+            Assert.Contains("hook --agent copilot --channel tool-call", command);
+            // No path in it, so the file stays right when the app moves, and a no-op outside an Octopus session
+            // still exits 0: a failing preToolUse hook would deny the tool call.
+            Assert.DoesNotContain(Forwarder, command);
+            Assert.EndsWith("exit 0", command);
+        }
+    }
+
+    [Fact]
+    public void Copilot_keeps_the_users_own_hooks_and_rewrites_nothing_when_its_file_is_already_there()
+    {
+        var users = Path.Combine(_home, ".copilot", "hooks", "lint.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(users)!);
+        File.WriteAllText(users, """{"version":1,"hooks":{"postToolUse":[{"type":"command","bash":"./lint.sh"}]}}""");
+
+        Plan(Builtins.Get("copilot"), "1.0.117");
+        var first = File.ReadAllText(CopilotHooksPath);
+        Assert.Equal("""{"version":1,"hooks":{"postToolUse":[{"type":"command","bash":"./lint.sh"}]}}""", File.ReadAllText(users));
+
+        var stamp = File.GetLastWriteTimeUtc(CopilotHooksPath);
+        Thread.Sleep(20);
+        Plan(Builtins.Get("copilot"), "1.0.117");
+        Assert.Equal(first, File.ReadAllText(CopilotHooksPath));
+        Assert.Equal(stamp, File.GetLastWriteTimeUtc(CopilotHooksPath));
+    }
+
+    [Fact]
+    public void Copilot_writes_into_the_configuration_directory_the_launch_names()
+    {
+        var copilotHome = Path.Combine(_dir.Path, "copilot-home");
+
+        var attachment = Plan(Builtins.Get("copilot"), "1.0.117", new Dictionary<string, string> { ["COPILOT_HOME"] = copilotHome });
+
+        var path = Path.Combine(copilotHome, "hooks", SignalAttachContent.CopilotHooksFileName);
+        Assert.Equal(path, attachment.Environment["OCTOPUS_SIGNAL_HOOKS"]);
+        Assert.True(File.Exists(path));
+        Assert.False(File.Exists(CopilotHooksPath));
+    }
+
+    [Fact]
+    public void Copilot_preserves_an_unowned_octopus_signal_file_and_skips_attaching()
+    {
+        const string userContent = """{"version":1,"hooks":{"preToolUse":[{"type":"command","bash":"./custom.sh"}]}}""";
+        Directory.CreateDirectory(Path.GetDirectoryName(CopilotHooksPath)!);
+        File.WriteAllText(CopilotHooksPath, userContent);
+
+        var attachment = Plan(Builtins.Get("copilot"), "1.0.117");
+
+        Assert.True(attachment.IsEmpty);
+        Assert.Equal(userContent, File.ReadAllText(CopilotHooksPath));
+    }
+
+    [Fact]
+    public void Copilot_updates_an_existing_file_that_octopus_owns()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(CopilotHooksPath)!);
+        File.WriteAllText(CopilotHooksPath, """{"version":1,"hooks":{"agentStop":[{"type":"command","bash":"echo $OCTOPUS_SIGNAL_FORWARDER"}]}}""");
+
+        var attachment = Plan(Builtins.Get("copilot"), "1.0.117");
+
+        Assert.False(attachment.IsEmpty);
+        var hooks = ReadJson(CopilotHooksPath).GetProperty("hooks");
+        Assert.Equal(["agentStop", "preToolUse", "userPromptSubmitted"], hooks.EnumerateObject().Select(p => p.Name).Order().ToList());
+    }
+
+    [Fact]
+    public void Cache_attach_directory_io_error_returns_empty_instead_of_throwing()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(AttachDirectory)!);
+        File.WriteAllText(AttachDirectory, "blocks directory creation");
+
+        var attachment = Plan(Builtins.Get("claude"), "2.1.322");
+
+        Assert.True(attachment.IsEmpty);
+    }
+
     [Fact]
     public void Forwarder_paths_with_spaces_are_quoted_for_the_shell()
     {

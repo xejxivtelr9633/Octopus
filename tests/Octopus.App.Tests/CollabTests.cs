@@ -86,6 +86,9 @@ public sealed class CollabTests
     private static JsonObject Body(JsonObject toolResult) =>
         JsonNode.Parse(toolResult["content"]![0]!["text"]!.GetValue<string>())!.AsObject();
 
+    private static string MessageText(JsonObject toolResult) =>
+        toolResult["content"]![0]!["text"]!.GetValue<string>();
+
     private static async Task<(ProjectItem Parent, FakeGuiBridge Bridge, CollabCoordinator Coordinator, string Dir)> SetUpParentAsync(string prefix)
     {
         await Task.Yield();
@@ -2093,6 +2096,40 @@ public sealed class CollabTests
     }
 
     [AvaloniaFact, FreshApp]
+    public async Task Batch_delegation_is_rejected_for_remote_projects_and_existing_remote_sessions()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (coordinator, parent, _, remote, host) = await SetUpRemoteAsync("octopus-collab-batch-remote-");
+        using var _ = coordinator;
+
+        var opened = Body(await coordinator.CallToolAsync(
+            parent.Id,
+            "batch_open",
+            new JsonObject { ["title"] = "Remote control", ["join_policy"] = "all", ["wake_policy"] = "idle_only" },
+            ct));
+        var batchId = opened["batch_id"]!.GetValue<string>();
+
+        var spawnRejected = await coordinator.CallToolAsync(parent.Id, "delegate_task",
+            new JsonObject { ["target"] = "codex", ["goal"] = "remote work", ["project_id"] = remote.Id, ["batch_id"] = batchId }, ct);
+        Assert.True(spawnRejected["isError"]?.GetValue<bool>());
+        Assert.Contains("batch_id is not supported for remote projects", MessageText(spawnRejected), StringComparison.Ordinal);
+        Assert.Empty(host.Created);
+
+        var remoteTask = Body(await coordinator.CallToolAsync(parent.Id, "delegate_task",
+            new JsonObject { ["target"] = "codex", ["goal"] = "remote work", ["project_id"] = remote.Id }, ct));
+        var remoteSessionId = remoteTask["session_id"]!.GetValue<string>();
+        var existingRejected = await coordinator.CallToolAsync(parent.Id, "delegate_task",
+            new JsonObject { ["target"] = remoteSessionId, ["goal"] = "join batch", ["batch_id"] = batchId }, ct);
+        Assert.True(existingRejected["isError"]?.GetValue<bool>());
+        Assert.Contains("batch_id is not supported for remote sessions or projects", MessageText(existingRejected), StringComparison.Ordinal);
+        Assert.Single(host.Created);
+
+        using var ledger = new CollabLedger(AppHost.Get<CollabStateStore>());
+        ledger.Restore();
+        Assert.Empty(ledger.FindBatch(batchId)?.Members ?? []);
+    }
+
+    [AvaloniaFact, FreshApp]
     public async Task Existing_remote_session_uses_remote_accounts_and_ignores_the_local_terminal_bridge_gate()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -2333,7 +2370,7 @@ public sealed class CollabTests
             tools: [.. Octopus.App.Collab.Tools.CollabToolRegistry.BuiltIn, new EchoTool(), new EchoTool("read_session")]);
 
         var names = coordinator.ListTools().Select(t => t!["name"]!.GetValue<string>()).ToList();
-        Assert.Equal(9, names.Count);
+        Assert.Equal(11, names.Count);
         Assert.Contains("echo", names);
         Assert.Single(names, n => n == "read_session");
 
@@ -2840,8 +2877,9 @@ public sealed class CollabTests
         var claudeItem = new ProjectItem { Kind = ProjectItemKind.Agent, AgentId = "claude", Title = "Claude CLI" };
         var claudeAttach = injector.Plan(catalog.Find("claude")!, claudeItem, fakeForwarder, "claude");
         Assert.NotNull(claudeAttach);
-        Assert.Equal(2, claudeAttach!.Arguments.Count);
+        Assert.Equal(3, claudeAttach!.Arguments.Count);
         Assert.Equal("--mcp-config", claudeAttach.Arguments[0]);
+        Assert.Contains(claudeAttach.Arguments, a => a.StartsWith("--allowedTools=mcp__octopus-collab", StringComparison.Ordinal));
         Assert.True(File.Exists(claudeAttach.Arguments[1]));
         var writtenJson = File.ReadAllText(claudeAttach.Arguments[1]);
         Assert.Contains("octopus-collab", writtenJson, StringComparison.Ordinal);

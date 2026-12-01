@@ -559,8 +559,17 @@ public sealed class PluginHost : IPluginRuntimeSink, IAsyncDisposable
 
     private async Task WriteLogFileAsync()
     {
-        await foreach (var entry in _logFile.Reader.ReadAllAsync().ConfigureAwait(false))
+        var reader = _logFile.Reader;
+        var batch = new List<PluginLogEntry>(16);
+        while (await reader.WaitToReadAsync().ConfigureAwait(false))
         {
+            batch.Clear();
+            while (batch.Count < 256 && reader.TryRead(out var entry))
+            {
+                batch.Add(entry);
+            }
+            if (batch.Count == 0) continue;
+
             try
             {
                 Directory.CreateDirectory(DataDirectory);
@@ -569,7 +578,12 @@ public sealed class PluginHost : IPluginRuntimeSink, IAsyncDisposable
                 {
                     File.Move(file, Path.Combine(DataDirectory, "log.1.txt"), overwrite: true);
                 }
-                await File.AppendAllTextAsync(file, $"{entry.Time:yyyy-MM-dd HH:mm:ss.fff} {entry.Level.ToString().ToUpperInvariant(),-5} {entry.Text}\n").ConfigureAwait(false);
+                await using var stream = new FileStream(file, FileMode.Append, FileAccess.Write, FileShare.ReadWrite, 4096, useAsync: true);
+                await using var writer = new StreamWriter(stream, System.Text.Encoding.UTF8);
+                foreach (var entry in batch)
+                {
+                    await writer.WriteLineAsync($"{entry.Time:yyyy-MM-dd HH:mm:ss.fff} {entry.Level.ToString().ToUpperInvariant(),-5} {entry.Text}").ConfigureAwait(false);
+                }
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {

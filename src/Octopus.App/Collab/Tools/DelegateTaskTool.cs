@@ -56,6 +56,11 @@ public sealed class DelegateTaskTool : ICollabTool
                 ["items"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("reply_correlation", "stop_reasons") },
                 ["description"] = "Optional guarantees a delegate on another computer must have. Checked against that host before any work starts; omitted means best effort, which older hosts still serve. 'reply_correlation': the mirror follows this delivery through the host's structured turn attribution instead of the prompt text. 'stop_reasons': the host sends a typed stop kind so a manual stop, an ordinary end and a lost agent stay distinct.",
             },
+            ["batch_id"] = new JsonObject
+            {
+                ["type"] = "string",
+                ["description"] = "Optional: join an open batch you own (from batch_open). Its wake policy then decides when you hear about reports.",
+            },
         },
     };
 
@@ -64,6 +69,11 @@ public sealed class DelegateTaskTool : ICollabTool
         if (!args.TryStringList("remote_guarantees", out var guarantees, out var guaranteeError))
         {
             return Task.FromResult(CollabToolResult.Error($"'remote_guarantees' {guaranteeError}."));
+        }
+        var batchId = args.PresentString("batch_id", out _, out var batchIdMalformed);
+        if (batchIdMalformed && !args.IsNull("batch_id"))
+        {
+            return Task.FromResult(CollabToolResult.Error("'batch_id' must be a string when present."));
         }
         var strictIsolation = args.Bool("strict_isolation");
         if (args.Has("strict_isolation") && strictIsolation is null)
@@ -87,6 +97,7 @@ public sealed class DelegateTaskTool : ICollabTool
             ProjectId = args.Str("project_id"),
             RemoteGuarantees = guarantees,
             Account = account,
+            BatchId = batchId,
         }, ct);
     }
 }

@@ -88,7 +88,7 @@ public static class ThemeReader
             var info = new FileInfo(path);
             if (!info.Exists) return Fail("the theme file does not exist");
             if (info.Length > PluginApi.MaxManifestBytes) return Fail("the theme file is larger than 1 MB");
-            return Parse(File.ReadAllText(path));
+            return Parse(File.ReadAllText(path), fromFile: true);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -96,7 +96,9 @@ public static class ThemeReader
         }
     }
 
-    public static Result Parse(string json)
+    public static Result Parse(string json) => Parse(json, fromFile: false);
+
+    private static Result Parse(string json, bool fromFile)
     {
         var log = new IssueLog();
         JsonDocument document;
@@ -119,7 +121,7 @@ public static class ThemeReader
                 log.Error(root.At("schema"), $"schema {schema} is not supported; this version of Octopus reads schema {Schema}");
                 return new Result(null, log.Issues);
             }
-            var theme = Read(root);
+            var theme = Read(root, fromFile);
             // Values are problems of the file, never reasons to drop the whole theme: report them as warnings.
             var issues = log.Issues.Select(i => i with { Severity = IssueSeverity.Warning }).ToList();
             AppearanceSanity(theme, issues);
@@ -129,7 +131,7 @@ public static class ThemeReader
 
     private static Result Fail(string message) => new(null, [new ManifestIssue(IssueSeverity.Error, "$", message)]);
 
-    private static ThemeDefinition Read(ManifestObject root)
+    private static ThemeDefinition Read(ManifestObject root, bool fromFile)
     {
         var appearance = root.String("appearance") switch
         {
@@ -166,7 +168,7 @@ public static class ThemeReader
             UiFont = fonts?.String("ui"),
             MonoFont = fonts?.String("mono"),
             Chrome = ReadChrome(root.Object("chrome")),
-            Effects = ReadEffects(root.Object("effects")),
+            Effects = ReadEffects(root.Object("effects"), fromFile),
         };
     }
 
@@ -298,10 +300,10 @@ public static class ThemeReader
         return new TerminalColors(Color(terminal, "foreground"), Color(terminal, "background"), Color(terminal, "cursor"), Color(terminal, "selection"), ansi);
     }
 
-    private static ThemeEffects? ReadEffects(ManifestObject? obj)
+    private static ThemeEffects? ReadEffects(ManifestObject? obj, bool fromFile)
     {
         if (obj is not { } effects) return null;
-        effects.WarnUnknown("inputGlow", "chromeGlow", "ambientGrid", "hudCorners", "glass");
+        effects.WarnUnknown("inputGlow", "chromeGlow", "ambientGrid", "hudCorners", "glass", "mascot");
 
         InputGlowEffect? inputGlow = null;
         if (effects.Object("inputGlow") is { } glow)
@@ -352,10 +354,38 @@ public static class ThemeReader
             ambientGrid = new AmbientGridEffect(pattern, opacity);
         }
 
+        MascotEffect? mascot = null;
+        if (effects.Object("mascot") is { } pet)
+        {
+            pet.WarnUnknown("lottie", "size", "tint", "placement", "idleSpeed", "workingSpeed", "opacity");
+            var lottie = pet.String("lottie");
+            if (!fromFile)
+            {
+                effects.Log.Warn(effects.At("mascot"), "mascot requires a theme file directory; ignored in JSON overrides");
+            }
+            else if (string.IsNullOrWhiteSpace(lottie) || Path.IsPathRooted(lottie)
+                || !string.Equals(Path.GetExtension(lottie), ".json", StringComparison.OrdinalIgnoreCase))
+            {
+                pet.Log.Warn(pet.At("lottie"), "must be a relative .json path; mascot ignored");
+            }
+            else
+            {
+                var placement = pet.String("placement") switch
+                {
+                    null or "composer-top-right" => "composer-top-right",
+                    "composer-top-left" => "composer-top-left",
+                    var other => Ignore(pet, "placement", $"\"{other}\" must be composer-top-right or composer-top-left", "composer-top-right"),
+                };
+                mascot = new MascotEffect(lottie, Number(pet, "size", 24, 96) ?? 44,
+                    Color(pet, "tint"), placement, Number(pet, "idleSpeed", 0, 4) ?? 0.6,
+                    Number(pet, "workingSpeed", 0, 4) ?? 1.6, Number(pet, "opacity", 0, 1) ?? 1);
+            }
+        }
+
         var hudCorners = effects.Bool("hudCorners");
         var glass = ReadGlass(effects.Object("glass"));
-        if (inputGlow is null && chromeGlow is null && ambientGrid is null && !hudCorners && glass is null) return null;
-        return new ThemeEffects(inputGlow, chromeGlow, ambientGrid, hudCorners, glass);
+        if (inputGlow is null && chromeGlow is null && ambientGrid is null && !hudCorners && glass is null && mascot is null) return null;
+        return new ThemeEffects(inputGlow, chromeGlow, ambientGrid, hudCorners, glass, mascot);
     }
 
     private static GlassEffect? ReadGlass(ManifestObject? obj)

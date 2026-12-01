@@ -3,7 +3,7 @@
          packages on it, and all TKCode.Arc packages on the same Arc version. -->
     <PropertyGroup>
         <AvaloniaVersion>12.2.0</AvaloniaVersion>
-        <ArcVersion>1.3.2</ArcVersion>
+        <ArcVersion>1.3.3-preview.2</ArcVersion>
     </PropertyGroup>
     <ItemGroup>
         <PackageVersion Include="Avalonia" Version="$(AvaloniaVersion)" />
@@ -36,6 +36,7 @@
         <PackageVersion Include="Jaunt" Version="1.0.3" />
         <!-- SVG files in the image viewer. 5.1.x is the last line built on SkiaSharp 3.119, the version Avalonia's Skia backend uses. -->
         <PackageVersion Include="Svg.Skia" Version="5.1.1" />
+        <PackageVersion Include="SkiaSharp.Skottie" Version="3.119.4" />
         <!-- Bundled on-device Google ML Kit barcode scanner (native C++ libbarhopper_v3, offline, zero GMS dependency). -->
         <PackageVersion Include="Xamarin.Google.MLKit.BarcodeScanning" Version="117.3.0.9" />
         <!-- Pure managed QR code decoding used by Octopus.Remote.Tests to verify generated pairing QR codes. -->

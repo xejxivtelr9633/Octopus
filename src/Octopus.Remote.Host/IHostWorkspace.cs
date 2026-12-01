@@ -3,6 +3,12 @@ using Octopus.Remote.Protocol;
 namespace Octopus.Remote.Host;
 
 /// <summary>
+/// The authenticated peer that sent a prompt. The host reads it from the transport handshake, never from the prompt
+/// text, so a caller cannot rename the device its work is attributed to.
+/// </summary>
+public sealed record PromptSenderContext(string DeviceId, string DeviceName);
+
+/// <summary>
 /// This computer's projects, items and terminals as a connected device may use them. The app implements it; calls
 /// arrive on any thread and the implementation goes to wherever its own state lives. An id that does not exist is
 /// answered with a <see cref="RemoteException"/> of <see cref="RemoteMethods.NotFound"/>.
@@ -81,6 +87,12 @@ public interface IHostWorkspace
     Task<AcpHistoryMessage> ReadConversationHistoryAsync(AcpHistoryRequestMessage request) => throw NoConversations();
     /// <summary>Sends a prompt as if typed at this computer; queued by the conversation while a turn runs.</summary>
     Task PromptAsync(AcpPromptMessage prompt) => throw NoConversations();
+
+    /// <summary>
+    /// Sends a prompt with the authenticated transport peer that delivered it. Existing one-argument implementations
+    /// keep working through this default; the desktop host overrides it.
+    /// </summary>
+    Task PromptAsync(AcpPromptMessage prompt, PromptSenderContext? sender) => PromptAsync(prompt);
     /// <summary>Stops the turn that runs, as the stop button does.</summary>
     Task CancelTurnAsync(string itemId) => throw NoConversations();
     /// <summary>Stops the turn that runs, optionally restricted to a matching collaboration turn when identity fields are set.</summary>

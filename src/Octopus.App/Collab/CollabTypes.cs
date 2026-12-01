@@ -276,7 +276,9 @@ public sealed record CollabTurnRef(
     string? ThreadId = null,
     string? TaskId = null,
     string? DeliveryId = null,
-    string? ExternalTurnKey = null)
+    string? ExternalTurnKey = null,
+    string? CallerLabel = null,
+    string? CallerDevice = null)
 {
     public bool HasIdentity =>
         !string.IsNullOrWhiteSpace(ThreadId)
@@ -291,7 +293,9 @@ public sealed record CollabDeliveryRequest(
     string? TaskId = null,
     string? DeliveryId = null,
     bool ExpectReply = false,
-    Func<bool>? ShouldCommit = null)
+    Func<bool>? ShouldCommit = null,
+    /// <summary>A terminal bridge rejects the prompt while its program is working instead of pasting into the turn.</summary>
+    bool RequireIdle = false)
 {
     public CollabTurnRef Turn => new(ThreadId, TaskId, DeliveryId);
 }
@@ -307,6 +311,19 @@ public sealed record CollabLaunchEvidence(
     string? BackendRef,
     string? Home = null,
     bool AccountEnvironmentPresent = false);
+
+/// <summary>What a reporting surface did with a structured result for the mirrored turn.</summary>
+public enum CollabReportPublication
+{
+    /// <summary>The bridge has no publication path (or did not attempt one).</summary>
+    NotAttempted = 0,
+    /// <summary>A live, matching turn accepted the result; it will ride that turn to the other computer.</summary>
+    Published = 1,
+    /// <summary>No turn is running on the bridge that could carry the result.</summary>
+    NoActiveTurn = 2,
+    /// <summary>The matching turn already ended, so attaching the result would rewrite a finished answer.</summary>
+    TurnClosed = 3,
+}
 
 /// <summary>Live collaboration handle implemented by an open ACP GUI tab, terminal bridge, or remote conversation mirror.</summary>
 public interface ICollabSessionBridge
@@ -346,6 +363,14 @@ public interface ICollabSessionBridge
 
     /// <summary>True when a bridge without active-turn tracking may safely infer delegation ownership from the head pending task.</summary>
     bool CanInferPendingOwnership => true;
+
+    /// <summary>
+    /// Attaches a structured report to the running turn so remote mirrors receive it with the turn's result. The result
+    /// says whether a live, mirrorable turn accepted it; a bridge that cannot publish reports
+    /// <see cref="CollabReportPublication.NotAttempted"/> so the caller does not promise a mirror that will never appear.
+    /// </summary>
+    CollabReportPublication ReportStructuredResult(CollabTurnRef turn, Octopus.Remote.Protocol.AcpStructuredResultMessage result) =>
+        CollabReportPublication.NotAttempted;
 
     /// <summary>
     /// True when an end-of-turn answer can become a definite structured result. PTY bridges read screen text rather than

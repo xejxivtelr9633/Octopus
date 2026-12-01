@@ -2,8 +2,10 @@ using System.Collections.ObjectModel;
 using Avalonia.Media;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using CommunityToolkit.Mvvm.Messaging;
 using Octopus.Agents;
 using Octopus.App.Common;
+using Octopus.App.Common.Mentions;
 using Octopus.App.Localization;
 using Octopus.App.Plugins;
 using Octopus.App.Services;
@@ -59,20 +61,31 @@ public sealed partial class BotGroupReplyModeChoiceViewModel(
     private Task SelectAsync() => pick(Mode);
 }
 
-/// <summary>Choice inside the composer's quick '@' mention popover.</summary>
+/// <summary>Choice inside the composer's inline '@' mention picker.</summary>
 public sealed partial class BotGroupMentionChoiceViewModel(
+    string kind,
+    string targetId,
     string label,
-    string insertToken,
+    string tokenText,
+    string? subtitle,
+    string searchText,
     BotGroupAvatarTile? avatar,
-    Action<string> insert) : ObservableObject
+    Action<BotGroupMentionChoiceViewModel> insert) : ObservableObject
 {
+    public string Kind { get; } = kind;
+    public string TargetId { get; } = targetId;
     public string Label { get; } = label;
-    public string InsertToken { get; } = insertToken;
+    public string TokenText { get; } = tokenText;
+    public string? Subtitle { get; } = subtitle;
+    public bool HasSubtitle => !string.IsNullOrWhiteSpace(Subtitle);
+    public string SearchText { get; } = searchText;
     public BotGroupAvatarTile? Avatar { get; } = avatar;
     public bool HasAvatar => Avatar is not null;
 
+    [ObservableProperty] public partial bool IsSelected { get; set; }
+
     [RelayCommand]
-    private void Insert() => insert(InsertToken);
+    private void Insert() => insert(this);
 }
 
 /// <summary>Choice inside the composer's Work / Permission Mode popover.</summary>
@@ -181,14 +194,69 @@ public sealed partial class BotGroupApprovalOptionViewModel(
     private void Choose() => choose(OptionId);
 }
 
-/// <summary>One pending member approval rendered in the unified Approval Dock above the composer.</summary>
-public sealed class BotGroupApprovalItemViewModel
+/// <summary>Live member avatar pill in the slim 1-row group top bar.</summary>
+public sealed partial class BotGroupLiveMemberViewModel(
+    string botId,
+    string name,
+    string agentName,
+    BotGroupAvatarTile avatar,
+    bool isRunning,
+    bool hasPendingApproval,
+    string? liveToolText,
+    Action<string, bool> onClick) : ObservableObject
 {
+    public string BotId { get; } = botId;
+    public string Name { get; } = name;
+    public string AgentName { get; } = agentName;
+    public BotGroupAvatarTile Avatar { get; } = avatar;
+    public bool IsRunning { get; } = isRunning;
+    public bool HasPendingApproval { get; } = hasPendingApproval;
+    public bool IsIdle => !IsRunning && !HasPendingApproval;
+    public string? LiveToolText { get; } = liveToolText;
+    public string TooltipText { get; } = hasPendingApproval
+        ? PluginText.Get($"{name} ({agentName}) · 待你确认 · 点击定位审批", $"{name} ({agentName}) · Waiting approval · Click to focus")
+        : isRunning
+            ? !string.IsNullOrWhiteSpace(liveToolText)
+                ? PluginText.Get($"{name} ({agentName}) · 运行中：{liveToolText}", $"{name} ({agentName}) · Running: {liveToolText}")
+                : PluginText.Get($"{name} ({agentName}) · 运行中 · 点击 @TA", $"{name} ({agentName}) · Running · Click to @mention")
+            : PluginText.Get($"{name} ({agentName}) · 空闲 · 点击 @TA", $"{name} ({agentName}) · Idle · Click to @mention");
+
+    [RelayCommand]
+    private void Click() => onClick(BotId, HasPendingApproval);
+}
+
+/// <summary>Quick-pick mention chip shown in the gentle nudge bar when Mentions mode has no @ yet.</summary>
+public sealed partial class BotGroupQuickMentionChipViewModel(
+    string label,
+    string tokenText,
+    string kind,
+    string targetId,
+    BotGroupAvatarTile? avatar,
+    Action<string, string, string> insert) : ObservableObject
+{
+    public string Label { get; } = label;
+    public string TokenText { get; } = tokenText;
+    public string Kind { get; } = kind;
+    public string TargetId { get; } = targetId;
+    public BotGroupAvatarTile? Avatar { get; } = avatar;
+    public bool HasAvatar => Avatar is not null;
+
+    [RelayCommand]
+    private void Insert() => insert(Kind, TargetId, TokenText);
+}
+
+/// <summary>One pending member approval rendered in the unified Approval Dock above the composer.</summary>
+public sealed partial class BotGroupApprovalItemViewModel : ObservableObject
+{
+    private readonly Action<string> _select;
+
     public BotGroupApprovalItemViewModel(
         BotGroupPendingApproval approval,
         BotGroupAvatarTile avatar,
+        Action<string> select,
         Action<string, string?> respond)
     {
+        _select = select;
         ApprovalId = approval.ApprovalId;
         BotId = approval.BotId;
         BotName = approval.BotName;
@@ -202,6 +270,7 @@ public sealed class BotGroupApprovalItemViewModel
 
         var options = new List<BotGroupApprovalOptionViewModel>(approval.Options.Count);
         var hasPrimaryAllow = false;
+        string? primaryAllowId = null;
         foreach (var opt in approval.Options)
         {
             var isReject = opt.Kind.StartsWith("reject", StringComparison.OrdinalIgnoreCase);
@@ -211,6 +280,7 @@ public sealed class BotGroupApprovalItemViewModel
             {
                 variant = ButtonVariant.Primary;
                 hasPrimaryAllow = true;
+                primaryAllowId = opt.OptionId;
             }
             else if (isReject)
             {
@@ -223,6 +293,7 @@ public sealed class BotGroupApprovalItemViewModel
             var label = string.IsNullOrWhiteSpace(opt.Name) ? opt.OptionId : opt.Name;
             options.Add(new BotGroupApprovalOptionViewModel(opt.OptionId, label, variant, id => respond(approval.ApprovalId, id)));
         }
+        PrimaryAllowOptionId = primaryAllowId;
         Options = options;
     }
 
@@ -236,7 +307,13 @@ public sealed class BotGroupApprovalItemViewModel
     public bool HasDetail { get; }
     public string? WarningMessage { get; }
     public bool HasWarning { get; }
+    public string? PrimaryAllowOptionId { get; }
     public IReadOnlyList<BotGroupApprovalOptionViewModel> Options { get; }
+
+    [ObservableProperty] public partial bool IsSelected { get; set; }
+
+    [RelayCommand]
+    private void Select() => _select(ApprovalId);
 }
 
 /// <summary>One Bot Turn card nested under a <see cref="BotGroupMessageItemViewModel"/>.</summary>
@@ -268,6 +345,7 @@ public sealed partial class BotGroupTurnItemViewModel : ObservableObject
         BotGroupAvatarTile avatar,
         string agentName,
         string? streamingPreview,
+        BotGroupMemberLiveActivity? liveActivity,
         Func<string, Task> stopBot,
         Action<string> replyBot,
         Action<string, string> inspectSession)
@@ -280,6 +358,7 @@ public sealed partial class BotGroupTurnItemViewModel : ObservableObject
         AgentName = agentName;
         AgentAccent = NewBotDialogViewModel.AgentAccent(turn.AgentId);
         CanInspect = !string.IsNullOrWhiteSpace(turn.ChatId);
+        TimeText = turn.CreatedAt.ToLocalTime().ToString("HH:mm");
         _stopBot = stopBot;
         _replyBot = replyBot;
         _inspectSession = inspectSession;
@@ -290,6 +369,7 @@ public sealed partial class BotGroupTurnItemViewModel : ObservableObject
         BodyMarkdown = IsRunning && !string.IsNullOrWhiteSpace(streamingPreview)
             ? streamingPreview!
             : (turn.Reply ?? "");
+        UpdateLiveActivity(liveActivity);
         SyncBodyProjection(forceNotify: false);
     }
 
@@ -301,6 +381,7 @@ public sealed partial class BotGroupTurnItemViewModel : ObservableObject
     public string AgentName { get; }
     public IBrush AgentAccent { get; }
     public bool CanInspect { get; }
+    public string TimeText { get; }
 
     public BotGroupTurnStatus Status => _status;
     public bool IsQueued => _status == BotGroupTurnStatus.Queued;
@@ -309,11 +390,40 @@ public sealed partial class BotGroupTurnItemViewModel : ObservableObject
     public bool IsStopped => _status == BotGroupTurnStatus.Stopped;
     public bool IsFailed => _status == BotGroupTurnStatus.Failed;
     public bool IsActive => IsQueued || IsRunning;
+    /// <summary>Completed historical cards stay quiet; status chip only appears while active, stopped, or failed.</summary>
+    public bool ShowStatusChip => !IsCompleted;
     public string StatusLabel => _statusLabel;
     public string? ErrorText => _errorText;
     public bool HasError => !string.IsNullOrWhiteSpace(_errorText);
 
     [ObservableProperty] public partial string BodyMarkdown { get; set; } = "";
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsExpanded), nameof(CollapseToggleLabel))]
+    public partial bool IsCollapsed { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasLiveActivity))]
+    public partial string? LiveActivityText { get; private set; }
+
+    public bool IsExpanded => !IsCollapsed;
+    public bool HasLiveActivity => IsRunning && !string.IsNullOrWhiteSpace(LiveActivityText);
+    public string CollapseToggleLabel => IsCollapsed
+        ? PluginText.Get("展开", "Expand")
+        : PluginText.Get("收起", "Collapse");
+    public string CollapsedPreviewText
+    {
+        get
+        {
+            var src = !string.IsNullOrWhiteSpace(BodyMarkdown) ? BodyMarkdown : (_errorText ?? "");
+            if (string.IsNullOrWhiteSpace(src))
+            {
+                return StatusLabel;
+            }
+            var flat = src.Replace('\r', ' ').Replace('\n', ' ').Trim();
+            return flat.Length > 96 ? flat[..96] + "…" : flat;
+        }
+    }
 
     public bool HasBody => !string.IsNullOrWhiteSpace(BodyMarkdown);
     public bool CanCopy => HasBody || HasError;
@@ -323,10 +433,42 @@ public sealed partial class BotGroupTurnItemViewModel : ObservableObject
     public string RenderedMarkdown => UseMarkdownBody ? BodyMarkdown : "";
     public string StreamingPlainText => UsePlainStreamingBody ? BodyMarkdown : "";
 
-    partial void OnBodyMarkdownChanged(string value) => SyncBodyProjection(forceNotify: true);
+    partial void OnBodyMarkdownChanged(string value)
+    {
+        SyncBodyProjection(forceNotify: true);
+        OnPropertyChanged(nameof(CollapsedPreviewText));
+    }
+
+    public void UpdateLiveActivity(BotGroupMemberLiveActivity? activity)
+    {
+        string? next = null;
+        if (IsRunning && activity is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(activity.CurrentToolTitle))
+            {
+                next = activity.ToolCallCount > 0
+                    ? PluginText.Get(
+                        $"正在执行 {activity.CurrentToolTitle} · 已执行 {activity.ToolCallCount} 步工具",
+                        $"Running {activity.CurrentToolTitle} · {activity.ToolCallCount} tool steps")
+                    : PluginText.Get(
+                        $"正在执行 {activity.CurrentToolTitle}",
+                        $"Running {activity.CurrentToolTitle}");
+            }
+            else if (activity.ToolCallCount > 0)
+            {
+                next = PluginText.Get(
+                    $"已执行 {activity.ToolCallCount} 步工具调用",
+                    $"{activity.ToolCallCount} tool steps executed");
+            }
+        }
+        if (!string.Equals(LiveActivityText, next, StringComparison.Ordinal))
+        {
+            LiveActivityText = next;
+        }
+    }
 
     /// <summary>Applies a throttled streaming preview in-place while the turn is running.</summary>
-    public void ApplyStreamingPreview(string previewText)
+    public void ApplyStreamingPreview(string previewText, BotGroupMemberLiveActivity? liveActivity = null)
     {
         if (!IsRunning)
         {
@@ -336,10 +478,14 @@ public sealed partial class BotGroupTurnItemViewModel : ObservableObject
         {
             BodyMarkdown = previewText;
         }
+        if (liveActivity is not null)
+        {
+            UpdateLiveActivity(liveActivity);
+        }
     }
 
     /// <summary>Updates status, reply, and error fields in-place without destroying the card's visual tree.</summary>
-    public void UpdateFrom(BotGroupTurn turn, string? streamingPreview)
+    public void UpdateFrom(BotGroupTurn turn, string? streamingPreview, BotGroupMemberLiveActivity? liveActivity = null)
     {
         var statusChanged = _status != turn.Status;
         var nextStatusLabel = FormatStatusLabel(turn.Status);
@@ -357,12 +503,16 @@ public sealed partial class BotGroupTurnItemViewModel : ObservableObject
                 OnPropertyChanged(nameof(IsStopped));
                 OnPropertyChanged(nameof(IsFailed));
                 OnPropertyChanged(nameof(IsActive));
+                OnPropertyChanged(nameof(ShowStatusChip));
+                OnPropertyChanged(nameof(HasLiveActivity));
             }
             if (labelChanged)
             {
                 OnPropertyChanged(nameof(StatusLabel));
             }
         }
+
+        UpdateLiveActivity(liveActivity);
 
         if (!string.Equals(_errorText, turn.Error, StringComparison.Ordinal))
         {
@@ -479,24 +629,30 @@ public sealed partial class BotGroupTurnItemViewModel : ObservableObject
             _inspectSession(BotId, ChatId);
         }
     }
+
+    [RelayCommand]
+    private void ToggleCollapsed() => IsCollapsed = !IsCollapsed;
 }
 
 /// <summary>One transcript entry: an owner post, a bot handoff line, or a hop-limit pause notice, plus its Bot Turn cards.</summary>
 public sealed partial class BotGroupMessageItemViewModel : ObservableObject
 {
     private readonly Func<string, Task> _continueHandoff;
+    private readonly Action<string> _reusePrompt;
     private bool _isHopLimitPaused;
     private string? _pausedTargetsText;
 
     public BotGroupMessageItemViewModel(
         BotGroupMessage message,
+        int maxHops,
         IReadOnlyList<BotGroupMentionSegment> mentionSegments,
         string? handoffText,
         string? handoffContent,
         IReadOnlyList<BotGroupMentionSegment> handoffContentSegments,
         string? pausedTargetsText,
         IReadOnlyList<BotGroupTurnItemViewModel> turns,
-        Func<string, Task> continueHandoff)
+        Func<string, Task> continueHandoff,
+        Action<string> reusePrompt)
     {
         MessageId = message.Id;
         Sequence = message.Sequence;
@@ -508,6 +664,9 @@ public sealed partial class BotGroupMessageItemViewModel : ObservableObject
         HandoffText = handoffText ?? message.Text;
         HandoffContent = string.IsNullOrWhiteSpace(handoffContent) ? null : handoffContent.Trim();
         HandoffContentSegments = handoffContentSegments;
+        HopBadgeText = IsHandoffLine && message.HopDepth > 0
+            ? PluginText.Get($"第 {message.HopDepth}/{maxHops} 跳", $"Hop {message.HopDepth}/{maxHops}")
+            : null;
         var requesterName = string.IsNullOrWhiteSpace(message.RequesterBotName) ? "Bot" : message.RequesterBotName!;
         HandoffRequesterLabel = PluginText.Get($"来自 @{requesterName}", $"From @{requesterName}");
         HandoffToggleTooltip = HasHandoffContent
@@ -517,6 +676,7 @@ public sealed partial class BotGroupMessageItemViewModel : ObservableObject
         TimeText = message.CreatedAt.ToLocalTime().ToString("HH:mm");
         Turns = new ObservableCollection<BotGroupTurnItemViewModel>(turns);
         _continueHandoff = continueHandoff;
+        _reusePrompt = reusePrompt;
     }
 
     public string MessageId { get; }
@@ -529,6 +689,8 @@ public sealed partial class BotGroupMessageItemViewModel : ObservableObject
     public bool CanCopy => !string.IsNullOrWhiteSpace(Text);
     public IReadOnlyList<BotGroupMentionSegment> MentionSegments { get; }
     public string HandoffText { get; }
+    public string? HopBadgeText { get; }
+    public bool HasHopBadge => !string.IsNullOrWhiteSpace(HopBadgeText);
     public string? HandoffContent { get; }
     public bool HasHandoffContent => !string.IsNullOrWhiteSpace(HandoffContent);
     public IReadOnlyList<BotGroupMentionSegment> HandoffContentSegments { get; }
@@ -539,8 +701,63 @@ public sealed partial class BotGroupMessageItemViewModel : ObservableObject
     public string TimeText { get; }
     public ObservableCollection<BotGroupTurnItemViewModel> Turns { get; }
     public bool HasTurns => Turns.Count > 0;
+    public bool HasMultipleTurns => Turns.Count > 1;
+    public bool HasActiveTurn => Turns.Any(t => t.IsActive);
+    public bool AllTurnsCollapsed => Turns.Count > 0 && Turns.All(t => t.IsCollapsed);
+    public string ToggleAllTurnsLabel => AllTurnsCollapsed
+        ? PluginText.Get("全部展开", "Expand all")
+        : PluginText.Get("全部收起", "Collapse all");
+    public string RoundSummaryText
+    {
+        get
+        {
+            var running = Turns.Count(t => t.IsActive);
+            var parts = new List<string>(2)
+            {
+                PluginText.Get($"{Turns.Count} 位成员回复", $"{Turns.Count} replies"),
+            };
+            if (running > 0)
+            {
+                parts.Add(PluginText.Get($"{running} 运行中", $"{running} running"));
+            }
+            return string.Join(" · ", parts);
+        }
+    }
+
+    public void NotifyTurnsStateChanged()
+    {
+        OnPropertyChanged(nameof(HasTurns));
+        OnPropertyChanged(nameof(HasMultipleTurns));
+        OnPropertyChanged(nameof(HasActiveTurn));
+        OnPropertyChanged(nameof(RoundSummaryText));
+        OnPropertyChanged(nameof(AllTurnsCollapsed));
+        OnPropertyChanged(nameof(ToggleAllTurnsLabel));
+    }
+
+    [RelayCommand]
+    private void ToggleAllTurnsCollapsed()
+    {
+        var next = !AllTurnsCollapsed;
+        foreach (var t in Turns)
+        {
+            t.IsCollapsed = next;
+        }
+        OnPropertyChanged(nameof(AllTurnsCollapsed));
+        OnPropertyChanged(nameof(ToggleAllTurnsLabel));
+    }
+
+    [RelayCommand]
+    private void ReusePrompt()
+    {
+        if (!string.IsNullOrWhiteSpace(Text))
+        {
+            _reusePrompt(Text);
+        }
+    }
 
     [ObservableProperty] public partial bool IsResuming { get; private set; }
+    /// <summary>Expanded state bound two-way to <c>ExpandableContent.IsExpanded</c> so it survives list recycling.</summary>
+    [ObservableProperty] public partial bool IsExpanded { get; set; }
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HandoffChevronIcon))]
     public partial bool IsHandoffExpanded { get; set; }
@@ -578,12 +795,8 @@ public sealed partial class BotGroupMessageItemViewModel : ObservableObject
 
     public void AppendTurn(BotGroupTurnItemViewModel turn)
     {
-        var hadTurns = HasTurns;
         Turns.Add(turn);
-        if (!hadTurns)
-        {
-            OnPropertyChanged(nameof(HasTurns));
-        }
+        NotifyTurnsStateChanged();
     }
 
     [RelayCommand]
@@ -606,7 +819,7 @@ public sealed partial class BotGroupMessageItemViewModel : ObservableObject
 }
 
 /// <summary>Center workspace ViewModel for an active multi-bot Group Room (or thread).</summary>
-public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposable
+public sealed partial class BotGroupRoomViewModel : ObservableObject, IRecipient<InsertBotGroupMentionRequested>, IDisposable
 {
     private const int PageStep = 60;
 
@@ -618,6 +831,18 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
     private readonly IProjectIconStore? _icons;
     private readonly Dictionary<string, BotGroupTurnItemViewModel> _turnsByOp = new(StringComparer.Ordinal);
     private readonly EventHandler<BotChangedEventArgs> _onBotsChanged;
+    private readonly List<BotGroupMentionChoiceViewModel> _allMentionChoices = [];
+    private readonly List<MentionToken> _draftMentions = [];
+    private IReadOnlyList<MentionSpan> _mentionSpans = [];
+    private int _caretForPickers;
+    private int _lastComposerLength;
+    private string _lastMentionFilterQuery = "";
+    private int _selectedMentionIndex;
+    private readonly List<string> _promptHistory = [];
+    private int _historyCursor = -1;
+    private string _historyDraft = "";
+    private bool _applyingHistory;
+    private string? _otherThreadApprovalThreadId;
 
     private readonly object _streamGate = new();
     private readonly Dictionary<string, string> _pendingStreamPreviews = new(StringComparer.Ordinal);
@@ -665,9 +890,19 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
         _groups.StreamingUpdated += OnStreamingUpdated;
         _bots.Changed += _onBotsChanged;
         ArcLanguage.Changed += OnLanguageChanged;
+        WeakReferenceMessenger.Default.Register(this);
 
         Refresh(scrollToBottomIfNew: true);
     }
+
+    public void Receive(InsertBotGroupMentionRequested message) => UiContext.Run(() =>
+    {
+        if (_disposed || (message.GroupService is { } target ? !ReferenceEquals(target, _groups) : _localBots is null))
+        {
+            return;
+        }
+        InsertQuickMentionByBotId(message.BotId);
+    });
 
     /// <summary>Coalescing window for live streaming deltas to keep Markdown/text layout smooth at 60fps.</summary>
     internal TimeSpan StreamingThrottleInterval { get; set; } = TimeSpan.FromMilliseconds(100);
@@ -696,6 +931,7 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
         _groups.StreamingUpdated -= OnStreamingUpdated;
         _bots.Changed -= _onBotsChanged;
         ArcLanguage.Changed -= OnLanguageChanged;
+        WeakReferenceMessenger.Default.UnregisterAll(this);
 
         lock (_streamGate)
         {
@@ -707,20 +943,26 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
     }
 
     public ObservableCollection<BotGroupAvatarTile> GroupAvatars { get; } = [];
+    public ObservableCollection<BotGroupLiveMemberViewModel> LiveMembers { get; } = [];
     public ObservableCollection<BotGroupRoomTabViewModel> RoomTabs { get; } = [];
     public ObservableCollection<BotGroupMessageItemViewModel> Messages { get; } = [];
     public ObservableCollection<BotGroupApprovalItemViewModel> Approvals { get; } = [];
     public ObservableCollection<SelectOption> ApprovalSelectorOptions { get; } = [];
     public ObservableCollection<BotGroupReplyModeChoiceViewModel> ReplyModeChoices { get; } = [];
-    public ObservableCollection<BotGroupMentionChoiceViewModel> MentionChoices { get; } = [];
+    public ObservableCollection<BotGroupMentionChoiceViewModel> FilteredMentions { get; } = [];
+    public ObservableCollection<BotGroupQuickMentionChipViewModel> QuickMentionChips { get; } = [];
     public ObservableCollection<BotGroupPermissionModeChoiceViewModel> PermissionModeChoices { get; } = [];
     public ObservableCollection<BotGroupImpactedFileItemViewModel> ImpactedFiles { get; } = [];
+
+    /// <summary>Inline <c>@mention</c> tokens of the current draft. Bound to the composer's <c>MentionEditing.Tokens</c>.</summary>
+    public IReadOnlyList<MentionToken> MentionTokens { get; private set; } = [];
 
     public event EventHandler<bool>? ScrollToBottomRequested;
     public event EventHandler? FocusComposerRequested;
 
     [ObservableProperty] public partial bool HasGroup { get; private set; }
     [ObservableProperty] public partial string GroupName { get; private set; } = "";
+    [ObservableProperty] public partial string ActiveRoomTitle { get; private set; } = "";
     [ObservableProperty] public partial string MemberCountText { get; private set; } = "";
     [ObservableProperty] public partial bool HasSingleAvatar { get; private set; }
     [ObservableProperty] public partial bool HasMultiAvatar { get; private set; }
@@ -728,6 +970,8 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
     [ObservableProperty] public partial bool IsWorking { get; private set; }
     [ObservableProperty] public partial bool HasEarlier { get; private set; }
     [ObservableProperty] public partial bool IsTranscriptEmpty { get; private set; }
+    [ObservableProperty] public partial bool HasOtherThreadApproval { get; private set; }
+    [ObservableProperty] public partial string OtherThreadApprovalText { get; private set; } = "";
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasImpactedFiles), nameof(ImpactedFilesSummaryText))]
@@ -744,14 +988,22 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
     [ObservableProperty] public partial BotGroupApprovalItemViewModel? SelectedApproval { get; private set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanSend))]
+    [NotifyPropertyChangedFor(nameof(CanSend), nameof(ShowMentionNudge))]
     public partial string ComposerText { get; set; } = "";
+
+    /// <summary>The composer's caret, two-way bound so <c>@</c> queries and insertion follow the caret, not the text's end.</summary>
+    [ObservableProperty] public partial int ComposerCaretIndex { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanSend))]
     public partial bool IsSending { get; private set; }
 
     [ObservableProperty] public partial string AudiencePreviewText { get; private set; } = "";
+    [ObservableProperty] public partial bool IsAudienceHighlighted { get; private set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanSend), nameof(ShowMentionNudge))]
+    public partial bool IsMentionRequiredWarning { get; private set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanSend))]
@@ -761,7 +1013,11 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
     [ObservableProperty] public partial string? SendErrorText { get; private set; }
     [ObservableProperty] public partial bool HasSendError { get; private set; }
     [ObservableProperty] public partial bool IsReplyPickerOpen { get; set; }
-    [ObservableProperty] public partial bool IsMentionPickerOpen { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowMentionNudge))]
+    public partial bool IsMentionPopupOpen { get; set; }
+
     [ObservableProperty] public partial bool IsPermissionPickerOpen { get; set; }
     [ObservableProperty] public partial string PermissionModePrefix { get; private set; } = "";
     [ObservableProperty] public partial string PermissionModeHeading { get; private set; } = "";
@@ -773,24 +1029,41 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
     public bool HasMultipleApprovals => ApprovalCount > 1;
     public string ApprovalCountText => AppLangResources.Format(AppLangResourceKind.BotGroupApprovalCount, ApprovalCount);
     public bool CanOperate => (_groups as IBotGroupConnectionState)?.CanOperate ?? true;
-    public bool CanSend => CanOperate && HasGroup && !IsSending && !HasAudienceError && !string.IsNullOrWhiteSpace(ComposerText);
+    public bool CanSend => CanOperate && HasGroup
+        && !IsSending
+        && !HasAudienceError
+        && !IsMentionRequiredWarning
+        && !string.IsNullOrWhiteSpace(ComposerText);
+    public bool ShowMentionNudge => IsMentionRequiredWarning
+        && !IsMentionPopupOpen
+        && !string.IsNullOrWhiteSpace(ComposerText)
+        && QuickMentionChips.Count > 0;
     public bool HasImpactedFiles => ImpactedFileCount > 0;
     public string ImpactedFilesSummaryText => PluginText.Get(
         $"{ImpactedFileCount} 个文件变更",
         ImpactedFileCount == 1 ? "1 file changed" : $"{ImpactedFileCount} files changed");
     public string ImpactedFilesHeading => PluginText.Get("团队变更文件", "Team impacted files");
     public string ImpactedFilesSubheading => PluginText.Get("点击查看对应 Bot 会话", "Click to inspect bot session");
+    public string MentionNudgePrefix => PluginText.Get("点选或输入 @ 指定成员：", "Pick or type @ to choose:");
+    public string OtherThreadApprovalGoText => PluginText.Get("去处理 →", "Review →");
+    public string AudienceTagTooltip => IsMentionRequiredWarning
+        ? PluginText.Get("点击输入 @ 指定成员", "Click to insert @ and pick a member")
+        : PluginText.Get("点击前往右侧设置修改群默认回复策略", "Click to change group default reply mode in Settings");
+    public string InspectProcessLabel => PluginText.Get("过程", "Trace");
+    public string ApprovalShortcutHint => OperatingSystem.IsMacOS()
+        ? PluginText.Get("⌘↵ 快捷允许", "⌘↵ Quick allow")
+        : PluginText.Get("Ctrl+↵ 快捷允许", "Ctrl+↵ Quick allow");
 
     partial void OnIsReplyPickerOpenChanged(bool value)
     {
         if (value)
         {
-            IsMentionPickerOpen = false;
+            IsMentionPopupOpen = false;
             IsPermissionPickerOpen = false;
         }
     }
 
-    partial void OnIsMentionPickerOpenChanged(bool value)
+    partial void OnIsMentionPopupOpenChanged(bool value)
     {
         if (value)
         {
@@ -804,24 +1077,47 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
         if (value)
         {
             IsReplyPickerOpen = false;
-            IsMentionPickerOpen = false;
+            IsMentionPopupOpen = false;
         }
     }
 
     partial void OnComposerTextChanged(string value)
     {
+        var text = value ?? "";
+        if (!_applyingHistory)
+        {
+            _historyCursor = -1;
+        }
         if (HasSendError)
         {
             SendErrorText = null;
             HasSendError = false;
         }
+        // The TextBox moves its caret right after changing the text; until that arrives, assume the edit happened at
+        // the caret (true for typing, deleting and IME commits) so the @ picker does not flicker.
+        var delta = text.Length - _lastComposerLength;
+        _lastComposerLength = text.Length;
+        _caretForPickers = Math.Clamp(ComposerCaretIndex + delta, 0, text.Length);
+        RefreshMentionSpans();
+        UpdateMentionPopup(text);
         UpdateDraftAudiencePreview();
+    }
+
+    partial void OnComposerCaretIndexChanged(int value)
+    {
+        var text = ComposerText ?? "";
+        _caretForPickers = Math.Clamp(value, 0, text.Length);
+        UpdateMentionPopup(text);
     }
 
     partial void OnSelectedApprovalIdChanged(string? value)
     {
         SelectedApproval = Approvals.FirstOrDefault(a => string.Equals(a.ApprovalId, value, StringComparison.Ordinal))
             ?? Approvals.FirstOrDefault();
+        foreach (var ap in Approvals)
+        {
+            ap.IsSelected = ReferenceEquals(ap, SelectedApproval);
+        }
     }
 
     private void OnGroupsChanged(object? sender, BotGroupChangedEventArgs e)
@@ -851,6 +1147,8 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
             {
                 RebuildRoomTabs(group, _activeThreadId);
                 RebuildApprovals(_groups.GetPendingApprovals(group.Id, _activeThreadId));
+                RebuildOtherThreadApprovalWhisper(group, _activeThreadId);
+                RebuildLiveMembers(group, _activeThreadId);
                 return;
             }
             else if (e.Kind == BotGroupChangeKind.Messages && group is not null)
@@ -861,6 +1159,7 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
                 return;
             }
             else if (e.Kind == BotGroupChangeKind.Groups
+                && _groups is not IBotGroupConnectionState
                 && group is not null
                 && group.Revision == _lastGroupRevision
                 && group.Threads.Count == _lastThreadCount)
@@ -942,12 +1241,17 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
             return;
         }
 
+        var groupId = _activeGroupId;
+        var threadId = _activeThreadId;
         for (var i = 0; i < batch.Count; i++)
         {
             var (opId, preview) = batch[i];
             if (_turnsByOp.TryGetValue(opId, out var turnVm))
             {
-                turnVm.ApplyStreamingPreview(preview);
+                var activity = groupId is not null
+                    ? _groups.GetMemberLiveActivity(groupId, threadId, turnVm.BotId)
+                    : null;
+                turnVm.ApplyStreamingPreview(preview, activity);
             }
         }
     }
@@ -987,14 +1291,21 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
             _lastGroupRevision = -1;
             _lastThreadCount = -1;
             GroupName = "";
+            ActiveRoomTitle = "";
             MemberCountText = "";
             GroupAvatars.Clear();
+            LiveMembers.Clear();
             RoomTabs.Clear();
             Messages.Clear();
             _turnsByOp.Clear();
             Approvals.Clear();
             ApprovalSelectorOptions.Clear();
             PermissionModeChoices.Clear();
+            _allMentionChoices.Clear();
+            FilteredMentions.Clear();
+            QuickMentionChips.Clear();
+            IsMentionPopupOpen = false;
+            ClearDraftMentions();
             ImpactedFiles.Clear();
             ImpactedFileCount = 0;
             IsImpactedFilesOpen = false;
@@ -1002,6 +1313,9 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
             SelectedApprovalId = null;
             HasApprovals = false;
             ApprovalCount = 0;
+            HasOtherThreadApproval = false;
+            OtherThreadApprovalText = "";
+            _otherThreadApprovalThreadId = null;
             IsWorking = false;
             HasEarlier = false;
             IsTranscriptEmpty = true;
@@ -1015,6 +1329,7 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
         {
             ClearPendingStreamingUpdates();
             IsImpactedFilesOpen = false;
+            IsMentionPopupOpen = false;
         }
         _activeGroupId = group.Id;
         _activeThreadId = threadId;
@@ -1023,6 +1338,7 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
 
         HasGroup = true;
         GroupName = group.Name;
+        ActiveRoomTitle = ResolveActiveRoomTitle(group, threadId);
         MemberCountText = AppLangResources.Format(AppLangResourceKind.BotGroupMemberCount, group.Members.Count);
 
         var avatars = BotGroupUiHelpers.BuildAvatarCluster(group, _bots.Bots, _icons, 4);
@@ -1049,12 +1365,14 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
             .Cast<string>()
             .ToList();
 
-        var (anyActiveTurn, maxSeq) = SyncMessages(page.Messages, memberNames, forceRebuild: switchedRoom);
+        var (anyActiveTurn, maxSeq) = SyncMessages(group, page.Messages, memberNames, forceRebuild: switchedRoom);
 
         IsTranscriptEmpty = Messages.Count == 0;
         IsWorking = anyActiveTurn || _groups.IsGroupWorking(group.Id);
 
         RebuildApprovals(page.Approvals);
+        RebuildOtherThreadApprovalWhisper(group, threadId);
+        RebuildLiveMembers(group, threadId);
         RebuildImpactedFiles(group.Id, threadId);
         UpdateDraftAudiencePreview();
 
@@ -1082,10 +1400,11 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
             }
         }
 
-        var (anyActiveTurn, maxSeq) = SyncMessages(page.Messages, memberNames, forceRebuild: false);
+        var (anyActiveTurn, maxSeq) = SyncMessages(group, page.Messages, memberNames, forceRebuild: false);
 
         IsTranscriptEmpty = Messages.Count == 0;
         IsWorking = anyActiveTurn || _groups.IsGroupWorking(group.Id);
+        RebuildLiveMembers(group, threadId);
         RebuildImpactedFiles(group.Id, threadId);
 
         var hasNewMessage = maxSeq > _lastMessageSequence;
@@ -1097,6 +1416,7 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
     }
 
     private (bool AnyActiveTurn, long MaxSeq) SyncMessages(
+        BotGroupDefinition group,
         IReadOnlyList<BotGroupMessage> incoming,
         IReadOnlyList<string> memberNames,
         bool forceRebuild)
@@ -1145,7 +1465,7 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
             foreach (var msg in incoming)
             {
                 if (msg.Sequence > maxSeq) maxSeq = msg.Sequence;
-                var msgVm = CreateMessageViewModel(msg, memberNames, ref anyActiveTurn);
+                var msgVm = CreateMessageViewModel(group, msg, memberNames, ref anyActiveTurn);
                 Messages.Add(msgVm);
             }
             return (anyActiveTurn, maxSeq);
@@ -1184,22 +1504,26 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
                     var preview = turn.Status == BotGroupTurnStatus.Running
                         ? _groups.GetStreamingPreview(turn.OperationId)
                         : null;
+                    var activity = turn.Status == BotGroupTurnStatus.Running
+                        ? _groups.GetMemberLiveActivity(group.Id, _activeThreadId, turn.BotId)
+                        : null;
 
                     if (_turnsByOp.TryGetValue(turn.OperationId, out var existingTurn))
                     {
-                        existingTurn.UpdateFrom(turn, preview);
+                        existingTurn.UpdateFrom(turn, preview, activity);
                     }
                     else
                     {
-                        var createdTurn = CreateTurnViewModel(turn, preview);
+                        var createdTurn = CreateTurnViewModel(turn, preview, activity);
                         _turnsByOp[turn.OperationId] = createdTurn;
                         existingMsg.AppendTurn(createdTurn);
                     }
                 }
+                existingMsg.NotifyTurnsStateChanged();
             }
             else
             {
-                var msgVm = CreateMessageViewModel(msg, memberNames, ref anyActiveTurn);
+                var msgVm = CreateMessageViewModel(group, msg, memberNames, ref anyActiveTurn);
                 Messages.Add(msgVm);
             }
         }
@@ -1208,6 +1532,7 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
     }
 
     private BotGroupMessageItemViewModel CreateMessageViewModel(
+        BotGroupDefinition group,
         BotGroupMessage msg,
         IReadOnlyList<string> memberNames,
         ref bool anyActiveTurn)
@@ -1227,7 +1552,10 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
             var preview = turn.Status == BotGroupTurnStatus.Running
                 ? _groups.GetStreamingPreview(turn.OperationId)
                 : null;
-            var turnVm = CreateTurnViewModel(turn, preview);
+            var activity = turn.Status == BotGroupTurnStatus.Running
+                ? _groups.GetMemberLiveActivity(group.Id, _activeThreadId, turn.BotId)
+                : null;
+            var turnVm = CreateTurnViewModel(turn, preview, activity);
             _turnsByOp[turn.OperationId] = turnVm;
             turnVms.Add(turnVm);
         }
@@ -1243,9 +1571,9 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
         {
             var fromName = string.IsNullOrWhiteSpace(msg.RequesterBotName) ? "Bot" : msg.RequesterBotName!;
             var toNames = msg.Turns.Count > 0
-                ? string.Join(", ", msg.Turns.Select(t => t.BotName).Distinct(StringComparer.Ordinal))
+                ? string.Join(", ", msg.Turns.Select(t => "@" + t.BotName).Distinct(StringComparer.Ordinal))
                 : msg.Text;
-            handoffText = AppLangResources.Format(AppLangResourceKind.BotGroupHandoffLine, fromName, toNames);
+            handoffText = $"{fromName} ↳ {toNames}";
             if (_activeGroupId is not null)
             {
                 handoffContent = _groups.ResolveHandoffContent(_activeGroupId, msg);
@@ -1258,16 +1586,21 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
 
         return new BotGroupMessageItemViewModel(
             msg,
+            group.MaxHops,
             segments,
             handoffText,
             handoffContent,
             handoffContentSegments,
             FormatPausedTargets(msg),
             turnVms,
-            ContinueHandoffAsync);
+            ContinueHandoffAsync,
+            ReusePrompt);
     }
 
-    private BotGroupTurnItemViewModel CreateTurnViewModel(BotGroupTurn turn, string? preview)
+    private BotGroupTurnItemViewModel CreateTurnViewModel(
+        BotGroupTurn turn,
+        string? preview,
+        BotGroupMemberLiveActivity? liveActivity)
     {
         var botDef = _bots.Bots.FirstOrDefault(b => string.Equals(b.Id, turn.BotId, StringComparison.Ordinal));
         var avatar = BotGroupUiHelpers.BuildBotAvatar(
@@ -1283,9 +1616,10 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
             avatar,
             agentName,
             preview,
+            liveActivity,
             StopSingleBotAsync,
             ReplyToBot,
-            InspectMemberSession);
+            InspectMemberSessionInline);
     }
 
     private string? FormatPausedTargets(BotGroupMessage msg)
@@ -1330,6 +1664,112 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
         }
     }
 
+    private static string ResolveActiveRoomTitle(BotGroupDefinition group, string? threadId)
+    {
+        if (string.IsNullOrWhiteSpace(threadId))
+        {
+            return "# " + AppLangResources.Get(AppLangResourceKind.BotGroupMainRoom);
+        }
+        var thread = group.Threads.FirstOrDefault(t => string.Equals(t.Id, threadId, StringComparison.Ordinal));
+        var title = string.IsNullOrWhiteSpace(thread?.Title)
+            ? AppLangResources.Get(AppLangResourceKind.BotGroupUntitledThread)
+            : thread!.Title!;
+        return "# " + title;
+    }
+
+    private void RebuildLiveMembers(BotGroupDefinition group, string? threadId)
+    {
+        LiveMembers.Clear();
+        var roomMembers = group.GetRoomMembers(threadId);
+        foreach (var member in roomMembers)
+        {
+            var bot = _bots.Bots.FirstOrDefault(b => string.Equals(b.Id, member.BotId, StringComparison.Ordinal));
+            if (bot is null)
+            {
+                continue;
+            }
+            var avatar = BotGroupUiHelpers.BuildBotAvatar(bot.Id, bot.Name, bot.Color, bot.Icon, bot.Image, _icons);
+            var agentName = _catalog.Find(bot.AgentId)?.Name ?? bot.AgentId;
+            var activity = _groups.GetMemberLiveActivity(group.Id, threadId, bot.Id);
+            LiveMembers.Add(new BotGroupLiveMemberViewModel(
+                bot.Id,
+                bot.Name,
+                agentName,
+                avatar,
+                isRunning: activity?.IsRunning ?? false,
+                hasPendingApproval: activity?.HasPendingApproval ?? false,
+                liveToolText: activity?.CurrentToolTitle,
+                onClick: OnLiveMemberClicked));
+        }
+    }
+
+    private void OnLiveMemberClicked(string botId, bool hasPendingApproval)
+    {
+        if (hasPendingApproval)
+        {
+            var ap = Approvals.FirstOrDefault(a => string.Equals(a.BotId, botId, StringComparison.Ordinal));
+            if (ap is not null)
+            {
+                SelectApproval(ap.ApprovalId);
+                return;
+            }
+        }
+        InsertQuickMentionByBotId(botId);
+    }
+
+    private void RebuildOtherThreadApprovalWhisper(BotGroupDefinition group, string? activeThreadId)
+    {
+        var allApprovals = _groups.GetPendingApprovals(group.Id);
+        var other = allApprovals.FirstOrDefault(a => !string.Equals(a.ThreadId ?? "", activeThreadId ?? "", StringComparison.Ordinal));
+        if (other is null)
+        {
+            _otherThreadApprovalThreadId = null;
+            HasOtherThreadApproval = false;
+            OtherThreadApprovalText = "";
+            return;
+        }
+
+        _otherThreadApprovalThreadId = other.ThreadId;
+        var roomTitle = ResolveActiveRoomTitle(group, other.ThreadId);
+        OtherThreadApprovalText = PluginText.Get(
+            $"话题「{roomTitle}」中 {other.BotName} 有待确认操作：{other.Title}",
+            $"In {roomTitle}, {other.BotName} needs confirmation: {other.Title}");
+        HasOtherThreadApproval = true;
+    }
+
+    [RelayCommand]
+    private void JumpToOtherThreadApproval()
+    {
+        if (_activeGroupId is null || !HasOtherThreadApproval)
+        {
+            return;
+        }
+        _groups.SelectGroup(_activeGroupId, _otherThreadApprovalThreadId);
+    }
+
+    [RelayCommand]
+    private void OpenFilesPanel() =>
+        WeakReferenceMessenger.Default.Send(new OpenBotGroupRightPanelRequested(Tab: BotGroupRightTab.Files));
+
+    [RelayCommand]
+    private void OpenSettingsPanel() =>
+        WeakReferenceMessenger.Default.Send(new OpenBotGroupRightPanelRequested(Tab: BotGroupRightTab.Settings));
+
+    [RelayCommand]
+    private void AudienceTagClick()
+    {
+        if (IsMentionRequiredWarning)
+        {
+            var current = ComposerText ?? "";
+            var needsSpace = current.Length > 0 && !char.IsWhiteSpace(current[^1]);
+            ComposerText = current + (needsSpace ? " @" : "@");
+            ComposerCaretIndex = ComposerText.Length;
+            FocusComposerRequested?.Invoke(this, EventArgs.Empty);
+            return;
+        }
+        OpenSettingsPanel();
+    }
+
     private void RebuildComposerPickers(BotGroupDefinition group, string? threadId)
     {
         ReplyModeChoices.Clear();
@@ -1348,12 +1788,25 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
             isSelected: group.ReplyMode.Kind == BotGroupReplyModeKind.All,
             pick: SetReplyModeAsync));
 
-        MentionChoices.Clear();
-        MentionChoices.Add(new BotGroupMentionChoiceViewModel(
-            AppLangResources.Get(AppLangResourceKind.BotGroupComposerEveryone),
-            "@everyone ",
+        _allMentionChoices.Clear();
+        QuickMentionChips.Clear();
+        var everyoneLabel = AppLangResources.Get(AppLangResourceKind.BotGroupComposerEveryone);
+        _allMentionChoices.Add(new BotGroupMentionChoiceViewModel(
+            kind: "everyone",
+            targetId: "everyone",
+            label: everyoneLabel,
+            tokenText: "@everyone",
+            subtitle: null,
+            searchText: $"everyone all 全部 所有 {everyoneLabel}",
             avatar: null,
-            insert: InsertMentionToken));
+            insert: InsertMentionChoice));
+        QuickMentionChips.Add(new BotGroupQuickMentionChipViewModel(
+            "@everyone",
+            "@everyone",
+            "everyone",
+            "everyone",
+            avatar: null,
+            insert: InsertQuickMentionToken));
 
         var roomMembers = group.GetRoomMembers(threadId);
         foreach (var member in roomMembers)
@@ -1364,6 +1817,7 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
                 continue;
             }
             var avatar = BotGroupUiHelpers.BuildBotAvatar(bot.Id, bot.Name, bot.Color, bot.Icon, bot.Image, _icons);
+            var agentName = _catalog.Find(bot.AgentId)?.Name ?? bot.AgentId;
             ReplyModeChoices.Add(new BotGroupReplyModeChoiceViewModel(
                 bot.Name,
                 new BotGroupReplyMode { Kind = BotGroupReplyModeKind.Bot, BotId = bot.Id },
@@ -1372,12 +1826,30 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
                 isSelected: group.ReplyMode.Kind == BotGroupReplyModeKind.Bot
                     && string.Equals(group.ReplyMode.BotId, bot.Id, StringComparison.Ordinal),
                 pick: SetReplyModeAsync));
-            MentionChoices.Add(new BotGroupMentionChoiceViewModel(
-                "@" + bot.Name,
-                $"@{bot.Name} ",
+            _allMentionChoices.Add(new BotGroupMentionChoiceViewModel(
+                kind: "bot",
+                targetId: bot.Id,
+                label: "@" + bot.Name,
+                tokenText: "@" + bot.Name,
+                subtitle: agentName,
+                searchText: $"{bot.Name} {bot.Slug} {agentName}",
                 avatar: avatar,
-                insert: InsertMentionToken));
+                insert: InsertMentionChoice));
+            QuickMentionChips.Add(new BotGroupQuickMentionChipViewModel(
+                bot.Name,
+                "@" + bot.Name,
+                "bot",
+                bot.Id,
+                avatar: avatar,
+                insert: InsertQuickMentionToken));
         }
+
+        if (IsMentionPopupOpen)
+        {
+            FilterMentionChoices(_lastMentionFilterQuery);
+            IsMentionPopupOpen = FilteredMentions.Count > 0;
+        }
+        OnPropertyChanged(nameof(ShowMentionNudge));
     }
 
     private void RebuildPermissionModePicker(BotGroupDefinition group)
@@ -1493,7 +1965,23 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
         {
             return;
         }
-        await _groups.SetPermissionModeAsync(group.Id, mode);
+        await RunCommandAsync(() => _groups.SetPermissionModeAsync(group.Id, mode));
+    }
+
+    private void SelectApproval(string approvalId)
+    {
+        SelectedApprovalId = approvalId;
+    }
+
+    /// <summary>Executes the primary allow option on the currently focused approval card (Cmd/Ctrl+Enter when composer is empty).</summary>
+    public bool TryApproveSelectedPrimary()
+    {
+        if (SelectedApproval is not { PrimaryAllowOptionId: { } optionId } ap)
+        {
+            return false;
+        }
+        RespondApproval(ap.ApprovalId, optionId);
+        return true;
     }
 
     private void RebuildApprovals(IReadOnlyList<BotGroupPendingApproval> pending)
@@ -1512,7 +2000,7 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
                 bot?.Icon,
                 bot?.Image,
                 _icons);
-            var item = new BotGroupApprovalItemViewModel(approval, avatar, RespondApproval);
+            var item = new BotGroupApprovalItemViewModel(approval, avatar, SelectApproval, RespondApproval);
             Approvals.Add(item);
             ApprovalSelectorOptions.Add(new SelectOption(approval.ApprovalId, item.HeaderLabel));
         }
@@ -1530,6 +2018,10 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
                 ?? Approvals[0];
             SelectedApprovalId = chosen.ApprovalId;
             SelectedApproval = chosen;
+            foreach (var ap in Approvals)
+            {
+                ap.IsSelected = ReferenceEquals(ap, chosen);
+            }
         }
         OnPropertyChanged(nameof(HasMultipleApprovals));
         OnPropertyChanged(nameof(ApprovalCountText));
@@ -1543,6 +2035,9 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
             AudiencePreviewText = "";
             HasAudienceError = false;
             AudienceErrorText = "";
+            IsAudienceHighlighted = false;
+            IsMentionRequiredWarning = false;
+            OnPropertyChanged(nameof(AudienceTagTooltip));
             return;
         }
 
@@ -1552,6 +2047,8 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
         if (!audience.IsValid)
         {
             HasAudienceError = true;
+            IsAudienceHighlighted = false;
+            IsMentionRequiredWarning = false;
             AudienceErrorText = audience.Error switch
             {
                 BotGroupAudienceError.AmbiguousMention => AppLangResources.Get(AppLangResourceKind.BotGroupComposerErrorAmbiguous),
@@ -1560,6 +2057,7 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
                 _ => AppLangResources.Get(AppLangResourceKind.BotGroupComposerErrorUnknown),
             };
             AudiencePreviewText = AudienceErrorText;
+            OnPropertyChanged(nameof(AudienceTagTooltip));
             return;
         }
 
@@ -1568,13 +2066,24 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
 
         if (audience.BotIds.Count == 0)
         {
-            AudiencePreviewText = AppLangResources.Get(AppLangResourceKind.BotGroupComposerRepliesNone);
+            IsAudienceHighlighted = false;
+            IsMentionRequiredWarning = group.ReplyMode.Kind == BotGroupReplyModeKind.Mentions;
+            AudiencePreviewText = IsMentionRequiredWarning
+                ? PluginText.Get("仅 @ 时回复 · 输入 @ 指定成员", "Mentions only · type @ to pick")
+                : AppLangResources.Get(AppLangResourceKind.BotGroupComposerRepliesNone);
+            OnPropertyChanged(nameof(AudienceTagTooltip));
             return;
         }
 
+        IsMentionRequiredWarning = false;
+
         if (!audience.AddressedByMention && group.ReplyMode.Kind == BotGroupReplyModeKind.All)
         {
-            AudiencePreviewText = AppLangResources.Format(AppLangResourceKind.BotGroupComposerRepliesAll, audience.BotIds.Count);
+            IsAudienceHighlighted = false;
+            AudiencePreviewText = PluginText.Get(
+                $"发送给：全员 {audience.BotIds.Count} 位（群默认）",
+                $"To: All {audience.BotIds.Count} bots (default)");
+            OnPropertyChanged(nameof(AudienceTagTooltip));
             return;
         }
 
@@ -1584,14 +2093,19 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
 
         if (audience.AddressedByMention)
         {
+            IsAudienceHighlighted = true;
             AudiencePreviewText = names.Count == members.Count && members.Count > 1
-                ? AppLangResources.Format(AppLangResourceKind.BotGroupComposerRepliesAll, names.Count)
-                : AppLangResources.Format(AppLangResourceKind.BotGroupComposerRepliesMentions, string.Join(", ", names));
+                ? PluginText.Get($"发送给：全员 ({names.Count})", $"To: Everyone ({names.Count})")
+                : PluginText.Get($"发送给：{string.Join(", ", names.Select(n => "@" + n))}", $"To: {string.Join(", ", names.Select(n => "@" + n))}");
         }
         else
         {
-            AudiencePreviewText = string.Join(", ", names);
+            IsAudienceHighlighted = false;
+            AudiencePreviewText = PluginText.Get(
+                $"发送给：{string.Join(", ", names)}（群默认）",
+                $"To: {string.Join(", ", names)} (default)");
         }
+        OnPropertyChanged(nameof(AudienceTagTooltip));
     }
 
     private IReadOnlyList<BotGroupNamedMember> ResolveNamedMembers(BotGroupDefinition group, string? threadId)
@@ -1631,9 +2145,25 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
         try
         {
             await _groups.SendMessageAsync(group.Id, group.Revision, text, threadId);
+            if (_promptHistory.Count == 0 || !string.Equals(_promptHistory[^1], text, StringComparison.Ordinal))
+            {
+                _promptHistory.Add(text);
+                if (_promptHistory.Count > 50)
+                {
+                    _promptHistory.RemoveAt(0);
+                }
+            }
             if (_activeGroupId == group.Id && _activeThreadId == threadId)
             {
-                if (ComposerText.Trim() == text) ComposerText = "";
+                if (ComposerText.Trim() == text)
+                {
+                    _historyCursor = -1;
+                    _historyDraft = "";
+                    ClearDraftMentions();
+                    IsMentionPopupOpen = false;
+                    ComposerText = "";
+                    ComposerCaretIndex = 0;
+                }
                 ScrollToBottomRequested?.Invoke(this, true);
             }
         }
@@ -1655,7 +2185,7 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
         {
             return;
         }
-        await _groups.StopAllRoomsAsync(_activeGroupId);
+        await RunCommandAsync(() => _groups.StopAllRoomsAsync(_activeGroupId));
     }
 
     [RelayCommand]
@@ -1717,19 +2247,164 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
             ReplyMode: mode)));
     }
 
-    private void InsertMentionToken(string token)
+    /// <summary>Moves highlight inside an open inline <c>@</c> mention picker.</summary>
+    public bool MoveMentionSelection(int delta)
     {
-        IsMentionPickerOpen = false;
-        var current = ComposerText ?? "";
-        if (current.Length == 0 || char.IsWhiteSpace(current[^1]))
+        if (!IsMentionPopupOpen || FilteredMentions.Count == 0)
         {
-            ComposerText = current + token;
+            return false;
+        }
+        _selectedMentionIndex = (_selectedMentionIndex + delta + FilteredMentions.Count) % FilteredMentions.Count;
+        SyncMentionHighlights();
+        return true;
+    }
+
+    /// <summary>Commits the currently highlighted suggestion in the open inline <c>@</c> mention picker.</summary>
+    public bool CommitSelectedMention()
+    {
+        if (!IsMentionPopupOpen || FilteredMentions.Count == 0)
+        {
+            return false;
+        }
+        var idx = Math.Clamp(_selectedMentionIndex, 0, FilteredMentions.Count - 1);
+        InsertMentionChoice(FilteredMentions[idx]);
+        return true;
+    }
+
+    [RelayCommand]
+    public void InsertMentionChoice(BotGroupMentionChoiceViewModel? choice)
+    {
+        if (choice is null)
+        {
+            return;
+        }
+        var text = ComposerText ?? "";
+        var caret = Math.Clamp(_caretForPickers, 0, text.Length);
+        var range = MentionText.FindQuery(text, caret, _mentionSpans) is { } query
+            ? (query.Start, query.End)
+            : (caret, caret);
+
+        EnsureDraftMention(choice.Kind, choice.TargetId, choice.TokenText);
+
+        // BotGroupMentionParser requires a non-letter/number/_.@ boundary before '@', so add a leading space
+        // even after CJK characters (e.g. "请@" -> "请 @小李 ").
+        var start = Math.Clamp(range.Item1, 0, text.Length);
+        var end = Math.Clamp(range.Item2, start, text.Length);
+        var lead = start > 0 && NeedsLeadingSpaceBeforeMention(text[start - 1]) ? " " : "";
+        var trail = end < text.Length && char.IsWhiteSpace(text[end]) ? "" : " ";
+        var insert = lead + choice.TokenText + trail;
+        var nextText = string.Concat(text.AsSpan(0, start), insert, text.AsSpan(end));
+        var nextCaret = start + lead.Length + choice.TokenText.Length + 1;
+
+        IsMentionPopupOpen = false;
+        ComposerText = nextText;
+        ComposerCaretIndex = nextCaret;
+        FocusComposerRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private static bool NeedsLeadingSpaceBeforeMention(char prev) =>
+        char.IsLetter(prev) || char.IsNumber(prev) || prev is '_' or '.' or '@';
+
+    private void UpdateMentionPopup(string text)
+    {
+        if (!HasGroup || _allMentionChoices.Count == 0)
+        {
+            IsMentionPopupOpen = false;
+            return;
+        }
+
+        if (MentionText.FindQuery(text, _caretForPickers, _mentionSpans) is { } query)
+        {
+            // Caret moves inside the same query must not reset the highlighted suggestion.
+            if (!IsMentionPopupOpen || !string.Equals(query.Query, _lastMentionFilterQuery, StringComparison.Ordinal))
+            {
+                FilterMentionChoices(query.Query);
+            }
+            IsMentionPopupOpen = FilteredMentions.Count > 0;
+            return;
+        }
+
+        IsMentionPopupOpen = false;
+    }
+
+    private void FilterMentionChoices(string query)
+    {
+        _lastMentionFilterQuery = query;
+        FilteredMentions.Clear();
+
+        if (string.IsNullOrEmpty(query))
+        {
+            foreach (var choice in _allMentionChoices)
+            {
+                FilteredMentions.Add(choice);
+            }
         }
         else
         {
-            ComposerText = current + " " + token;
+            List<BotGroupMentionChoiceViewModel>? secondary = null;
+            foreach (var choice in _allMentionChoices)
+            {
+                var bareToken = choice.TokenText.Length > 1 ? choice.TokenText[1..] : choice.TokenText;
+                if (bareToken.StartsWith(query, StringComparison.OrdinalIgnoreCase))
+                {
+                    FilteredMentions.Add(choice);
+                }
+                else if (choice.SearchText.Contains(query, StringComparison.OrdinalIgnoreCase))
+                {
+                    (secondary ??= []).Add(choice);
+                }
+            }
+            if (secondary is not null)
+            {
+                foreach (var choice in secondary)
+                {
+                    FilteredMentions.Add(choice);
+                }
+            }
         }
-        FocusComposerRequested?.Invoke(this, EventArgs.Empty);
+
+        _selectedMentionIndex = 0;
+        SyncMentionHighlights();
+    }
+
+    private void SyncMentionHighlights()
+    {
+        for (var i = 0; i < FilteredMentions.Count; i++)
+        {
+            FilteredMentions[i].IsSelected = i == _selectedMentionIndex;
+        }
+    }
+
+    private void EnsureDraftMention(string kind, string targetId, string tokenText)
+    {
+        if (_draftMentions.Any(m => m.Kind == kind
+            && string.Equals(m.TargetId, targetId, StringComparison.Ordinal)
+            && string.Equals(m.Text, tokenText, StringComparison.Ordinal)))
+        {
+            return;
+        }
+        _draftMentions.Add(new MentionToken(kind, targetId, tokenText));
+        PublishMentionTokens();
+    }
+
+    private void RefreshMentionSpans() =>
+        _mentionSpans = MentionText.Scan(ComposerText, _draftMentions);
+
+    private void PublishMentionTokens()
+    {
+        MentionTokens = _draftMentions.ToArray();
+        OnPropertyChanged(nameof(MentionTokens));
+        RefreshMentionSpans();
+    }
+
+    private void ClearDraftMentions()
+    {
+        if (_draftMentions.Count == 0)
+        {
+            return;
+        }
+        _draftMentions.Clear();
+        PublishMentionTokens();
     }
 
     private async Task StopSingleBotAsync(string botId)
@@ -1749,8 +2424,117 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
             return;
         }
         var members = ResolveNamedMembers(group, _activeThreadId);
+        var target = members.FirstOrDefault(m => string.Equals(m.Id, botId, StringComparison.Ordinal));
+        if (target is not null)
+        {
+            EnsureDraftMention("bot", target.Id, "@" + target.Name);
+        }
         ComposerText = BotGroupMentionParser.PrependReplyMention(botId, ComposerText ?? "", members);
+        ComposerCaretIndex = ComposerText.Length;
         FocusComposerRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Navigates prompt history up (older) when single-line, matching ACP composer.</summary>
+    public bool NavigateHistoryUp()
+    {
+        if (_promptHistory.Count == 0 || (ComposerText?.Contains('\n') ?? false))
+        {
+            return false;
+        }
+        if (_historyCursor < 0)
+        {
+            _historyDraft = ComposerText ?? "";
+            _historyCursor = _promptHistory.Count - 1;
+        }
+        else if (_historyCursor > 0)
+        {
+            _historyCursor--;
+        }
+        else
+        {
+            return false;
+        }
+        ApplyComposerFromHistory(_promptHistory[_historyCursor]);
+        return true;
+    }
+
+    /// <summary>Navigates prompt history down (newer, back to draft) when single-line, matching ACP composer.</summary>
+    public bool NavigateHistoryDown()
+    {
+        if (_historyCursor < 0 || (ComposerText?.Contains('\n') ?? false))
+        {
+            return false;
+        }
+        if (_historyCursor < _promptHistory.Count - 1)
+        {
+            _historyCursor++;
+            ApplyComposerFromHistory(_promptHistory[_historyCursor]);
+        }
+        else
+        {
+            _historyCursor = -1;
+            ApplyComposerFromHistory(_historyDraft);
+        }
+        return true;
+    }
+
+    private void ApplyComposerFromHistory(string value)
+    {
+        _applyingHistory = true;
+        try
+        {
+            ComposerText = value;
+            ComposerCaretIndex = value.Length;
+        }
+        finally
+        {
+            _applyingHistory = false;
+        }
+    }
+
+    private void ReusePrompt(string promptText)
+    {
+        if (string.IsNullOrWhiteSpace(promptText))
+        {
+            return;
+        }
+        ComposerText = promptText;
+        ComposerCaretIndex = ComposerText.Length;
+        FocusComposerRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void InsertQuickMentionByBotId(string botId)
+    {
+        var bot = _bots.Bots.FirstOrDefault(b => string.Equals(b.Id, botId, StringComparison.Ordinal));
+        if (bot is null)
+        {
+            return;
+        }
+        InsertQuickMentionToken("bot", bot.Id, "@" + bot.Name);
+    }
+
+    private void InsertQuickMentionToken(string kind, string targetId, string tokenText)
+    {
+        var text = ComposerText ?? "";
+        var caret = Math.Clamp(_caretForPickers, 0, text.Length);
+        EnsureDraftMention(kind, targetId, tokenText);
+        var lead = caret > 0 && NeedsLeadingSpaceBeforeMention(text[caret - 1]) ? " " : "";
+        var trail = caret < text.Length && char.IsWhiteSpace(text[caret]) ? "" : " ";
+        var insert = lead + tokenText + trail;
+        var nextText = string.Concat(text.AsSpan(0, caret), insert, text.AsSpan(caret));
+        var nextCaret = caret + lead.Length + tokenText.Length + 1;
+
+        IsMentionPopupOpen = false;
+        ComposerText = nextText;
+        ComposerCaretIndex = nextCaret;
+        FocusComposerRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void InspectMemberSessionInline(string botId, string chatId)
+    {
+        WeakReferenceMessenger.Default.Send(new OpenBotGroupRightPanelRequested(
+            InspectBotId: botId,
+            InspectChatId: chatId));
     }
 
     private void InspectMemberSession(string botId, string chatId) =>
@@ -1759,7 +2543,8 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
     private void OpenMemberImpactedFile(string botId, string chatId, string filePath)
     {
         IsImpactedFilesOpen = false;
-        if (_localBots is { } localBots && !string.IsNullOrWhiteSpace(filePath))
+        if (_localBots is { } localBots && !string.IsNullOrWhiteSpace(filePath)
+            && localBots.Bots.FirstOrDefault(b => b.Id == botId) is { } bot)
         {
             var candidate = filePath.Trim();
             string? fullPath = null;
@@ -1767,7 +2552,7 @@ public sealed partial class BotGroupRoomViewModel : ObservableObject, IDisposabl
             {
                 fullPath = candidate;
             }
-            else if (_bots.Bots.FirstOrDefault(b => string.Equals(b.Id, botId, StringComparison.Ordinal)) is { } bot)
+            else
             {
                 var backing = localBots.GetBackingProject(bot);
                 if (!string.IsNullOrWhiteSpace(backing.Path))

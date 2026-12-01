@@ -214,6 +214,42 @@ public sealed class PluginSkillAndMarketplaceTests
     }
 
     [Fact]
+    public async Task Marketplace_client_passes_query_category_sort_page_and_pageSize()
+    {
+        Uri? captured = null;
+        var handler = new StubHttpHandler(req =>
+        {
+            captured = req.RequestUri;
+            const string json = """{"total":50,"page":2,"pageSize":12,"items":[]}""";
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+        });
+
+        var client = new PluginMarketplaceClient(new HttpClient(handler));
+        var page = await client.SearchAsync(
+            "https://example.test",
+            query: "csv table",
+            category: "editor",
+            sort: "name",
+            apiVersion: 1,
+            cancellationToken: TestContext.Current.CancellationToken,
+            engineVersion: "2.0.0",
+            page: 2,
+            pageSize: 12);
+
+        Assert.NotNull(captured);
+        Assert.Contains("q=csv%20table", captured!.Query);
+        Assert.Contains("category=editor", captured.Query);
+        Assert.Contains("sort=name", captured.Query);
+        Assert.Contains("apiVersion=1", captured.Query);
+        Assert.Contains("engineVersion=2.0.0", captured.Query);
+        Assert.Contains("page=2", captured.Query);
+        Assert.Contains("pageSize=12", captured.Query);
+        Assert.Equal(50, page.Total);
+        Assert.Equal(2, page.Page);
+        Assert.Equal(12, page.PageSize);
+    }
+
+    [Fact]
     public void Plugin_install_link_parses_and_validates_uris()
     {
         var link = PluginInstallLink.BuildUri("cowork.device-login", "1.0.2", "https://octoterm.si/");

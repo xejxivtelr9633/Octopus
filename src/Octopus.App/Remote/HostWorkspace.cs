@@ -579,7 +579,9 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         return _conversations.ReadHistory(project, item, request);
     });
 
-    public async Task PromptAsync(AcpPromptMessage prompt)
+    public Task PromptAsync(AcpPromptMessage prompt) => PromptAsync(prompt, sender: null);
+
+    public async Task PromptAsync(AcpPromptMessage prompt, PromptSenderContext? sender)
     {
         // Validate surface and capture allowed attachment roots BEFORE any reopen, so invalid surface or attachment
         // requests never reopen a closed bot chat.
@@ -600,7 +602,15 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         await OnUiAsync(() =>
         {
             var (currentProject, currentItem) = FindConversation(prompt.ItemId, reopenClosedBotChat: wasClosed);
-            return _conversations.PromptAsync(currentProject, currentItem, prompt.Text, paths, prompt.Mentions, prompt.Immediate, prompt.CollabDeliveryId);
+            return _conversations.PromptAsync(
+                currentProject,
+                currentItem,
+                prompt.Text,
+                paths,
+                prompt.Mentions,
+                prompt.Immediate,
+                prompt.CollabDeliveryId,
+                collabSenderDevice: sender?.DeviceName);
         }).ConfigureAwait(false);
     }
 

@@ -81,6 +81,8 @@ public sealed class AcpSessionCallbacks
     public Func<string, string?>? TryReadUnsavedBuffer { get; init; }
     public Action<string, string>? OnFileWritten { get; init; }
     public Func<string>? GetActivePermissionMode { get; init; }
+    /// <summary>Predicate marking first-party tool calls (the host's own MCP servers) approved without involving the user.</summary>
+    public Func<AcpToolCallUpdate, bool>? AutoApproveToolCall { get; init; }
     public Func<AcpPermissionRequest, CancellationToken, Task<string?>>? OnPermissionRequest { get; init; }
     public Func<AcpQuestionRequest, CancellationToken, Task<IReadOnlyDictionary<string, IReadOnlyList<string>>?>>? OnQuestionRequest { get; init; }
     public Func<AcpQuestionRequest, CancellationToken, Task<AcpFormElicitationResponse>>? OnFormElicitationRequest { get; init; }
@@ -245,6 +247,7 @@ public sealed class AcpProcessSession : IAcpSession
                 FileSystemHandler = fsHandler,
                 TerminalHandler = _terminalHandler,
                 GetActivePermissionMode = _callbacks.GetActivePermissionMode,
+                AutoApproveToolCall = _callbacks.AutoApproveToolCall,
                 OnPermissionRequest = _callbacks.OnPermissionRequest,
                 OnQuestionRequest = _callbacks.OnQuestionRequest,
                 OnFormElicitationRequest = _callbacks.OnFormElicitationRequest,
@@ -509,6 +512,7 @@ public sealed class AcpRemoteSession : IAcpSession
                 FileSystemHandler = fsHandler,
                 TerminalHandler = _terminalHandler,
                 GetActivePermissionMode = _callbacks.GetActivePermissionMode,
+                AutoApproveToolCall = _callbacks.AutoApproveToolCall,
                 OnPermissionRequest = _callbacks.OnPermissionRequest,
                 OnQuestionRequest = _callbacks.OnQuestionRequest,
                 OnFormElicitationRequest = _callbacks.OnFormElicitationRequest,

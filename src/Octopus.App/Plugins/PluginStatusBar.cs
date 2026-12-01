@@ -304,8 +304,16 @@ public sealed class StatusBarPluginStrip : Panel
                 _boundColor = color;
                 foreach (var b in _bindings) b.Dispose();
                 _bindings.Clear();
-                _bindings.Add(ArcTokens.Bind(_text, TextBlock.ForegroundProperty, color, Avalonia.Data.BindingPriority.LocalValue));
-                _bindings.Add(ArcTokens.Bind(_icon, LucideIcon.ForegroundProperty, color, Avalonia.Data.BindingPriority.LocalValue));
+                if (color == ArcDesignTokenKind.TextSecondary)
+                {
+                    _bindings.Add(_text.Bind(TextBlock.ForegroundProperty, _text.GetResourceObservable("OctopusThemeStatusBarForeground")));
+                    _bindings.Add(_icon.Bind(LucideIcon.ForegroundProperty, _icon.GetResourceObservable("OctopusThemeStatusBarForeground")));
+                }
+                else
+                {
+                    _bindings.Add(ArcTokens.Bind(_text, TextBlock.ForegroundProperty, color, Avalonia.Data.BindingPriority.LocalValue));
+                    _bindings.Add(ArcTokens.Bind(_icon, LucideIcon.ForegroundProperty, color, Avalonia.Data.BindingPriority.LocalValue));
+                }
             }
 
             ToolTip.SetTip(this, _item.Tooltip is { Length: > 0 } tip

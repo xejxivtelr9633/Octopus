@@ -83,11 +83,10 @@ public sealed class NetModule : IPluginApiModule, IDisposable
             throw PluginApiException.Invalid($"HTTP method \"{methodText}\" is not allowed.");
         }
         var method = new HttpMethod(methodText);
-        var allowLocal = hosts.Contains("localhost", StringComparer.OrdinalIgnoreCase);
 
         for (var hop = 0; ; hop++)
         {
-            if (!allowLocal && IsInternalHost(url))
+            if (IsInternalHost(url) && !AllowsLoopbackForHost(url.Host, hosts))
             {
                 throw new PluginApiException("Io", $"{url.Host} resolves only to internal addresses.");
             }
@@ -175,7 +174,7 @@ public sealed class NetModule : IPluginApiModule, IDisposable
         {
             throw PluginApiException.Invalid($"\"{text}\" is not an absolute URL.");
         }
-        var localhost = url.IsLoopback && hosts.Contains("localhost", StringComparer.OrdinalIgnoreCase);
+        var localhost = url.IsLoopback && AllowsLoopbackForHost(url.Host, hosts);
         if (url.Scheme != Uri.UriSchemeHttps && !(localhost && url.Scheme == Uri.UriSchemeHttp))
         {
             throw PluginApiException.Invalid("Only https addresses can be fetched.");
@@ -194,17 +193,55 @@ public sealed class NetModule : IPluginApiModule, IDisposable
             : string.Equals(host, pattern, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
-    /// Connects only to addresses that are not internal, unless the plugin listed localhost or the connection is to the
-    /// configured system proxy (which commonly runs on 127.0.0.1 or a LAN address).
+    /// True when the manifest granted <c>localhost</c> AND this request specifically targets <c>localhost</c>
+    /// (or an explicitly granted loopback host/IP), preventing <c>localhost</c> from relaxing SSRF checks for other domains.
+    /// </summary>
+    internal static bool AllowsLoopbackForHost(string host, IReadOnlyList<string> hosts)
+    {
+        if (!hosts.Contains("localhost", StringComparer.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        var bare = TrimBrackets(host);
+        if (bare.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (bare.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return HostAllowed(bare, hosts);
+        }
+        if (IPAddress.TryParse(bare, out var ip) && IsLoopbackAddress(ip))
+        {
+            return HostAllowed(bare, hosts)
+                || (ip.AddressFamily == AddressFamily.InterNetworkV6 && HostAllowed($"[{bare}]", hosts));
+        }
+        return false;
+    }
+
+    private static bool IsLoopbackAddress(IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        return IPAddress.IsLoopback(address);
+    }
+
+    /// <summary>
+    /// Connects only to addresses that are not internal, unless the request specifically targets an explicitly granted
+    /// localhost/loopback host (allowing loopback addresses only) or the connection is to the configured system proxy
+    /// (which commonly runs on 127.0.0.1 or a LAN address).
     /// </summary>
     private async ValueTask<Stream> ConnectAsync(SocketsHttpConnectionContext context, CancellationToken cancellationToken)
     {
-        var allowLocal = context.InitialRequestMessage.Options.TryGetValue(PluginKey, out var hosts)
-            && hosts.Contains("localhost", StringComparer.OrdinalIgnoreCase);
+        var hosts = context.InitialRequestMessage.Options.TryGetValue(PluginKey, out var configuredHosts)
+            ? configuredHosts
+            : Array.Empty<string>();
         var proxy = _proxy ?? HttpClient.DefaultProxy;
         var isProxy = IsConfiguredProxyConnection(proxy, context.InitialRequestMessage, context.DnsEndPoint);
+        var allowLoopback = !isProxy && AllowsLoopbackForHost(context.DnsEndPoint.Host, hosts);
         var addresses = await _resolveHost(context.DnsEndPoint.Host, cancellationToken).ConfigureAwait(false);
-        var usable = isProxy || allowLocal ? addresses : addresses.Where(a => !IsInternal(a)).ToArray();
+        var usable = isProxy
+            ? addresses
+            : addresses.Where(a => !IsInternal(a) || (allowLoopback && IsLoopbackAddress(a))).ToArray();
         if (usable.Length == 0)
         {
             throw new HttpRequestException($"{context.DnsEndPoint.Host} resolves only to internal addresses.");

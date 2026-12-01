@@ -63,11 +63,16 @@ public enum RelayFailure
     OverQuota,
     /// <summary>The relay said something this app does not understand.</summary>
     Protocol,
+    /// <summary>The relay turned the request down as it was made (a picture that is too large or not a picture); <see cref="RelayException.Code"/> says why.</summary>
+    Rejected,
 }
 
 public sealed class RelayException(RelayFailure failure, string message, Exception? inner = null) : IOException(message, inner)
 {
     public RelayFailure Failure { get; } = failure;
+
+    /// <summary>The relay's own code for a <see cref="RelayFailure.Rejected"/> request, such as <c>avatar_too_large</c>.</summary>
+    public string? Code { get; init; }
 }
 
 /// <summary>Progress reported while a hibernated Octopus Cloud host is waking up for a tunnel request.</summary>

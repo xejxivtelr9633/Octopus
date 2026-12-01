@@ -22,6 +22,7 @@ public sealed partial class LauncherViewModel : ObservableObject
     private readonly IAgentScanner _scanner;
     private readonly IAgentCatalog _catalog;
     private readonly ISettingsStore _settings;
+    private readonly IAppKeymap _keymap;
     private readonly IProjectService _projects;
     private readonly IAgentCommandCompiler _compiler;
     private readonly IModelDiscovery _discovery;
@@ -48,6 +49,7 @@ public sealed partial class LauncherViewModel : ObservableObject
     private bool _lastHasPinnedPresets;
     private bool _lastShowScanning;
     private bool _lastShowNoAgents;
+    private readonly Onboarding.IOnboardingLauncher? _onboarding;
     private bool _lastHasViews;
 
     private readonly record struct AgentRowSpec(
@@ -87,8 +89,10 @@ public sealed partial class LauncherViewModel : ObservableObject
         IWorkspaceManager? workspaces = null,
         IModelProviderService? providers = null,
         IAgentBackendResolver? backends = null,
-        Remote.CloudAutoStartService? cloud = null)
+        Remote.CloudAutoStartService? cloud = null,
+        Onboarding.IOnboardingLauncher? onboarding = null)
     {
+        _onboarding = onboarding;
         _plugins = plugins;
         _accounts = accounts;
         _workspaces = workspaces;
@@ -98,6 +102,7 @@ public sealed partial class LauncherViewModel : ObservableObject
         _scanner = scanner;
         _catalog = catalog;
         _settings = settings;
+        _keymap = keymap;
         _compiler = compiler;
         _discovery = discovery;
         _opener = opener;
@@ -115,6 +120,7 @@ public sealed partial class LauncherViewModel : ObservableObject
             }
         };
         NewTerminalHint = keymap.Hint(AppCommand.NewTerminal);
+        _keymap.Changed += (_, _) => UiContext.Run(() => NewTerminalHint = _keymap.Hint(AppCommand.NewTerminal));
         _scanner.Changed += (_, _) => ScheduleRefresh(invalidatePanels: true);
         _catalog.Changed += (_, _) => ScheduleRefresh(invalidatePanels: true);
         _settings.Changed += (_, _) => ScheduleRefresh(invalidatePanels: true);
@@ -206,7 +212,7 @@ public sealed partial class LauncherViewModel : ObservableObject
         }
     }
 
-    public string NewTerminalHint { get; }
+    [ObservableProperty] public partial string NewTerminalHint { get; private set; } = "";
     public ObservableCollection<LauncherAgentViewModel> Agents { get; } = [];
 
     [ObservableProperty] public partial bool IsScanning { get; private set; }
@@ -675,6 +681,16 @@ public sealed partial class LauncherViewModel : ObservableObject
         _navigator.OpenSettings("agents");
     }
 
+    public bool CanOpenOnboarding => _onboarding is not null;
+
+    /// <summary>No agent found: the setup guide walks through scanning or installing one.</summary>
+    [RelayCommand]
+    private void OpenOnboarding()
+    {
+        Close();
+        _onboarding?.Open();
+    }
+
     [RelayCommand]
     private void OpenProviderSettings()
     {
@@ -810,7 +826,8 @@ public sealed partial class LauncherViewModel : ObservableObject
             onPin: _providers is null ? null : preset => _providers.PinPreset(preset),
             onOpenProviders: OpenProviderSettings,
             requireTunnelProvider: isCloudHost,
-            sandboxNotice: sandboxNotice);
+            sandboxNotice: sandboxNotice,
+            globalDefaultModel: current.DefaultModel);
         _panels[agent.Id] = panel;
         return panel;
     }

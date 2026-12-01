@@ -1,4 +1,6 @@
 using Avalonia;
+using Avalonia.Controls;
+using Avalonia.VisualTree;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
@@ -15,12 +17,15 @@ using Octopus.Core.Agents;
 using Octopus.Platform;
 using Octopus.Storage;
 using Octopus.Terminal;
+using TKCode.Arc;
+using TKCode.Arc.Localization;
 using Xunit;
 
-// Every test gets a fresh app on the headless platform, and the tests run one after another (Avalonia has one UI thread).
+// Keep one dispatcher for the assembly. Recreating it between cases lets a background completion claim the UI dispatcher.
+// FreshApp resets the services, theme and windows for each sequential case.
 [assembly: AvaloniaTestApplication(typeof(Octopus.App.Tests.TestApp))]
 [assembly: AvaloniaTestFramework]
-[assembly: AvaloniaTestIsolation(AvaloniaTestIsolationLevel.PerTest)]
+[assembly: AvaloniaTestIsolation(AvaloniaTestIsolationLevel.PerAssembly)]
 [assembly: CollectionBehavior(DisableTestParallelization = true)]
 [assembly: Octopus.App.Tests.FreshApp]
 
@@ -30,20 +35,54 @@ namespace Octopus.App.Tests;
 public static class TestApp
 {
     private static ITabContentRegistry? s_activeTabs;
+    private static readonly HashSet<Window> OpenWindows = [];
+    private static IDisposable? s_trackOpened;
+    private static IDisposable? s_trackClosed;
 
     /// <summary>A new container (empty in-memory stores, a new data folder) for the test that is about to run.</summary>
     public static void Fresh()
     {
         ReleaseActiveTabs();
+        CloseWindows();
         AppHost.Reset();
-        AppHost.Get<ThemeService>().Track();
+        var theme = AppHost.Get<ThemeService>();
+        ArcLanguage.Set(Octopus.App.Localization.AppLanguages.Initial);
+        ArcTheme.Apply(theme.ApplyStartupTheme);
+        // Publish the restored density and workbench resources together. Each individual write
+        // would otherwise notify the shared application's resource subscribers between cases.
+        var app = Application.Current!;
+        var resources = app.Resources;
+        resources.RemoveOwner(app);
+        try
+        {
+            theme.Track();
+        }
+        finally
+        {
+            resources.AddOwner(app);
+        }
     }
 
     /// <summary>Drops the container of the test that ran: active tabs release, watchers stop, the data folder goes.</summary>
     public static void Dispose()
     {
         ReleaseActiveTabs();
+        CloseWindows();
         AppHost.Reset();
+    }
+
+    private static void CloseWindows()
+    {
+        foreach (var window in OpenWindows.ToArray().Reverse())
+        {
+            var mascots = window.GetVisualDescendants().OfType<ThemeMascotOverlay>().ToArray();
+            // Detach before shutdown, which MainWindow may complete asynchronously or cancel.
+            window.Content = null;
+            window.Close();
+            Assert.All(mascots, mascot => Assert.False(mascot.IsTimerRunning));
+        }
+        OpenWindows.Clear();
+        Dispatcher.UIThread.RunJobs();
     }
 
     private static void ReleaseActiveTabs()
@@ -71,6 +110,8 @@ public static class TestApp
 
     public static AppBuilder BuildAvaloniaApp()
     {
+        s_trackOpened ??= Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) => OpenWindows.Add(window));
+        s_trackClosed ??= Window.WindowClosedEvent.AddClassHandler<Window>((window, _) => OpenWindows.Remove(window));
         // Tests must never read or change the person's own projects and settings.
         AppHost.Reset();
         // Plugins and the signal hub start only in the tests about them.

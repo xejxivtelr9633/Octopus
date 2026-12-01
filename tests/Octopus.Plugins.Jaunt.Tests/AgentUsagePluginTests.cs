@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json.Nodes;
+using Microsoft.Data.Sqlite;
 using Octopus.Agents;
 using Octopus.Core.Plugins;
 using Octopus.Core.Usage;
@@ -43,6 +44,8 @@ public sealed class AgentUsagePluginTests
         Assert.Contains(manifest.Permissions.FsAgentData, d => d.Agent == "agy" && d.Include.Contains("brain/*/.system_generated/logs/transcript.jsonl"));
         Assert.Contains(manifest.Permissions.FsAgentData, d => d.Agent == "copilot" && d.Include.Contains("session-state/**/events.jsonl"));
         Assert.Contains(manifest.Permissions.FsAgentData, d => d.Agent == "grok" && d.Include.Contains("sessions/**/usage.json"));
+        Assert.Contains(manifest.Permissions.FsAgentData, d => d.Agent == "devin" && d.Include.Contains("sessions.db"));
+        Assert.Contains(manifest.Permissions.FsAgentData, d => d.Agent == "opencode" && d.Include.Contains("opencode.db"));
         // No process and no credential files of other tools (design 12 §9 is undecided). The network is optional and
         // only reaches the API hosts of the providers the user gives a key for (design 12 §9.3, the "paste a key" path).
         Assert.DoesNotContain(manifest.Permissions.Requests, r => r.Key is "process.run" or "fs.external");
@@ -404,6 +407,36 @@ public sealed class AgentUsagePluginTests
     }
 
     [Fact]
+    public async Task Devin_ProbeRecovery_ClearsThePreviousQueryError()
+    {
+        var (harness, manager, agents) = await StartAsync((_, a) => a.FailNextProbes["devin"] = true);
+        await using var _ = harness;
+        var plugin = manager.Find(Id)!;
+
+        await Harness.WaitUntil(() => harness.Usage.Get("devin")?.Snapshot["retry"]?.GetValue<bool>() == true, 10_000);
+
+        async Task<string> DevinTabText()
+        {
+            var clicked = JsonNode.Parse(await plugin.InvokeAsync("indicator.click:octopus.agent-usage.indicator", [], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken))!;
+            var instance = clicked["instanceId"]!.GetValue<string>();
+            var onSelect = Find(clicked["tree"], "Tabs")!["p"]!["onSelect"]!["$h"]!.GetValue<string>();
+            await plugin.InvokeAsync("view.event", [instance, onSelect, new JsonArray("devin")], TimeSpan.FromSeconds(5));
+            var tree = JsonNode.Parse(await plugin.InvokeAsync("view.render", [instance], TimeSpan.FromSeconds(5)))!;
+            return tree.ToJsonString(new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+        }
+
+        var failedText = await DevinTabText();
+        Assert.True(failedText.Contains("查询失败") || failedText.Contains("Query failed"), failedText);
+
+        await manager.ExecuteCommandAsync("octopus.agent-usage.refresh", cancellationToken: TestContext.Current.CancellationToken);
+        await Harness.WaitUntil(() => harness.Usage.Get("devin")?.Snapshot["plan"]?.GetValue<string>() == "Pro", 10_000);
+
+        var recoveredText = await DevinTabText();
+        Assert.DoesNotContain("查询失败", recoveredText);
+        Assert.DoesNotContain("Query failed", recoveredText);
+    }
+
+    [Fact]
     public async Task Agy_And_Copilot_ProbeResults_BecomeQuotaSnapshots()
     {
         var (harness, manager, agents) = await StartAsync((_, a) =>
@@ -543,16 +576,27 @@ public sealed class AgentUsagePluginTests
             var plugin = manager.Find(Id)!;
             Assert.True(plugin.State == PluginHostState.Running, plugin.LastError);
 
-            var context = new JsonObject { ["instanceId"] = "tab:history", ["visible"] = true };
-            await plugin.InvokeAsync("view.open", ["view", "octopus.agent-usage.history", context], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken);
+            const string instanceId = "tab:history";
+            const string rescanIcon = "lucide:refresh-cw";
+            var context = new JsonObject { ["instanceId"] = instanceId, ["visible"] = true };
+            var opened = JsonNode.Parse(await plugin.InvokeAsync("view.open", ["view", "octopus.agent-usage.history", context], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken))!;
+            JsonNode? LatestTree()
+            {
+                var update = harness.Captured.Notifications.LastOrDefault(n =>
+                    n.Plugin == Id && n.Method == "view.update" && n.Args?["instanceId"]?.GetValue<string>() == instanceId);
+                return update.Args?["tree"] ?? opened["tree"];
+            }
 
-            // Wait for the scan to populate the Table with all three agents' models.
+            // The table can contain rows while the scan is still saving its snapshot.
             JsonNode? table = null;
+            JsonNode? rescanButton = null;
             await Harness.WaitUntil(() =>
             {
-                var rendered = plugin.InvokeAsync("view.render", ["tab:history"], TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
-                table = Find(JsonNode.Parse(rendered), "Table");
-                return table is not null && table["p"]!["rows"]!.AsArray().Count >= 4;
+                var tree = LatestTree();
+                rescanButton = FindButtonByIcon(tree, rescanIcon);
+                table = Find(tree, "Table");
+                return rescanButton?["p"]?["loading"]?.GetValue<bool>() == false
+                    && table is not null && table["p"]!["rows"]!.AsArray().Count >= 4;
             }, 10_000);
 
             var rows = table!["p"]!["rows"]!.AsArray().ToDictionary(
@@ -623,20 +667,11 @@ public sealed class AgentUsagePluginTests
                   ]
                 }
                 """);
-            var renderedBeforeRescan = JsonNode.Parse(await plugin.InvokeAsync("view.render", ["tab:history"], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken))!;
-            var rescanButton = FindButtonByIcon(renderedBeforeRescan, "lucide:refresh-cw")!;
-            var onClick = rescanButton["p"]!["onClick"]!["$h"]!.GetValue<string>();
-            await plugin.InvokeAsync("view.event", ["tab:history", onClick, new JsonArray()], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken);
+            var onClick = rescanButton!["p"]!["onClick"]!["$h"]!.GetValue<string>();
+            // The Rescan handler returns the scan promise, which publishes the final view update on completion.
+            await plugin.InvokeAsync("view.event", [instanceId, onClick, new JsonArray()], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken);
 
-            await Harness.WaitUntil(() =>
-            {
-                var r = JsonNode.Parse(plugin.InvokeAsync("view.render", ["tab:history"], TimeSpan.FromSeconds(5)).GetAwaiter().GetResult());
-                var t = Find(r, "Table");
-                var grokRow = t?["p"]?["rows"]?.AsArray().FirstOrDefault(x => x?["id"]?.GetValue<string>() == "grok|grok-4.7-build");
-                return grokRow?["cells"]?[7]?.GetValue<long>() == 31500;
-            }, 10_000);
-
-            var finalTree = JsonNode.Parse(await plugin.InvokeAsync("view.render", ["tab:history"], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken))!;
+            var finalTree = LatestTree();
             var finalGrok = Find(finalTree, "Table")!["p"]!["rows"]!.AsArray().First(x => x!["id"]!.GetValue<string>() == "grok|grok-4.7-build")!["cells"]!.AsArray();
             Assert.Equal(0.75, finalGrok[2]!.GetValue<double>());
             Assert.Equal(23000, finalGrok[4]!.GetValue<long>());
@@ -644,7 +679,7 @@ public sealed class AgentUsagePluginTests
             Assert.Equal(7000, finalGrok[6]!.GetValue<long>());
             Assert.Equal(31500, finalGrok[7]!.GetValue<long>());
 
-            await plugin.InvokeAsync("view.close", ["tab:history"], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken);
+            await plugin.InvokeAsync("view.close", [instanceId], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken);
         }
         finally
         {
@@ -767,6 +802,280 @@ public sealed class AgentUsagePluginTests
     }
 
     [Fact]
+    public async Task HistoryView_Scans_Devin_And_OpenCode_SqliteDatabases_EndToEnd()
+    {
+        var home = Directory.CreateTempSubdirectory("octopus-usage-sqlite-home-").FullName;
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            var nowSec = now.ToUnixTimeSeconds();
+            var nowMs = now.ToUnixTimeMilliseconds();
+            var iso = now.ToString("O");
+
+            // 1. Devin CLI sessions.db:
+            //    - req-1 duplicated across staging (metadata='null') + committed node + compacted copy -> counted ONCE.
+            //    - req-2 uses generation_model overriding session model and includes cache_read + cache_creation.
+            var devinDb = Path.Combine(home, ".local", "share", "devin", "cli", "sessions.db");
+            Directory.CreateDirectory(Path.GetDirectoryName(devinDb)!);
+            using (var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = devinDb, Pooling = false }.ToString()))
+            {
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    CREATE TABLE sessions (
+                      id TEXT PRIMARY KEY,
+                      working_directory TEXT NOT NULL,
+                      backend_type TEXT NOT NULL,
+                      model TEXT NOT NULL,
+                      agent_mode TEXT NOT NULL,
+                      created_at INTEGER NOT NULL,
+                      last_activity_at INTEGER NOT NULL,
+                      title TEXT,
+                      main_chain_id INTEGER,
+                      hidden INTEGER NOT NULL DEFAULT 0,
+                      metadata TEXT
+                    );
+                    CREATE TABLE message_nodes (
+                      row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      session_id TEXT NOT NULL,
+                      node_id INTEGER NOT NULL,
+                      parent_node_id INTEGER,
+                      chat_message TEXT NOT NULL,
+                      created_at INTEGER NOT NULL,
+                      metadata TEXT,
+                      UNIQUE(session_id, node_id)
+                    );
+                    CREATE INDEX idx_message_nodes_session ON message_nodes(session_id);
+                    """;
+                cmd.ExecuteNonQuery();
+
+                void InsertDevin(string sid, int nodeId, string chatJson, long sec, string? metaJson)
+                {
+                    using var ins = conn.CreateCommand();
+                    ins.CommandText = "INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message, created_at, metadata) VALUES ($s, $n, NULL, $c, $t, $m)";
+                    ins.Parameters.AddWithValue("$s", sid);
+                    ins.Parameters.AddWithValue("$n", nodeId);
+                    ins.Parameters.AddWithValue("$c", chatJson);
+                    ins.Parameters.AddWithValue("$t", sec);
+                    ins.Parameters.AddWithValue("$m", (object?)metaJson ?? DBNull.Value);
+                    ins.ExecuteNonQuery();
+                }
+
+                using (var sCmd = conn.CreateCommand())
+                {
+                    sCmd.CommandText = "INSERT INTO sessions (id, working_directory, backend_type, model, agent_mode, created_at, last_activity_at) VALUES ('s1', '/repo/devin-app', 'windsurf', 'swe-2-1-medium', 'normal', $t, $t)";
+                    sCmd.Parameters.AddWithValue("$t", nowSec);
+                    sCmd.ExecuteNonQuery();
+                }
+
+                var req1Json = $$$$"""{"role":"assistant","content":"secret reply","metadata":{"request_id":"req-1","created_at":"{{{{iso}}}}","generation_model":"swe-2-1-medium","metrics":{"input_tokens":4000,"output_tokens":500,"cache_read_tokens":20000,"cache_creation_tokens":null,"context_input_tokens":24000}}}""";
+                var req2Json = $$$$"""{"role":"assistant","content":"another secret","metadata":{"request_id":"req-2","created_at":"{{{{iso}}}}","generation_model":"swe-2-1-high","metrics":{"input_tokens":10000,"output_tokens":1000,"cache_read_tokens":5000,"cache_creation_tokens":2000,"context_input_tokens":17000}}}""";
+                InsertDevin("s1", 1, req1Json, nowSec, "null");
+                InsertDevin("s1", 2, req1Json, nowSec, """{"num_tokens_preceding":24000}""");
+                InsertDevin("s1", 3, req1Json, nowSec, """{"extensions":{"compact/prior_node_ids":[2]}}""");
+                InsertDevin("s1", 4, req2Json, nowSec, """{"num_tokens_preceding":17000}""");
+            }
+
+            // 2. OpenCode opencode.db:
+            //    - msg-1: deepseek-v4-flash with reasoning tokens (output=300+200=500) and direct cost $0.25.
+            //    - msg-2: claude-sonnet-9 with cost=0 -> priced via models.dev ($0.055).
+            //    - msg-3: in-flight streaming row with 0 tokens (skipped until completed on rescan).
+            var openCodeDb = Path.Combine(home, ".local", "share", "opencode", "opencode.db");
+            Directory.CreateDirectory(Path.GetDirectoryName(openCodeDb)!);
+            using (var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = openCodeDb, Pooling = false }.ToString()))
+            {
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    CREATE TABLE session (
+                      id TEXT PRIMARY KEY,
+                      project_id TEXT NOT NULL,
+                      directory TEXT NOT NULL,
+                      title TEXT NOT NULL,
+                      time_created INTEGER NOT NULL,
+                      time_updated INTEGER NOT NULL
+                    );
+                    CREATE TABLE message (
+                      id TEXT PRIMARY KEY,
+                      session_id TEXT NOT NULL,
+                      time_created INTEGER NOT NULL,
+                      time_updated INTEGER NOT NULL,
+                      data TEXT NOT NULL
+                    );
+                    """;
+                cmd.ExecuteNonQuery();
+
+                using (var sCmd = conn.CreateCommand())
+                {
+                    sCmd.CommandText = "INSERT INTO session (id, project_id, directory, title, time_created, time_updated) VALUES ('oc-1', 'p1', '/repo/oc-app', 'test', $t, $t)";
+                    sCmd.Parameters.AddWithValue("$t", nowMs);
+                    sCmd.ExecuteNonQuery();
+                }
+
+                void InsertOpenCode(string id, long ts, string dataJson)
+                {
+                    using var ins = conn.CreateCommand();
+                    ins.CommandText = "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES ($id, 'oc-1', $t, $t, $d)";
+                    ins.Parameters.AddWithValue("$id", id);
+                    ins.Parameters.AddWithValue("$t", ts);
+                    ins.Parameters.AddWithValue("$d", dataJson);
+                    ins.ExecuteNonQuery();
+                }
+
+                InsertOpenCode("msg-1", nowMs - 2000, $$$$"""{"role":"assistant","modelID":"deepseek-v4-flash","providerID":"opencode-go","tokens":{"input":8000,"output":300,"reasoning":200,"cache":{"read":12000,"write":1000}},"cost":0.25,"time":{"created":{{{{nowMs - 2000}}}},"completed":{{{{nowMs - 1500}}}}}}""");
+                InsertOpenCode("msg-2", nowMs - 1000, $$$$"""{"role":"assistant","modelID":"claude-sonnet-9","providerID":"custom","tokens":{"input":10000,"output":1000,"reasoning":0,"cache":{"read":10000,"write":0}},"cost":0,"time":{"created":{{{{nowMs - 1000}}}},"completed":{{{{nowMs - 500}}}}}}""");
+                InsertOpenCode("msg-3", nowMs - 100, $$$$"""{"role":"assistant","modelID":"claude-sonnet-9","providerID":"custom","tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0,"time":{"created":{{{{nowMs - 100}}}}}}""");
+            }
+
+            const string priceJson = """
+                {
+                  "cognition": { "models": { "swe-2-1-medium": { "cost": { "input": 2, "output": 8, "cache_read": 0.2, "cache_write": 2.5 } }, "swe-2-1-high": { "cost": { "input": 3, "output": 12, "cache_read": 0.3, "cache_write": 3.5 } } } },
+                  "anthropic": { "models": { "claude-sonnet-9": { "cost": { "input": 3, "output": 15, "cache_read": 0.5 } } } },
+                  "deepseek": { "models": { "deepseek-v4-flash": { "cost": { "input": 1, "output": 2, "cache_read": 0.1 } } } }
+                }
+                """;
+
+            await using var harness = new Harness
+            {
+                PriceCatalog = _ => Task.FromResult<Stream>(new MemoryStream(Encoding.UTF8.GetBytes(priceJson))),
+            };
+            CopyDirectory(PackageSource(), Path.Combine(harness.BuiltinRoot, Id));
+            var pluginCatalog = new PluginCatalog(harness.Paths, harness.State, PluginHostInfo.Current(new SemanticVersion(1, 0, 0)),
+                new PluginCatalogOptions { BuiltinRoots = [harness.BuiltinRoot] });
+            var agentCatalog = new AgentCatalog(harness);
+            harness.ExtraModules.Add(new FakeAgents(includeFsScopes: false));
+            harness.ExtraModules.Add(new FsModule(
+                new FileAccessService(), new PluginAccessPolicy(), new NoTrashService(), harness.Paths, harness,
+                new EmptyProjectContext(), agentCatalog, pluginCatalog, home: new UserHome(home)));
+
+            var manager = await harness.StartAsync();
+            await manager.FireAsync("onAgentInstalled:devin");
+            await Harness.WaitUntil(() => manager.Find(Id)?.State is PluginHostState.Running or PluginHostState.Failed);
+            var plugin = manager.Find(Id)!;
+            Assert.True(plugin.State == PluginHostState.Running, plugin.LastError);
+
+            const string instanceId = "tab:history-sqlite";
+            const string rescanIcon = "lucide:refresh-cw";
+            var context = new JsonObject { ["instanceId"] = instanceId, ["visible"] = true };
+            var opened = JsonNode.Parse(await plugin.InvokeAsync("view.open", ["view", "octopus.agent-usage.history", context], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken))!;
+            JsonNode? LatestTree()
+            {
+                var update = harness.Captured.Notifications.LastOrDefault(n =>
+                    n.Plugin == Id && n.Method == "view.update" && n.Args?["instanceId"]?.GetValue<string>() == instanceId);
+                return update.Args?["tree"] ?? opened["tree"];
+            }
+
+            JsonNode? table = null;
+            JsonNode? rescanButton = null;
+            await Harness.WaitUntil(() =>
+            {
+                var tree = LatestTree();
+                rescanButton = FindButtonByIcon(tree, rescanIcon);
+                table = Find(tree, "Table");
+                return rescanButton?["p"]?["loading"]?.GetValue<bool>() == false
+                    && table is not null && table["p"]!["rows"]!.AsArray().Count >= 4;
+            }, 10_000);
+
+            var rows = table!["p"]!["rows"]!.AsArray().ToDictionary(
+                r => r!["id"]!.GetValue<string>(),
+                r => r!["cells"]!.AsArray());
+
+            // devin|swe-2-1-medium: counted ONCE (in=4000, out=500, cache=20000, total=24500), cost=(4000*2 + 500*8 + 20000*0.2)/1e6 = $0.016 -> 0.02
+            Assert.True(rows.ContainsKey("devin|swe-2-1-medium"), string.Join(", ", rows.Keys));
+            var devinMed = rows["devin|swe-2-1-medium"];
+            Assert.Equal("devin", devinMed[1]!.GetValue<string>());
+            Assert.Equal(0.02, devinMed[2]!.GetValue<double>());
+            Assert.Equal(4000, devinMed[4]!.GetValue<long>());
+            Assert.Equal(500, devinMed[5]!.GetValue<long>());
+            Assert.Equal(20000, devinMed[6]!.GetValue<long>());
+            Assert.Equal(24500, devinMed[7]!.GetValue<long>());
+
+            // devin|swe-2-1-high: in=10000, out=1000, cache=7000 (5000 read + 2000 write), total=18000
+            Assert.True(rows.ContainsKey("devin|swe-2-1-high"), string.Join(", ", rows.Keys));
+            var devinHigh = rows["devin|swe-2-1-high"];
+            Assert.Equal(10000, devinHigh[4]!.GetValue<long>());
+            Assert.Equal(1000, devinHigh[5]!.GetValue<long>());
+            Assert.Equal(7000, devinHigh[6]!.GetValue<long>());
+            Assert.Equal(18000, devinHigh[7]!.GetValue<long>());
+
+            // opencode|deepseek-v4-flash: in=8000, out=500 (300+200 reasoning), cache=13000, total=21500, directCost=$0.25
+            Assert.True(rows.ContainsKey("opencode|deepseek-v4-flash"), string.Join(", ", rows.Keys));
+            var ocDs = rows["opencode|deepseek-v4-flash"];
+            Assert.Equal("opencode", ocDs[1]!.GetValue<string>());
+            Assert.Equal(0.25, ocDs[2]!.GetValue<double>());
+            Assert.Equal(8000, ocDs[4]!.GetValue<long>());
+            Assert.Equal(500, ocDs[5]!.GetValue<long>());
+            Assert.Equal(13000, ocDs[6]!.GetValue<long>());
+            Assert.Equal(21500, ocDs[7]!.GetValue<long>());
+
+            // opencode|claude-sonnet-9: in=10000, out=1000, cache=10000, total=21000, fallback cost=(30000+15000+5000)/1e6 = $0.05
+            Assert.True(rows.ContainsKey("opencode|claude-sonnet-9"), string.Join(", ", rows.Keys));
+            var ocClaude = rows["opencode|claude-sonnet-9"];
+            Assert.Equal(0.05, ocClaude[2]!.GetValue<double>());
+            Assert.Equal(10000, ocClaude[4]!.GetValue<long>());
+            Assert.Equal(1000, ocClaude[5]!.GetValue<long>());
+            Assert.Equal(10000, ocClaude[6]!.GetValue<long>());
+            Assert.Equal(21000, ocClaude[7]!.GetValue<long>());
+
+            // Verify chart shows friendly agent display names ("Devin", "OpenCode") and average line enabled.
+            var chart = Find(LatestTree(), "BarChart")!;
+            Assert.True(chart["p"]!["showAverage"]!.GetValue<bool>());
+            var seriesNames = chart["p"]!["series"]!.AsArray().Select(s => s!["name"]!.GetValue<string>()).ToList();
+            Assert.Contains("Devin", seriesNames);
+            Assert.Contains("OpenCode", seriesNames);
+
+            // Incremental update: append a late duplicate of req-1 AND a brand-new req-3 to Devin, and complete msg-3 in OpenCode.
+            using (var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = devinDb, Pooling = false }.ToString()))
+            {
+                conn.Open();
+                using var dup = conn.CreateCommand();
+                dup.CommandText = "INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message, created_at, metadata) VALUES ('s1', 5, NULL, $c, $t, 'null')";
+                dup.Parameters.AddWithValue("$c", $$$$"""{"role":"assistant","metadata":{"request_id":"req-1","created_at":"{{{{iso}}}}","generation_model":"swe-2-1-medium","metrics":{"input_tokens":4000,"output_tokens":500,"cache_read_tokens":20000}}}""");
+                dup.Parameters.AddWithValue("$t", nowSec + 1);
+                dup.ExecuteNonQuery();
+
+                using var fresh = conn.CreateCommand();
+                fresh.CommandText = "INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message, created_at, metadata) VALUES ('s1', 6, NULL, $c, $t, '{}')";
+                fresh.Parameters.AddWithValue("$c", $$$$"""{"role":"assistant","metadata":{"request_id":"req-3","created_at":"{{{{iso}}}}","generation_model":"swe-2-1-medium","metrics":{"input_tokens":1000,"output_tokens":200,"cache_read_tokens":0}}}""");
+                fresh.Parameters.AddWithValue("$t", nowSec + 2);
+                fresh.ExecuteNonQuery();
+            }
+            using (var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = openCodeDb, Pooling = false }.ToString()))
+            {
+                conn.Open();
+                using var upd = conn.CreateCommand();
+                upd.CommandText = "UPDATE message SET time_updated = $t, data = $d WHERE id = 'msg-3'";
+                upd.Parameters.AddWithValue("$t", nowMs + 500);
+                upd.Parameters.AddWithValue("$d", $$$$"""{"role":"assistant","modelID":"claude-sonnet-9","providerID":"custom","tokens":{"input":2000,"output":300,"reasoning":100,"cache":{"read":0,"write":0}},"cost":0,"time":{"created":{{{{nowMs - 100}}}},"completed":{{{{nowMs + 500}}}}}}""");
+                upd.ExecuteNonQuery();
+            }
+
+            var onClick = rescanButton!["p"]!["onClick"]!["$h"]!.GetValue<string>();
+            await plugin.InvokeAsync("view.event", [instanceId, onClick, new JsonArray()], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken);
+
+            var updatedRows = Find(LatestTree(), "Table")!["p"]!["rows"]!.AsArray().ToDictionary(
+                r => r!["id"]!.GetValue<string>(),
+                r => r!["cells"]!.AsArray());
+
+            // Devin req-1 was NOT double-counted; only req-3 (+1000 in, +200 out) was added.
+            Assert.Equal(5000, updatedRows["devin|swe-2-1-medium"][4]!.GetValue<long>());
+            Assert.Equal(700, updatedRows["devin|swe-2-1-medium"][5]!.GetValue<long>());
+            Assert.Equal(20000, updatedRows["devin|swe-2-1-medium"][6]!.GetValue<long>());
+
+            // OpenCode msg-3 (+2000 in, +400 out including reasoning) was added without double-counting msg-2.
+            Assert.Equal(12000, updatedRows["opencode|claude-sonnet-9"][4]!.GetValue<long>());
+            Assert.Equal(1400, updatedRows["opencode|claude-sonnet-9"][5]!.GetValue<long>());
+            Assert.Equal(10000, updatedRows["opencode|claude-sonnet-9"][6]!.GetValue<long>());
+
+            await plugin.InvokeAsync("view.close", [instanceId], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken);
+        }
+        finally
+        {
+            try { Directory.Delete(home, true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
     public async Task HistoryView_OpensAndRenders_WithoutSessionRecords()
     {
         var (harness, manager, _) = await StartAsync();
@@ -801,6 +1110,9 @@ public sealed class AgentUsagePluginTests
         /// <summary>Every probe the plugin asked for: "agent:account" (the account empty for the default).</summary>
         public ConcurrentQueue<string> Probes { get; } = new();
 
+        /// <summary>Agent ids whose next probe should fail once, then succeed normally.</summary>
+        public ConcurrentDictionary<string, bool> FailNextProbes { get; } = new();
+
         /// <summary>The accounts the host "finds" for an agent: (key, label).</summary>
         public ConcurrentDictionary<string, (string Key, string Label)[]> Accounts { get; } = new();
 
@@ -832,10 +1144,15 @@ public sealed class AgentUsagePluginTests
             });
             router.Request("agents.runProbe", (call, _) =>
             {
-                Probes.Enqueue($"{call.String("agentId")}:{call.String("account")}");
+                var agentId = call.String("agentId");
+                Probes.Enqueue($"{agentId}:{call.String("account")}");
+                if (agentId is not null && FailNextProbes.TryRemove(agentId, out var _))
+                {
+                    return Task.FromResult(PluginReply.Of(new JsonObject { ["ok"] = false, ["error"] = "NotDeclared" }));
+                }
                 var futureIso = DateTimeOffset.UtcNow.AddHours(3).ToString("O");
                 var futureWeekIso = DateTimeOffset.UtcNow.AddDays(5).ToString("O");
-                return Task.FromResult(PluginReply.Of(call.String("agentId") switch
+                return Task.FromResult(PluginReply.Of(agentId switch
                 {
                     // As this machine's codex app-server answered in P0 (design 13 §3), with a weekly window added.
                     "codex" => new JsonObject

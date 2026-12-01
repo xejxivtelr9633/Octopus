@@ -31,7 +31,7 @@
       }
     },
     "prompt": { "mode": "flag", "args": ["--prompt", "{value}"] },
-    "resume": { "continueLatest": ["--continue"] },
+    "resume": { "continueLatest": ["--continue"], "byId": ["--session", "{id}"] },
     "extraArgs": true,
     "env": {
       "known": [

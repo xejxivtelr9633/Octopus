@@ -275,4 +275,48 @@ public class ProjectRailOverflowAndMarketplaceTests
             window.Close();
         }
     }
+
+    [AvaloniaFact, FreshApp]
+    public void Overflow_hidden_projects_scroll_without_showing_a_visible_scrollbar()
+    {
+        var projects = AppHost.Get<IProjectService>();
+        var shell = AppHost.Get<ShellViewModel>();
+        for (var i = 0; i < 8; i++)
+        {
+            var p = Add($"hidden-{i}");
+            projects.SetProjectHidden(p.Id, true);
+        }
+
+        shell.Rail.IsOverflowOpen = true;
+        var view = new ShellView { DataContext = shell };
+        var window = new Window { Width = 1200, Height = 760, Content = view };
+        window.Show();
+        try
+        {
+            Frames.Pump();
+            window.UpdateLayout();
+
+            var railView = view.FindDescendantOfType<ProjectRailView>();
+            Assert.NotNull(railView);
+
+            var scroller = railView.FindControl<ScrollViewer>("HiddenProjectsScrollViewer");
+            Assert.NotNull(scroller);
+            Assert.Equal(Avalonia.Controls.Primitives.ScrollBarVisibility.Hidden, scroller.VerticalScrollBarVisibility);
+            Assert.True(scroller.Extent.Height > scroller.Viewport.Height,
+                $"Expected overflow list to exceed viewport ({scroller.Extent.Height} <= {scroller.Viewport.Height}).");
+
+            var verticalBar = scroller.GetVisualDescendants()
+                .OfType<Avalonia.Controls.Primitives.ScrollBar>()
+                .FirstOrDefault(b => b.Orientation == Avalonia.Layout.Orientation.Vertical);
+            Assert.True(verticalBar is null || !verticalBar.IsEffectivelyVisible, "Vertical scrollbar must stay hidden.");
+
+            scroller.Offset = new Vector(0, 40);
+            Frames.Pump();
+            Assert.True(scroller.Offset.Y > 0, $"Expected hidden projects list to remain scrollable, got Offset.Y={scroller.Offset.Y}.");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
 }

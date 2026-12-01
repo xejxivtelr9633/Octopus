@@ -141,6 +141,7 @@ public class App : Application
                 StartupTrace.Log("app:background:star-prompt:begin");
                 AppHost.Get<StarPrompt.StarPromptViewModel>().Start();
                 AppHost.Get<CoWorkPrompt.CoWorkPromptViewModel>().Start();
+                AppHost.Get<Onboarding.OnboardingViewModel>().Start();
                 StartupTrace.Log("app:background:star-prompt:end");
             }, Avalonia.Threading.DispatcherPriority.Background);
             // Synchronize the OS login item with the user's LaunchAtLogin preference (enabled by default).
@@ -198,15 +199,7 @@ public class App : Application
         Avalonia.Threading.Dispatcher.UIThread.Post(() =>
         {
             BringToFront(desktop.MainWindow);
-
-            if (Bots.BotShareCodec.IsBotImportUri(uri))
-            {
-                _ = HandleBotImportUriAsync(uri);
-            }
-            else if (Octopus.Plugins.Marketplace.PluginInstallLink.IsPluginInstallUri(uri))
-            {
-                _ = AppHost.Get<Plugins.PluginDeepLinkInstaller>().HandleInstallUriAsync(uri);
-            }
+            DeepLinkRouter.Dispatch(uri);
         });
     }
 
@@ -225,20 +218,6 @@ public class App : Application
             window.Topmost = true;
             window.Topmost = wasTopmost;
         }
-    }
-
-    private static async Task HandleBotImportUriAsync(Uri uri)
-    {
-        if (!Bots.BotShareCodec.TryDecode(uri, out var payload, out _) || payload is null)
-        {
-            return;
-        }
-        var dialogs = AppHost.Get<IDialogService>();
-        if (!await dialogs.ConfirmBotImportAsync(payload))
-        {
-            return;
-        }
-        AppHost.Get<Bots.IBotService>().ImportBot(payload);
     }
 
     private static readonly TimeSpan ScanDelayWithCache = TimeSpan.FromSeconds(4);

@@ -1,9 +1,11 @@
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Data;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Microsoft.Extensions.DependencyInjection;
 using Octopus.App.Common;
 using Octopus.App.Composition;
@@ -21,6 +23,7 @@ namespace Octopus.App.Settings;
 public partial class SettingsView : UserControl
 {
     private Window? _hostWindow;
+    private SettingsSearchResult? _pendingSearchTarget;
 
     public SettingsView()
     {
@@ -33,6 +36,18 @@ public partial class SettingsView : UserControl
 
     /// <summary>Key of the section to show first: <c>agents</c>, <c>general</c>, <c>terminal</c>, <c>appearance</c>, <c>shortcuts</c>.</summary>
     public string? InitialSection { get; set; }
+
+    /// <summary>Switches the already-open settings view to <paramref name="section"/>.</summary>
+    public void ShowSection(string? section)
+    {
+        InitialSection = section;
+        if (DataContext is SettingsViewModel viewModel)
+        {
+            viewModel.Show(section);
+            Nav.SelectedKey = viewModel.SelectedKey;
+            ScrollToTop();
+        }
+    }
 
     /// <summary>Raised by "Back to app" and by Escape.</summary>
     public event EventHandler? CloseRequested;
@@ -50,6 +65,7 @@ public partial class SettingsView : UserControl
         }
         var viewModel = (SettingsViewModel)DataContext!;
         viewModel.PropertyChanged += OnViewModelPropertyChanged;
+        viewModel.SearchTargetActivated += OnSearchTargetActivated;
         viewModel.Show(InitialSection);
         BuildNavigation(viewModel);
         ArcLanguage.Changed += OnLanguageChanged;
@@ -61,11 +77,13 @@ public partial class SettingsView : UserControl
     {
         base.OnUnloaded(e);
         AttachHostWindow(null);
+        _pendingSearchTarget = null;
         // Writes what is still being typed, then lets go of the pages.
         ArcLanguage.Changed -= OnLanguageChanged;
         if (DataContext is SettingsViewModel viewModel)
         {
             viewModel.PropertyChanged -= OnViewModelPropertyChanged;
+            viewModel.SearchTargetActivated -= OnSearchTargetActivated;
             DataContext = null;
             viewModel.Dispose();
         }
@@ -104,8 +122,28 @@ public partial class SettingsView : UserControl
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
-        if (e.Key == Key.Escape && !e.Handled)
+        if (e.Handled)
         {
+            return;
+        }
+        var isFindShortcut = e.Key == Key.F &&
+            (OperatingSystem.IsMacOS()
+                ? e.KeyModifiers.HasFlag(KeyModifiers.Meta)
+                : e.KeyModifiers.HasFlag(KeyModifiers.Control));
+        if (isFindShortcut)
+        {
+            SearchBox.Focus();
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == Key.Escape)
+        {
+            if (DataContext is SettingsViewModel viewModel && viewModel.IsSearching)
+            {
+                viewModel.ClearSearch();
+                e.Handled = true;
+                return;
+            }
             e.Handled = true;
             RequestClose();
         }
@@ -113,10 +151,88 @@ public partial class SettingsView : UserControl
 
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(SettingsViewModel.Page))
+        if (e.PropertyName == nameof(SettingsViewModel.Page) && _pendingSearchTarget is null)
         {
             ScrollToTop();
         }
+    }
+
+    private void OnSearchTargetActivated(object? sender, SettingsSearchResult target)
+    {
+        _pendingSearchTarget = target;
+        UiContext.PostToUi(() => ApplySearchTarget(target), DispatcherPriority.Loaded);
+    }
+
+    private void OnSearchSubmitted(object? sender, SearchSubmittedEventArgs e)
+    {
+        if (DataContext is SettingsViewModel viewModel && viewModel.SearchResults.FirstOrDefault() is { } first)
+        {
+            viewModel.ActivateSearchResult(first);
+        }
+    }
+
+    private void ApplySearchTarget(SettingsSearchResult target)
+    {
+        if (!ReferenceEquals(_pendingSearchTarget, target))
+        {
+            return;
+        }
+        _pendingSearchTarget = null;
+        if (target.IsSectionOverview || target.MatchHints.Count == 0)
+        {
+            ContentScroll.Offset = default;
+            return;
+        }
+        var match = FindTargetControl(ContentScroll, target);
+        if (match is not null)
+        {
+            match.BringIntoView();
+        }
+        else
+        {
+            ContentScroll.Offset = default;
+        }
+    }
+
+    private static Control? FindTargetControl(Control root, SettingsSearchResult target)
+    {
+        foreach (var control in root.GetVisualDescendants().OfType<Control>())
+        {
+            if (!control.IsVisible)
+            {
+                continue;
+            }
+            if (control is SettingsRow row && MatchesAnyHint(row.Header?.ToString(), target.MatchHints))
+            {
+                return row;
+            }
+            if (MatchesAnyHint(AutomationProperties.GetName(control), target.MatchHints))
+            {
+                return control;
+            }
+            if (control is TextBlock textBlock && MatchesAnyHint(textBlock.Text, target.MatchHints))
+            {
+                return textBlock.FindAncestorOfType<SettingsRow>() ?? (Control)textBlock;
+            }
+        }
+        return null;
+    }
+
+    private static bool MatchesAnyHint(string? candidate, IReadOnlyList<string> hints)
+    {
+        if (string.IsNullOrWhiteSpace(candidate))
+        {
+            return false;
+        }
+        foreach (var hint in hints)
+        {
+            if (!string.IsNullOrWhiteSpace(hint) &&
+                candidate.Contains(hint, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>A page always opens at its top (controls that take focus while the page is built must not scroll it).</summary>

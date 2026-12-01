@@ -9,6 +9,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Octopus.App.Common;
 using Octopus.App.Launcher;
+using Octopus.App.RunConfigs;
 using TKCode.Arc;
 
 namespace Octopus.App.Sidebar;
@@ -16,12 +17,15 @@ namespace Octopus.App.Sidebar;
 public partial class ProjectPanelView : UserControl
 {
     private ProjectPanelViewModel? _model;
+    private readonly ProjectSwitchMotion.ContentEntranceTransition _switchMotion;
+    private string? _lastProjectId;
     private bool _isEditingName;
     private string? _editingProjectId;
 
     public ProjectPanelView()
     {
         InitializeComponent();
+        _switchMotion = new ProjectSwitchMotion.ContentEntranceTransition(this, ProjectContentRoot);
         ItemList.ItemTitleSelector = item => (item as ItemRowViewModel)?.Title ?? "";
         ItemList.ContainerPrepared += (_, e) => MakeCompact(e.Container);
         NameInput.AddHandler(KeyDownEvent, OnNameInputKeyDown, RoutingStrategies.Tunnel);
@@ -44,7 +48,9 @@ public partial class ProjectPanelView : UserControl
         {
             EndNameEdit(focusDisplay: false);
         }
+        _switchMotion.CancelAndReset();
         _model = DataContext as ProjectPanelViewModel;
+        _lastProjectId = _model?.ProjectId;
         if (_model is not null)
         {
             _model.RenameRequested += OnRenameRequested;
@@ -52,9 +58,16 @@ public partial class ProjectPanelView : UserControl
         }
     }
 
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        _lastProjectId = _model?.ProjectId;
+    }
+
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnDetachedFromVisualTree(e);
+        _switchMotion.Dispose();
         if (_isEditingName)
         {
             EndNameEdit(focusDisplay: false);
@@ -66,15 +79,32 @@ public partial class ProjectPanelView : UserControl
 
     private void OnModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (!_isEditingName)
-        {
-            return;
-        }
-        if (e.PropertyName is nameof(ProjectPanelViewModel.ProjectId) or nameof(ProjectPanelViewModel.HasProject)
+        if (_isEditingName
+            && e.PropertyName is nameof(ProjectPanelViewModel.ProjectId) or nameof(ProjectPanelViewModel.HasProject)
             && (!(_model?.HasProject ?? false) || _model?.ProjectId != _editingProjectId))
         {
             // Switching projects while editing commits the draft to the project that was being edited, never the new one.
             CommitNameEdit(focusDisplay: false);
+        }
+
+        if (e.PropertyName == nameof(ProjectPanelViewModel.ProjectId) && _model is not null)
+        {
+            var previousId = _lastProjectId;
+            var nextId = _model.ProjectId;
+            _lastProjectId = nextId;
+            if (!string.IsNullOrEmpty(previousId)
+                && !string.IsNullOrEmpty(nextId)
+                && !string.Equals(previousId, nextId, StringComparison.Ordinal)
+                && _model.HasProject
+                && this.IsAttachedToVisualTree()
+                && this.IsEffectivelyVisible)
+            {
+                _switchMotion.Play(_model.LastProjectSwitchDirection, ProjectSwitchMotion.SidePanelEnterOffset);
+            }
+            else if (string.IsNullOrEmpty(nextId))
+            {
+                _switchMotion.CancelAndReset();
+            }
         }
     }
 
@@ -286,6 +316,8 @@ public partial class ProjectPanelView : UserControl
     private void OnDeviceEchoClick(object? sender, RoutedEventArgs e) => DeviceSwitcherRequest.Raise(DeviceEchoButton);
 
     private void OnAddItemClick(object? sender, RoutedEventArgs e) => LauncherRequest.Raise(AddItemButton);
+
+    private void OnRunConfigsClick(object? sender, RoutedEventArgs e) => RunConfigsRequest.Raise(RunConfigsButton);
 
     private void OnItemsReordered(object? sender, ReorderableListReorderedEventArgs e) =>
         _model?.CommitMove(e.OldIndex, e.NewIndex);

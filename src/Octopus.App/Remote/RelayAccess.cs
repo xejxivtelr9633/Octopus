@@ -54,6 +54,27 @@ public sealed class RelayAccess : IRelayGate
     public Task SignInWithKeyAsync(string accessKey, string deviceName, CancellationToken cancellationToken = default) => _session.SignInWithKeyAsync(accessKey, deviceName, cancellationToken);
     public Task EnrollCloudAsync(string enrollToken, string? deviceName = null, CancellationToken cancellationToken = default) => _session.EnrollCloudAsync(enrollToken, deviceName, cancellationToken);
     public Task SignOutAsync() => _session.SignOutAsync();
+
+    /// <summary>
+    /// Uploads a picture for the signed-in account; the relay crops and compresses it. The new address shows at once.
+    /// Throws <see cref="RelayException"/> (a <see cref="RelayFailure.Rejected"/> one says why in its Code).
+    /// </summary>
+    public async Task UploadAvatarAsync(byte[] image, CancellationToken cancellationToken = default)
+    {
+        var relay = await _session.GetAsync(cancellationToken: cancellationToken).ConfigureAwait(false)
+            ?? throw new RelayException(RelayFailure.Unauthorized, "This computer is not signed in.");
+        var account = await RelayAccountClient.UploadAvatarAsync(relay, image, cancellationToken).ConfigureAwait(false);
+        await _session.AdoptAvatarAsync(account.Id, account.AvatarUrl).ConfigureAwait(false);
+    }
+
+    /// <summary>Takes the account's uploaded picture away.</summary>
+    public async Task RemoveAvatarAsync(CancellationToken cancellationToken = default)
+    {
+        var relay = await _session.GetAsync(cancellationToken: cancellationToken).ConfigureAwait(false)
+            ?? throw new RelayException(RelayFailure.Unauthorized, "This computer is not signed in.");
+        var account = await RelayAccountClient.RemoveAvatarAsync(relay, cancellationToken).ConfigureAwait(false);
+        await _session.AdoptAvatarAsync(account.Id, account.AvatarUrl).ConfigureAwait(false);
+    }
     /// <summary>See <see cref="RelaySession.KeepFreshAsync"/>.</summary>
     public Task KeepFreshAsync(TimeSpan period, CancellationToken cancellationToken) => _session.KeepFreshAsync(period, cancellationToken);
 

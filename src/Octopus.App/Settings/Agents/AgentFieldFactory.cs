@@ -32,7 +32,10 @@ public static class AgentFieldFactory
                 },
                 allowCustom: model.AllowCustom,
                 customLabel: Text(AppLangResourceKind.SettingsCustomOption),
-                customPlaceholder: Text(AppLangResourceKind.SettingsCustomModelPlaceholder));
+                customPlaceholder: Text(AppLangResourceKind.SettingsCustomModelPlaceholder),
+                defaultLabel: () => row.EffectiveGlobalModel() is { Length: > 0 } global
+                    ? AppLangResources.Format(AppLangResourceKind.SettingsSameAsAll, global)
+                    : Text(AppLangResourceKind.SettingsAgentDefault));
             row.ModelField = field;
             fields.Add(field);
         }

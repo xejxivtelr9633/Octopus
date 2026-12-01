@@ -125,9 +125,14 @@ public sealed partial class TunnelsPanelViewModel : ObservableObject, IDisposabl
 
     private void Reload()
     {
+        var next = _projects.Current is { SshHost: not null } current ? current : null;
+        if (next is null && _project is null && Rows.Count == 0 && Host is null)
+        {
+            return;
+        }
         foreach (var row in Rows) row.Dispose();
         Rows.Clear();
-        _project = _projects.Current is { SshHost: not null } current ? current : null;
+        _project = next;
         Host = _project?.SshHost;
         if (_project is not null)
         {

@@ -457,4 +457,35 @@ public class SettingsStoreTests
         store.Load();
         Assert.True(store.Current.Sidebar.IsCollapsed);
     }
+
+    [Fact]
+    public void ShortcutOverridesNormalizeAndRoundTrip()
+    {
+        using var paths = new TempPaths();
+        using (var store = new JsonSettingsStore(paths))
+        {
+            store.Update(s =>
+            {
+                s.ShortcutOverrides = new Dictionary<string, string>
+                {
+                    ["  ToggleSidebar  "] = "  Meta+K  ",
+                    ["CloseTab"] = "",
+                    ["   "] = "Ctrl+Q",
+                    ["QuickOpen"] = null!,
+                };
+            });
+
+            Assert.Equal(3, store.Current.ShortcutOverrides.Count);
+            Assert.Equal("Meta+K", store.Current.ShortcutOverrides["ToggleSidebar"]);
+            Assert.Equal("", store.Current.ShortcutOverrides["CloseTab"]);
+            Assert.Equal("", store.Current.ShortcutOverrides["QuickOpen"]);
+            store.Flush();
+        }
+
+        using var reloaded = new JsonSettingsStore(paths);
+        reloaded.Load();
+        Assert.Equal("Meta+K", reloaded.Current.ShortcutOverrides["ToggleSidebar"]);
+        Assert.Equal("", reloaded.Current.ShortcutOverrides["CloseTab"]);
+        Assert.Equal("", reloaded.Current.ShortcutOverrides["QuickOpen"]);
+    }
 }

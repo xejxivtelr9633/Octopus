@@ -29,10 +29,10 @@ public static class SandboxSecurityBuilder
 
     private static readonly string[] SensitiveSystemPrefixes =
     [
-        "/etc/shadow",
-        "/etc/gshadow",
-        "/etc/sudoers",
+        "/etc",
+        "/private/etc",
         "/var/run/docker.sock",
+        "/private/var/run/docker.sock",
         "/run/docker.sock",
     ];
 
@@ -53,17 +53,35 @@ public static class SandboxSecurityBuilder
             return true;
         }
 
-        var normalized = NormalizeForCompare(hostPath);
+        var rawHome = string.IsNullOrWhiteSpace(homeDirectory)
+            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            : homeDirectory;
+
+        string canonicalHost;
+        string canonicalHome;
+        try
+        {
+            canonicalHost = ResolveCanonicalPath(hostPath);
+            canonicalHome = string.IsNullOrWhiteSpace(rawHome) ? "" : ResolveCanonicalPath(rawHome);
+        }
+        catch (InvalidOperationException)
+        {
+            // Symlink loops or unresolvable canonical paths are treated as unsafe.
+            return true;
+        }
+
+        return IsNormalizedPathSensitive(NormalizeForCompare(hostPath), NormalizeForCompare(rawHome))
+            || IsNormalizedPathSensitive(NormalizeForCompare(canonicalHost), NormalizeForCompare(canonicalHome));
+    }
+
+    private static bool IsNormalizedPathSensitive(string normalized, string home)
+    {
         if (normalized.Length == 0)
         {
             return true;
         }
 
         // Reject mounting root or the entire user home directory.
-        var home = NormalizeForCompare(string.IsNullOrWhiteSpace(homeDirectory)
-            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
-            : homeDirectory);
-
         if (normalized is "/" or "c:/" or "c:")
         {
             return true;
@@ -113,8 +131,9 @@ public static class SandboxSecurityBuilder
                 $"Refusing to mount sensitive host directory '{workingDirectory}' into a sandbox.");
         }
 
+        var canonicalWorkdir = ResolveMountHostPath(workingDirectory, policy.BlockSensitiveHostPaths);
         var workdir = string.IsNullOrWhiteSpace(policy.ContainerWorkdir) ? "/workspace" : policy.ContainerWorkdir.Trim();
-        mounts.Add(new SandboxBindMount(Path.GetFullPath(workingDirectory), workdir, ReadOnly: false));
+        mounts.Add(new SandboxBindMount(canonicalWorkdir, workdir, ReadOnly: false));
         seenContainerPaths.Add(workdir);
 
         if (gitMounts is not null)
@@ -126,9 +145,10 @@ public static class SandboxSecurityBuilder
                     throw new InvalidOperationException(
                         $"Refusing to mount sensitive host directory '{mount.HostPath}' into a sandbox.");
                 }
+                var canonicalGitHostPath = ResolveMountHostPath(mount.HostPath, policy.BlockSensitiveHostPaths);
                 if (seenContainerPaths.Add(mount.ContainerPath))
                 {
-                    mounts.Add(mount);
+                    mounts.Add(mount with { HostPath = canonicalGitHostPath });
                 }
             }
         }
@@ -146,6 +166,7 @@ public static class SandboxSecurityBuilder
                     throw new InvalidOperationException(
                         $"Refusing to mount sensitive host directory '{hostPath}' into a sandbox.");
                 }
+                var canonicalExtraHostPath = ResolveMountHostPath(hostPath, policy.BlockSensitiveHostPaths);
                 var target = containerPath.Trim();
                 if (!target.StartsWith('/'))
                 {
@@ -153,13 +174,133 @@ public static class SandboxSecurityBuilder
                 }
                 if (seenContainerPaths.Add(target))
                 {
-                    mounts.Add(new SandboxBindMount(Path.GetFullPath(hostPath), target, ReadOnly: true));
+                    mounts.Add(new SandboxBindMount(canonicalExtraHostPath, target, ReadOnly: true));
                 }
             }
         }
 
         return mounts;
     }
+
+    private static string ResolveMountHostPath(string hostPath, bool blockSensitiveHostPaths)
+    {
+        try
+        {
+            return ResolveCanonicalPath(hostPath);
+        }
+        catch (InvalidOperationException) when (!blockSensitiveHostPaths)
+        {
+            return Path.GetFullPath(hostPath);
+        }
+    }
+
+    internal static string ResolveCanonicalPath(string path)
+    {
+        var trimmed = path.Trim();
+        if (trimmed.Length == 0)
+        {
+            return "";
+        }
+
+        string current;
+        try
+        {
+            current = Path.TrimEndingDirectorySeparator(Path.GetFullPath(trimmed));
+        }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return trimmed;
+        }
+
+        const int maxDepth = 40;
+        for (var depth = 0; depth < maxDepth; depth++)
+        {
+            var root = Path.GetPathRoot(current);
+            if (string.IsNullOrEmpty(root))
+            {
+                return current;
+            }
+
+            var relative = current[root.Length..];
+            if (relative.Length == 0)
+            {
+                return current;
+            }
+
+            var segments = relative.Split(
+                [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+                StringSplitOptions.RemoveEmptyEntries);
+            var built = root;
+            var redirected = false;
+            for (var i = 0; i < segments.Length; i++)
+            {
+                built = Path.Combine(built, segments[i]);
+                FileSystemInfo? target = null;
+                try
+                {
+                    target = File.ResolveLinkTarget(built, returnFinalTarget: false);
+                }
+                catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    // Remaining segments do not exist on disk; no further symlinks can exist below this point.
+                    break;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    // Path segment cannot be inspected; continue checking remaining segments.
+                }
+
+                if (target is not null)
+                {
+                    var remaining = segments.Skip(i + 1).ToArray();
+                    var combined = remaining.Length > 0
+                        ? Path.Combine([target.FullName, .. remaining])
+                        : target.FullName;
+                    current = Path.TrimEndingDirectorySeparator(Path.GetFullPath(combined));
+                    redirected = true;
+                    break;
+                }
+            }
+
+            if (!redirected)
+            {
+                return current;
+            }
+        }
+
+        throw new InvalidOperationException($"Too many levels of symbolic links resolving '{path}'.");
+    }
+
+    internal static bool IsPathWithinDirectory(string candidatePath, string rootDirectory)
+    {
+        var canonicalCandidate = NormalizeForCompare(ResolveCanonicalPath(candidatePath));
+        var canonicalRoot = NormalizeForCompare(ResolveCanonicalPath(rootDirectory));
+        if (canonicalCandidate.Length == 0 || canonicalRoot.Length == 0)
+        {
+            return false;
+        }
+        return IsSameOrChild(canonicalCandidate, canonicalRoot);
+    }
+
+    internal static bool IsReparsePoint(string path)
+    {
+        try
+        {
+            if (File.ResolveLinkTarget(path, returnFinalTarget: false) is not null)
+            {
+                return true;
+            }
+            var attrs = File.GetAttributes(path);
+            return attrs.HasFlag(FileAttributes.ReparsePoint);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    internal static bool ArePathsEqual(string a, string b) =>
+        PathsEqual(NormalizeForCompare(a), NormalizeForCompare(b));
 
     /// <summary>
     /// Filters host environment variables through the profile allowlist, merges explicit static variables,

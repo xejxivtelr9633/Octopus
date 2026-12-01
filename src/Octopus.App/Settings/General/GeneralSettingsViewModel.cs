@@ -1,7 +1,9 @@
+using System.Collections.ObjectModel;
 using System.Globalization;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using Octopus.Agents;
 using Octopus.App.Localization;
 using Octopus.App.Services;
 using Octopus.Core.Common;
@@ -13,27 +15,63 @@ using TKCode.Arc.Localization;
 
 namespace Octopus.App.Settings.General;
 
-/// <summary>The general page: language, launch at login, startup agent restore, system tray, and storage cache management.</summary>
+/// <summary>Checklist row representing an account, provider, host, connector, sandbox, or MCP server requiring re-authorization after restore.</summary>
+public sealed partial class BackupReauthChecklistItem : ObservableObject
+{
+    public BackupReauthChecklistItem(BackupReauthItem item)
+    {
+        Category = item.Category;
+        Id = item.Id;
+        DisplayName = item.DisplayName;
+        Reason = item.Reason;
+    }
+
+    public string Category { get; }
+    public string Id { get; }
+    public string DisplayName { get; }
+    public string Reason { get; }
+
+    [ObservableProperty] public partial bool IsDone { get; set; }
+}
+
+/// <summary>The general page: language, launch at login, startup agent restore, system tray, storage cache management, and config backup/restore.</summary>
 public sealed partial class GeneralSettingsViewModel : ObservableObject
 {
+    public const string RestoreModeMerge = "merge";
+    public const string RestoreModeOverwrite = "overwrite";
+
     private static readonly int[] CacheLimitMbOptions = [128, 256, 512, 1024];
 
     private readonly ISettingsStore _settings;
     private readonly IAutoStartService _autoStart;
     private readonly MarkdownImageCacheService? _imageCache;
+    private readonly IConfigBackupService? _backupService;
+    private readonly IPickerService? _pickers;
+    private readonly IAgentCatalog? _agentCatalog;
     private Task? _refreshTask;
 
     public GeneralSettingsViewModel(
         ISettingsStore settings,
         IAutoStartService autoStart,
-        MarkdownImageCacheService? imageCache = null)
+        MarkdownImageCacheService? imageCache = null,
+        IConfigBackupService? backupService = null,
+        IPickerService? pickers = null,
+        IAgentCatalog? agentCatalog = null)
     {
         _settings = settings;
         _autoStart = autoStart;
         _imageCache = imageCache ?? MarkdownImageCacheService.TryCurrent;
+        _backupService = backupService;
+        _pickers = pickers;
+        _agentCatalog = agentCatalog;
         Languages = [.. AppLanguages.All.Select(l => new SelectOption(l.Tag.ToString(), l.Name))];
         CloseActions = BuildCloseActions();
         CacheLimits = BuildCacheLimits();
+        RestoreModeOptions =
+        [
+            new SelectOption(RestoreModeMerge, "Merge (keep existing, add from backup)"),
+            new SelectOption(RestoreModeOverwrite, "Overwrite (replace current configuration)"),
+        ];
         CacheUsageSummary = AppLangResources.Get(AppLangResourceKind.SettingsCacheUsageLoading);
         _ = RefreshCacheUsageAsync();
     }
@@ -41,6 +79,8 @@ public sealed partial class GeneralSettingsViewModel : ObservableObject
     public IReadOnlyList<SelectOption> Languages { get; }
 
     public IReadOnlyList<SelectOption> CacheLimits { get; }
+
+    public IReadOnlyList<SelectOption> RestoreModeOptions { get; }
 
     [ObservableProperty] public partial IReadOnlyList<SelectOption> CloseActions { get; private set; }
     [ObservableProperty] public partial string CacheUsageSummary { get; private set; } = "";
@@ -50,6 +90,30 @@ public sealed partial class GeneralSettingsViewModel : ObservableObject
     [ObservableProperty] public partial bool IsLoadingCacheUsage { get; private set; }
     [ObservableProperty] public partial bool IsClearingCache { get; private set; }
     [ObservableProperty] public partial string? CacheNotice { get; private set; }
+
+    [ObservableProperty] public partial bool IsBackupBusy { get; private set; }
+    [ObservableProperty] public partial string? BackupNotice { get; private set; }
+    [ObservableProperty] public partial string? BackupError { get; private set; }
+    [ObservableProperty] public partial string? PendingBackupPath { get; private set; }
+    [ObservableProperty] public partial bool HasPendingBackup { get; private set; }
+    [ObservableProperty] public partial string PendingBackupMetaText { get; private set; } = "";
+    [ObservableProperty] public partial string PendingBackupCountsText { get; private set; } = "";
+    [ObservableProperty] public partial string PendingLocalPathsText { get; private set; } = "";
+    [ObservableProperty] public partial string PendingDeviceIdsText { get; private set; } = "";
+    [ObservableProperty] public partial string PendingReauthSummaryText { get; private set; } = "";
+    [ObservableProperty] public partial string SelectedRestoreMode { get; set; } = RestoreModeMerge;
+    [ObservableProperty] public partial string PostRestoreSummary { get; private set; } = "";
+    [ObservableProperty] public partial bool HasPostRestoreChecklist { get; private set; }
+
+    public ObservableCollection<BackupReauthChecklistItem> PostRestoreChecklist { get; } = [];
+
+    public bool HasBackupNotice => !string.IsNullOrEmpty(BackupNotice);
+    public bool HasBackupError => !string.IsNullOrEmpty(BackupError);
+    public bool HasPendingLocalPaths => !string.IsNullOrEmpty(PendingLocalPathsText);
+    public bool HasPendingDeviceIds => !string.IsNullOrEmpty(PendingDeviceIdsText);
+    public bool HasPendingReauth => !string.IsNullOrEmpty(PendingReauthSummaryText);
+    public bool IsOverwriteRestoreMode => string.Equals(SelectedRestoreMode, RestoreModeOverwrite, StringComparison.Ordinal);
+    public bool CanManageBackup => _backupService is not null && !IsBackupBusy;
 
     public bool HasCacheDetail => !string.IsNullOrEmpty(CacheUsageDetail);
     public bool HasCacheNotice => !string.IsNullOrEmpty(CacheNotice);
@@ -231,6 +295,231 @@ public sealed partial class GeneralSettingsViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(CanClearCache));
         OnPropertyChanged(nameof(ClearCacheButtonText));
+    }
+
+    partial void OnIsBackupBusyChanged(bool value) => OnPropertyChanged(nameof(CanManageBackup));
+    partial void OnBackupNoticeChanged(string? value) => OnPropertyChanged(nameof(HasBackupNotice));
+    partial void OnBackupErrorChanged(string? value) => OnPropertyChanged(nameof(HasBackupError));
+    partial void OnPendingLocalPathsTextChanged(string value) => OnPropertyChanged(nameof(HasPendingLocalPaths));
+    partial void OnPendingDeviceIdsTextChanged(string value) => OnPropertyChanged(nameof(HasPendingDeviceIds));
+    partial void OnPendingReauthSummaryTextChanged(string value) => OnPropertyChanged(nameof(HasPendingReauth));
+    partial void OnSelectedRestoreModeChanged(string value) => OnPropertyChanged(nameof(IsOverwriteRestoreMode));
+
+    [RelayCommand]
+    public async Task ExportBackupAsync()
+    {
+        if (_backupService is null || _pickers is null || IsBackupBusy) return;
+        var suggested = $"octopus-backup-{DateTime.Now:yyyyMMdd-HHmmss}.zip";
+        var path = await _pickers.SaveFileAsync(
+            suggested,
+            title: "Export Configuration Backup",
+            defaultExtension: "zip",
+            filters: [("Octopus Backup (*.zip)", ["*.zip"])]).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(path)) return;
+        await ExportBackupToPathAsync(path).ConfigureAwait(false);
+    }
+
+    public async Task ExportBackupToPathAsync(string destinationPath)
+    {
+        if (_backupService is null || IsBackupBusy) return;
+        await OnUiAsync(() =>
+        {
+            IsBackupBusy = true;
+            BackupError = null;
+            BackupNotice = null;
+        }).ConfigureAwait(false);
+
+        try
+        {
+            var result = await _backupService.ExportBackupAsync(destinationPath).ConfigureAwait(false);
+            await OnUiAsync(() =>
+            {
+                if (!result.Success)
+                {
+                    BackupError = result.Error ?? "Failed to export backup.";
+                    return;
+                }
+                var counts = result.Manifest?.Counts ?? new BackupSectionCounts();
+                BackupNotice = $"Backup exported to {result.FilePath} ({FormatCountsSummary(counts)}; secrets and session histories excluded).";
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            await OnUiAsync(() => IsBackupBusy = false).ConfigureAwait(false);
+        }
+    }
+
+    [RelayCommand]
+    public async Task SelectBackupForImportAsync()
+    {
+        if (_backupService is null || _pickers is null || IsBackupBusy) return;
+        var path = await _pickers.PickFileAsync(null).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(path)) return;
+        await InspectBackupFileAsync(path).ConfigureAwait(false);
+    }
+
+    public async Task InspectBackupFileAsync(string archivePath)
+    {
+        if (_backupService is null || IsBackupBusy) return;
+        await OnUiAsync(() =>
+        {
+            IsBackupBusy = true;
+            BackupError = null;
+            BackupNotice = null;
+            HasPostRestoreChecklist = false;
+            PostRestoreChecklist.Clear();
+        }).ConfigureAwait(false);
+
+        try
+        {
+            var inspection = await _backupService.InspectBackupAsync(archivePath).ConfigureAwait(false);
+            await OnUiAsync(() =>
+            {
+                if (!inspection.IsValid)
+                {
+                    ClearPendingBackupLocked();
+                    BackupError = inspection.ValidationError ?? "Invalid or corrupted backup archive.";
+                    return;
+                }
+
+                PendingBackupPath = archivePath;
+                HasPendingBackup = true;
+                var createdText = inspection.CreatedAtUtc?.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) ?? "unknown";
+                var deviceSuffix = string.IsNullOrWhiteSpace(inspection.SourceDeviceName) ? "" : $" • Source: {inspection.SourceDeviceName}";
+                PendingBackupMetaText = $"Schema v{inspection.SchemaVersion} • Created {createdText}{deviceSuffix}";
+                PendingBackupCountsText = FormatCountsSummary(inspection.Counts);
+                PendingLocalPathsText = inspection.MachineLocalPaths.Count == 0
+                    ? ""
+                    : $"{inspection.MachineLocalPaths.Count} machine-local path(s) flagged for review: "
+                      + string.Join(", ", inspection.MachineLocalPaths.Take(4).Select(p => p.Path))
+                      + (inspection.MachineLocalPaths.Count > 4 ? $" (+{inspection.MachineLocalPaths.Count - 4} more)" : "");
+                PendingDeviceIdsText = inspection.DeviceIds.Count == 0
+                    ? ""
+                    : $"{inspection.DeviceIds.Count} remote/SSH device reference(s): "
+                      + string.Join(", ", inspection.DeviceIds.Select(d => d.DeviceKey).Distinct(StringComparer.Ordinal).Take(5));
+                PendingReauthSummaryText = inspection.ReauthorizationItems.Count == 0
+                    ? ""
+                    : $"{inspection.ReauthorizationItems.Count} item(s) require re-authorization after restore (API keys, account logins, SSH/remote hosts, or connector tokens).";
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            await OnUiAsync(() => IsBackupBusy = false).ConfigureAwait(false);
+        }
+    }
+
+    [RelayCommand]
+    public async Task ConfirmRestoreAsync()
+    {
+        if (_backupService is null || IsBackupBusy || string.IsNullOrWhiteSpace(PendingBackupPath)) return;
+        var archivePath = PendingBackupPath;
+        var mode = string.Equals(SelectedRestoreMode, RestoreModeOverwrite, StringComparison.Ordinal)
+            ? BackupRestoreMode.Overwrite
+            : BackupRestoreMode.Merge;
+
+        await OnUiAsync(() =>
+        {
+            IsBackupBusy = true;
+            BackupError = null;
+            BackupNotice = null;
+        }).ConfigureAwait(false);
+
+        try
+        {
+            var result = await _backupService.RestoreBackupAsync(archivePath, mode).ConfigureAwait(false);
+            if (result.Success)
+            {
+                _agentCatalog?.Reload();
+            }
+
+            await OnUiAsync(() =>
+            {
+                if (!result.Success)
+                {
+                    BackupError = result.Error ?? "Failed to restore backup.";
+                    return;
+                }
+
+                if (LanguageTag.TryParse(_settings.Current.Appearance.Language, out var tag))
+                {
+                    ArcLanguage.Set(tag);
+                }
+                CloseActions = BuildCloseActions();
+                NotifyRestoredSettingsChanged();
+
+                ClearPendingBackupLocked();
+                PostRestoreChecklist.Clear();
+                foreach (var item in result.ReauthorizationItems)
+                {
+                    PostRestoreChecklist.Add(new BackupReauthChecklistItem(item));
+                }
+                HasPostRestoreChecklist = PostRestoreChecklist.Count > 0;
+                PostRestoreSummary = $"Restored in {(mode == BackupRestoreMode.Overwrite ? "Overwrite" : "Merge")} mode ({FormatCountsSummary(result.RestoredCounts)}).";
+                BackupNotice = PostRestoreChecklist.Count > 0
+                    ? $"{PostRestoreSummary} Complete the re-authorization checklist below."
+                    : PostRestoreSummary;
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            await OnUiAsync(() => IsBackupBusy = false).ConfigureAwait(false);
+        }
+    }
+
+    [RelayCommand]
+    public void CancelImport()
+    {
+        ClearPendingBackupLocked();
+        BackupError = null;
+    }
+
+    [RelayCommand]
+    public void DismissPostRestoreChecklist()
+    {
+        PostRestoreChecklist.Clear();
+        HasPostRestoreChecklist = false;
+        PostRestoreSummary = "";
+    }
+
+    private void ClearPendingBackupLocked()
+    {
+        PendingBackupPath = null;
+        HasPendingBackup = false;
+        PendingBackupMetaText = "";
+        PendingBackupCountsText = "";
+        PendingLocalPathsText = "";
+        PendingDeviceIdsText = "";
+        PendingReauthSummaryText = "";
+    }
+
+    private void NotifyRestoredSettingsChanged()
+    {
+        OnPropertyChanged(nameof(Language));
+        OnPropertyChanged(nameof(LaunchAtLogin));
+        OnPropertyChanged(nameof(RestoreItemsOnStartup));
+        OnPropertyChanged(nameof(ResumeAgentsOnRestart));
+        OnPropertyChanged(nameof(TrayEnabled));
+        OnPropertyChanged(nameof(CloseToTray));
+        OnPropertyChanged(nameof(CloseAction));
+        OnPropertyChanged(nameof(ImageCacheMaxMb));
+        OnPropertyChanged(nameof(ClearCacheButtonText));
+    }
+
+    private static string FormatCountsSummary(BackupSectionCounts counts)
+    {
+        var parts = new List<string>
+        {
+            $"{counts.Projects} projects",
+            $"{counts.Providers} providers",
+            $"{counts.Accounts} accounts",
+            $"{counts.Bots} bots",
+            $"{counts.BotGroups} bot groups",
+            $"{counts.Sandboxes} sandboxes",
+            $"{counts.Plugins} plugins",
+            $"{counts.AgentDefinitions} custom agents",
+            $"{counts.McpServers + counts.AcpMcpServers} MCP servers",
+        };
+        return string.Join(", ", parts);
     }
 
     [RelayCommand]

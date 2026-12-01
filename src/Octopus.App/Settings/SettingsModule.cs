@@ -21,6 +21,8 @@ internal static class SettingsModule
     public static void Register(IServiceCollection services)
     {
         services.AddSingleton<IPathPicker, StoragePathPicker>();
+        services.AddSingleton<ProviderImportDraftBridge>();
+        services.AddSingleton<ProviderDeepLinkImporter>();
         services.AddTransient<SettingsViewModel>();
         services.AddTransient<AgentsSettingsViewModel>();
         services.AddTransient<ProvidersSettingsViewModel>();

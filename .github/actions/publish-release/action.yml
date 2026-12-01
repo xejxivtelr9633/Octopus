@@ -1,0 +1,83 @@
+name: Publish release files
+description: >
+  Publishes the files in dist/ (only this job's platform) to the GitHub release and to Octopus Server, on their own.
+  The first platform to finish creates the release, the others add to it, and each merges its packages into the
+  signed update.json, so a slow or failed platform never holds up the others.
+
+inputs:
+  tag:
+    description: The release tag (vX.Y.Z or vX.Y.Z-preview.N)
+    required: true
+  github-token:
+    description: Token that may write the repository's releases
+    required: true
+  update-signing-key:
+    description: PEM private key that signs update.json (UPDATE_SIGNING_KEY); without it no manifest is published
+    required: false
+  octopus-release-token:
+    description: Bearer token of Octopus Server's CI upload API (OCTOPUS_RELEASE_TOKEN); without it that server is skipped
+    required: false
+  octopus-release-server:
+    description: Octopus Server origin
+    required: false
+    default: https://octoterm.si
+
+runs:
+  using: composite
+  steps:
+    # Written once by the "Release notes" job, which the build jobs do not wait for: a missing file only means the
+    # release gets GitHub's generated notes.
+    - name: Download the release notes
+      uses: actions/download-artifact@v4
+      continue-on-error: true
+      with:
+        name: release-notes
+        path: ${{ runner.temp }}/release-notes
+
+    - name: GitHub release
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        UPDATE_SIGNING_KEY: ${{ inputs.update-signing-key }}
+        TAG: ${{ inputs.tag }}
+        REPO: ${{ github.repository }}
+      run: |
+        PY="$(command -v python3 || command -v python)"
+        KEY_ARGS=()
+        if [ -n "$UPDATE_SIGNING_KEY" ]; then
+          KEY="$RUNNER_TEMP/update-signing-key.pem"
+          ( umask 077; printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEY" )
+          trap 'rm -f "$KEY"' EXIT
+          KEY_ARGS=(--key "$KEY")
+        else
+          echo "::warning::UPDATE_SIGNING_KEY is not set: no update manifest, so installed copies will not update to this release."
+        fi
+        "$PY" -I tools/publish-github-release.py --tag "$TAG" --dist dist --repo "$REPO" \
+          --notes-file "$RUNNER_TEMP/release-notes/release-notes.md" "${KEY_ARGS[@]}"
+
+    # After GitHub on purpose: a problem with the server must not keep the GitHub release from this platform's files.
+    - name: Octopus Server
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        OCTOPUS_RELEASE_TOKEN: ${{ inputs.octopus-release-token }}
+        OCTOPUS_RELEASE_SERVER: ${{ inputs.octopus-release-server }}
+        UPDATE_SIGNING_KEY: ${{ inputs.update-signing-key }}
+        TAG: ${{ inputs.tag }}
+        REPO: ${{ github.repository }}
+      run: |
+        if [ -z "$OCTOPUS_RELEASE_TOKEN" ]; then
+          echo "::warning::OCTOPUS_RELEASE_TOKEN is not set: skipping publish to $OCTOPUS_RELEASE_SERVER."
+          exit 0
+        fi
+        PY="$(command -v python3 || command -v python)"
+        KEY_ARGS=()
+        if [ -n "$UPDATE_SIGNING_KEY" ]; then
+          KEY="$RUNNER_TEMP/server-update-signing-key.pem"
+          ( umask 077; printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEY" )
+          trap 'rm -f "$KEY"' EXIT
+          KEY_ARGS=(--key "$KEY")
+        fi
+        "$PY" -I tools/publish-release-server.py --tag "$TAG" --dist dist --server "$OCTOPUS_RELEASE_SERVER" \
+          --repo "$REPO" --notes-file "$RUNNER_TEMP/release-notes/release-notes.md" "${KEY_ARGS[@]}"

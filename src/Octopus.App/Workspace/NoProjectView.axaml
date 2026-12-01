@@ -17,6 +17,9 @@
                    Text="{l:AppLangResource WelcomeBody}" />
         <arc:Button Margin="0,24,0,0" HorizontalAlignment="Center" Variant="Primary"
                     Content="{l:AppLangResource NewProject}" Command="{Binding NewProjectCommand}" />
+        <arc:Button Margin="0,8,0,0" HorizontalAlignment="Center" Variant="Ghost" Size="Small"
+                    IsVisible="{Binding CanOpenOnboarding}"
+                    Content="{l:AppLangResource OnboardingOpenHint}" Command="{Binding OpenOnboardingCommand}" />
         <vm:StarOnGitHubButton Margin="0,28,0,0" HorizontalAlignment="Center" />
     </StackPanel>
 </UserControl>

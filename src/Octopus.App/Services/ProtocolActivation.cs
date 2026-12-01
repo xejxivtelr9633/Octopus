@@ -12,7 +12,7 @@ namespace Octopus.App.Services;
 /// </summary>
 public static class ProtocolActivation
 {
-    private const int MaxUriLength = 4096;
+    public const int MaxUriLength = 32 * 1024;
     internal const string ActivateCommand = "ACTIVATE";
 
     /// <summary>Per-user deterministic pipe name so different OS users do not collide.</summary>

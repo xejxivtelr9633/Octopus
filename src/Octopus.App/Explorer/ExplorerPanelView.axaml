@@ -84,24 +84,26 @@
                         Title="{l:AppLangResource ExplorerNoProject}" Description="{l:AppLangResource ExplorerNoProjectHint}"
                         Icon="{x:Static arc:ArcIcons.FileText}" />
 
-        <files:FilesTabView Grid.Row="3" IsVisible="{Binding IsFilesTab}" />
-        <Panel Grid.Row="3" IsVisible="{Binding IsGitTab}">
-            <git:GitTabView DataContext="{Binding Git}" />
+        <Panel x:Name="ContentStage" Grid.Row="3" ClipToBounds="True">
+            <files:FilesTabView IsVisible="{Binding IsFilesTab}" />
+            <Panel IsVisible="{Binding IsGitTab}">
+                <git:GitTabView DataContext="{Binding Git}" />
+            </Panel>
+            <Panel IsVisible="{Binding IsTunnelsTab}">
+                <tunnels:TunnelsTabView DataContext="{Binding Tunnels}" />
+            </Panel>
+            <Panel IsVisible="{Binding IsSessionsTab}">
+                <sessions:SessionsTabView DataContext="{Binding Sessions}" />
+            </Panel>
+            <!-- Lazy-mounted singleton Subagent message panel: null when inactive or off-tab so 0 visual nodes stay resident. -->
+            <ContentControl Content="{Binding MountedSubagent}" IsVisible="{Binding IsSubagentTab}">
+                <ContentControl.ContentTemplate>
+                    <DataTemplate x:DataType="sub:SubagentPanelViewModel">
+                        <sub:SubagentPanelView />
+                    </DataTemplate>
+                </ContentControl.ContentTemplate>
+            </ContentControl>
+            <Border x:Name="PluginPanelSlot" IsVisible="{Binding IsPluginPanelTab}" />
         </Panel>
-        <Panel Grid.Row="3" IsVisible="{Binding IsTunnelsTab}">
-            <tunnels:TunnelsTabView DataContext="{Binding Tunnels}" />
-        </Panel>
-        <Panel Grid.Row="3" IsVisible="{Binding IsSessionsTab}">
-            <sessions:SessionsTabView DataContext="{Binding Sessions}" />
-        </Panel>
-        <!-- Lazy-mounted singleton Subagent message panel: null when inactive or off-tab so 0 visual nodes stay resident. -->
-        <ContentControl Grid.Row="3" Content="{Binding MountedSubagent}" IsVisible="{Binding IsSubagentTab}">
-            <ContentControl.ContentTemplate>
-                <DataTemplate x:DataType="sub:SubagentPanelViewModel">
-                    <sub:SubagentPanelView />
-                </DataTemplate>
-            </ContentControl.ContentTemplate>
-        </ContentControl>
-        <Border x:Name="PluginPanelSlot" Grid.Row="3" IsVisible="{Binding IsPluginPanelTab}" />
     </Grid>
 </UserControl>

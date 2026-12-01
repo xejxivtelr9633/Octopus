@@ -247,6 +247,16 @@ public interface IGitService
     Task<GitOperationState> GetOperationStateAsync(string repositoryRoot, CancellationToken cancellationToken = default) =>
         Task.FromResult(GitOperationState.Idle);
 
+    /// <summary>
+    /// Detects in-progress repository operation state reusing already-known conflicted paths from
+    /// <see cref="GetStatusAsync"/>, avoiding a redundant <c>git diff --diff-filter=U</c> subprocess on every refresh.
+    /// </summary>
+    Task<GitOperationState> GetOperationStateAsync(
+        string repositoryRoot,
+        IReadOnlyList<string>? knownConflictedPaths,
+        CancellationToken cancellationToken = default) =>
+        GetOperationStateAsync(repositoryRoot, cancellationToken);
+
     /// <summary>Merges <paramref name="branchName"/> into HEAD without spawning an interactive editor.</summary>
     Task<GitCommandResult> MergeAsync(string repositoryRoot, string branchName, CancellationToken cancellationToken = default) =>
         Task.FromResult(new GitCommandResult(false, "Merge is not supported on this git backend."));

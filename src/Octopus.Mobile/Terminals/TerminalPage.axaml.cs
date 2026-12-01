@@ -37,13 +37,11 @@ public partial class TerminalPage : Page, ITerminalSurface, IClosablePage
         InitializeComponent();
         DataContext = viewModel;
         _replies = new DispatcherTimer { Interval = ReplyRefresh };
-        _replies.Tick += (_, _) =>
-        {
-            if (!MobileHost.IsBackgrounded) viewModel.RefreshQuickReplies();
-        };
+        _replies.Tick += OnReplyRefreshTick;
         // Before the terminal sees it: text typed while Ctrl is armed becomes a control character.
         AddHandler(TextInputEvent, OnTextTyped, RoutingStrategies.Tunnel);
         Terminal.IsMirror = viewModel.IsMirror;
+        Terminal.FrameUpdated += OnTerminalFrameUpdated;
         viewModel.Attach(this);
         // Defer PTY attach past frame 1 so NavigationStack.Push starts smoothly with the terminal skeleton visible.
         Dispatcher.UIThread.Post(StartTerminalIfOpen, DispatcherPriority.Loaded);
@@ -71,10 +69,32 @@ public partial class TerminalPage : Page, ITerminalSurface, IClosablePage
         _attached = false;
         MobileHost.Backgrounded -= OnBackgrounded;
         MobileHost.Foregrounded -= OnForegrounded;
+        Terminal.FrameUpdated -= OnTerminalFrameUpdated;
         _replies.Stop();
+        _replies.Tick -= OnReplyRefreshTick;
         StopReadyPoll();
         _viewModel.Dispose();
         if (_started) _ = Terminal.CloseAsync();
+    }
+
+    private void OnTerminalFrameUpdated(object? sender, EventArgs e) => ScheduleReplyRefresh();
+
+    private void ScheduleReplyRefresh()
+    {
+        if (_closed || !_attached || !IsVisible || MobileHost.IsBackgrounded) return;
+        if (!_replies.IsEnabled)
+        {
+            _replies.Start();
+        }
+    }
+
+    private void OnReplyRefreshTick(object? sender, EventArgs e)
+    {
+        _replies.Stop();
+        if (!_closed && _attached && IsVisible && !MobileHost.IsBackgrounded)
+        {
+            _viewModel.RefreshQuickReplies();
+        }
     }
 
     private void StartTerminalIfOpen()
@@ -121,7 +141,7 @@ public partial class TerminalPage : Page, ITerminalSurface, IClosablePage
         _attached = true;
         MobileHost.Backgrounded += OnBackgrounded;
         MobileHost.Foregrounded += OnForegrounded;
-        if (!MobileHost.IsBackgrounded) _replies.Start();
+        ScheduleReplyRefresh();
     }
 
     // A page that another one covers is taken out of the tree: nothing to read until it is back.
@@ -138,7 +158,7 @@ public partial class TerminalPage : Page, ITerminalSurface, IClosablePage
     {
         base.OnPropertyChanged(change);
         if (change.Property != IsVisibleProperty || !_attached) return;
-        if (IsVisible && !MobileHost.IsBackgrounded) _replies.Start();
+        if (IsVisible && !MobileHost.IsBackgrounded) ScheduleReplyRefresh();
         else _replies.Stop();
     }
 
@@ -148,7 +168,6 @@ public partial class TerminalPage : Page, ITerminalSurface, IClosablePage
     {
         if (!_attached || MobileHost.IsBackgrounded) return;
         _viewModel.RefreshQuickReplies();
-        _replies.Start();
     });
 
     private void OnTextTyped(object? sender, TextInputEventArgs e)

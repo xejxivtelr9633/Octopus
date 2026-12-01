@@ -6,6 +6,7 @@ using Octopus.Agents.Signals;
 using Octopus.Core.Agents;
 using Octopus.Core.Bots;
 using Octopus.Core.Mcp;
+using Octopus.Platform.Unix;
 
 namespace Octopus.Agents.Mcp;
 
@@ -111,13 +112,7 @@ public sealed class McpConfigInjector
         var doc = new JsonObject { ["mcpServers"] = mcpServers };
         var json = doc.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(json)))[..16].ToLowerInvariant();
-        var dir = Path.Combine(cacheDirectory, "user-mcp");
-        Directory.CreateDirectory(dir);
-        var filePath = Path.Combine(dir, $"claude-{hash}.json");
-        if (!File.Exists(filePath) || !string.Equals(File.ReadAllText(filePath), json, StringComparison.Ordinal))
-        {
-            File.WriteAllText(filePath, json, new UTF8Encoding(false));
-        }
+        var filePath = WritePrivateConfigIfChanged(cacheDirectory, $"claude-{hash}.json", json);
 
         return new SignalAttachment(["--mcp-config", filePath], env);
     }
@@ -270,13 +265,7 @@ public sealed class McpConfigInjector
 
         var json = new JsonObject { ["mcpServers"] = merged }.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(json)))[..16].ToLowerInvariant();
-        var dir = Path.Combine(cacheDirectory, "user-mcp");
-        Directory.CreateDirectory(dir);
-        var filePath = Path.Combine(dir, $"claude-merged-{hash}.json");
-        if (!File.Exists(filePath) || !string.Equals(File.ReadAllText(filePath), json, StringComparison.Ordinal))
-        {
-            File.WriteAllText(filePath, json, new UTF8Encoding(false));
-        }
+        var filePath = WritePrivateConfigIfChanged(cacheDirectory, $"claude-merged-{hash}.json", json);
 
         var result = new List<string>(arguments.Count);
         var inserted = false;
@@ -296,6 +285,38 @@ public sealed class McpConfigInjector
             result.Add(arguments[i]);
         }
         return result;
+    }
+
+    private static string WritePrivateConfigIfChanged(string cacheDirectory, string fileName, string json)
+    {
+        var dir = UnixFile.EnsurePrivateDirectory(Path.Combine(cacheDirectory, "user-mcp"));
+        var filePath = Path.Combine(dir, fileName);
+        if (File.Exists(filePath) && string.Equals(File.ReadAllText(filePath), json, StringComparison.Ordinal))
+        {
+            UnixFile.StripGroupAndOtherPermissions(filePath);
+            return filePath;
+        }
+
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.Create,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+        };
+        if (!OperatingSystem.IsWindows())
+        {
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        }
+        using (var fs = new FileStream(filePath, options))
+        using (var writer = new StreamWriter(fs, new UTF8Encoding(false)))
+        {
+            writer.Write(json);
+        }
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(filePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        return filePath;
     }
 
     private static string TomlString(string value) =>

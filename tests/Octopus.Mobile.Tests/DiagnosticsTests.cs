@@ -151,14 +151,20 @@ public class DiagnosticsTests : IDisposable
         Assert.Contains("Bearer [REDACTED]", content);
         Assert.DoesNotContain("topsecret_token_abc123", content);
 
-        // Circuit breaker refuses process-corrupting faults and stops recovering past burst limit.
-        Assert.False(MobileDiagnostics.ShouldRecover(new OutOfMemoryException(), 1000));
-        Assert.False(MobileDiagnostics.ShouldRecover(new AccessViolationException(), 1000));
+        // Process-corrupting faults are not recovered; any other UI exception always is, even in a burst, where only its
+        // crash records are throttled and the next one written counts the ones skipped.
+        Assert.False(MobileDiagnostics.ShouldRecover(new OutOfMemoryException()));
+        Assert.False(MobileDiagnostics.ShouldRecover(new AccessViolationException()));
         for (var i = 0; i < 12; i++)
         {
-            Assert.True(MobileDiagnostics.ShouldRecover(new InvalidOperationException($"err-{i}"), 2000 + i * 10));
+            Assert.True(MobileDiagnostics.ShouldRecover(new InvalidOperationException($"err-{i}")));
+            Assert.True(MobileDiagnostics.TryTakeRecoveredLogSlot(2000 + i * 10, out _));
         }
-        Assert.False(MobileDiagnostics.ShouldRecover(new InvalidOperationException("err-burst"), 2200));
+        Assert.True(MobileDiagnostics.ShouldRecover(new InvalidOperationException("err-burst")));
+        Assert.False(MobileDiagnostics.TryTakeRecoveredLogSlot(2200, out _));
+        Assert.False(MobileDiagnostics.TryTakeRecoveredLogSlot(2210, out _));
+        Assert.True(MobileDiagnostics.TryTakeRecoveredLogSlot(20_000, out var suppressed));
+        Assert.Equal(2, suppressed);
 
         // Simulate a foreground dirty-exit sentinel when consent was enabled.
         var dirtyRoot = Path.Combine(_tempRoot, "dirty-case");

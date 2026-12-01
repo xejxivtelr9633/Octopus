@@ -18,7 +18,13 @@ namespace Octopus.App.Shell;
 /// (<see cref="HidesOnClose"/>); with "ask", closing asks whether to minimize to tray or quit (<see cref="AsksOnClose"/>).
 /// Quitting always goes through the window's normal close, so the question about running programs is still asked.
 /// </summary>
-internal sealed class TrayService(ISettingsStore settings, IWindowAccessor windows, IUpdateService updates, Activity.IItemActivityService activity, IProjectService projects)
+internal sealed class TrayService(
+    ISettingsStore settings,
+    IWindowAccessor windows,
+    IUpdateService updates,
+    Activity.IItemActivityService activity,
+    IProjectService projects,
+    Bots.IBotService? bots = null)
 {
     private TrayIcon? _icon;
     private NativeMenuItem? _show, _check, _quit;
@@ -85,6 +91,13 @@ internal sealed class TrayService(ISettingsStore settings, IWindowAccessor windo
     {
         if (_icon is null) return;
         var waiting = projects.Projects.SelectMany(p => p.Items).Count(i => activity.Of(i.Id) == ItemActivity.Waiting);
+        if (bots is not null)
+        {
+            waiting += bots.Bots
+                .Where(b => b.NotifyNeedsPermission)
+                .SelectMany(b => b.Chats)
+                .Count(c => c.Status == Octopus.Core.Bots.BotChatStatus.NeedsYou || activity.Of(c.Id) == ItemActivity.Waiting);
+        }
         _icon.ToolTipText = waiting == 0 ? "Octopus" : AppLangResources.Format(AppLangResourceKind.TrayWaiting, waiting);
     }
 

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -63,6 +64,11 @@ public sealed partial class ExplorerPanelViewModel : ObservableObject, IDisposab
     private readonly Dictionary<string, LinkedListNode<(string Key, CachedLocalGitState Value)>> _gitCache =
         new(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<(string Key, CachedLocalGitState Value)> _gitCacheOrder = new();
+    private readonly Dictionary<string, LinkedListNode<(string Key, FileTreeViewModel.FileTreeSnapshot Value)>> _fileTreeCache =
+        new(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
+    private readonly LinkedList<(string Key, FileTreeViewModel.FileTreeSnapshot Value)> _fileTreeCacheOrder = new();
+    private readonly ConcurrentDictionary<string, string> _realPathCache =
+        new(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
     private int _suppressTabNotify;
     private bool _pendingProjectPathNotify;
     private bool _pendingPluginPanelsRefresh;
@@ -150,6 +156,12 @@ public sealed partial class ExplorerPanelViewModel : ObservableObject, IDisposab
 
     /// <summary>How long a loaded Git tab stays fresh so switching away and back avoids redundant git processes.</summary>
     public TimeSpan GitTabRefreshGrace { get; set; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// Brief settle window before spawning background watchers and silent refreshes on a cached project switch,
+    /// so entrance animation frames run uncontested and rapid A→B→C→D switches cancel intermediate background work.
+    /// </summary>
+    public TimeSpan SwitchSettleDelay { get; set; } = TimeSpan.FromMilliseconds(140);
 
     public FileTreeViewModel Files { get; }
     public FileSearchViewModel Search { get; }
@@ -558,8 +570,12 @@ public sealed partial class ExplorerPanelViewModel : ObservableObject, IDisposab
     {
         if (e.Kind is ProjectChangeKind.Device or ProjectChangeKind.CurrentProject)
         {
-            _activeDeviceKey = DeviceKeys.Normalize(_projectService?.ActiveDeviceKey);
-            _ui.Post(() => RefreshPluginPanels(forceNotify: false));
+            var nextDeviceKey = DeviceKeys.Normalize(_projectService?.ActiveDeviceKey);
+            if (e.Kind == ProjectChangeKind.Device || !string.Equals(nextDeviceKey, _activeDeviceKey, StringComparison.Ordinal))
+            {
+                _activeDeviceKey = nextDeviceKey;
+                _ui.Post(() => RefreshPluginPanels(forceNotify: false));
+            }
         }
     }
 
@@ -748,6 +764,7 @@ public sealed partial class ExplorerPanelViewModel : ObservableObject, IDisposab
             return;
         }
         SaveCurrentLocalGitState();
+        SaveCurrentLocalFileTree();
         _pendingProject = null;
         _gitDirectories = null;
         _localRepoRoot = null;
@@ -759,7 +776,10 @@ public sealed partial class ExplorerPanelViewModel : ObservableObject, IDisposab
             : DeviceKeys.Normalize(_projectService?.ActiveDeviceKey);
         // Sessions always aggregate the whole project (default + all worktrees), so it receives the main project root.
         var sessionsRoot = rootPath ?? path;
-        Sessions.SetProject(sshHost is null && remoteHost is null && sessionsRoot is not null && Directory.Exists(sessionsRoot) ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(sessionsRoot)) : null);
+        var resolvedSessionsRoot = sshHost is null && remoteHost is null && sessionsRoot is not null
+            ? ResolveExistingDirectoryFast(sessionsRoot)
+            : null;
+        Sessions.SetProject(resolvedSessionsRoot);
 
         if (path is not null && remoteHost is not null && _access is not null)
         {
@@ -772,7 +792,7 @@ public sealed partial class ExplorerPanelViewModel : ObservableObject, IDisposab
             return;
         }
 
-        var folder = path is null || !Directory.Exists(path) ? null : Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        var folder = path is null ? null : ResolveExistingDirectoryFast(path);
         if (folder is null)
         {
             using (BeginTabBatch())
@@ -794,10 +814,11 @@ public sealed partial class ExplorerPanelViewModel : ObservableObject, IDisposab
             return;
         }
 
-        var realPath = RealPath.Resolve(folder);
+        var realPath = ResolveRealPathCached(folder);
+        var restoredTree = TryGetCachedFileTree(folder, out var cachedTree) && Files.RestoreSnapshot(cachedTree);
         if (TryGetCachedGit(folder, out var cachedGit) && cachedGit.RepoRoot is { } cachedRoot && cachedGit.Snapshot is { } cachedSnapshot)
         {
-            Task filesTask;
+            var filesTask = Task.CompletedTask;
             using (BeginTabBatch())
             {
                 FollowProjectWithSubagent(subagentKey, checkItemExists: true);
@@ -819,12 +840,24 @@ public sealed partial class ExplorerPanelViewModel : ObservableObject, IDisposab
                 IsGitRepository = true;
                 ChangeCount = restored ? CountChanges(cachedSnapshot.Status) : 0;
                 Search.SetRoot(folder);
-                filesTask = Files.LoadAsync(folder);
+                if (!restoredTree)
+                {
+                    filesTask = Files.LoadAsync(folder);
+                }
                 if (restored && cachedSnapshot.Status is not null)
                 {
                     Files.ApplyGitStatus(cachedSnapshot.Status, realPath);
                 }
                 ProjectPath = folder;
+            }
+
+            // Stage 2 (Settled): both tree and git state are already on screen from LRU cache; wait briefly so
+            // entrance animation frames stay uncontested and rapid A→B→C switches skip intermediate watchers/git runs.
+            if (restoredTree && SwitchSettleDelay > TimeSpan.Zero)
+            {
+                await Task.Delay(SwitchSettleDelay);
+                if (version != Volatile.Read(ref _version) || _disposed || !_isActive) return;
+                filesTask = Files.ReloadAsync();
             }
 
             var treeWatchTask = StartTreeWatchAsync(folder, version);
@@ -834,7 +867,7 @@ public sealed partial class ExplorerPanelViewModel : ObservableObject, IDisposab
             return;
         }
 
-        Task initialFilesTask;
+        var initialFilesTask = Task.CompletedTask;
         using (BeginTabBatch())
         {
             FollowProjectWithSubagent(subagentKey, checkItemExists: true);
@@ -848,8 +881,18 @@ public sealed partial class ExplorerPanelViewModel : ObservableObject, IDisposab
             ChangeCount = 0;
             Git.SetRepository(null);
             Search.SetRoot(folder);
-            initialFilesTask = Files.LoadAsync(folder);
+            if (!restoredTree)
+            {
+                initialFilesTask = Files.LoadAsync(folder);
+            }
             ProjectPath = folder;
+        }
+
+        if (restoredTree && SwitchSettleDelay > TimeSpan.Zero)
+        {
+            await Task.Delay(SwitchSettleDelay);
+            if (version != Volatile.Read(ref _version) || _disposed || !_isActive) return;
+            initialFilesTask = Files.ReloadAsync();
         }
 
         var initialTreeWatchTask = StartTreeWatchAsync(folder, version);
@@ -875,6 +918,66 @@ public sealed partial class ExplorerPanelViewModel : ObservableObject, IDisposab
         var initialGitWatchTask = StartGitWatchesAsync(folder, directories, version);
         var initialRefreshTask = Git.RefreshAsync(includeLog: IsGitTab);
         await Task.WhenAll(initialGitWatchTask, initialRefreshTask);
+    }
+
+    private string? ResolveExistingDirectoryFast(string path)
+    {
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        // If we already resolved this folder recently (cached in FileTree/Git/RealPath), skip the synchronous disk stat on the UI thread.
+        if (_fileTreeCache.ContainsKey(full) || _gitCache.ContainsKey(full))
+        {
+            return full;
+        }
+        return Directory.Exists(full) ? full : null;
+    }
+
+    private string ResolveRealPathCached(string folder) =>
+        _realPathCache.GetOrAdd(folder, static f => RealPath.Resolve(f));
+
+    private void SaveCurrentLocalFileTree()
+    {
+        if (ProjectPath is not { } current || IsSshProject || IsHostProject) return;
+        if (Files.CaptureSnapshot() is { } snapshot)
+        {
+            PutCachedFileTree(current, snapshot);
+        }
+    }
+
+    private bool TryGetCachedFileTree(string folder, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out FileTreeViewModel.FileTreeSnapshot? snapshot)
+    {
+        if (_fileTreeCache.TryGetValue(folder, out var node))
+        {
+            if (node != _fileTreeCacheOrder.First)
+            {
+                _fileTreeCacheOrder.Remove(node);
+                _fileTreeCacheOrder.AddFirst(node);
+            }
+            snapshot = node.Value.Value;
+            return true;
+        }
+        snapshot = null;
+        return false;
+    }
+
+    private void PutCachedFileTree(string folder, FileTreeViewModel.FileTreeSnapshot snapshot)
+    {
+        if (_fileTreeCache.TryGetValue(folder, out var existing))
+        {
+            existing.Value = (folder, snapshot);
+            if (existing != _fileTreeCacheOrder.First)
+            {
+                _fileTreeCacheOrder.Remove(existing);
+                _fileTreeCacheOrder.AddFirst(existing);
+            }
+            return;
+        }
+        var node = _fileTreeCacheOrder.AddFirst((folder, snapshot));
+        _fileTreeCache[folder] = node;
+        while (_fileTreeCache.Count > GitCacheCapacity && _fileTreeCacheOrder.Last is { } oldest)
+        {
+            _fileTreeCacheOrder.RemoveLast();
+            _fileTreeCache.Remove(oldest.Value.Key);
+        }
     }
 
     private void SaveCurrentLocalGitState()

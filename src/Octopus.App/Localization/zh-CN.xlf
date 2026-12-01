@@ -131,6 +131,9 @@
     <unit id="SettingsAgentsSubtitle"><segment><source>{0} agents found on this machine. What you can configure for each one depends on what it supports.</source><target state="translated">已扫描到 {0} 个已安装的智能体。每个智能体能配置什么，取决于它自己支持什么。</target></segment></unit>
     <unit id="SettingsDefaultPermission"><segment><source>Default permission</source><target state="translated">默认权限</target></segment></unit>
     <unit id="SettingsDefaultPermissionHint"><segment><source>Used by every agent that has no permission of its own</source><target state="translated">未单独设置权限的智能体都使用它</target></segment></unit>
+    <unit id="SettingsDefaultModel"><segment><source>Default model</source><target state="translated">默认模型</target></segment></unit>
+    <unit id="SettingsDefaultModelHint"><segment><source>Used by every agent that has no model of its own. The id is passed to the agent as it is; leave empty to use each agent's own default.</source><target state="translated">未单独设置模型的智能体都使用它。模型 id 原样传给智能体；留空则各智能体用自身默认。</target></segment></unit>
+    <unit id="SettingsDefaultModelPlaceholder"><segment><source>Not set · the agent's own default</source><target state="translated">未设置 · 智能体自身默认</target></segment></unit>
     <unit id="SettingsUseSystemProxy"><segment><source>Use the system proxy</source><target state="translated">使用系统代理</target></segment></unit>
     <unit id="SettingsUseSystemProxyHint"><segment><source>Agents and terminals started here go through the system proxy. A proxy already set in the environment (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY) is kept. Takes effect on the next start.</source><target state="translated">在这里启动的智能体和终端会走系统代理。环境里已经设置的代理（HTTP_PROXY、HTTPS_PROXY、ALL_PROXY）会保留，不会被覆盖。下次启动时生效。</target></segment></unit>
     <unit id="SettingsFullAccessWarningTitle"><segment><source>Full access skips every approval</source><target state="translated">完全访问会跳过所有审批</target></segment></unit>
@@ -1045,6 +1048,15 @@
     <unit id="AgentGuiSend"><segment><source>Send</source><target state="translated">发送</target></segment></unit>
     <unit id="AgentGuiStop"><segment><source>Stop</source><target state="translated">停止</target></segment></unit>
     <unit id="AgentGuiContextUsage"><segment><source>{0} / {1}</source><target state="translated">{0} / {1}</target></segment></unit>
+    <unit id="AgentGuiUsageDetailsTitle"><segment><source>Usage details</source><target state="translated">用量详情</target></segment></unit>
+    <unit id="AgentGuiUsageDetailsContext"><segment><source>Current context</source><target state="translated">当前上下文</target></segment></unit>
+    <unit id="AgentGuiUsageDetailsSession"><segment><source>Session cumulative</source><target state="translated">会话累计</target></segment></unit>
+    <unit id="AgentGuiUsageDetailsTokens"><segment><source>Tokens</source><target state="translated">Token</target></segment></unit>
+    <unit id="AgentGuiUsageDetailsCost"><segment><source>Estimated cost</source><target state="translated">预估费用</target></segment></unit>
+    <unit id="AgentGuiUsageDetailsDuration"><segment><source>Active duration</source><target state="translated">活跃时长</target></segment></unit>
+    <unit id="AgentGuiUsageDetailsTools"><segment><source>Tool calls</source><target state="translated">工具调用</target></segment></unit>
+    <unit id="AgentGuiUsageDetailsTurns"><segment><source>Turns</source><target state="translated">轮次</target></segment></unit>
+    <unit id="AgentGuiUsageDetailsRetries"><segment><source>Retries</source><target state="translated">重试</target></segment></unit>
     <unit id="AgentGuiToolRunning"><segment><source>Running</source><target state="translated">执行中</target></segment></unit>
     <unit id="AgentGuiToolDone"><segment><source>Done</source><target state="translated">完成</target></segment></unit>
     <unit id="AgentGuiToolFailed"><segment><source>Failed</source><target state="translated">失败</target></segment></unit>
@@ -1291,6 +1303,13 @@
     <unit id="AccountOpenWebManage"><segment><source>Manage account &amp; devices in browser</source><target state="translated">打开网页管理账号与设备</target></segment></unit>
     <unit id="AccountOpenRemoteSettings"><segment><source>Remote access &amp; custom server settings</source><target state="translated">远程访问与自建服务设置</target></segment></unit>
     <unit id="AccountSignOut"><segment><source>Sign out</source><target state="translated">退出登录</target></segment></unit>
+    <unit id="AccountAvatarChange"><segment><source>Change picture</source><target state="translated">更换头像</target></segment></unit>
+    <unit id="AccountAvatarRemove"><segment><source>Remove picture</source><target state="translated">移除头像</target></segment></unit>
+    <unit id="AccountAvatarUploading"><segment><source>Uploading…</source><target state="translated">上传中…</target></segment></unit>
+    <unit id="AccountAvatarTooLarge"><segment><source>That picture is over 2 MB. Pick a smaller one.</source><target state="translated">图片超过 2 MB，请换一张小一点的。</target></segment></unit>
+    <unit id="AccountAvatarDimensions"><segment><source>That picture is too large. The most is 4096 × 4096 pixels.</source><target state="translated">图片尺寸太大，最大 4096 × 4096 像素。</target></segment></unit>
+    <unit id="AccountAvatarUnsupported"><segment><source>Only PNG, JPEG, WebP or GIF pictures work.</source><target state="translated">只支持 PNG、JPEG、WebP 或 GIF 图片。</target></segment></unit>
+    <unit id="AccountAvatarFailed"><segment><source>The picture could not be uploaded. Try again.</source><target state="translated">头像没能上传，请再试一次。</target></segment></unit>
     <unit id="AccountCapsuleTooltipSignedOut"><segment><source>Sign in to Octopus ({0})</source><target state="translated">登录 Octopus 账号（{0}）</target></segment></unit>
     <unit id="AccountCapsuleTooltipSignedIn"><segment><source>{0} · {1} ({2})</source><target state="translated">{0} · {1}（{2}）</target></segment></unit>
     <unit id="AccountCapsuleTooltipEnded"><segment><source>Sign-in expired. Click to sign in again.</source><target state="translated">登录已失效，点击重新登录。</target></segment></unit>
@@ -1930,5 +1949,57 @@
     <unit id="UnpinPluginMarketplace"><segment><source>Unpin from sidebar</source><target state="translated">取消钉选（收起到三点）</target></segment></unit>
     <unit id="RailOverflowMore"><segment><source>More (Hidden projects &amp; Marketplace)</source><target state="translated">更多（隐藏项目与插件市场）</target></segment></unit>
     <unit id="SettingsKeyTogglePluginMarketplace"><segment><source>Toggle Plugin Marketplace</source><target state="translated">切换插件市场</target></segment></unit>
+    <unit id="BotNotifyWaitingToast"><segment><source>{0} needs permission in {1}</source><target state="translated">{0} 在 {1} 需要权限</target></segment></unit>
+    <unit id="BotNotifyDoneToast"><segment><source>{0} completed a task in {1}</source><target state="translated">{0} 在 {1} 完成了任务</target></segment></unit>
+    <unit id="BotNotifyFailedToast"><segment><source>{0} could not complete a task in {1}</source><target state="translated">{0} 在 {1} 无法完成任务</target></segment></unit>
+    <unit id="AccountCloudLastErrorPrefix"><segment><source>Failure reason: {0}</source><target state="translated">失败原因：{0}</target></segment></unit>
+    <unit id="AgentGuiSessionHistoryLoadMore"><segment><source>Load more</source><target state="translated">加载更多</target></segment></unit>
+    <unit id="AgentGuiSessionHistoryRetry"><segment><source>Retry</source><target state="translated">重试</target></segment></unit>
+    <unit id="OnboardingTitle"><segment><source>Get started with Octopus</source><target state="translated">开始使用 Octopus</target></segment></unit>
+    <unit id="OnboardingSubtitle"><segment><source>A few steps to your first agent session. Nothing is downloaded, installed, signed in or saved without your confirmation.</source><target state="translated">几步即可启动第一个 Agent 会话。任何下载、安装、登录或写入配置都会先征得你的确认。</target></segment></unit>
+    <unit id="OnboardingStepProject"><segment><source>Project</source><target state="translated">项目</target></segment></unit>
+    <unit id="OnboardingStepAgent"><segment><source>Agent</source><target state="translated">Agent</target></segment></unit>
+    <unit id="OnboardingStepBackend"><segment><source>Connection</source><target state="translated">连接方式</target></segment></unit>
+    <unit id="OnboardingStepLaunch"><segment><source>Start</source><target state="translated">启动</target></segment></unit>
+    <unit id="OnboardingProjectTitle"><segment><source>Choose a project folder</source><target state="translated">选择项目文件夹</target></segment></unit>
+    <unit id="OnboardingProjectBody"><segment><source>Agents work inside a folder on this computer. Octopus only remembers the folder; it does not change its files.</source><target state="translated">Agent 会在本机的一个文件夹中工作。Octopus 只记录这个文件夹，不会修改其中的文件。</target></segment></unit>
+    <unit id="OnboardingProjectAdd"><segment><source>Add a folder…</source><target state="translated">添加文件夹…</target></segment></unit>
+    <unit id="OnboardingProjectRemoteNote"><segment><source>Projects on SSH or remote hosts are not covered by this guide: their agents are detected on that host.</source><target state="translated">SSH 或远程主机上的项目不在本向导范围内，它们的 Agent 在远程主机上检测。</target></segment></unit>
+    <unit id="OnboardingAgentTitle"><segment><source>Choose an agent</source><target state="translated">选择 Agent</target></segment></unit>
+    <unit id="OnboardingAgentBody"><segment><source>Octopus runs agent CLIs that you install. To find them it only looks on PATH and runs each one with --version.</source><target state="translated">Octopus 运行你安装的 Agent CLI。检测时只会在 PATH 中查找并执行 --version。</target></segment></unit>
+    <unit id="OnboardingAgentScanning"><segment><source>Looking for agents on this computer…</source><target state="translated">正在本机查找 Agent…</target></segment></unit>
+    <unit id="OnboardingAgentInstalled"><segment><source>Found on this computer</source><target state="translated">本机已安装</target></segment></unit>
+    <unit id="OnboardingAgentNoneFound"><segment><source>No agent CLI was found on this computer. Install one below: Octopus shows the exact command and asks before running it.</source><target state="translated">本机没有找到 Agent CLI。可在下方安装一个：Octopus 会先显示完整命令，确认后才执行。</target></segment></unit>
+    <unit id="OnboardingAgentInstallable"><segment><source>Not installed</source><target state="translated">未安装</target></segment></unit>
+    <unit id="OnboardingAgentRescan"><segment><source>Scan again</source><target state="translated">重新扫描</target></segment></unit>
+    <unit id="OnboardingAgentManualHint"><segment><source>Installed one yourself in a terminal? Click “Scan again”.</source><target state="translated">已在终端中自行安装？点击“重新扫描”。</target></segment></unit>
+    <unit id="OnboardingAgentHomepage"><segment><source>Install guide</source><target state="translated">安装说明</target></segment></unit>
+    <unit id="OnboardingBackendTitle"><segment><source>How should {0} reach a model?</source><target state="translated">{0} 如何连接模型？</target></segment></unit>
+    <unit id="OnboardingBackendBody"><segment><source>Optional: you can change this later in Settings → Providers.</source><target state="translated">可选，之后可在 设置 → 模型提供方 中修改。</target></segment></unit>
+    <unit id="OnboardingBackendOwn"><segment><source>Use the agent's own sign-in</source><target state="translated">使用 Agent 自带的登录</target></segment></unit>
+    <unit id="OnboardingBackendOwnHint"><segment><source>Octopus does not sign in for you: the agent asks you to sign in (or uses your existing sign-in) when it starts.</source><target state="translated">Octopus 不会替你登录：Agent 启动时会提示你登录（或沿用你已有的登录状态）。</target></segment></unit>
+    <unit id="OnboardingBackendProviders"><segment><source>Or use an API provider</source><target state="translated">或使用 API 提供商</target></segment></unit>
+    <unit id="OnboardingBackendAdd"><segment><source>Add an API key…</source><target state="translated">添加 API Key…</target></segment></unit>
+    <unit id="OnboardingBackendManage"><segment><source>More provider options…</source><target state="translated">更多提供商选项…</target></segment></unit>
+    <unit id="OnboardingProviderSave"><segment><source>Save provider</source><target state="translated">保存提供商</target></segment></unit>
+    <unit id="OnboardingProviderSaveHint"><segment><source>The key is kept in the system keychain. Nothing is written until you click Save.</source><target state="translated">Key 保存在系统钥匙串中。点击保存前不会写入任何配置。</target></segment></unit>
+    <unit id="OnboardingProviderMissingKey"><segment><source>Enter an API key.</source><target state="translated">请输入 API Key。</target></segment></unit>
+    <unit id="OnboardingProviderMissingUrl"><segment><source>Enter the base URL.</source><target state="translated">请输入 Base URL。</target></segment></unit>
+    <unit id="OnboardingProviderSaveFailed"><segment><source>Could not save: {0}</source><target state="translated">保存失败：{0}</target></segment></unit>
+    <unit id="OnboardingLaunchTitle"><segment><source>Start your first session</source><target state="translated">启动第一个会话</target></segment></unit>
+    <unit id="OnboardingSurfaceTerminal"><segment><source>Terminal</source><target state="translated">终端</target></segment></unit>
+    <unit id="OnboardingSurfaceTerminalHint"><segment><source>The agent's own CLI in a terminal tab.</source><target state="translated">在终端标签页中运行 Agent 自己的 CLI。</target></segment></unit>
+    <unit id="OnboardingSurfaceGui"><segment><source>Chat (GUI)</source><target state="translated">图形对话（GUI）</target></segment></unit>
+    <unit id="OnboardingSurfaceGuiHint"><segment><source>A chat view driven by ACP. Some agents need an extra ACP adapter.</source><target state="translated">基于 ACP 的图形对话界面。部分 Agent 需要额外的 ACP 适配器。</target></segment></unit>
+    <unit id="OnboardingMakeDefault"><segment><source>Make {0} the default agent</source><target state="translated">将 {0} 设为默认 Agent</target></segment></unit>
+    <unit id="OnboardingProjectBackendNote"><segment><source>{0} sessions in this project will keep using {1}.</source><target state="translated">此项目之后启动 {0} 也将使用 {1}。</target></segment></unit>
+    <unit id="OnboardingLaunch"><segment><source>Start session</source><target state="translated">启动会话</target></segment></unit>
+    <unit id="OnboardingLaunchFailed"><segment><source>The session could not be started. Check the agent in Settings → Agents.</source><target state="translated">无法启动会话，请在 设置 → Agents 中检查该 Agent。</target></segment></unit>
+    <unit id="OnboardingBack"><segment><source>Back</source><target state="translated">上一步</target></segment></unit>
+    <unit id="OnboardingNext"><segment><source>Next</source><target state="translated">下一步</target></segment></unit>
+    <unit id="OnboardingLater"><segment><source>Continue later</source><target state="translated">稍后继续</target></segment></unit>
+    <unit id="OnboardingSkip"><segment><source>Skip setup</source><target state="translated">跳过设置</target></segment></unit>
+    <unit id="OnboardingOpen"><segment><source>Setup guide</source><target state="translated">设置向导</target></segment></unit>
+    <unit id="OnboardingOpenHint"><segment><source>Not sure where to start? Open the setup guide</source><target state="translated">不知道从哪里开始？打开设置向导</target></segment></unit>
   </file>
 </xliff>

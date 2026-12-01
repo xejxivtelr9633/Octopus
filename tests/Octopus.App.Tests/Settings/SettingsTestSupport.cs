@@ -21,6 +21,7 @@ internal static class SettingsTestSupport
         s.Tray = new TraySettings();
         s.Startup = new StartupSettings();
         s.WorkspaceCleanup = new WorkspaceCleanupSettings();
+        s.ShortcutOverrides = [];
     });
 
     public static AgentServices Services() => new(

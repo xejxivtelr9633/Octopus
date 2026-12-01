@@ -9,7 +9,7 @@
              x:DataType="vm:ItemRowViewModel">
     <StackPanel>
     <Grid>
-        <Button x:Name="RowButton" Classes="row" Classes.selected="{Binding IsActive}" Height="{DynamicResource OctopusItemRowHeight}"
+        <Button x:Name="RowButton" Classes="row" Classes.selected="{Binding IsActive}" Classes.waiting="{Binding IsWaiting}" Height="{DynamicResource OctopusItemRowHeight}"
                 Command="{Binding ActivateCommand}" DoubleTapped="OnDoubleTapped"
                 AutomationProperties.Name="{Binding Title}"
                 IsVisible="{Binding !IsRenaming}">
@@ -92,48 +92,32 @@
                                        FontSize="9.5" Foreground="{arc:ArcDesignTokenResource TextMuted}" VerticalAlignment="Center" />
                         </StackPanel>
                     </Border>
-                    <!-- Subagents: collapsed by default as one bot icon per subagent (up to 4, then ...); click to expand/collapse cards below. -->
+                    <!-- Subagents: de-noised compact count pill (single semantic bot icon + finished|total ratio); click to expand cards below. -->
                     <Button Classes="row" Height="18" VerticalAlignment="Center"
                             IsVisible="{Binding Subagents.HasAny, FallbackValue=False}"
                             Command="{Binding Subagents.ToggleExpandedCommand, FallbackValue={x:Null}}"
                             AutomationProperties.Name="{l:AppLangResource SubagentsToggle}"
                             arc:Tooltip.Tip="{Binding Subagents.ToggleTip, FallbackValue={x:Null}}">
-                        <Border Background="{arc:ArcDesignTokenResource Surface}"
-                                BorderBrush="{arc:ArcDesignTokenResource Border}"
+                        <Border Background="{arc:ArcDesignTokenResource SurfaceMuted}"
+                                BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
                                 BorderThickness="1"
                                 CornerRadius="{arc:ArcDesignTokenResource RadiusPill}"
                                 Padding="5,0">
-                            <StackPanel Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
-                                <ItemsControl ItemsSource="{Binding Subagents.PillIcons, FallbackValue={x:Null}}"
-                                              VerticalAlignment="Center">
-                                    <ItemsControl.ItemsPanel>
-                                        <ItemsPanelTemplate>
-                                            <StackPanel Orientation="Horizontal" Spacing="2" VerticalAlignment="Center" />
-                                        </ItemsPanelTemplate>
-                                    </ItemsControl.ItemsPanel>
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate x:DataType="vm:SubagentCardViewModel">
-                                            <Panel VerticalAlignment="Center">
-                                                <lucide:LucideIcon Kind="Bot" Size="11"
-                                                                   IsVisible="{Binding IsRunning}"
-                                                                   Foreground="{arc:ArcDesignTokenResource AccentStrong}" />
-                                                <lucide:LucideIcon Kind="Bot" Size="11"
-                                                                   IsVisible="{Binding IsDone}"
-                                                                   Foreground="{arc:ArcDesignTokenResource Success}" />
-                                                <lucide:LucideIcon Kind="Bot" Size="11"
-                                                                   IsVisible="{Binding IsFailed}"
-                                                                   Foreground="{arc:ArcDesignTokenResource Danger}" />
-                                                <lucide:LucideIcon Kind="Bot" Size="11"
-                                                                   IsVisible="{Binding IsInterrupted}"
-                                                                   Foreground="{arc:ArcDesignTokenResource TextMuted}" />
-                                            </Panel>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
-                                <lucide:LucideIcon Kind="Ellipsis" Size="11" VerticalAlignment="Center"
-                                                   IsVisible="{Binding Subagents.HasPillOverflow, FallbackValue=False}"
-                                                   Foreground="{arc:ArcDesignTokenResource TextMuted}" />
-                                <lucide:LucideIcon Kind="ChevronDown" Size="10" VerticalAlignment="Center" Margin="1,0,0,0"
+                            <StackPanel Orientation="Horizontal" Spacing="3" VerticalAlignment="Center">
+                                <Panel VerticalAlignment="Center">
+                                    <lucide:LucideIcon Kind="Bot" Size="10.5"
+                                                       IsVisible="{Binding Subagents.HasRunning, FallbackValue=False}"
+                                                       Foreground="{arc:ArcDesignTokenResource AccentStrong}" />
+                                    <lucide:LucideIcon Kind="Bot" Size="10.5"
+                                                       IsVisible="{Binding !Subagents.HasRunning, FallbackValue=False}"
+                                                       Foreground="{arc:ArcDesignTokenResource Success}" />
+                                </Panel>
+                                <TextBlock Text="{Binding Subagents.CountText, FallbackValue=''}"
+                                           FontFamily="{arc:ArcDesignTokenResource MonoFontFamily}"
+                                           FontSize="9.5" FontWeight="SemiBold"
+                                           Foreground="{arc:ArcDesignTokenResource TextSecondary}"
+                                           VerticalAlignment="Center" />
+                                <lucide:LucideIcon Kind="ChevronDown" Size="9.5" VerticalAlignment="Center"
                                                    IsVisible="{Binding Subagents.IsExpanded, FallbackValue=False}"
                                                    Foreground="{arc:ArcDesignTokenResource TextMuted}" />
                             </StackPanel>
@@ -142,15 +126,23 @@
                     <TextBlock Classes="hint" VerticalAlignment="Center"
                                IsVisible="{Binding HasModel}" Text="{Binding ModelName}" MaxWidth="80"
                                TextTrimming="CharacterEllipsis" />
-                    <!-- Working: Arc's loading ring. Waiting for the user: a yellow dot. The turn failed: a red dot. -->
-                    <arc:ArcSpinner Width="12" Height="12" VerticalAlignment="Center" IsVisible="{Binding IsWorking}"
-                                    Foreground="{arc:ArcDesignTokenResource TextMuted}" />
-                    <Ellipse Width="8" Height="8" VerticalAlignment="Center" IsVisible="{Binding IsWaiting}"
-                             Fill="{arc:ArcDesignTokenResource Warning}"
-                             arc:Tooltip.Tip="{l:AppLangResource ItemWaitingTip}" />
-                    <Ellipse Width="8" Height="8" VerticalAlignment="Center" IsVisible="{Binding HasError}"
+                    <!-- Attention-Tiered Live Calm Indicators:
+                         Tier 0: Waiting (amber pulsing halo dot) / Error (danger dot)
+                         Tier 1: Focused Active Working (calm Accent breathing halo dot)
+                         Tier 2: Background Working (smooth gliding indeterminate Accent bar)
+                         Tier 3: Done Unread (soft success dot) -->
+                    <common:CalmActivityIndicator Mode="PulseDot" Width="12" Height="12" VerticalAlignment="Center"
+                                                  IsVisible="{Binding IsFocusedWorking}" />
+                    <common:CalmActivityIndicator Mode="ShimmerBar" Width="16" Height="5" VerticalAlignment="Center"
+                                                  IsVisible="{Binding IsBackgroundWorking}"
+                                                  arc:Tooltip.Tip="{Binding BackgroundWorkingTip}" />
+                    <common:CalmActivityIndicator Mode="PulseDot" Width="12" Height="12" VerticalAlignment="Center"
+                                                  IsVisible="{Binding IsWaiting}"
+                                                  Foreground="{arc:ArcDesignTokenResource Warning}"
+                                                  arc:Tooltip.Tip="{l:AppLangResource ItemWaitingTip}" />
+                    <Ellipse Width="7" Height="7" VerticalAlignment="Center" IsVisible="{Binding HasError}"
                              Fill="{arc:ArcDesignTokenResource Danger}" />
-                    <Ellipse Width="8" Height="8" VerticalAlignment="Center" IsVisible="{Binding IsDone}"
+                    <Ellipse Width="6.5" Height="6.5" VerticalAlignment="Center" IsVisible="{Binding IsDone}"
                              Fill="{arc:ArcDesignTokenResource Success}"
                              arc:Tooltip.Tip="{l:AppLangResource ItemDoneTip}" />
                 </StackPanel>

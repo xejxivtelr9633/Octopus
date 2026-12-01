@@ -54,6 +54,13 @@ public interface IProjectService
     void UpdateTunnel(Project project, TunnelSpec tunnel);
     void RemoveTunnel(Project project, string tunnelId);
 
+    /// <summary>Adds a named Run/Test configuration to a project.</summary>
+    ProjectRunConfiguration AddRunConfiguration(Project project, ProjectRunConfiguration configuration);
+    /// <summary>Replaces an existing Run/Test configuration on a project by id.</summary>
+    void UpdateRunConfiguration(Project project, ProjectRunConfiguration configuration);
+    /// <summary>Removes a Run/Test configuration from a project by id.</summary>
+    void RemoveRunConfiguration(Project project, string configId);
+
     /// <summary>Finds one of a project's git worktree workspaces by id; null when not found or <paramref name="workspaceId"/> is null/empty.</summary>
     ProjectWorkspace? FindWorkspace(Project project, string? workspaceId);
     /// <summary>Adds a git worktree workspace to a project; returns existing when the same path is already tracked.</summary>

@@ -35,6 +35,41 @@ public static class McpAssignModes
         string.Equals(value?.Trim(), Selected, StringComparison.OrdinalIgnoreCase) ? Selected : All;
 }
 
+/// <summary>
+/// Helpers for referencing MCP credentials stored in <c>ISecretStore</c> instead of plaintext in <c>settings.json</c>.
+/// </summary>
+public static class McpSecretReference
+{
+    public const string SecretServiceName = "Octopus/mcp";
+    public const string Prefix = "octo-secret://mcp/";
+
+    public static bool IsReference(string? value) =>
+        value is not null && value.StartsWith(Prefix, StringComparison.Ordinal) && value.Length > Prefix.Length;
+
+    public static bool TryParseSecretName(string? value, out string secretName)
+    {
+        if (IsReference(value))
+        {
+            secretName = value![Prefix.Length..];
+            return true;
+        }
+        secretName = "";
+        return false;
+    }
+
+    public static string SecretNameForServerEnv(string serverId, string key) =>
+        $"server/{Uri.EscapeDataString(serverId)}/env/{Uri.EscapeDataString(key)}";
+
+    public static string SecretNameForServerHeader(string serverId, string key) =>
+        $"server/{Uri.EscapeDataString(serverId)}/header/{Uri.EscapeDataString(key)}";
+
+    public static string SecretNameForAcpEnv(string serverKey, string key) =>
+        $"acp/{Uri.EscapeDataString(serverKey)}/env/{Uri.EscapeDataString(key)}";
+
+    public static string SecretNameForAcpHeader(string serverKey, string key) =>
+        $"acp/{Uri.EscapeDataString(serverKey)}/header/{Uri.EscapeDataString(key)}";
+}
+
 /// <summary>User-managed MCP server entry persisted in <c>settings.json</c> and injected into ACP &amp; CLI agents.</summary>
 public sealed class McpServerRecord
 {

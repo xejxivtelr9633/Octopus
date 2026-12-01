@@ -1,3 +1,5 @@
+using Octopus.Platform.Unix;
+
 namespace Octopus.Platform;
 
 /// <summary>
@@ -16,7 +18,7 @@ public sealed class FixedAppPaths(string root) : IAppPaths
         Environment.GetEnvironmentVariable(Variable) is { Length: > 0 } folder ? new FixedAppPaths(folder) : null;
 
     /// <summary>Created on first access.</summary>
-    public string DataDirectory => Directory.CreateDirectory(_root).FullName;
+    public string DataDirectory => UnixFile.EnsurePrivateDirectory(_root);
 
     public string CacheDirectory => Directory.CreateDirectory(Path.Combine(_root, "cache")).FullName;
 }

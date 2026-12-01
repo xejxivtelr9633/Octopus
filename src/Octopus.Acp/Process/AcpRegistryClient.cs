@@ -19,6 +19,11 @@ public sealed class AcpRegistryClient(IAppPaths paths, HttpClient? http = null)
     private DateTimeOffset _fetchedAt;
     private Dictionary<string, AcpRegistryAgent> _agents = new(StringComparer.OrdinalIgnoreCase);
 
+    public bool LastFetchFailed { get; private set; }
+    public string? LastError { get; private set; }
+    public bool IsUsingCachedFallback { get; private set; }
+    public DateTimeOffset? LastFetchedAt => _fetchedAt == default ? null : _fetchedAt;
+
     public async Task<AcpRegistryAgent?> FindAsync(string registryId, CancellationToken cancellationToken = default)
     {
         await EnsureLoadedAsync(cancellationToken).ConfigureAwait(false);
@@ -28,6 +33,13 @@ public sealed class AcpRegistryClient(IAppPaths paths, HttpClient? http = null)
     public async Task<IReadOnlyList<AcpRegistryAgent>> ListAsync(CancellationToken cancellationToken = default)
     {
         await EnsureLoadedAsync(cancellationToken).ConfigureAwait(false);
+        return _agents.Values.ToList();
+    }
+
+    /// <summary>Forces a fresh fetch of the ACP Registry, falling back to cached entries when offline/unavailable.</summary>
+    public async Task<IReadOnlyList<AcpRegistryAgent>> RefreshAsync(CancellationToken cancellationToken = default)
+    {
+        await EnsureLoadedAsync(cancellationToken, forceRefresh: true).ConfigureAwait(false);
         return _agents.Values.ToList();
     }
 
@@ -47,16 +59,16 @@ public sealed class AcpRegistryClient(IAppPaths paths, HttpClient? http = null)
         return os is not null && cpu is not null ? $"{os}-{cpu}" : null;
     }
 
-    private async Task EnsureLoadedAsync(CancellationToken cancellationToken)
+    private async Task EnsureLoadedAsync(CancellationToken cancellationToken, bool forceRefresh = false)
     {
-        if (_agents.Count > 0 && DateTimeOffset.UtcNow - _fetchedAt < RefreshInterval)
+        if (!forceRefresh && _agents.Count > 0 && DateTimeOffset.UtcNow - _fetchedAt < RefreshInterval)
         {
             return;
         }
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_agents.Count > 0 && DateTimeOffset.UtcNow - _fetchedAt < RefreshInterval) return;
+            if (!forceRefresh && _agents.Count > 0 && DateTimeOffset.UtcNow - _fetchedAt < RefreshInterval) return;
 
             var cachePath = Path.Combine(paths.CacheDirectory, "acp-registry.json");
             try
@@ -69,6 +81,9 @@ public sealed class AcpRegistryClient(IAppPaths paths, HttpClient? http = null)
                         .Where(a => !string.IsNullOrWhiteSpace(a.Id))
                         .ToDictionary(a => a.Id, StringComparer.OrdinalIgnoreCase);
                     _fetchedAt = DateTimeOffset.UtcNow;
+                    LastFetchFailed = false;
+                    LastError = null;
+                    IsUsingCachedFallback = false;
                     try
                     {
                         Directory.CreateDirectory(paths.CacheDirectory);
@@ -77,10 +92,27 @@ public sealed class AcpRegistryClient(IAppPaths paths, HttpClient? http = null)
                     catch { /* Cache write is best-effort. */ }
                     return;
                 }
+                if (doc is not null)
+                {
+                    _agents = new Dictionary<string, AcpRegistryAgent>(StringComparer.OrdinalIgnoreCase);
+                    _fetchedAt = DateTimeOffset.UtcNow;
+                    LastFetchFailed = false;
+                    LastError = null;
+                    IsUsingCachedFallback = false;
+                    return;
+                }
+                LastFetchFailed = true;
+                LastError = "ACP Registry returned an empty or invalid response.";
             }
-            catch
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 // Fall back to disk cache when offline.
+                LastFetchFailed = true;
+                LastError = ex.Message;
             }
 
             if (_agents.Count == 0 && File.Exists(cachePath))
@@ -95,10 +127,14 @@ public sealed class AcpRegistryClient(IAppPaths paths, HttpClient? http = null)
                             .Where(a => !string.IsNullOrWhiteSpace(a.Id))
                             .ToDictionary(a => a.Id, StringComparer.OrdinalIgnoreCase);
                         _fetchedAt = DateTimeOffset.UtcNow;
+                        IsUsingCachedFallback = true;
+                        return;
                     }
                 }
                 catch { /* Ignore corrupt cache. */ }
             }
+
+            IsUsingCachedFallback = _agents.Count > 0;
         }
         finally
         {

@@ -15,6 +15,9 @@
         <ProjectReference Include="../../src/Octopus.App/Octopus.App.csproj" />
     </ItemGroup>
     <ItemGroup>
+        <None Update="Fixtures/floating-circle.json" CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+    <ItemGroup>
         <!-- The stand-in relay of the remote library's tests, for the app's own tests of the relay. -->
         <Compile Include="../Octopus.Remote.Tests/FakeRelay.cs" Link="FakeRelay.cs" />
     </ItemGroup>

@@ -3,6 +3,7 @@
              xmlns:arc="https://github.com/AIDotNet/TKCode.Arc"
              xmlns:lucide="https://github.com/AIDotNet/TKCode.Arc/lucide"
              xmlns:l="using:Octopus.App.Localization"
+             xmlns:common="using:Octopus.App.Common"
              xmlns:vm="using:Octopus.App.Sidebar"
              x:Class="Octopus.App.Sidebar.SubagentListView"
              x:DataType="vm:SubagentListViewModel">
@@ -18,9 +19,8 @@
                     <StackPanel Spacing="1">
                         <Grid ColumnDefinitions="Auto,Auto,*">
                             <Panel Width="12" Height="12" Margin="0,0,7,0" VerticalAlignment="Center">
-                                <arc:ArcSpinner Width="10" Height="10" IsVisible="{Binding IsRunning}"
-                                                HorizontalAlignment="Center" VerticalAlignment="Center"
-                                                Foreground="{arc:ArcDesignTokenResource TextMuted}" />
+                                <common:CalmActivityIndicator Mode="PulseDot" Width="11" Height="11" IsVisible="{Binding IsRunning}"
+                                                              HorizontalAlignment="Center" VerticalAlignment="Center" />
                                 <lucide:LucideIcon Kind="Check" Size="12" IsVisible="{Binding IsDone}"
                                                    Foreground="{arc:ArcDesignTokenResource Success}" />
                                 <lucide:LucideIcon Kind="X" Size="12" IsVisible="{Binding IsFailed}"

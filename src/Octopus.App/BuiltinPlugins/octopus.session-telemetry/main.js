@@ -178,10 +178,10 @@ function renderTelemetryPopover() {
   const rows = [
     ui.row({ gap: 2, align: 'center' }, [
       ui.text(t('会话性能遥测', 'Session Telemetry'), { variant: 'heading', grow: 1 }),
-      ui.badge({
-        text: s.isStreaming ? t('生成中', 'Streaming') : t(`${s.turnCount} 轮`, `${s.turnCount} turns`),
-        color: s.isStreaming ? 'accent' : 'default',
-      }),
+      ui.badge(
+        s.isStreaming ? t('生成中', 'Streaming') : t(`${s.turnCount} 轮`, `${s.turnCount} turns`),
+        { color: s.isStreaming ? 'accent' : 'default' }
+      ),
     ]),
     ui.text(s.modelId ? `${s.agentName} · ${s.modelId}` : s.agentName, { variant: 'caption', color: 'muted' }),
     ui.divider(),

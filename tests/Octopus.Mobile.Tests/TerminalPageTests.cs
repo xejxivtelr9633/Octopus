@@ -39,9 +39,16 @@ public class TerminalPageTests
         Assert.True(grid.Columns is > 20 and < 100);
         Assert.Equal($"{grid.Columns}×{grid.Rows} · 已适应手机", terminal.SizeText);
 
+        // A smaller viewport (for example, the keyboard opening) must resize the fitted session too.
+        phone.Window.Height -= 100;
+        Assert.True(Phone.Until(() => phone.Top<TerminalPage>().GridSize is { } smaller
+            && smaller.Rows < grid.Rows && (session.Columns, session.Rows) == smaller),
+            $"Fitted session is {session.Columns}×{session.Rows}, viewport is {phone.Top<TerminalPage>().GridSize}.");
+
         terminal.ReleaseCommand.Execute(null);
         Assert.Equal(TerminalInputMode.Viewing, terminal.Mode);
         Assert.Equal("MacBook Pro", session.SizeOwner);
+        Assert.Equal((132, 40), (session.Columns, session.Rows));
     }
 
     [AvaloniaFact]

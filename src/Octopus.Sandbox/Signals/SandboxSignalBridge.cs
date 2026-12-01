@@ -211,68 +211,89 @@ public sealed class SandboxSignalBridge : IDisposable
 
     private static async Task<ParsedHttpRequest?> ReadHttpPostAsync(Stream stream, CancellationToken ct)
     {
-        var headerBytes = new List<byte>(512);
-        var one = new byte[1];
-        while (headerBytes.Count < 16_384)
+        const int maxHeaderBytes = 16_384;
+        var rented = System.Buffers.ArrayPool<byte>.Shared.Rent(4096);
+        try
         {
-            var n = await stream.ReadAsync(one.AsMemory(0, 1), ct).ConfigureAwait(false);
-            if (n == 0) return null;
-            headerBytes.Add(one[0]);
-            var c = headerBytes.Count;
-            if (c >= 4
-                && headerBytes[c - 4] == (byte)'\r'
-                && headerBytes[c - 3] == (byte)'\n'
-                && headerBytes[c - 2] == (byte)'\r'
-                && headerBytes[c - 1] == (byte)'\n')
+            var buf = new byte[Math.Min(4096, maxHeaderBytes)];
+            var total = 0;
+            var headerEnd = -1;
+
+            while (total < maxHeaderBytes)
             {
-                break;
+                var n = await stream.ReadAsync(rented.AsMemory(0, Math.Min(rented.Length, maxHeaderBytes - total)), ct).ConfigureAwait(false);
+                if (n == 0) return null;
+                if (total + n > buf.Length)
+                {
+                    Array.Resize(ref buf, Math.Min(maxHeaderBytes, Math.Max(buf.Length * 2, total + n)));
+                }
+                Buffer.BlockCopy(rented, 0, buf, total, n);
+                var searchFrom = Math.Max(0, total - 3);
+                total += n;
+                var idx = buf.AsSpan(searchFrom, total - searchFrom).IndexOf("\r\n\r\n"u8);
+                if (idx >= 0)
+                {
+                    headerEnd = searchFrom + idx + 4;
+                    break;
+                }
             }
-        }
 
-        var headerText = Encoding.ASCII.GetString(headerBytes.ToArray());
-        var lines = headerText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
-        if (lines.Length == 0) return null;
+            if (headerEnd < 0) return null;
 
-        var requestParts = lines[0].Split(' ', 3);
-        if (requestParts.Length < 2) return null;
+            var headerText = Encoding.ASCII.GetString(buf, 0, headerEnd);
+            var lines = headerText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+            if (lines.Length == 0) return null;
 
-        var method = requestParts[0];
-        var path = requestParts[1];
-        string? token = null;
-        var contentLength = 0;
+            var requestParts = lines[0].Split(' ', 3);
+            if (requestParts.Length < 2) return null;
 
-        for (var i = 1; i < lines.Length; i++)
-        {
-            var colon = lines[i].IndexOf(':');
-            if (colon <= 0) continue;
-            var name = lines[i][..colon].Trim();
-            var val = lines[i][(colon + 1)..].Trim();
-            if (name.Equals(TokenHeader, StringComparison.OrdinalIgnoreCase))
+            var method = requestParts[0];
+            var path = requestParts[1];
+            string? token = null;
+            var contentLength = 0;
+
+            for (var i = 1; i < lines.Length; i++)
             {
-                token = val;
+                var colon = lines[i].IndexOf(':');
+                if (colon <= 0) continue;
+                var name = lines[i].AsSpan(0, colon).Trim();
+                var val = lines[i].AsSpan(colon + 1).Trim();
+                if (name.Equals(TokenHeader, StringComparison.OrdinalIgnoreCase))
+                {
+                    token = val.ToString();
+                }
+                else if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
+                    && int.TryParse(val, out var parsedLen))
+                {
+                    contentLength = parsedLen;
+                }
             }
-            else if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
-                && int.TryParse(val, out var parsedLen))
+
+            if (contentLength is < 0 or > MaxBodyBytes)
             {
-                contentLength = parsedLen;
+                return null;
             }
-        }
 
-        if (contentLength is < 0 or > MaxBodyBytes)
+            var body = new byte[contentLength];
+            var bufferedBody = Math.Min(total - headerEnd, contentLength);
+            if (bufferedBody > 0)
+            {
+                Buffer.BlockCopy(buf, headerEnd, body, 0, bufferedBody);
+            }
+            var read = bufferedBody;
+            while (read < contentLength)
+            {
+                var n = await stream.ReadAsync(body.AsMemory(read, contentLength - read), ct).ConfigureAwait(false);
+                if (n == 0) return null;
+                read += n;
+            }
+
+            return new ParsedHttpRequest(method, path, token, body);
+        }
+        finally
         {
-            return null;
+            System.Buffers.ArrayPool<byte>.Shared.Return(rented);
         }
-
-        var body = new byte[contentLength];
-        var read = 0;
-        while (read < contentLength)
-        {
-            var n = await stream.ReadAsync(body.AsMemory(read, contentLength - read), ct).ConfigureAwait(false);
-            if (n == 0) return null;
-            read += n;
-        }
-
-        return new ParsedHttpRequest(method, path, token, body);
     }
 
     private static async Task WriteResponseAsync(Stream stream, int code, string reason, CancellationToken ct)

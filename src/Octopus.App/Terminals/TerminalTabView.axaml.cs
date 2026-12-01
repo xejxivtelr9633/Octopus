@@ -165,6 +165,7 @@ public partial class TerminalTabView : UserControl, ITabContent
 
     private void OnStartFailed(object? sender, Exception ex)
     {
+        Services.StartupTrace.LogException("terminal:start-failed", ex);
         if (Model is { } failed)
         {
             AppHost.Get<Activity.IItemActivityService>().ReportExit(failed.Item.Id);
@@ -188,6 +189,7 @@ public partial class TerminalTabView : UserControl, ITabContent
     private void OnLinkExited(object? sender, TerminalLinkExitedEventArgs e)
     {
         var code = e.ExitCode;
+        Services.CrashBreadcrumbs.Record("terminal:exit", $"code={code?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "null"} current={e.IsCurrentLink}");
         var reason = code is { } exitCode
             ? $"Terminal session exited unexpectedly (code {exitCode})."
             : "Terminal session exited unexpectedly.";

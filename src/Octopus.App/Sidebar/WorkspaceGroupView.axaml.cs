@@ -3,6 +3,7 @@ using Avalonia.Interactivity;
 using Octopus.App.Common;
 using Octopus.App.Launcher;
 using Octopus.App.Localization;
+using Octopus.App.RunConfigs;
 using TKCode.Arc;
 using TKCode.Arc.Icons.Lucide;
 
@@ -23,6 +24,9 @@ public partial class WorkspaceGroupView : UserControl
         var entries = new List<MenuFactory.Entry>
         {
             new(AppLangResources.Get(AppLangResourceKind.WorkspaceRevealFolder), _model.RevealCommand, Glyph: ArcIcons.Folder),
+            new(RunConfigText.Get("运行 / 测试配置…", "Run / Test Configurations…"),
+                new CommunityToolkit.Mvvm.Input.RelayCommand(() => RunConfigsRequest.Raise(HeaderButton, _model.WorkspaceId)),
+                Glyph: Lucide.Geometry(LucideIconKind.Play)),
         };
         if (_model.HasTaskUrl)
         {

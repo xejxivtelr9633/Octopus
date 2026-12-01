@@ -174,6 +174,32 @@ public sealed class AppProjectContext : IPluginProjectContext
 
     private void Refresh(ProjectChangeKind kind)
     {
+        if (kind == ProjectChangeKind.CurrentProject && _snapshot.All.Count > 0)
+        {
+            var nextProject = _projects.Current;
+            PluginProjectInfo? nextCurrent = null;
+            if (nextProject is not null)
+            {
+                foreach (var existing in _snapshot.All)
+                {
+                    if (string.Equals(existing.Id, nextProject.Id, StringComparison.Ordinal))
+                    {
+                        nextCurrent = existing;
+                        break;
+                    }
+                }
+                nextCurrent ??= Info(nextProject);
+            }
+            var changed = nextCurrent?.Id != _snapshot.Current?.Id;
+            _snapshot = _snapshot with { Current = nextCurrent };
+            if (changed)
+            {
+                CurrentChanged?.Invoke(this, EventArgs.Empty);
+                ProjectsChanged?.Invoke(this, EventArgs.Empty);
+            }
+            return;
+        }
+
         var all = _projects.Projects.Select(Info).ToList();
         var current = _projects.Current is { } p ? Info(p) : null;
         var currentChanged = current?.Id != _snapshot.Current?.Id;

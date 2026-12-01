@@ -25,8 +25,11 @@ public static class CrashLog
     private static readonly Lock Gate = new();
     private static int s_installed;
     private static int s_dispatcherAttached;
+    private static int s_wroteTerminatingCrash;
     private static string? s_directory;
     private static Exception? s_lastCrashException;
+
+    internal static bool HasWrittenTerminatingCrash => Volatile.Read(ref s_wroteTerminatingCrash) != 0;
 
     private static string AppVersion { get; } =
         typeof(CrashLog).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
@@ -62,6 +65,15 @@ public static class CrashLog
         s_directory = directory ?? ResolveLogDirectory();
         AppDomain.CurrentDomain.UnhandledException += OnAppDomainUnhandledException;
         TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+
+        if (directory is null && OperatingSystem.IsWindows())
+        {
+            var nativeStatus = WindowsNativeCrashLog.Install(s_directory, StartupTrace.Path, AppVersion);
+            if (!string.IsNullOrEmpty(nativeStatus))
+            {
+                StartupTrace.Log("crashlog:windows-native", nativeStatus);
+            }
+        }
     }
 
     /// <summary>
@@ -108,6 +120,10 @@ public static class CrashLog
                 if (exception is not null)
                 {
                     s_lastCrashException = exception;
+                }
+                if (isTerminating)
+                {
+                    Volatile.Write(ref s_wroteTerminatingCrash, 1);
                 }
 
                 PruneOldCrashFiles(targetDir);
@@ -156,7 +172,9 @@ public static class CrashLog
         lock (Gate)
         {
             s_lastCrashException = null;
-            RecoveredAt.Clear();
+            Volatile.Write(ref s_wroteTerminatingCrash, 0);
+            RecoveredLoggedAt.Clear();
+            s_recoveredSuppressed = 0;
         }
     }
 
@@ -165,43 +183,68 @@ public static class CrashLog
 
     private static void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
-        // An exception that escapes a UI-thread callback (a click handler, a binding, a posted job) is not a reason to
-        // take the whole app down: on macOS Avalonia rethrows it after unwinding AppKit's run loop and the process ends
-        // in abort(). Record it and keep running, unless the exception means the process state can no longer be trusted
-        // or the same failure keeps repeating (a handler that throws on every frame would leave a frozen window).
-        var recover = !e.Handled && ShouldRecover(e.Exception, Environment.TickCount64);
-        WriteCrash(recover ? "Dispatcher.UIThread (recovered)" : "Dispatcher.UIThread", e.Exception, isTerminating: !e.Handled && !recover);
-        if (recover)
+        // An exception that escapes a UI-thread callback (a click handler, a binding, a layout pass, a posted job) is not
+        // a reason to take the whole app down: on macOS Avalonia rethrows it after unwinding AppKit's run loop and the
+        // process ends in abort(), and on Windows the process simply exits, losing the user's terminals and unsaved work.
+        // Record it and keep running unless the exception means the process state can no longer be trusted. A failure
+        // that repeats (a handler that throws on every layout pass) is still survived; only its logging is throttled.
+        if (e.Handled)
         {
-            e.Handled = true;
+            WriteCrash("Dispatcher.UIThread", e.Exception, isTerminating: false);
+            return;
+        }
+        if (!ShouldRecover(e.Exception))
+        {
+            WriteCrash("Dispatcher.UIThread", e.Exception, isTerminating: true);
+            return;
+        }
+
+        e.Handled = true;
+        if (TryTakeRecoveredLogSlot(Environment.TickCount64, out var suppressed))
+        {
+            var source = suppressed > 0
+                ? $"Dispatcher.UIThread (recovered; {suppressed} more suppressed before this)"
+                : "Dispatcher.UIThread (recovered)";
+            WriteCrash(source, e.Exception, isTerminating: false);
             StartupTrace.LogException("dispatcher:recovered", e.Exception);
         }
     }
 
-    private const int RecoverBurstLimit = 20;
-    private const long RecoverBurstWindowMs = 10_000;
-    private static readonly Queue<long> RecoveredAt = new();
+    private const int RecoverLogBurstLimit = 20;
+    private const long RecoverLogBurstWindowMs = 10_000;
+    private static readonly Queue<long> RecoveredLoggedAt = new();
+    private static int s_recoveredSuppressed;
 
     /// <summary>
-    /// Whether a UI-thread exception may be swallowed: not when it signals a corrupted process (out of memory, bad
-    /// native memory access, broken code), and not past <see cref="RecoverBurstLimit"/> within
-    /// <see cref="RecoverBurstWindowMs"/>, where the app is stuck in a loop of failures and ending it is the lesser harm.
+    /// Whether a UI-thread exception may be swallowed: everything except an exception that signals a corrupted process
+    /// (out of memory, bad native memory access, broken code), where continuing could do more harm than ending.
     /// </summary>
-    internal static bool ShouldRecover(Exception exception, long nowMs)
-    {
-        if (exception is OutOfMemoryException or AccessViolationException or InvalidProgramException or BadImageFormatException)
-        {
-            return false;
-        }
+    internal static bool ShouldRecover(Exception exception) =>
+        exception is not (OutOfMemoryException or AccessViolationException or InvalidProgramException or BadImageFormatException);
 
+    /// <summary>
+    /// Whether a recovered exception gets its own crash file: at most <see cref="RecoverLogBurstLimit"/> within
+    /// <see cref="RecoverLogBurstWindowMs"/>, so a failure repeating on every frame neither floods the disk nor prunes
+    /// the older crash files (<see cref="MaxCrashFiles"/>) that may hold the original cause. <paramref name="suppressed"/>
+    /// is how many were skipped since the last one written.
+    /// </summary>
+    internal static bool TryTakeRecoveredLogSlot(long nowMs, out int suppressed)
+    {
         lock (Gate)
         {
-            while (RecoveredAt.Count > 0 && nowMs - RecoveredAt.Peek() > RecoverBurstWindowMs)
+            while (RecoveredLoggedAt.Count > 0 && nowMs - RecoveredLoggedAt.Peek() > RecoverLogBurstWindowMs)
             {
-                RecoveredAt.Dequeue();
+                RecoveredLoggedAt.Dequeue();
             }
-            if (RecoveredAt.Count >= RecoverBurstLimit) return false;
-            RecoveredAt.Enqueue(nowMs);
+            if (RecoveredLoggedAt.Count >= RecoverLogBurstLimit)
+            {
+                s_recoveredSuppressed++;
+                suppressed = 0;
+                return false;
+            }
+            RecoveredLoggedAt.Enqueue(nowMs);
+            suppressed = s_recoveredSuppressed;
+            s_recoveredSuppressed = 0;
             return true;
         }
     }
@@ -262,6 +305,10 @@ public static class CrashLog
         {
             sb.Append("ExceptionObject: ").AppendLine(exceptionObject?.ToString() ?? "<null>");
         }
+
+        sb.AppendLine();
+        sb.AppendLine("Recent Breadcrumbs:");
+        sb.AppendLine(CrashBreadcrumbs.FormatRecent());
 
         return sb.ToString();
     }

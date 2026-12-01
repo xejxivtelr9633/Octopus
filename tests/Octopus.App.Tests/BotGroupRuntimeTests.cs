@@ -673,6 +673,41 @@ public sealed class BotGroupRuntimeTests : IDisposable
     }
 
     [Fact]
+    public async Task RemoteMemberActivityAndFilesNeverUseTheLocalTabWithTheSameChatId()
+    {
+        var remote = new RecordingRemoteRuntime();
+        using var harness = CreateHarness(remote);
+        var local = harness.CreateBot("Local");
+        var peer = new BotGroupMemberReference { HostId = "peer", BotId = local.Id, BotName = "Remote" };
+        var group = harness.Groups.CreateGroup(new CreateBotGroupRequest("Mixed", [local.Id, peer.MemberId], Members: [peer]));
+        var localChat = group.Members.Single(m => m.BotId == local.Id).ChatId;
+        group.Members.Single(m => m.BotId == peer.MemberId).ChatId = localChat;
+
+        var localTabLookups = 0;
+        using var groups = new BotGroupService(harness.GroupStore, harness.Bots, () => { localTabLookups++; return null; }, remote);
+        await groups.SendMessageAsync(group.Id, group.Revision, "@Remote check", cancellationToken: TestContext.Current.CancellationToken);
+        var delivery = Assert.Single(remote.Deliveries);
+        delivery.Callbacks.ApprovalChanged(new BotGroupRemoteApproval("remote-approval", "Confirm", null, null, [], _ => true));
+
+        var activity = Assert.IsType<BotGroupMemberLiveActivity>(groups.GetMemberLiveActivity(group.Id, null, peer.MemberId));
+        Assert.Equal(localChat, activity.ChatId);
+        Assert.True(activity.IsRunning);
+        Assert.True(activity.HasPendingApproval);
+        Assert.Empty(groups.GetMemberTraceSteps(group.Id, null, peer.MemberId));
+        await delivery.Callbacks.Settled("Finished", false, null);
+        Assert.Equal(0, localTabLookups);
+
+        var localActivity = Assert.IsType<BotGroupMemberLiveActivity>(groups.GetMemberLiveActivity(group.Id, null, local.Id));
+        Assert.False(localActivity.IsRunning);
+        Assert.False(localActivity.HasPendingApproval);
+        Assert.Equal(1, localTabLookups);
+        Assert.Empty(groups.GetMemberTraceSteps(group.Id, null, local.Id));
+        Assert.Equal(2, localTabLookups);
+        Assert.Empty(groups.GetImpactedFiles(group.Id));
+        Assert.Equal(3, localTabLookups);
+    }
+
+    [Fact]
     public async Task RemoteMemberWithoutAnExecutionAdapterFailsOnTheOwnerWithoutOpeningALocalSession()
     {
         using var harness = CreateHarness();

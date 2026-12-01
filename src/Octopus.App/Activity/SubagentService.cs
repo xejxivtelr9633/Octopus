@@ -45,7 +45,11 @@ public sealed class SubagentService : ISubagentService, IDisposable
     public SubagentService(IProjectService projects, ISignalHub? signals = null)
     {
         _projects = projects;
-        _subscription = signals?.Subscribe(null, null, signal => UiContext.Run(() => OnSignal(signal)));
+        _subscription = signals?.Subscribe(null, null, signal =>
+        {
+            if (signal.ItemId.Length == 0 || signal.Channel.StartsWith("probe:", StringComparison.Ordinal)) return;
+            UiContext.Run(() => OnSignal(signal));
+        });
         _projects.Changed += OnProjectsChanged;
     }
 

@@ -1,0 +1,453 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:arc="https://github.com/AIDotNet/TKCode.Arc"
+             xmlns:l="using:Octopus.App.Localization"
+             xmlns:lucide="https://github.com/AIDotNet/TKCode.Arc/lucide"
+             xmlns:common="using:Octopus.App.Common"
+             xmlns:vm="using:Octopus.App.Onboarding"
+             x:Class="Octopus.App.Onboarding.OnboardingView"
+             x:DataType="vm:OnboardingViewModel"
+             IsVisible="{Binding IsOpen}">
+    <UserControl.Styles>
+        <!-- One choice in a list (a project, an agent, a provider, a surface): bordered, accent when chosen. -->
+        <Style Selector="Button.choice">
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource Surface}" />
+            <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource BorderSubtle}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="12,9" />
+            <Setter Property="HorizontalAlignment" Value="Stretch" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Border Name="PART_Choice"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="{arc:ArcDesignTokenResource RadiusControl}"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter Content="{TemplateBinding Content}"
+                                          HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+            <Style Selector="^:pointerover /template/ Border#PART_Choice">
+                <Setter Property="Background" Value="{arc:ArcDesignTokenResource SurfaceMuted}" />
+                <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Border}" />
+            </Style>
+            <Style Selector="^.selected /template/ Border#PART_Choice">
+                <Setter Property="Background" Value="{arc:ArcDesignTokenResource AccentSubtle}" />
+                <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Accent}" />
+            </Style>
+        </Style>
+        <Style Selector="lucide|LucideIcon.check">
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource AccentStrong}" />
+        </Style>
+        <Style Selector="Border.step-dot">
+            <Setter Property="Width" Value="20" />
+            <Setter Property="Height" Value="20" />
+            <Setter Property="CornerRadius" Value="10" />
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource SurfaceMuted}" />
+        </Style>
+        <Style Selector="Border.step-dot.current">
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource Accent}" />
+        </Style>
+        <Style Selector="Border.step-dot.done">
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource AccentSubtle}" />
+        </Style>
+        <Style Selector="TextBlock.step-num">
+            <Setter Property="FontSize" Value="11" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextSecondary}" />
+        </Style>
+        <Style Selector="TextBlock.step-num.current">
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource AccentForeground}" />
+        </Style>
+        <Style Selector="TextBlock.step-title">
+            <Setter Property="FontSize" Value="{arc:ArcDesignTokenResource TypeSM}" />
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextSecondary}" />
+        </Style>
+        <Style Selector="TextBlock.step-title.current">
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
+        </Style>
+        <Style Selector="TextBlock.section">
+            <Setter Property="FontSize" Value="{arc:ArcDesignTokenResource TypeXS}" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextMuted}" />
+        </Style>
+    </UserControl.Styles>
+
+    <!-- Covers the workspace only (the sidebar stays usable): a suggestion, not a gate. -->
+    <Panel Background="{DynamicResource OctopusThemeWorkspaceBackground}">
+        <Border HorizontalAlignment="Center" VerticalAlignment="Center" Margin="24"
+                Width="600" MaxHeight="680"
+                Background="{arc:ArcDesignTokenResource Background}"
+                BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1"
+                CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}"
+                BoxShadow="0 10 32 0 #1F000000">
+            <Grid RowDefinitions="Auto,Auto,*,Auto">
+                <!-- Header -->
+                <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12" Margin="22,20,14,0">
+                    <Image Width="36" Height="36" VerticalAlignment="Top"
+                           RenderOptions.BitmapInterpolationMode="HighQuality"
+                           Source="avares://Octopus/Assets/Icon/logo.png" />
+                    <StackPanel Grid.Column="1" Spacing="3">
+                        <TextBlock Classes="body" FontWeight="SemiBold" FontSize="{arc:ArcDesignTokenResource TypeLG}"
+                                   Text="{l:AppLangResource OnboardingTitle}" />
+                        <TextBlock Classes="hint" TextWrapping="Wrap" Text="{l:AppLangResource OnboardingSubtitle}" />
+                    </StackPanel>
+                    <Button Grid.Column="2" Classes="row plain" Width="28" Height="28" VerticalAlignment="Top"
+                            Command="{Binding LaterCommand}"
+                            ToolTip.Tip="{l:AppLangResource OnboardingLater}"
+                            AutomationProperties.Name="{l:AppLangResource OnboardingLater}">
+                        <lucide:LucideIcon Kind="X" Size="14" HorizontalAlignment="Center" />
+                    </Button>
+                </Grid>
+
+                <!-- Step bar -->
+                <ItemsControl Grid.Row="1" Margin="22,16,22,4" ItemsSource="{Binding Steps}">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <UniformGrid Rows="1" />
+                        </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="vm:OnboardingStepChip">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <Border Classes="step-dot" Classes.current="{Binding IsCurrent}" Classes.done="{Binding IsDone}">
+                                    <Panel>
+                                        <TextBlock Classes="step-num" Classes.current="{Binding IsCurrent}"
+                                                   IsVisible="{Binding !IsDone}"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                   Text="{Binding Number}" />
+                                        <lucide:LucideIcon Classes="check" IsVisible="{Binding IsDone}" Kind="Check" Size="12"
+                                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Panel>
+                                </Border>
+                                <TextBlock Classes="step-title" Classes.current="{Binding IsCurrent}" VerticalAlignment="Center"
+                                           Text="{Binding Title}" />
+                            </StackPanel>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <!-- Body -->
+                <arc:ScrollArea Grid.Row="2" Margin="0,8,0,0">
+                    <Panel Margin="22,4,22,8">
+                        <!-- 1. Project -->
+                        <StackPanel IsVisible="{Binding IsProjectStep}" Spacing="10">
+                            <TextBlock Classes="body" FontWeight="SemiBold" Text="{l:AppLangResource OnboardingProjectTitle}" />
+                            <TextBlock Classes="hint" TextWrapping="Wrap" Text="{l:AppLangResource OnboardingProjectBody}" />
+                            <ItemsControl ItemsSource="{Binding Projects}" IsVisible="{Binding HasProjects}">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <StackPanel Spacing="6" />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="vm:OnboardingProjectOption">
+                                        <Button Classes="choice" Classes.selected="{Binding IsSelected}" Command="{Binding SelectCommand}"
+                                                AutomationProperties.Name="{Binding Name}">
+                                            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+                                                <lucide:LucideIcon Kind="FolderGit2" Size="16" VerticalAlignment="Center" />
+                                                <StackPanel Grid.Column="1" Spacing="1">
+                                                    <TextBlock Classes="body" Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock Classes="hint" Text="{Binding Path}" TextTrimming="CharacterEllipsis" />
+                                                </StackPanel>
+                                                <lucide:LucideIcon Grid.Column="2" Classes="check" Kind="Check" Size="16"
+                                                                   VerticalAlignment="Center" IsVisible="{Binding IsSelected}" />
+                                            </Grid>
+                                        </Button>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <arc:Button HorizontalAlignment="Left" Variant="Secondary" Command="{Binding AddProjectCommand}">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <lucide:LucideIcon Kind="FolderPlus" Size="14" />
+                                    <TextBlock VerticalAlignment="Center" Text="{l:AppLangResource OnboardingProjectAdd}" />
+                                </StackPanel>
+                            </arc:Button>
+                            <TextBlock Classes="hint" TextWrapping="Wrap" IsVisible="{Binding ShowRemoteProjectNote}"
+                                       Foreground="{arc:ArcDesignTokenResource Warning}"
+                                       Text="{l:AppLangResource OnboardingProjectRemoteNote}" />
+                        </StackPanel>
+
+                        <!-- 2. Agent -->
+                        <StackPanel IsVisible="{Binding IsAgentStep}" Spacing="10">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <TextBlock Classes="body" FontWeight="SemiBold" VerticalAlignment="Center"
+                                           Text="{l:AppLangResource OnboardingAgentTitle}" />
+                                <arc:Button Grid.Column="1" Variant="Ghost" Size="Small" Command="{Binding RescanCommand}"
+                                            IsEnabled="{Binding !IsScanning}">
+                                    <StackPanel Orientation="Horizontal" Spacing="5">
+                                        <lucide:LucideIcon Kind="RefreshCw" Size="13" />
+                                        <TextBlock VerticalAlignment="Center" Text="{l:AppLangResource OnboardingAgentRescan}" />
+                                    </StackPanel>
+                                </arc:Button>
+                            </Grid>
+                            <TextBlock Classes="hint" TextWrapping="Wrap" Text="{l:AppLangResource OnboardingAgentBody}" />
+                            <TextBlock Classes="hint" IsVisible="{Binding IsScanning}" Text="{l:AppLangResource OnboardingAgentScanning}" />
+
+                            <StackPanel Spacing="6" IsVisible="{Binding HasInstalledAgents}">
+                                <TextBlock Classes="section" Text="{l:AppLangResource OnboardingAgentInstalled}" />
+                                <ItemsControl ItemsSource="{Binding InstalledAgents}">
+                                    <ItemsControl.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <StackPanel Spacing="6" />
+                                        </ItemsPanelTemplate>
+                                    </ItemsControl.ItemsPanel>
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:OnboardingAgentOption">
+                                            <Button Classes="choice" Classes.selected="{Binding IsSelected}" Command="{Binding SelectCommand}"
+                                                    AutomationProperties.Name="{Binding Name}">
+                                                <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10">
+                                                    <common:AgentIcon AgentId="{Binding Id}" AgentName="{Binding Name}" Size="18" VerticalAlignment="Center" />
+                                                    <StackPanel Grid.Column="1" Spacing="1">
+                                                        <TextBlock Classes="body" Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock Classes="hint" Text="{Binding Detail}" TextTrimming="CharacterEllipsis" />
+                                                    </StackPanel>
+                                                    <Border Grid.Column="2" IsVisible="{Binding SupportsAcp}" VerticalAlignment="Center" Padding="5,1"
+                                                            CornerRadius="{arc:ArcDesignTokenResource RadiusPill}"
+                                                            Background="{arc:ArcDesignTokenResource SurfaceMuted}">
+                                                        <TextBlock FontSize="10" FontWeight="Medium" Foreground="{arc:ArcDesignTokenResource TextSecondary}" Text="ACP" />
+                                                    </Border>
+                                                    <lucide:LucideIcon Grid.Column="3" Classes="check" Kind="Check" Size="16"
+                                                                       VerticalAlignment="Center" IsVisible="{Binding IsSelected}" />
+                                                </Grid>
+                                            </Button>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+
+                            <TextBlock Classes="hint" TextWrapping="Wrap" IsVisible="{Binding ShowNoAgentsFound}"
+                                       Foreground="{arc:ArcDesignTokenResource Warning}"
+                                       Text="{l:AppLangResource OnboardingAgentNoneFound}" />
+
+                            <StackPanel Spacing="6" IsVisible="{Binding HasInstallableAgents}">
+                                <TextBlock Classes="section" Margin="0,4,0,0" Text="{l:AppLangResource OnboardingAgentInstallable}" />
+                                <ItemsControl ItemsSource="{Binding InstallableAgents}">
+                                    <ItemsControl.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <StackPanel Spacing="6" />
+                                        </ItemsPanelTemplate>
+                                    </ItemsControl.ItemsPanel>
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:OnboardingInstallOption">
+                                            <Border Padding="12,9" BorderThickness="1"
+                                                    BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
+                                                    CornerRadius="{arc:ArcDesignTokenResource RadiusControl}">
+                                                <StackPanel Spacing="6">
+                                                    <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10">
+                                                        <common:AgentIcon AgentId="{Binding Id}" AgentName="{Binding Name}" Size="18" VerticalAlignment="Center" />
+                                                        <TextBlock Grid.Column="1" Classes="body" VerticalAlignment="Center"
+                                                                   Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                                                        <arc:Button Grid.Column="2" Variant="Ghost" Size="Small"
+                                                                    IsVisible="{Binding HasHomepage}" Command="{Binding OpenHomepageCommand}">
+                                                            <StackPanel Orientation="Horizontal" Spacing="4">
+                                                                <lucide:LucideIcon Kind="ExternalLink" Size="12" />
+                                                                <TextBlock VerticalAlignment="Center" Text="{l:AppLangResource OnboardingAgentHomepage}" />
+                                                            </StackPanel>
+                                                        </arc:Button>
+                                                        <arc:Button Grid.Column="3" Variant="Secondary" Size="Small"
+                                                                    IsVisible="{Binding CanInstall}"
+                                                                    IsEnabled="{Binding !IsInstalling}"
+                                                                    IsLoading="{Binding IsInstalling}"
+                                                                    Command="{Binding InstallCommand}">
+                                                            <StackPanel Orientation="Horizontal" Spacing="4">
+                                                                <lucide:LucideIcon Kind="Download" Size="12" />
+                                                                <TextBlock VerticalAlignment="Center" Text="{Binding InstallButtonText}" />
+                                                            </StackPanel>
+                                                        </arc:Button>
+                                                    </Grid>
+                                                    <Grid IsVisible="{Binding HasCommandText}" ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                                                        <SelectableTextBlock Classes="mono" TextWrapping="Wrap" VerticalAlignment="Center"
+                                                                             FontFamily="{arc:ArcDesignTokenResource MonoFontFamily}"
+                                                                             FontSize="{arc:ArcDesignTokenResource TypeXS}"
+                                                                             Foreground="{arc:ArcDesignTokenResource TextSecondary}"
+                                                                             Text="{Binding CommandText}" />
+                                                        <arc:CopyButton Grid.Column="1" IsIconOnly="True" VerticalAlignment="Center"
+                                                                        Value="{Binding CommandText}" />
+                                                    </Grid>
+                                                    <TextBlock IsVisible="{Binding HasError}" Classes="hint" TextWrapping="Wrap"
+                                                               Foreground="{arc:ArcDesignTokenResource Danger}" Text="{Binding Error}" />
+                                                </StackPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                                <TextBlock Classes="hint" TextWrapping="Wrap" Text="{l:AppLangResource OnboardingAgentManualHint}" />
+                            </StackPanel>
+                        </StackPanel>
+
+                        <!-- 3. Connection (optional) -->
+                        <StackPanel IsVisible="{Binding IsBackendStep}" Spacing="10">
+                            <TextBlock Classes="body" FontWeight="SemiBold" TextWrapping="Wrap" Text="{Binding BackendTitle}" />
+                            <TextBlock Classes="hint" TextWrapping="Wrap" Text="{l:AppLangResource OnboardingBackendBody}" />
+                            <Button Classes="choice" Classes.selected="{Binding IsOwnSignInSelected}" Command="{Binding SelectOwnSignInCommand}"
+                                    AutomationProperties.Name="{l:AppLangResource OnboardingBackendOwn}">
+                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+                                    <lucide:LucideIcon Kind="BadgeCheck" Size="16" VerticalAlignment="Top" Margin="0,1,0,0" />
+                                    <StackPanel Grid.Column="1" Spacing="2">
+                                        <TextBlock Classes="body" Text="{l:AppLangResource OnboardingBackendOwn}" />
+                                        <TextBlock Classes="hint" TextWrapping="Wrap" Text="{l:AppLangResource OnboardingBackendOwnHint}" />
+                                    </StackPanel>
+                                    <lucide:LucideIcon Grid.Column="2" Classes="check" Kind="Check" Size="16"
+                                                       VerticalAlignment="Center" IsVisible="{Binding IsOwnSignInSelected}" />
+                                </Grid>
+                            </Button>
+
+                            <TextBlock Classes="section" Margin="0,4,0,0" Text="{l:AppLangResource OnboardingBackendProviders}" />
+                            <ItemsControl ItemsSource="{Binding Providers}" IsVisible="{Binding HasProviders}">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <StackPanel Spacing="6" />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="vm:OnboardingProviderOption">
+                                        <Button Classes="choice" Classes.selected="{Binding IsSelected}" Command="{Binding SelectCommand}"
+                                                AutomationProperties.Name="{Binding Name}">
+                                            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+                                                <lucide:LucideIcon Kind="KeyRound" Size="16" VerticalAlignment="Center" />
+                                                <StackPanel Grid.Column="1" Spacing="1">
+                                                    <TextBlock Classes="body" Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock Classes="hint" Text="{Binding Detail}" TextTrimming="CharacterEllipsis" />
+                                                </StackPanel>
+                                                <lucide:LucideIcon Grid.Column="2" Classes="check" Kind="Check" Size="16"
+                                                                   VerticalAlignment="Center" IsVisible="{Binding IsSelected}" />
+                                            </Grid>
+                                        </Button>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+
+                            <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding !IsAddingProvider}">
+                                <arc:Button Variant="Secondary" Size="Small" Command="{Binding ShowAddProviderCommand}">
+                                    <StackPanel Orientation="Horizontal" Spacing="5">
+                                        <lucide:LucideIcon Kind="KeyRound" Size="12" />
+                                        <TextBlock VerticalAlignment="Center" Text="{l:AppLangResource OnboardingBackendAdd}" />
+                                    </StackPanel>
+                                </arc:Button>
+                                <arc:Button Variant="Ghost" Size="Small" Command="{Binding ManageProvidersCommand}"
+                                            Content="{l:AppLangResource OnboardingBackendManage}" />
+                            </StackPanel>
+
+                            <!-- Quick provider: just enough to start; templates and models live in Settings → Providers. -->
+                            <Border IsVisible="{Binding IsAddingProvider}" Padding="14,12" BorderThickness="1"
+                                    BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
+                                    Background="{arc:ArcDesignTokenResource Surface}"
+                                    CornerRadius="{arc:ArcDesignTokenResource RadiusControl}">
+                                <StackPanel Spacing="10">
+                                    <Grid ColumnDefinitions="*,*" ColumnSpacing="12">
+                                        <StackPanel Spacing="4">
+                                            <TextBlock Classes="label" Text="{l:AppLangResource AgentEditorName}" />
+                                            <arc:Input Text="{Binding NewProviderName, Mode=TwoWay}" Size="Small" IsLabelVisible="False" />
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="1" Spacing="4">
+                                            <TextBlock Classes="label" Text="{l:AppLangResource ProvidersProtocolLabel}" />
+                                            <arc:Select Size="Small" ItemsSource="{Binding ProtocolOptions}"
+                                                        SelectedValue="{Binding NewProviderProtocol, Mode=TwoWay}" />
+                                        </StackPanel>
+                                    </Grid>
+                                    <StackPanel Spacing="4" IsVisible="{Binding IsBaseUrlEditable}">
+                                        <TextBlock Classes="label" Text="{l:AppLangResource ProvidersBaseUrlLabel}" />
+                                        <arc:Input Text="{Binding NewProviderBaseUrl, Mode=TwoWay}" Size="Small" IsLabelVisible="False"
+                                                   Placeholder="https://"
+                                                   FontFamily="{arc:ArcDesignTokenResource MonoFontFamily}" />
+                                    </StackPanel>
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Classes="label" Text="{l:AppLangResource ProvidersApiKeyLabel}" />
+                                        <arc:Input Text="{Binding NewProviderApiKey, Mode=TwoWay}" Size="Small" IsLabelVisible="False"
+                                                   PasswordChar="•" Placeholder="sk-..."
+                                                   FontFamily="{arc:ArcDesignTokenResource MonoFontFamily}" />
+                                    </StackPanel>
+                                    <TextBlock Classes="hint" TextWrapping="Wrap" Text="{l:AppLangResource OnboardingProviderSaveHint}" />
+                                    <TextBlock Classes="hint" TextWrapping="Wrap" IsVisible="{Binding HasProviderError}"
+                                               Foreground="{arc:ArcDesignTokenResource Danger}" Text="{Binding ProviderError}" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                                        <arc:Button Variant="Ghost" Size="Small" Command="{Binding CancelAddProviderCommand}"
+                                                    Content="{l:AppLangResource Cancel}" />
+                                        <arc:Button Variant="Primary" Size="Small" Command="{Binding SaveProviderCommand}"
+                                                    IsEnabled="{Binding !IsSavingProvider}"
+                                                    Content="{l:AppLangResource OnboardingProviderSave}" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+
+                        <!-- 4. Start -->
+                        <StackPanel IsVisible="{Binding IsLaunchStep}" Spacing="10">
+                            <TextBlock Classes="body" FontWeight="SemiBold" Text="{l:AppLangResource OnboardingLaunchTitle}" />
+                            <Border Padding="14,10" BorderThickness="1" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
+                                    CornerRadius="{arc:ArcDesignTokenResource RadiusControl}">
+                                <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto,Auto" ColumnSpacing="16" RowSpacing="6">
+                                    <TextBlock Classes="hint" Text="{l:AppLangResource OnboardingStepProject}" />
+                                    <TextBlock Grid.Column="1" Classes="body" Text="{Binding ProjectName}" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Grid.Row="1" Classes="hint" Text="{l:AppLangResource OnboardingStepAgent}" />
+                                    <TextBlock Grid.Row="1" Grid.Column="1" Classes="body" Text="{Binding AgentName}" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Grid.Row="2" Classes="hint" Text="{l:AppLangResource OnboardingStepBackend}" />
+                                    <TextBlock Grid.Row="2" Grid.Column="1" Classes="body" Text="{Binding BackendLabel}" TextTrimming="CharacterEllipsis" />
+                                </Grid>
+                            </Border>
+
+                            <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
+                                <Button Classes="choice" Classes.selected="{Binding IsTerminalSelected}" Command="{Binding SelectTerminalCommand}"
+                                        AutomationProperties.Name="{l:AppLangResource OnboardingSurfaceTerminal}">
+                                    <StackPanel Spacing="3">
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <lucide:LucideIcon Kind="SquareTerminal" Size="15" />
+                                            <TextBlock Classes="body" VerticalAlignment="Center" Text="{l:AppLangResource OnboardingSurfaceTerminal}" />
+                                        </StackPanel>
+                                        <TextBlock Classes="hint" TextWrapping="Wrap" Text="{l:AppLangResource OnboardingSurfaceTerminalHint}" />
+                                    </StackPanel>
+                                </Button>
+                                <Button Grid.Column="1" Classes="choice" Classes.selected="{Binding IsGuiSelected}" Command="{Binding SelectGuiCommand}"
+                                        IsEnabled="{Binding CanUseGui}"
+                                        AutomationProperties.Name="{l:AppLangResource OnboardingSurfaceGui}">
+                                    <StackPanel Spacing="3">
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <lucide:LucideIcon Kind="MessagesSquare" Size="15" />
+                                            <TextBlock Classes="body" VerticalAlignment="Center" Text="{l:AppLangResource OnboardingSurfaceGui}" />
+                                        </StackPanel>
+                                        <TextBlock Classes="hint" TextWrapping="Wrap" Text="{l:AppLangResource OnboardingSurfaceGuiHint}" />
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+
+                            <arc:Checkbox IsChecked="{Binding MakeDefault, Mode=TwoWay}" Content="{Binding MakeDefaultText}" />
+                            <TextBlock Classes="hint" TextWrapping="Wrap" IsVisible="{Binding ShowProjectBackendNote}"
+                                       Text="{Binding ProjectBackendNote}" />
+                            <TextBlock Classes="hint" TextWrapping="Wrap" IsVisible="{Binding HasLaunchError}"
+                                       Foreground="{arc:ArcDesignTokenResource Danger}" Text="{Binding LaunchError}" />
+                        </StackPanel>
+                    </Panel>
+                </arc:ScrollArea>
+
+                <!-- Footer -->
+                <Border Grid.Row="3" BorderThickness="0,1,0,0" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" Padding="22,12">
+                    <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="8">
+                        <arc:Button Variant="Ghost" Size="Small" Command="{Binding SkipCommand}"
+                                    Content="{l:AppLangResource OnboardingSkip}" />
+                        <arc:Button Grid.Column="2" Variant="Secondary" IsVisible="{Binding CanGoBack}" Command="{Binding BackCommand}"
+                                    Content="{l:AppLangResource OnboardingBack}" />
+                        <Panel Grid.Column="3">
+                            <arc:Button Variant="Primary" IsVisible="{Binding ShowNextButton}" IsEnabled="{Binding CanGoNext}"
+                                        Command="{Binding NextCommand}" Content="{l:AppLangResource OnboardingNext}" />
+                            <arc:Button Variant="Primary" IsVisible="{Binding IsLaunchStep}" Command="{Binding LaunchCommand}">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <lucide:LucideIcon Kind="Sparkles" Size="14" />
+                                    <TextBlock VerticalAlignment="Center" Text="{l:AppLangResource OnboardingLaunch}" />
+                                </StackPanel>
+                            </arc:Button>
+                        </Panel>
+                    </Grid>
+                </Border>
+            </Grid>
+        </Border>
+    </Panel>
+</UserControl>

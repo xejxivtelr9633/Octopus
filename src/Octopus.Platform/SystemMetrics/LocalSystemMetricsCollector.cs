@@ -27,6 +27,9 @@ public sealed class LocalSystemMetricsCollector(IProcessRunner runner) : ILocalS
     private readonly ConcurrentDictionary<string, NetSample> _lastNet = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<int, ProcCpuSample> _lastWinProcs = new();
     private SystemHostInfo? _cachedHost;
+    private string? _cachedMacCpuModel;
+    private long? _cachedMacBootSec;
+    private long _cachedMacMemBytes;
 
     private sealed record CpuTickSample(ulong User, ulong System, ulong Idle, ulong Nice, long TimestampMs);
     private sealed record NetSample(long RxBytes, long TxBytes, long TimestampMs);
@@ -169,8 +172,17 @@ public sealed class LocalSystemMetricsCollector(IProcessRunner runner) : ILocalS
                 }
                 var loadText = await RunTextAsync("sysctl", ["-n", "vm.loadavg"], ct).ConfigureAwait(false);
                 ParseLoadAvg(loadText, cpu);
-                var model = await RunTextAsync("sysctl", ["-n", "machdep.cpu.brand_string"], ct).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(model)) cpu.Model = model.Trim();
+                var model = _cachedMacCpuModel;
+                if (model is null)
+                {
+                    var raw = await RunTextAsync("sysctl", ["-n", "machdep.cpu.brand_string"], ct).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(raw))
+                    {
+                        model = raw.Trim();
+                        _cachedMacCpuModel = model;
+                    }
+                }
+                if (!string.IsNullOrWhiteSpace(model)) cpu.Model = model;
                 snapshot.Cpu = cpu;
             }, ct));
         }
@@ -212,26 +224,43 @@ public sealed class LocalSystemMetricsCollector(IProcessRunner runner) : ILocalS
 
     private async Task<long?> ReadMacUptimeAsync(CancellationToken ct)
     {
-        var text = await RunTextAsync("sysctl", ["-n", "kern.boottime"], ct).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(text)) return Environment.TickCount64 / 1000;
-        var idx = text.IndexOf("sec =", StringComparison.Ordinal);
-        if (idx >= 0)
+        var bootSec = _cachedMacBootSec;
+        if (!bootSec.HasValue)
         {
-            var rest = text[(idx + 5)..].Trim();
-            var comma = rest.IndexOf(',');
-            var num = comma >= 0 ? rest[..comma].Trim() : rest.TrimEnd('}', ' ');
-            if (long.TryParse(num, CultureInfo.InvariantCulture, out var bootSec))
+            var text = await RunTextAsync("sysctl", ["-n", "kern.boottime"], ct).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(text))
             {
-                return Math.Max(0, DateTimeOffset.UtcNow.ToUnixTimeSeconds() - bootSec);
+                var idx = text.IndexOf("sec =", StringComparison.Ordinal);
+                if (idx >= 0)
+                {
+                    var rest = text.AsSpan(idx + 5).Trim();
+                    var comma = rest.IndexOf(',');
+                    var num = comma >= 0 ? rest[..comma].Trim() : rest.TrimEnd("} ");
+                    if (long.TryParse(num, CultureInfo.InvariantCulture, out var parsed))
+                    {
+                        bootSec = parsed;
+                        _cachedMacBootSec = parsed;
+                    }
+                }
             }
         }
-        return Environment.TickCount64 / 1000;
+        return bootSec.HasValue
+            ? Math.Max(0, DateTimeOffset.UtcNow.ToUnixTimeSeconds() - bootSec.Value)
+            : Environment.TickCount64 / 1000;
     }
 
     private async Task<MemoryMetrics> ReadMacMemoryAsync(CancellationToken ct)
     {
-        var totalStr = await RunTextAsync("sysctl", ["-n", "hw.memsize"], ct).ConfigureAwait(false);
-        long.TryParse(totalStr?.Trim(), CultureInfo.InvariantCulture, out var totalBytes);
+        var totalBytes = _cachedMacMemBytes;
+        if (totalBytes <= 0)
+        {
+            var totalStr = await RunTextAsync("sysctl", ["-n", "hw.memsize"], ct).ConfigureAwait(false);
+            if (long.TryParse(totalStr?.Trim(), CultureInfo.InvariantCulture, out var parsed) && parsed > 0)
+            {
+                totalBytes = parsed;
+                _cachedMacMemBytes = parsed;
+            }
+        }
         var vmStat = await RunTextAsync("vm_stat", [], ct).ConfigureAwait(false) ?? "";
         long pageSize = 4096;
         var firstLine = vmStat.Split('\n').FirstOrDefault() ?? "";

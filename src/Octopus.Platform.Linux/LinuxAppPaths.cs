@@ -1,3 +1,5 @@
+using Octopus.Platform.Unix;
+
 namespace Octopus.Platform.Linux;
 
 /// <summary>Data lives under <c>~/.octopus</c>; disposable caches stay under XDG cache (<c>~/.cache/octopus</c>).</summary>
@@ -35,7 +37,7 @@ public sealed class LinuxAppPaths : IAppPaths
                     }
                 }
             }
-            return Directory.CreateDirectory(_data).FullName;
+            return UnixFile.EnsurePrivateDirectory(_data);
         }
     }
 

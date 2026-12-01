@@ -328,7 +328,7 @@ public sealed class WebSocketListener : IAsyncDisposable
 /// <summary>Which addresses count as "this computer or its own network" for a host that is open to the local network only.</summary>
 public static class LocalNetwork
 {
-    /// <summary>Loopback, the private IPv4 ranges, link-local addresses and IPv6 unique local addresses.</summary>
+    /// <summary>Loopback, the private IPv4 ranges, link-local addresses, carrier-grade NAT (Tailscale 100.64.0.0/10) and IPv6 unique local addresses.</summary>
     public static bool IsLocal(IPAddress address)
     {
         if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
@@ -340,7 +340,8 @@ public static class LocalNetwork
             return b[0] == 10
                 || (b[0] == 172 && b[1] is >= 16 and <= 31)
                 || (b[0] == 192 && b[1] == 168)
-                || (b[0] == 169 && b[1] == 254);
+                || (b[0] == 169 && b[1] == 254)
+                || (b[0] == 100 && (b[1] & 0xC0) == 64);
         }
         if (address.AddressFamily == AddressFamily.InterNetworkV6)
         {

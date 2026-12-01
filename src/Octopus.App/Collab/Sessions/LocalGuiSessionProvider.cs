@@ -19,7 +19,12 @@ internal sealed class LocalGuiSessionProvider(CollabSessions sessions, Func<ITab
     {
         await CollabUi.InvokeAsync(() =>
         {
-            var control = tabs?.Invoke()?.GetOrCreate(project, item);
+            var registry = tabs?.Invoke();
+            if (registry is null || registry.TryEnsureAgentGuiStartedHeadless(project, item))
+            {
+                return;
+            }
+            var control = registry.GetOrCreate(project, item);
             if (control is AgentGui.AgentGuiTabView guiView)
             {
                 guiView.EnsureStarted();

@@ -42,7 +42,7 @@ public sealed class AcpFileSystemHandler : IAcpFileSystemHandler
         Action<string, string>? onFileWritten = null)
     {
         _allowedRoots = allowedRoots is { Count: > 0 }
-            ? allowedRoots.Where(r => !string.IsNullOrWhiteSpace(r)).Select(NormalizeDir).ToList()
+            ? allowedRoots.Where(r => !string.IsNullOrWhiteSpace(r)).Select(NormalizeRoot).ToList()
             : null;
         _tryReadUnsavedBuffer = tryReadUnsavedBuffer;
         _onFileWritten = onFileWritten;
@@ -156,11 +156,11 @@ public sealed class AcpFileSystemHandler : IAcpFileSystemHandler
             var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
+            var realTarget = ResolveRealPath(fullPath, depth: 0, originalPath: fullPath);
             var inside = false;
             foreach (var root in _allowedRoots)
             {
-                if (fullPath.Equals(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), comparison)
-                    || fullPath.StartsWith(root, comparison))
+                if (IsWithinRoot(realTarget, root, comparison))
                 {
                     inside = true;
                     break;
@@ -174,9 +174,82 @@ public sealed class AcpFileSystemHandler : IAcpFileSystemHandler
         return fullPath;
     }
 
-    private static string NormalizeDir(string dir)
+    private static bool IsWithinRoot(string realTarget, string normalizedRoot, StringComparison comparison)
     {
-        var full = Path.GetFullPath(dir);
-        return full.EndsWith(Path.DirectorySeparatorChar) ? full : full + Path.DirectorySeparatorChar;
+        var rootWithoutSeparator = TrimTrailingSeparators(normalizedRoot);
+        var normalizedTarget = TrimTrailingSeparators(realTarget);
+        return normalizedTarget.Equals(rootWithoutSeparator, comparison)
+            || realTarget.StartsWith(normalizedRoot, comparison);
+    }
+
+    private static string NormalizeRoot(string dir) =>
+        EnsureTrailingSeparator(ResolveRealPath(dir, depth: 0, originalPath: dir));
+
+    private static string EnsureTrailingSeparator(string dir)
+    {
+        var trimmed = TrimTrailingSeparators(dir);
+        return trimmed.EndsWith(Path.DirectorySeparatorChar)
+            ? trimmed
+            : trimmed + Path.DirectorySeparatorChar;
+    }
+
+    private static string TrimTrailingSeparators(string path)
+    {
+        var root = Path.GetPathRoot(path);
+        if (!string.IsNullOrEmpty(root) && path.Length <= root.Length)
+        {
+            return path;
+        }
+        var trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return string.IsNullOrEmpty(trimmed) && !string.IsNullOrEmpty(root) ? root : trimmed;
+    }
+
+    private static string ResolveRealPath(string path, int depth, string originalPath)
+    {
+        if (depth > 40)
+        {
+            throw new AcpRpcException(-32001, $"Access denied outside workspace roots: {originalPath}");
+        }
+
+        var full = Path.GetFullPath(path);
+        var root = Path.GetPathRoot(full);
+        if (string.IsNullOrEmpty(root))
+        {
+            return full;
+        }
+
+        var current = root;
+        var segments = full[root.Length..].Split(
+            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+            StringSplitOptions.RemoveEmptyEntries);
+
+        foreach (var segment in segments)
+        {
+            current = Path.Combine(current, segment);
+            try
+            {
+                FileSystemInfo info = Directory.Exists(current)
+                    ? new DirectoryInfo(current)
+                    : new FileInfo(current);
+                if (info.LinkTarget is not null)
+                {
+                    var target = info.ResolveLinkTarget(returnFinalTarget: false);
+                    if (target is not null)
+                    {
+                        current = ResolveRealPath(target.FullName, depth + 1, originalPath);
+                    }
+                }
+            }
+            catch (AcpRpcException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new AcpRpcException(-32001, $"Access denied outside workspace roots: {originalPath}");
+            }
+        }
+
+        return current;
     }
 }

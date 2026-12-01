@@ -68,6 +68,7 @@
                                 <arc:Badge Size="Small" Tone="Success" Content="{Binding CloudStateText}" IsVisible="{Binding IsCloudRunning}" VerticalAlignment="Center" />
                                 <arc:Badge Size="Small" Tone="Neutral" Content="{Binding CloudStateText}" IsVisible="{Binding IsCloudHibernated}" VerticalAlignment="Center" />
                                 <arc:Badge Size="Small" Tone="Info" Content="{Binding CloudStateText}" IsVisible="{Binding IsCloudTransitioning}" VerticalAlignment="Center" />
+                                <arc:Badge Size="Small" Tone="Danger" Content="{Binding CloudStateText}" IsVisible="{Binding IsCloudFailed}" VerticalAlignment="Center" />
                                 <arc:Badge Size="Small" Tone="Warning" Content="{l:AppLangResource AccountCloudThrottled}" IsVisible="{Binding IsCloudThrottled}" VerticalAlignment="Center" />
                             </StackPanel>
                             <TextBlock Classes="hint" Text="{Binding CloudSpecText}" />
@@ -98,6 +99,10 @@
                                         Command="{Binding RequestDeleteCloudCommand}" />
                         </StackPanel>
                     </Grid>
+                    <arc:Alert x:Name="CloudMachineErrorBanner"
+                               Tone="Danger"
+                               Content="{Binding CloudMachineErrorText}"
+                               IsVisible="{Binding HasCloudMachineError}" />
                     <Border IsVisible="{Binding HasPendingCloudConfirm}"
                             Background="{arc:ArcDesignTokenResource SurfaceMuted}"
                             CornerRadius="{arc:ArcDesignTokenResource RadiusControl}"

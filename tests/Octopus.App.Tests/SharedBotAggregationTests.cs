@@ -129,14 +129,19 @@ public sealed class SharedBotAggregationTests
             var nativeRight = Assert.IsType<Octopus.App.Bots.Groups.BotGroupRightPanelViewModel>(shared.NativeGroupRightPanel);
             Assert.Equal("Studio main room", Assert.Single(nativeRoom.Messages).Text);
             Assert.Equal(2, nativeRight.Members.Count);
+            Assert.All(nativeRoom.LiveMembers, member => Assert.True(member.IsIdle));
             Assert.Single(window.GetVisualDescendants().OfType<Octopus.App.Bots.Groups.BotGroupRoomView>(),
                 v => ReferenceEquals(v.DataContext, nativeRoom) && v.IsEffectivelyVisible);
             Assert.Single(window.GetVisualDescendants().OfType<Octopus.App.Bots.Groups.BotGroupRightPanelView>(),
                 v => ReferenceEquals(v.DataContext, nativeRight) && v.IsEffectivelyVisible);
             Assert.Single(nativeRoom.Messages[0].Turns).InspectCommand.Execute(null);
+            Assert.True(nativeRight.IsInspectingMember);
+            Assert.True(nativeRight.HasNoInspectorSteps);
+            Assert.True(nativeRight.CanOpenFullInspectorSession);
+            nativeRight.OpenFullInspectorSessionCommand.Execute(null);
             Assert.Equal(BotComputer.HiddenChatId, shared.SelectedChat?.Id);
             Assert.Contains(shared.SelectedBot!.Chats, c => c.Id == BotComputer.HiddenChatId);
-            await Until(() => shared.Conversation.IsConnected, "The original Inspect button must open a host member session absent from the ordinary chat list.");
+            await Until(() => shared.Conversation.IsConnected, "The full inspector must open a host member session absent from the ordinary chat list.");
             Assert.Equal("Studio history", Assert.Single(shared.Conversation.Entries).Body);
 
             var laptopRow = shared.Hosts.Single(h => h.HostId == laptop.Identity.Id).Groups.Single();
@@ -158,6 +163,11 @@ public sealed class SharedBotAggregationTests
             Click(window, threadButton);
             await Until(() => shared.GroupRoom.Entries.FirstOrDefault()?.Text == "Laptop topic", "A sidebar thread must select its host group thread.");
             Assert.Equal("Laptop topic", Assert.Single(shared.GroupRoom.Entries).Text);
+            var helper = Assert.Single(shared.NativeGroupRoom!.LiveMembers, m => m.BotId == "helper-bot-id");
+            Assert.True(helper.IsRunning);
+            Assert.True(helper.HasPendingApproval);
+            Assert.Null(helper.LiveToolText);
+            Assert.True(Assert.Single(shared.NativeGroupRoom.LiveMembers, m => m.BotId == BotComputer.BotId).IsIdle);
             laptopHost.SearchQuery = "";
             shared.NativeGroupRoom!.ComposerText = "Run in Laptop group";
             Assert.True(shared.NativeGroupRoom.CanSend);
@@ -648,7 +658,23 @@ public sealed class SharedBotAggregationTests
                 Text = name + (request.ThreadId is null ? " main room" : " topic"),
                 Turns = [new BotGroupTurnDto { BotId = BotComputer.BotId, BotName = name + " Bot", ChatId = BotComputer.HiddenChatId, Status = "completed", Reply = name + " Bot reply" }],
             };
-            return Task.FromResult(new BotGroupRoomSnapshotMessage { Group = group, ThreadId = request.ThreadId, Messages = [first] });
+            var snapshot = new BotGroupRoomSnapshotMessage { Group = group, ThreadId = request.ThreadId, Messages = [first] };
+            if (request.ThreadId == BotComputer.GroupThreadId)
+            {
+                var helper = group.Members.Single(m => m.BotId == "helper-bot-id");
+                first.Turns.Add(new BotGroupTurnDto { OperationId = "helper-turn", BotId = helper.BotId, BotName = helper.BotName, ChatId = helper.ChatId, Status = "running" });
+                snapshot.Approvals.Add(new BotGroupApprovalDto
+                {
+                    ApprovalId = "helper-approval",
+                    GroupId = request.GroupId,
+                    ThreadId = request.ThreadId,
+                    BotId = helper.BotId,
+                    BotName = helper.BotName,
+                    ChatId = helper.ChatId,
+                    Title = "Confirm the change",
+                });
+            }
+            return Task.FromResult(snapshot);
         }
         public Task<BotGroupEntryDto> SendBotGroupMessageAsync(BotGroupSendMessage request)
         {

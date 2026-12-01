@@ -204,9 +204,9 @@ public class MemoryDisposalTests
     }
 
     [Fact]
-    public async Task RunningServer_shuts_down_only_after_last_attachment_is_released_and_idle_delay_elapses()
+    public void RunningServer_shuts_down_only_after_last_attachment_is_released_and_idle_delay_elapses()
     {
-        var idleTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var clock = new ManualIdleClock();
         var idleCalls = 0;
         var disposedCalls = 0;
         using var server = new LanguageServerManager.RunningServer(
@@ -214,33 +214,66 @@ public class MemoryDisposalTests
             idleDelay: TimeSpan.FromMilliseconds(80),
             onIdle: s =>
             {
-                Interlocked.Increment(ref idleCalls);
+                idleCalls++;
                 s.Dispose();
-                idleTcs.TrySetResult();
             },
-            disposeCore: () => Interlocked.Increment(ref disposedCalls));
+            disposeCore: () => disposedCalls++,
+            timeProvider: clock);
 
         Assert.True(server.TryAcquire());
         Assert.True(server.TryAcquire());
 
         // Releasing one of two attachments keeps the server alive.
         server.Release();
-        await Task.Delay(140, TestContext.Current.CancellationToken);
-        Assert.Equal(0, Volatile.Read(ref idleCalls));
+        clock.Advance(TimeSpan.FromMilliseconds(140));
+        Assert.Equal(0, idleCalls);
 
         // Releasing the last attachment starts the idle timer; re-acquiring before expiry cancels it.
         server.Release();
-        await Task.Delay(25, TestContext.Current.CancellationToken);
+        clock.Advance(TimeSpan.FromMilliseconds(25));
         Assert.True(server.TryAcquire());
-        await Task.Delay(120, TestContext.Current.CancellationToken);
-        Assert.Equal(0, Volatile.Read(ref idleCalls));
+        clock.Advance(TimeSpan.FromMilliseconds(120));
+        Assert.Equal(0, idleCalls);
 
         // Final release triggers idle eviction and disposal exactly once.
         server.Release();
-        await idleTcs.Task.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
-        Assert.Equal(1, Volatile.Read(ref idleCalls));
-        Assert.Equal(1, Volatile.Read(ref disposedCalls));
+        clock.Advance(TimeSpan.FromMilliseconds(79));
+        Assert.Equal(0, idleCalls);
+        Assert.Equal(0, disposedCalls);
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        Assert.Equal(1, idleCalls);
+        Assert.Equal(1, disposedCalls);
         Assert.False(server.TryAcquire());
+        clock.Advance(TimeSpan.FromMilliseconds(80));
+        server.Dispose();
+        Assert.Equal(1, idleCalls);
+        Assert.Equal(1, disposedCalls);
+    }
+
+    [Fact]
+    public void RunningServer_ignores_a_cancelled_idle_callback_after_the_timer_is_rearmed()
+    {
+        var clock = new ManualIdleClock();
+        var idleDelay = TimeSpan.FromMilliseconds(80);
+        var disposedCalls = 0;
+        using var server = new LanguageServerManager.RunningServer(
+            isAlive: () => true,
+            idleDelay: idleDelay,
+            onIdle: s => s.Dispose(),
+            disposeCore: () => disposedCalls++,
+            timeProvider: clock);
+
+        Assert.True(server.TryAcquire());
+        server.Release();
+        var queuedCallback = Assert.Single(clock.AdvanceAndQueue(idleDelay));
+        Assert.True(server.TryAcquire());
+        server.Release();
+
+        queuedCallback();
+
+        Assert.Equal(0, disposedCalls);
+        clock.Advance(idleDelay);
+        Assert.Equal(1, disposedCalls);
     }
 
     [Fact]
@@ -367,6 +400,48 @@ public class MemoryDisposalTests
         Assert.True(CodeSyntax.Supports("cs"));
         Assert.NotNull(CodeSyntax.CreateSession("cs"));
         Assert.NotNull(ArcHighlighting.SharedHighlighter);
+    }
+
+    private sealed class ManualIdleClock : TimeProvider
+    {
+        private readonly List<OneShotTimer> _timers = [];
+        private TimeSpan _elapsed;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Assert.Equal(Timeout.InfiniteTimeSpan, period);
+            var timer = new OneShotTimer(() => callback(state), _elapsed + dueTime);
+            _timers.Add(timer);
+            return timer;
+        }
+
+        public void Advance(TimeSpan duration)
+        {
+            foreach (var callback in AdvanceAndQueue(duration)) callback();
+        }
+
+        // Disposing a timer cannot retract a callback that has already been queued.
+        public Action[] AdvanceAndQueue(TimeSpan duration)
+        {
+            _elapsed += duration;
+            var callbacks = _timers.Where(t => !t.IsDisposed && t.DueAt <= _elapsed).Select(t => t.Callback).ToArray();
+            _timers.RemoveAll(t => t.IsDisposed || t.DueAt <= _elapsed);
+            return callbacks;
+        }
+
+        private sealed class OneShotTimer(Action callback, TimeSpan dueAt) : ITimer
+        {
+            public Action Callback { get; } = callback;
+            public TimeSpan DueAt { get; } = dueAt;
+            public bool IsDisposed { get; private set; }
+            public bool Change(TimeSpan dueTime, TimeSpan period) => throw new NotSupportedException();
+            public void Dispose() => IsDisposed = true;
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
     }
 
     private sealed class CallbackDisposable(Action onDispose) : IDisposable

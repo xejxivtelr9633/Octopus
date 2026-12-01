@@ -479,6 +479,16 @@
                         </DataTemplate>
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
+                <arc:Button x:Name="MarketLoadMoreButton"
+                            Variant="Secondary"
+                            Size="Small"
+                            HorizontalAlignment="Center"
+                            Margin="0,6,0,0"
+                            IsVisible="{Binding HasMoreMarketItems}"
+                            IsLoading="{Binding IsLoadingMoreMarket}"
+                            IsEnabled="{Binding CanLoadMoreMarketItems}"
+                            Content="{x:Static s:PluginStrings.MarketLoadMore}"
+                            Command="{Binding LoadMoreMarketplaceCommand}" />
             </StackPanel>
         </StackPanel>
     </StackPanel>

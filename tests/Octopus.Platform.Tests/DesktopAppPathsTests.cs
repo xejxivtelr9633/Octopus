@@ -1,9 +1,11 @@
+using System.Runtime.InteropServices;
 using Octopus.Platform.Linux;
 using Octopus.Platform.MacOS;
 using Octopus.Platform.Windows;
 
 namespace Octopus.Platform.Tests;
 
+[Collection("UnixPermissions")]
 public sealed class DesktopAppPathsTests : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "octopus-desktop-paths-" + Guid.NewGuid().ToString("N"));
@@ -87,4 +89,74 @@ public sealed class DesktopAppPathsTests : IDisposable
         Assert.Equal("current", File.ReadAllText(Path.Combine(target, "settings.json")));
         Assert.False(File.Exists(Path.Combine(target, "projects.json")));
     }
+
+    [Fact]
+    public void Unix_data_directories_are_created_and_tightened_to_0700_under_umask_022()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        var previousUmask = umask(0x12); // 022 octal
+        try
+        {
+            const UnixFileMode expectedDirMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+
+            // Control check: default Directory.CreateDirectory under umask 022 produces group/other read+exec.
+            var controlDir = Directory.CreateDirectory(Path.Combine(_root, "control-dir")).FullName;
+            Assert.NotEqual(UnixFileMode.None, File.GetUnixFileMode(controlDir) & (UnixFileMode.GroupRead | UnixFileMode.OtherRead));
+
+            var macHome = Path.Combine(_root, "perm-mac");
+            var linuxHome = Path.Combine(_root, "perm-linux");
+            var fixedDir = Path.Combine(_root, "perm-fixed");
+
+            // Pre-create permissive 0755 directories to verify tightening of existing directories too.
+            var preMacData = Path.Combine(macHome, ".octopus");
+            var preLinuxData = Path.Combine(linuxHome, ".octopus");
+            Directory.CreateDirectory(preMacData);
+            Directory.CreateDirectory(preLinuxData);
+            File.SetUnixFileMode(preMacData, expectedDirMode | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            File.SetUnixFileMode(preLinuxData, expectedDirMode | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+
+            var mac = new MacAppPaths(macHome);
+            var linux = new LinuxAppPaths(linuxHome, Path.Combine(linuxHome, ".config"), Path.Combine(linuxHome, ".cache"));
+            var fixedPaths = new FixedAppPaths(fixedDir);
+
+            Assert.Equal(expectedDirMode, File.GetUnixFileMode(mac.DataDirectory));
+            Assert.Equal(expectedDirMode, File.GetUnixFileMode(linux.DataDirectory));
+            Assert.Equal(expectedDirMode, File.GetUnixFileMode(fixedPaths.DataDirectory));
+        }
+        finally
+        {
+            umask(previousUmask);
+        }
+    }
+
+    [Fact]
+    public void Legacy_migration_sets_0700_directory_and_strips_group_other_permissions_from_migrated_files()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        var previousUmask = umask(0x12); // 022 octal
+        try
+        {
+            var home = Path.Combine(_root, "perm-migrate");
+            var legacy = Path.Combine(home, ".config", "octopus");
+            Directory.CreateDirectory(legacy);
+            var legacySettings = Path.Combine(legacy, "settings.json");
+            File.WriteAllText(legacySettings, "{\"version\":1}");
+            File.SetUnixFileMode(legacySettings, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+
+            var paths = new LinuxAppPaths(home, Path.Combine(home, ".config"), Path.Combine(home, ".cache"));
+            var dataDir = paths.DataDirectory;
+
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(dataDir));
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(Path.Combine(dataDir, "settings.json")));
+        }
+        finally
+        {
+            umask(previousUmask);
+        }
+    }
+
+    [DllImport("libc", EntryPoint = "umask")]
+    private static extern uint umask(uint mask);
 }

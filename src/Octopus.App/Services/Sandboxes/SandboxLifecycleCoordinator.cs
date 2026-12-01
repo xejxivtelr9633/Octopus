@@ -54,7 +54,8 @@ public sealed class SandboxLifecycleCoordinator : IDisposable
             try
             {
                 await Task.Delay(TimeSpan.FromSeconds(5), _time, ct).ConfigureAwait(false);
-                await _sandboxes.ReconcileOrphansAsync([.. _projects.Projects], ct).ConfigureAwait(false);
+                var snapshot = await SnapshotProjectsAsync().ConfigureAwait(false);
+                await _sandboxes.ReconcileOrphansAsync(snapshot, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -90,7 +91,8 @@ public sealed class SandboxLifecycleCoordinator : IDisposable
     internal async Task SweepIdleOnceAsync(CancellationToken cancellationToken = default)
     {
         var now = _time.GetUtcNow();
-        foreach (var project in _projects.Projects.ToList())
+        var projectsSnapshot = await SnapshotProjectsAsync().ConfigureAwait(false);
+        foreach (var project in projectsSnapshot)
         {
             if (!ProjectLocation.IsOnThisComputer(project) || project.Sandbox?.Enabled != true)
             {
@@ -223,6 +225,23 @@ public sealed class SandboxLifecycleCoordinator : IDisposable
                 // A failed sweep is retried on the next tick rather than ending the loop for good.
             }
         }
+    }
+
+    private Task<List<Project>> SnapshotProjectsAsync()
+    {
+        var tcs = new TaskCompletionSource<List<Project>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        UiContext.Run(() =>
+        {
+            try
+            {
+                tcs.TrySetResult([.. _projects.Projects]);
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        });
+        return tcs.Task;
     }
 
     public void Dispose()

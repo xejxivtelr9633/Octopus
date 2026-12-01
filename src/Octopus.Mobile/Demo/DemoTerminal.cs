@@ -26,6 +26,7 @@ internal sealed class DemoTerminalConnection : ITerminalConnection
     public Task<TerminalExit> Exited => _exit.Task;
     /// <summary>The last size the view asked for.</summary>
     public (int Columns, int Rows) Size { get; private set; }
+    public event Action? Resized;
     /// <summary>Everything typed so far, for tests.</summary>
     public string Received { get { lock (_received) return _received.ToString(); } }
     private readonly StringBuilder _received = new();
@@ -52,6 +53,7 @@ internal sealed class DemoTerminalConnection : ITerminalConnection
     public ValueTask ResizeAsync(int columns, int rows, int pixelWidth, int pixelHeight)
     {
         Size = (columns, rows);
+        Resized?.Invoke();
         return ValueTask.CompletedTask;
     }
 

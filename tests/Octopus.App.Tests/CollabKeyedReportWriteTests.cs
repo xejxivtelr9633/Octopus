@@ -31,9 +31,25 @@ public sealed class CollabKeyedReportWriteTests
         public string? CurrentStatusDetail { get; set; }
         public bool TracksActiveDelivery { get; set; }
         public string? ActiveTurnDeliveryId { get; set; }
+        public CollabTurnRef? ActiveCollabTurn { get; set; }
         public List<string> DeliveredPrompts { get; } = [];
         public List<string?> Deliveries { get; } = [];
+        public List<Octopus.Remote.Protocol.AcpStructuredResultMessage> PublishedResults { get; } = [];
+        public bool BlockReportPublication { get; set; }
+        public ManualResetEventSlim ReportPublicationEntered { get; } = new(false);
+        public ManualResetEventSlim ReportPublicationRelease { get; } = new(false);
         public string Summary { get; set; } = "Recent summary from fake GUI bridge.";
+
+        public CollabReportPublication ReportStructuredResult(CollabTurnRef turn, Octopus.Remote.Protocol.AcpStructuredResultMessage result)
+        {
+            PublishedResults.Add(result);
+            if (BlockReportPublication)
+            {
+                ReportPublicationEntered.Set();
+                ReportPublicationRelease.Wait(TimeSpan.FromSeconds(10));
+            }
+            return CollabReportPublication.Published;
+        }
 
         public Task<bool> DeliverCollabPromptAsync(CollabDeliveryRequest request, CancellationToken cancellationToken = default)
         {
@@ -56,6 +72,7 @@ public sealed class CollabKeyedReportWriteTests
         private string _dataDirectory = Path.Combine(root, "data");
         private int _blockNext;
         private int _failOnRead;
+        private int _failFromRead;
         private int _reads;
 
         public ManualResetEventSlim BlockEntered { get; } = new(false);
@@ -67,6 +84,11 @@ public sealed class CollabKeyedReportWriteTests
             {
                 var read = Interlocked.Increment(ref _reads);
                 if (Interlocked.CompareExchange(ref _failOnRead, 0, read) == read)
+                {
+                    throw new IOException("injected store failure");
+                }
+                var failFrom = Volatile.Read(ref _failFromRead);
+                if (failFrom != 0 && read >= failFrom)
                 {
                     throw new IOException("injected store failure");
                 }
@@ -93,6 +115,10 @@ public sealed class CollabKeyedReportWriteTests
         }
 
         public void FailOnSave(int number) => Interlocked.Exchange(ref _failOnRead, number);
+
+        public void FailFromSave(int number) => Interlocked.Exchange(ref _failFromRead, number);
+
+        public void ClearInjectedFailures() => Interlocked.Exchange(ref _failFromRead, 0);
 
         public void Dispose()
         {
@@ -281,12 +307,20 @@ public sealed class CollabKeyedReportWriteTests
             ct));
         var threadId = delegated["thread_id"]!.GetValue<string>();
         var deliveryId = delegated["delivery_id"]!.GetValue<string>();
-        await Task.Delay(550, ct);
-        var snapshotBefore = File.ReadAllText(store.FilePath);
+        var statePath = store.FilePath;
+        using (var snapshotTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            snapshotTimeout.CancelAfter(TimeSpan.FromSeconds(10));
+            while (!File.Exists(statePath))
+            {
+                await Task.Delay(25, snapshotTimeout.Token);
+            }
+        }
+        var snapshotBefore = File.ReadAllText(statePath);
         var messagesBefore = coordinator.FindThread(threadId)!.Messages.Count;
 
-        paths.Arm();
-        paths.FailOnSave(1);
+        // Keep background persistence retries from changing the snapshot while the store is unavailable.
+        paths.FailFromSave(1);
         var failed = await coordinator.CallToolAsync(
             worker.Id,
             "reply_thread",
@@ -301,11 +335,12 @@ public sealed class CollabKeyedReportWriteTests
             ct);
 
         Assert.Contains("Could not save", ErrorText(failed), StringComparison.Ordinal);
-        Assert.Equal(snapshotBefore, File.ReadAllText(store.FilePath));
+        Assert.Equal(snapshotBefore, File.ReadAllText(statePath));
         Assert.Equal(messagesBefore, coordinator.FindThread(threadId)!.Messages.Count);
         Assert.Empty(parentBridge.DeliveredPrompts);
         Assert.Equal(CollabTaskStatus.Running, coordinator.GetTasksForItem(parent.Id).Single().Status);
 
+        paths.ClearInjectedFailures();
         var recovered = Body(await coordinator.CallToolAsync(
             worker.Id,
             "reply_thread",
@@ -476,17 +511,37 @@ public sealed class CollabKeyedReportWriteTests
             lock (check.Gate) Assert.Equal("recorded", Assert.Single(check.Inbox).State);
         }
 
-        var replay = Body(await recovered.CallToolAsync(
-            worker.Id,
-            "reply_thread",
-            new JsonObject
-            {
-                ["thread_id"] = threadId,
-                ["message"] = "Changed after crash.",
-                ["outcome"] = "blocked",
-                ["idempotency_key"] = "crash-key",
-            },
-            ct));
+        var retryRequest = new JsonObject
+        {
+            ["thread_id"] = threadId,
+            ["message"] = "Changed after crash.",
+            ["outcome"] = "blocked",
+            ["delivery_id"] = deliveryId,
+            ["idempotency_key"] = "crash-key",
+        };
+        const string nextDeliveryId = "dlv_after_crash";
+        var freshWorkerBridge = new FakeBridge(worker.Id, "codex", worker.Title, dir)
+        {
+            TracksActiveDelivery = true,
+            ActiveTurnDeliveryId = nextDeliveryId,
+            ActiveCollabTurn = new CollabTurnRef(threadId, null, nextDeliveryId),
+        };
+        recovered.RegisterGuiSession(freshWorkerBridge);
+        var threadSeq = recovered.FindThread(threadId)!.UpdatedSeq;
+        var taskSeq = Assert.Single(recovered.GetTasksForItem(worker.Id)).UpdatedSeq;
+        var staleRetry = await recovered.CallToolAsync(worker.Id, "reply_thread", retryRequest, ct);
+        Assert.False(staleRetry["isError"]?.GetValue<bool>() == true, staleRetry["content"]![0]!["text"]!.GetValue<string>());
+        var staleReceipt = Body(staleRetry);
+        Assert.True(staleReceipt["deduplicated"]!.GetValue<bool>());
+        Assert.Equal(eventId, staleReceipt["event_id"]!.GetValue<string>());
+        Assert.Equal(deliveryId, staleReceipt["delivery_id"]!.GetValue<string>());
+        Assert.Equal(threadSeq, recovered.FindThread(threadId)!.UpdatedSeq);
+        Assert.Equal(taskSeq, Assert.Single(recovered.GetTasksForItem(worker.Id)).UpdatedSeq);
+        Assert.Empty(freshWorkerBridge.PublishedResults);
+
+        freshWorkerBridge.ActiveCollabTurn = null;
+        freshWorkerBridge.ActiveTurnDeliveryId = null;
+        var replay = Body(await recovered.CallToolAsync(worker.Id, "reply_thread", retryRequest, ct));
 
         Assert.True(replay["deduplicated"]!.GetValue<bool>());
         Assert.Equal(eventId, replay["event_id"]!.GetValue<string>());
@@ -1133,4 +1188,475 @@ public sealed class CollabKeyedReportWriteTests
         Assert.Equal(first["event_id"]!.GetValue<string>(), replay["event_id"]!.GetValue<string>());
         Assert.Equal("agreed", replay["outcome"]!.GetValue<string>());
     }
+    [AvaloniaFact, FreshApp]
+    public async Task Keyed_crosshost_report_publishes_mirror_once_and_replays_after_restart()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dir = Directory.CreateTempSubdirectory("octopus-keyed-remote-").FullName;
+        var (_, worker, _, workerBridge) = CreatePair(dir);
+        using var paths = new TempPaths(Directory.CreateTempSubdirectory("octopus-keyed-remote-store-").FullName);
+        var store = new CollabStateStore(paths);
+        const string threadId = "thr_remote_keyed";
+        const string taskId = "task_remote_keyed";
+        const string deliveryId = "dlv_remote_keyed";
+        const string remoteCaller = "remote:Peer A:Remote Lead";
+
+        workerBridge.TracksActiveDelivery = true;
+        workerBridge.ActiveTurnDeliveryId = deliveryId;
+        workerBridge.ActiveCollabTurn = new CollabTurnRef(threadId, taskId, deliveryId, CallerLabel: "Remote Lead", CallerDevice: "Peer A");
+
+        JsonObject first;
+        string eventId;
+        long seq;
+        using (var live = NewCoordinator(store))
+        {
+            live.RegisterGuiSession(workerBridge);
+            first = Body(await live.CallToolAsync(
+                worker.Id,
+                "reply_thread",
+                new JsonObject
+                {
+                    ["thread_id"] = threadId,
+                    ["message"] = "Remote final report.",
+                    ["outcome"] = "agreed",
+                    ["summary"] = "Remote final summary.",
+                    ["artifacts"] = new JsonArray(" opaque://remote-final "),
+                    ["delivery_id"] = deliveryId,
+                    ["idempotency_key"] = "remote-key-1",
+                },
+                ct));
+
+            Assert.False(first["deduplicated"]!.GetValue<bool>());
+            Assert.Equal("awaiting_mirror", first["delivery"]!.GetValue<string>());
+            Assert.Equal("accepted", first["local_publication"]!.GetValue<string>());
+            Assert.Equal(remoteCaller, first["recipient_session_id"]!.GetValue<string>());
+            Assert.Equal(deliveryId, first["delivery_id"]!.GetValue<string>());
+            eventId = first["event_id"]!.GetValue<string>();
+            seq = first["seq"]!.GetValue<long>();
+            var published = Assert.Single(workerBridge.PublishedResults);
+            Assert.Equal("agreed", published.Outcome);
+            Assert.Equal(deliveryId, published.DeliveryId);
+            Assert.Equal([" opaque://remote-final "], published.Artifacts);
+
+            const string nextDeliveryId = "dlv_remote_keyed_next";
+            workerBridge.ActiveCollabTurn = workerBridge.ActiveCollabTurn! with { DeliveryId = nextDeliveryId };
+            workerBridge.ActiveTurnDeliveryId = nextDeliveryId;
+            var threadSeq = live.FindThread(threadId)!.UpdatedSeq;
+            var taskSeq = Assert.Single(live.GetTasksForItem(worker.Id)).UpdatedSeq;
+            var replayRequest = new JsonObject
+            {
+                ["thread_id"] = threadId,
+                ["message"] = "Changed retry text.",
+                ["outcome"] = "blocked",
+                ["delivery_id"] = deliveryId,
+                ["idempotency_key"] = "remote-key-1",
+            };
+            var retry = await live.CallToolAsync(worker.Id, "reply_thread", replayRequest, ct);
+            Assert.False(retry["isError"]?.GetValue<bool>() == true, retry["content"]![0]!["text"]!.GetValue<string>());
+            var liveReplay = Body(retry);
+            Assert.True(liveReplay["deduplicated"]!.GetValue<bool>());
+            Assert.Equal(eventId, liveReplay["event_id"]!.GetValue<string>());
+            Assert.Equal(seq, liveReplay["seq"]!.GetValue<long>());
+            Assert.Equal(first["reply_id"]!.GetValue<string>(), liveReplay["reply_id"]!.GetValue<string>());
+            Assert.Equal(deliveryId, liveReplay["delivery_id"]!.GetValue<string>());
+            Assert.Equal("agreed", liveReplay["outcome"]!.GetValue<string>());
+            Assert.Equal("awaiting_mirror", liveReplay["delivery"]!.GetValue<string>());
+            Assert.Equal("accepted", liveReplay["local_publication"]!.GetValue<string>());
+
+            var mismatchedRequest = replayRequest.DeepClone().AsObject();
+            mismatchedRequest["idempotency_key"] = "remote-key-2";
+            var mismatchedKeyed = await live.CallToolAsync(worker.Id, "reply_thread", mismatchedRequest, ct);
+            Assert.Contains(nextDeliveryId, ErrorText(mismatchedKeyed), StringComparison.Ordinal);
+            mismatchedRequest.Remove("idempotency_key");
+            var mismatchedUnkeyed = await live.CallToolAsync(worker.Id, "reply_thread", mismatchedRequest, ct);
+            Assert.Contains(nextDeliveryId, ErrorText(mismatchedUnkeyed), StringComparison.Ordinal);
+            Assert.Single(workerBridge.PublishedResults);
+            var thread = live.FindThread(threadId)!;
+            Assert.Single(thread.Messages, m => m.FromItemId == worker.Id);
+            Assert.Equal(threadSeq, thread.UpdatedSeq);
+            var task = Assert.Single(live.GetTasksForItem(worker.Id));
+            Assert.Equal(taskSeq, task.UpdatedSeq);
+            Assert.Equal(CollabTaskStatus.Completed, task.Status);
+        }
+
+        using var recovered = NewCoordinator(store);
+        var replay = Body(await recovered.CallToolAsync(
+            worker.Id,
+            "reply_thread",
+            new JsonObject
+            {
+                ["thread_id"] = threadId,
+                ["message"] = "Changed after restart.",
+                ["outcome"] = "blocked",
+                ["delivery_id"] = deliveryId,
+                ["idempotency_key"] = "remote-key-1",
+            },
+            ct));
+        Assert.True(replay["deduplicated"]!.GetValue<bool>());
+        Assert.Equal(eventId, replay["event_id"]!.GetValue<string>());
+        Assert.Equal(seq, replay["seq"]!.GetValue<long>());
+        Assert.Equal("awaiting_mirror", replay["delivery"]!.GetValue<string>());
+        Assert.Equal("accepted", replay["local_publication"]!.GetValue<string>());
+        Assert.Equal("agreed", replay["outcome"]!.GetValue<string>());
+        Assert.Equal("Remote final summary.", replay["summary"]!.GetValue<string>());
+        Assert.Single(recovered.FindThread(threadId)!.Messages, m => m.FromItemId == worker.Id);
+        Assert.Single(workerBridge.PublishedResults);
+
+        using var ledger = new CollabLedger(store);
+        ledger.Restore();
+        lock (ledger.Gate)
+        {
+            var durable = ledger.FindEvent(eventId);
+            Assert.NotNull(durable);
+            Assert.Equal(seq, durable.Seq);
+            Assert.Equal(remoteCaller, durable.OwnerItemId);
+            Assert.Equal(worker.Id, durable.ActorItemId);
+            Assert.Equal(threadId, durable.ThreadId);
+            Assert.Equal(taskId, durable.TaskId);
+            Assert.Equal(deliveryId, durable.DeliveryId);
+            var payload = JsonNode.Parse(durable.Payload!)!.AsObject();
+            Assert.Equal("awaiting_mirror", payload["delivery"]!.GetValue<string>());
+            Assert.Equal("accepted", payload["local_publication"]!.GetValue<string>());
+        }
+    }
+
+    [AvaloniaTheory, FreshApp]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Legacy_crosshost_report_without_delivery_creates_no_state_when_tracking_refuses_it(bool tracksActiveDelivery)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dir = Directory.CreateTempSubdirectory("octopus-legacy-remote-report-").FullName;
+        var (_, worker, _, workerBridge) = CreatePair(dir);
+        using var paths = new TempPaths(Directory.CreateTempSubdirectory("octopus-legacy-remote-report-store-").FullName);
+        var store = new CollabStateStore(paths);
+        using var coordinator = NewCoordinator(store);
+        const string threadId = "thr_legacy_remote_report";
+        workerBridge.TracksActiveDelivery = tracksActiveDelivery;
+        workerBridge.ActiveCollabTurn = new CollabTurnRef(threadId, null, null, CallerLabel: "Remote Lead", CallerDevice: "Peer A");
+        coordinator.RegisterGuiSession(workerBridge);
+
+        var result = await coordinator.CallToolAsync(
+            worker.Id,
+            "reply_thread",
+            new JsonObject { ["thread_id"] = threadId, ["message"] = "Legacy report.", ["outcome"] = "agreed" },
+            ct);
+
+        if (tracksActiveDelivery)
+        {
+            Assert.True(result["isError"]?.GetValue<bool>() == true);
+            Assert.Empty(coordinator.GetThreadsForItem(worker.Id));
+            Assert.Empty(coordinator.GetTasksForItem(worker.Id));
+            Assert.Null(coordinator.FindThread(threadId));
+        }
+        else
+        {
+            var receipt = Body(result);
+            Assert.True(receipt["recorded"]!.GetValue<bool>());
+            Assert.Equal("agreed", receipt["outcome"]!.GetValue<string>());
+            Assert.Null(receipt["delivery_id"]);
+            Assert.Single(coordinator.FindThread(threadId)!.Messages);
+        }
+        Assert.Empty(workerBridge.PublishedResults);
+    }
+
+    [AvaloniaFact, FreshApp]
+    public async Task Keyed_crosshost_crash_window_replay_reports_unknown_mirror_publication()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dir = Directory.CreateTempSubdirectory("octopus-keyed-remote-crash-").FullName;
+        var (_, worker, _, workerBridge) = CreatePair(dir);
+        using var paths = new TempPaths(Directory.CreateTempSubdirectory("octopus-keyed-remote-crash-store-").FullName);
+        var store = new CollabStateStore(paths);
+        const string threadId = "thr_remote_crash";
+        const string taskId = "task_remote_crash";
+        const string deliveryId = "dlv_remote_crash";
+
+        workerBridge.TracksActiveDelivery = true;
+        workerBridge.ActiveTurnDeliveryId = deliveryId;
+        workerBridge.ActiveCollabTurn = new CollabTurnRef(threadId, taskId, deliveryId, CallerLabel: "Remote Lead", CallerDevice: "Peer A");
+
+        string crashSnapshot;
+        string eventId;
+        using (var live = NewCoordinator(store))
+        {
+            live.RegisterGuiSession(workerBridge);
+            paths.BlockNextSave(3); // 1: reservation, 2: dispatching marker, 3: post-publication outcome.
+            var inFlight = Task.Run(() => live.CallToolAsync(
+                worker.Id,
+                "reply_thread",
+                new JsonObject
+                {
+                    ["thread_id"] = threadId,
+                    ["message"] = "Remote report in crash window.",
+                    ["outcome"] = "agreed",
+                    ["summary"] = "Remote crash-window summary.",
+                    ["delivery_id"] = deliveryId,
+                    ["idempotency_key"] = "remote-crash-key",
+                },
+                ct));
+            try
+            {
+                Assert.True(await Task.Run(() => paths.BlockEntered.Wait(TimeSpan.FromSeconds(5))));
+                Assert.Single(workerBridge.PublishedResults);
+                crashSnapshot = File.ReadAllText(store.FilePath);
+                Assert.Equal("dispatching", JsonNode.Parse(crashSnapshot)!["inbox"]![0]!["state"]!.GetValue<string>());
+            }
+            finally
+            {
+                paths.BlockRelease.Set();
+            }
+
+            var first = Body(await inFlight);
+            Assert.Equal("awaiting_mirror", first["delivery"]!.GetValue<string>());
+            Assert.Equal("accepted", first["local_publication"]!.GetValue<string>());
+            eventId = first["event_id"]!.GetValue<string>();
+        }
+
+        using var crashPaths = new TempPaths(Directory.CreateTempSubdirectory("octopus-keyed-remote-crash-restore-").FullName);
+        var crashStore = new CollabStateStore(crashPaths);
+        Directory.CreateDirectory(Path.GetDirectoryName(crashStore.FilePath)!);
+        File.WriteAllText(crashStore.FilePath, crashSnapshot);
+
+        using var recovered = NewCoordinator(crashStore);
+        recovered.RegisterGuiSession(workerBridge);
+        var replay = Body(await recovered.CallToolAsync(
+            worker.Id,
+            "reply_thread",
+            new JsonObject
+            {
+                ["thread_id"] = threadId,
+                ["message"] = "Changed retry after crash.",
+                ["outcome"] = "blocked",
+                ["delivery_id"] = deliveryId,
+                ["idempotency_key"] = "remote-crash-key",
+            },
+            ct));
+
+        Assert.True(replay["deduplicated"]!.GetValue<bool>());
+        Assert.Equal(eventId, replay["event_id"]!.GetValue<string>());
+        Assert.Equal("ambiguous", replay["delivery"]!.GetValue<string>());
+        Assert.Equal("unknown", replay["local_publication"]!.GetValue<string>());
+        var note = replay["note"]!.GetValue<string>();
+        Assert.Contains("mirror publication", note, StringComparison.Ordinal);
+        Assert.False(note.Contains("wakeup", StringComparison.Ordinal));
+        Assert.Single(workerBridge.PublishedResults);
+    }
+
+    [AvaloniaFact, FreshApp]
+    public async Task Keyed_crosshost_mirror_is_not_attempted_when_dispatch_marker_cannot_be_saved()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dir = Directory.CreateTempSubdirectory("octopus-keyed-remote-marker-").FullName;
+        var (_, worker, _, workerBridge) = CreatePair(dir);
+        using var paths = new TempPaths(Directory.CreateTempSubdirectory("octopus-keyed-remote-marker-store-").FullName);
+        var store = new CollabStateStore(paths);
+        const string threadId = "thr_remote_marker";
+        const string taskId = "task_remote_marker";
+        const string deliveryId = "dlv_remote_marker";
+
+        workerBridge.TracksActiveDelivery = true;
+        workerBridge.ActiveTurnDeliveryId = deliveryId;
+        workerBridge.ActiveCollabTurn = new CollabTurnRef(threadId, taskId, deliveryId, CallerLabel: "Remote Lead", CallerDevice: "Peer A");
+
+        using var coordinator = NewCoordinator(store);
+        coordinator.RegisterGuiSession(workerBridge);
+        paths.Arm();
+        paths.FailOnSave(2); // 1: reservation, 2: dispatching marker, 3: final state.
+
+        var reply = Body(await coordinator.CallToolAsync(
+            worker.Id,
+            "reply_thread",
+            new JsonObject
+            {
+                ["thread_id"] = threadId,
+                ["message"] = "Remote report without a dispatch marker.",
+                ["outcome"] = "agreed",
+                ["summary"] = "Remote marker summary.",
+                ["delivery_id"] = deliveryId,
+                ["idempotency_key"] = "remote-marker-key",
+            },
+            ct));
+
+        Assert.True(reply["recorded"]!.GetValue<bool>());
+        Assert.Equal("skipped", reply["delivery"]!.GetValue<string>());
+        Assert.Equal("not_published", reply["local_publication"]!.GetValue<string>());
+        Assert.Equal("dispatch_marker_not_saved", reply["delivery_error"]!.GetValue<string>());
+        Assert.Contains("mirror publication was not attempted", reply["note"]!.GetValue<string>(), StringComparison.Ordinal);
+        Assert.Empty(workerBridge.PublishedResults);
+
+        using var ledger = new CollabLedger(store);
+        ledger.Restore();
+        lock (ledger.Gate)
+        {
+            var durable = Assert.Single(ledger.Inbox);
+            Assert.Equal("skipped", durable.State);
+            var payload = JsonNode.Parse(durable.Payload!)!.AsObject();
+            Assert.Equal("skipped", payload["delivery"]!.GetValue<string>());
+            Assert.Equal("not_published", payload["local_publication"]!.GetValue<string>());
+            Assert.Equal("dispatch_marker_not_saved", payload["delivery_error"]!.GetValue<string>());
+        }
+    }
+
+
+
+    [AvaloniaFact, FreshApp]
+    public async Task Keyed_crosshost_mirror_outcome_becomes_cursor_visible_only_after_publication_state_is_durable()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dir = Directory.CreateTempSubdirectory("octopus-keyed-remote-cursor-").FullName;
+        var (_, worker, _, workerBridge) = CreatePair(dir);
+        using var paths = new TempPaths(Directory.CreateTempSubdirectory("octopus-keyed-remote-cursor-store-").FullName);
+        var store = new CollabStateStore(paths);
+        const string threadId = "thr_remote_cursor";
+        const string taskId = "task_remote_cursor";
+        const string deliveryId = "dlv_remote_cursor";
+        const string remoteCaller = "remote:Peer A:Remote Lead";
+
+        workerBridge.TracksActiveDelivery = true;
+        workerBridge.ActiveTurnDeliveryId = deliveryId;
+        workerBridge.ActiveCollabTurn = new CollabTurnRef(threadId, taskId, deliveryId, CallerLabel: "Remote Lead", CallerDevice: "Peer A");
+        workerBridge.BlockReportPublication = true;
+
+        using var coordinator = NewCoordinator(store);
+        coordinator.RegisterGuiSession(workerBridge);
+        var replyTask = Task.Run(() => coordinator.CallToolAsync(
+            worker.Id,
+            "reply_thread",
+            new JsonObject
+            {
+                ["thread_id"] = threadId,
+                ["message"] = "Remote cursor report.",
+                ["outcome"] = "agreed",
+                ["summary"] = "Remote cursor summary.",
+                ["delivery_id"] = deliveryId,
+                ["idempotency_key"] = "remote-cursor-key",
+            },
+            ct));
+        Assert.True(await Task.Run(() => workerBridge.ReportPublicationEntered.Wait(TimeSpan.FromSeconds(5))));
+
+        var during = Body(await coordinator.CallToolAsync(
+            remoteCaller,
+            "await_events",
+            new JsonObject { ["after_seq"] = 0, ["timeout_seconds"] = 1 },
+            ct));
+        Assert.Empty(during["events"]!.AsArray());
+        Assert.Equal(0L, during["cursor"]!.GetValue<long>());
+
+        workerBridge.ReportPublicationRelease.Set();
+        var first = Body(await replyTask);
+        Assert.Equal("awaiting_mirror", first["delivery"]!.GetValue<string>());
+        Assert.Equal("accepted", first["local_publication"]!.GetValue<string>());
+
+        var settled = Body(await coordinator.CallToolAsync(
+            remoteCaller,
+            "await_events",
+            new JsonObject { ["after_seq"] = 0, ["timeout_seconds"] = 1 },
+            ct));
+        var ev = Assert.Single(settled["events"]!.AsArray())!;
+        Assert.Equal(first["event_id"]!.GetValue<string>(), ev["event_id"]!.GetValue<string>());
+        Assert.Equal(first["seq"]!.GetValue<long>(), ev["seq"]!.GetValue<long>());
+        Assert.Equal(first["seq"]!.GetValue<long>(), settled["cursor"]!.GetValue<long>());
+        Assert.Equal("skipped", ev["state"]!.GetValue<string>());
+        Assert.Equal("awaiting_mirror", ev["payload"]!["delivery"]!.GetValue<string>());
+        Assert.Equal("accepted", ev["payload"]!["local_publication"]!.GetValue<string>());
+        Assert.Equal("agreed", ev["payload"]!["outcome"]!.GetValue<string>());
+    }
+
+
+    [AvaloniaFact, FreshApp]
+    public async Task Keyed_crosshost_mirror_outcome_flush_failure_is_ambiguous_and_never_republished()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dir = Directory.CreateTempSubdirectory("octopus-keyed-remote-flush-").FullName;
+        var (_, worker, _, workerBridge) = CreatePair(dir);
+        using var paths = new TempPaths(Directory.CreateTempSubdirectory("octopus-keyed-remote-flush-store-").FullName);
+        var store = new CollabStateStore(paths);
+        const string threadId = "thr_remote_flush";
+        const string taskId = "task_remote_flush";
+        const string deliveryId = "dlv_remote_flush";
+        const string remoteCaller = "remote:Peer A:Remote Lead";
+
+        workerBridge.TracksActiveDelivery = true;
+        workerBridge.ActiveTurnDeliveryId = deliveryId;
+        workerBridge.ActiveCollabTurn = new CollabTurnRef(threadId, taskId, deliveryId, CallerLabel: "Remote Lead", CallerDevice: "Peer A");
+
+        using var coordinator = NewCoordinator(store);
+        coordinator.RegisterGuiSession(workerBridge);
+        paths.Arm();
+        paths.FailFromSave(3); // 1: reservation, 2: dispatching marker; all outcome writes fail.
+
+        var first = Body(await coordinator.CallToolAsync(
+            worker.Id,
+            "reply_thread",
+            new JsonObject
+            {
+                ["thread_id"] = threadId,
+                ["message"] = "Remote report with outcome flush failure.",
+                ["outcome"] = "agreed",
+                ["summary"] = "Remote flush summary.",
+                ["delivery_id"] = deliveryId,
+                ["idempotency_key"] = "remote-flush-key",
+            },
+            ct));
+
+        Assert.Single(workerBridge.PublishedResults);
+        Assert.Equal("ambiguous", first["delivery"]!.GetValue<string>());
+        Assert.Equal("unknown", first["local_publication"]!.GetValue<string>());
+        Assert.Equal("mirror_outcome_not_saved", first["delivery_error"]!.GetValue<string>());
+
+        var settled = Body(await coordinator.CallToolAsync(
+            remoteCaller,
+            "await_events",
+            new JsonObject { ["after_seq"] = 0, ["timeout_seconds"] = 1 },
+            ct));
+        var ev = Assert.Single(settled["events"]!.AsArray())!;
+        Assert.Equal(first["event_id"]!.GetValue<string>(), ev["event_id"]!.GetValue<string>());
+        Assert.Equal("ambiguous", ev["state"]!.GetValue<string>());
+        Assert.Equal("ambiguous", ev["payload"]!["delivery"]!.GetValue<string>());
+        Assert.Equal("unknown", ev["payload"]!["local_publication"]!.GetValue<string>());
+        Assert.NotEqual("accepted", ev["payload"]!["local_publication"]!.GetValue<string>());
+
+        paths.ClearInjectedFailures();
+        using (var crashedLedger = new CollabLedger(store))
+        {
+            crashedLedger.Restore();
+            lock (crashedLedger.Gate)
+            {
+                var recovered = Assert.Single(crashedLedger.Inbox);
+                Assert.Equal("ambiguous", recovered.State);
+                Assert.Null(JsonNode.Parse(recovered.Payload!)!["local_publication"]);
+            }
+        }
+
+        var replay = Body(await coordinator.CallToolAsync(
+            worker.Id,
+            "reply_thread",
+            new JsonObject
+            {
+                ["thread_id"] = threadId,
+                ["message"] = "Changed retry after outcome flush failure.",
+                ["outcome"] = "blocked",
+                ["delivery_id"] = deliveryId,
+                ["idempotency_key"] = "remote-flush-key",
+            },
+            ct));
+        Assert.True(replay["deduplicated"]!.GetValue<bool>());
+        Assert.Equal("ambiguous", replay["delivery"]!.GetValue<string>());
+        Assert.Equal("unknown", replay["local_publication"]!.GetValue<string>());
+        Assert.Single(workerBridge.PublishedResults);
+
+        using var ledger = new CollabLedger(store);
+        ledger.Restore();
+        lock (ledger.Gate)
+        {
+            var durable = Assert.Single(ledger.Inbox);
+            Assert.Equal("ambiguous", durable.State);
+            var durablePayload = JsonNode.Parse(durable.Payload!)!.AsObject();
+            Assert.Equal("ambiguous", durablePayload["delivery"]!.GetValue<string>());
+            Assert.Equal("unknown", durablePayload["local_publication"]!.GetValue<string>());
+            Assert.Equal("mirror_outcome_not_saved", durablePayload["delivery_error"]!.GetValue<string>());
+        }
+    }
+
 }

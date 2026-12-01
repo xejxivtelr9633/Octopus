@@ -224,6 +224,161 @@ public sealed class PluginSecurityAndConsentTests
     }
 
     [AvaloniaFact]
+    public async Task Marketplace_pagination_passes_filters_deduplicates_resets_page_and_preserves_local_overlays()
+    {
+        var root = Directory.CreateTempSubdirectory("octopus-market-page-").FullName;
+        try
+        {
+            var appPaths = new TempAppPaths(root);
+            var paths = new PluginPaths(appPaths);
+            var state = new JsonPluginStateStore(appPaths);
+            // Seed a local installed plugin with a custom permission grant to verify overlay preservation.
+            var pkgDir = paths.PackageDirectoryOf("acme.p1");
+            Directory.CreateDirectory(pkgDir);
+            File.WriteAllText(Path.Combine(pkgDir, "plugin.json"), """
+                {
+                  "schema": 1,
+                  "id": "acme.p1",
+                  "name": "Plugin One",
+                  "description": "First",
+                  "version": "1.0.0",
+                  "engines": { "api": 0 },
+                  "main": "main.js",
+                  "permissions": [{ "key": "net.hosts", "reason": "sync", "optional": true }]
+                }
+                """);
+            File.WriteAllText(Path.Combine(pkgDir, "main.js"), "export function activate() {}");
+            state.Update(d => d.Plugins["acme.p1"] = new PluginRecord
+            {
+                Enabled = true,
+                Source = PluginSource.File,
+                Version = "1.0.0",
+                Grants = new Dictionary<string, string> { ["net.hosts"] = "granted" },
+            });
+
+            var catalog = new PluginCatalog(paths, state, PluginHostInfo.Current(new SemanticVersion(1, 0, 0)), new PluginCatalogOptions());
+            catalog.Refresh();
+            await using var manager = new PluginManager(catalog, state, new JauntPluginRuntimeFactory(), [], paths);
+            var settings = new InMemorySettingsStore();
+            settings.Update(s => s.Remote.RelayUrl = "http://192.168.1.50:8080");
+
+            var requests = new List<string>();
+            static string EntryJson(string id, string name, string category, long downloads, string version = "1.0.0") => $$"""
+                {
+                  "plugin": {
+                    "id": "{{id}}",
+                    "publisherSlug": "acme",
+                    "publisherName": "Acme",
+                    "publisherVerified": true,
+                    "name": "{{name}}",
+                    "description": "{{name}} desc",
+                    "category": "{{category}}",
+                    "tags": [],
+                    "downloads": {{downloads}},
+                    "featured": false,
+                    "latestVersion": "{{version}}",
+                    "updatedAt": "2026-11-25T00:00:00Z"
+                  },
+                  "latest": {
+                    "pluginId": "{{id}}",
+                    "version": "{{version}}",
+                    "apiVersion": 0,
+                    "permissions": ["net.hosts"],
+                    "riskLevel": "low",
+                    "packageSize": 100,
+                    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "downloadUrl": "http://192.168.1.50:8080/plugins/download/{{id}}/{{version}}.octoplugin",
+                    "reviewStatus": "approved",
+                    "submittedAt": "2026-11-25T00:00:00Z",
+                    "publishedAt": "2026-11-25T00:00:00Z"
+                  }
+                }
+                """;
+
+            using var http = new HttpClient(new StubHandler(req =>
+            {
+                var uri = req.RequestUri!.AbsoluteUri;
+                requests.Add(uri);
+                var query = System.Web.HttpUtility.ParseQueryString(req.RequestUri.Query);
+                var page = int.TryParse(query["page"], out var p) ? p : 1;
+                var q = query["q"];
+                var cat = query["category"];
+
+                string body;
+                if (!string.IsNullOrEmpty(q) && cat == "editor")
+                {
+                    body = $$"""{"total":1,"page":1,"pageSize":2,"items":[{{EntryJson("acme.ed", "CSV Editor", "editor", 50)}}]}""";
+                }
+                else if (page == 1)
+                {
+                    body = $$"""{"total":3,"page":1,"pageSize":2,"items":[{{EntryJson("acme.p1", "Plugin One", "utility", 200, "1.1.0")}},{{EntryJson("acme.p2", "Plugin Two", "utility", 150)}}]}""";
+                }
+                else
+                {
+                    // Include acme.p2 again on page 2 to verify deduplication.
+                    body = $$"""{"total":3,"page":2,"pageSize":2,"items":[{{EntryJson("acme.p2", "Plugin Two", "utility", 150)}},{{EntryJson("acme.p3", "Plugin Three", "utility", 100)}}]}""";
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    RequestMessage = req,
+                    Content = new StringContent(body, Encoding.UTF8, "application/json"),
+                };
+            }));
+
+            using var vm = new PluginsSettingsViewModel(
+                catalog, state, manager, new PluginInstaller(paths), paths,
+                AppHost.Get<IWindowAccessor>(), AppHost.Get<PluginThemes>(), new PluginConfigStore(paths),
+                new PluginMarketplaceClient(http), new PluginSkillInstaller(null, http), settings, AppHost.Get<IProjectService>());
+            vm.MarketPageSize = 2;
+
+            await vm.RefreshMarketplaceCommand.ExecuteAsync(null);
+            Frames.Pump();
+
+            Assert.Equal(["acme.p1", "acme.p2"], vm.MarketItems.Select(i => i.Id).ToArray());
+            Assert.True(vm.HasMoreMarketItems);
+            Assert.True(vm.CanLoadMoreMarketItems);
+            // Local installed overlay preserved on acme.p1 (1.0.0 installed, 1.1.0 latest -> CanUpgrade).
+            var p1 = vm.MarketItems.Single(i => i.Id == "acme.p1");
+            Assert.True(p1.IsInstalled);
+            Assert.True(p1.CanUpgrade);
+            Assert.True(state.Current.Find("acme.p1")!.Grants.ContainsKey("net.hosts"));
+
+            // Load page 2 -> appends acme.p3, deduplicates acme.p2, hides LoadMore.
+            await vm.LoadMoreMarketplaceCommand.ExecuteAsync(null);
+            Frames.Pump();
+            Assert.Equal(["acme.p1", "acme.p2", "acme.p3"], vm.MarketItems.Select(i => i.Id).ToArray());
+            Assert.False(vm.HasMoreMarketItems);
+            Assert.Contains(requests, r => r.Contains("page=2&pageSize=2", StringComparison.Ordinal));
+
+            // Changing query + category + sort triggers server-side page=1 request with parameters.
+            requests.Clear();
+            vm.MarketCategory = "editor";
+            vm.MarketSort = "name";
+            vm.MarketQuery = "csv";
+            var deadline = Environment.TickCount64 + 3000;
+            while (!vm.MarketItems.Any(i => i.Id == "acme.ed") && Environment.TickCount64 < deadline)
+            {
+                Frames.Pump();
+                await Task.Delay(10);
+            }
+
+            Assert.Single(vm.MarketItems, i => i.Id == "acme.ed");
+            Assert.Contains(requests, r =>
+                r.Contains("q=csv", StringComparison.Ordinal)
+                && r.Contains("category=editor", StringComparison.Ordinal)
+                && r.Contains("sort=name", StringComparison.Ordinal)
+                && r.Contains("page=1", StringComparison.Ordinal));
+            // Local permission grant on acme.p1 remained intact across all marketplace queries.
+            Assert.True(state.Current.Find("acme.p1")!.Grants.ContainsKey("net.hosts"));
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    [AvaloniaFact]
     public async Task CommitStagedInstallAsync_upgrade_preserves_matching_optional_and_drops_broadened_optional()
     {
         var root = Directory.CreateTempSubdirectory("octopus-upgrade-commit-").FullName;

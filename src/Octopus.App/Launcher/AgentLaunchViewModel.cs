@@ -35,6 +35,7 @@ public sealed partial class AgentLaunchViewModel : ObservableObject, IDisposable
     private readonly bool _isRemoteHostProject;
     private readonly bool _requireTunnelProvider;
     private readonly string _permissionId;
+    private readonly string? _initialModelId;
     private int _discoverGeneration;
     private bool _syncingSelection;
     private bool _rebuildingModels;
@@ -57,7 +58,8 @@ public sealed partial class AgentLaunchViewModel : ObservableObject, IDisposable
         Action<PinnedLaunchPreset>? onPin = null,
         Action? onOpenProviders = null,
         bool requireTunnelProvider = false,
-        string? sandboxNotice = null)
+        string? sandboxNotice = null,
+        string? globalDefaultModel = null)
     {
         _definition = definition;
         _profile = profile;
@@ -88,8 +90,11 @@ public sealed partial class AgentLaunchViewModel : ObservableObject, IDisposable
 
         _permissionId = compiler.ResolvePermission(definition, profile, globalPermission) ?? PermissionModes.Default;
 
+        _initialModelId = !string.IsNullOrEmpty(profile.Model) ? profile.Model
+            : !string.IsNullOrEmpty(globalDefaultModel) ? globalDefaultModel
+            : null;
         SeedDefaultKnownModels();
-        SelectedModelId = string.IsNullOrEmpty(profile.Model) ? null : profile.Model;
+        SelectedModelId = _initialModelId;
         Fast = profile.Fast ?? false;
         SelectedEffortId = profile.Effort ?? "";
 
@@ -261,9 +266,9 @@ public sealed partial class AgentLaunchViewModel : ObservableObject, IDisposable
         if (_definition.Capabilities.Model is { } model)
         {
             _known.AddRange(model.Options);
-            if (!string.IsNullOrEmpty(_profile.Model) && _known.All(o => o.Id != _profile.Model))
+            if (!string.IsNullOrEmpty(_initialModelId) && _known.All(o => o.Id != _initialModelId))
             {
-                _known.Add(new AgentOption { Id = _profile.Model });
+                _known.Add(new AgentOption { Id = _initialModelId });
             }
         }
         foreach (var custom in _customModels)
@@ -848,9 +853,9 @@ public sealed partial class AgentLaunchViewModel : ObservableObject, IDisposable
                         if (seen.Add(option.Id)) _known.Add(option);
                     }
                 }
-                if (!string.IsNullOrEmpty(_profile.Model) && seen.Add(_profile.Model))
+                if (!string.IsNullOrEmpty(_initialModelId) && seen.Add(_initialModelId))
                 {
-                    _known.Add(new AgentOption { Id = _profile.Model });
+                    _known.Add(new AgentOption { Id = _initialModelId });
                 }
                 RebuildModels();
             });

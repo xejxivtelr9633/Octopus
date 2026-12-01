@@ -60,6 +60,9 @@ internal sealed partial class RemoteWorkspace : IRemoteWorkspace, IMobileMarkdow
         /// <summary>The connection whose projects are shown.</summary>
         public RemoteHostClient? Loaded;
         public int Loads;
+        public int Loading;
+        public int ReloadPending;
+        public RemoteHostClient? PendingReloadClient;
     }
 
     public RemoteWorkspace(
@@ -1044,6 +1047,40 @@ internal sealed partial class RemoteWorkspace : IRemoteWorkspace, IMobileMarkdow
     }
 
     private async Task LoadAsync(string hostId, RemoteHostClient client, HostState state)
+    {
+        // Single-flight coalescing per host: bursts of workspace/changed events merge into at most one queued follow-up
+        // instead of launching overlapping 4 + N RPC waves whose earlier responses would be discarded anyway.
+        state.PendingReloadClient = client;
+        if (Interlocked.CompareExchange(ref state.Loading, 1, 0) != 0)
+        {
+            Volatile.Write(ref state.ReloadPending, 1);
+            return;
+        }
+
+        try
+        {
+            while (true)
+            {
+                Volatile.Write(ref state.ReloadPending, 0);
+                var activeClient = state.PendingReloadClient ?? client;
+                if (!ReferenceEquals(state.Loaded, activeClient)) break;
+                await LoadOnceAsync(hostId, activeClient, state).ConfigureAwait(false);
+                if (Volatile.Read(ref state.ReloadPending) == 0) break;
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref state.Loading, 0);
+            if (Volatile.Read(ref state.ReloadPending) != 0
+                && state.PendingReloadClient is { } retryClient
+                && ReferenceEquals(state.Loaded, retryClient))
+            {
+                _ = LoadAsync(hostId, retryClient, state);
+            }
+        }
+    }
+
+    private async Task LoadOnceAsync(string hostId, RemoteHostClient client, HostState state)
     {
         // Only the latest reading is shown: an older one that arrives late is dropped.
         var load = Interlocked.Increment(ref state.Loads);

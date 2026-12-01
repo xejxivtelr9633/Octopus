@@ -26,8 +26,8 @@
                             Padding="{TemplateBinding Padding}">
                         <Border.Transitions>
                             <Transitions>
-                                <BrushTransition Property="Background" Duration="0:0:0.14" />
-                                <BrushTransition Property="BorderBrush" Duration="0:0:0.14" />
+                                <arc:ArcBrushTransition Property="Background" Duration="0:0:0.14" />
+                                <arc:ArcBrushTransition Property="BorderBrush" Duration="0:0:0.14" />
                             </Transitions>
                         </Border.Transitions>
                         <ContentPresenter Content="{TemplateBinding Content}"
@@ -40,7 +40,7 @@
                 <Setter Property="Background" Value="{DynamicResource OctopusThemeListHoverBackground}" />
             </Style>
             <Style Selector="^.selected /template/ Border#PART_Bg">
-                <Setter Property="Background" Value="{arc:ArcDesignTokenResource AccentSubtle}" />
+                <Setter Property="Background" Value="{DynamicResource OctopusThemeListActiveBackground}" />
                 <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Accent}" />
             </Style>
         </Style>
@@ -230,6 +230,15 @@
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>
+                    <arc:Button Variant="Ghost"
+                                Size="Small"
+                                HorizontalAlignment="Center"
+                                Margin="0,4,0,2"
+                                IsVisible="{Binding Plugins.HasMoreMarketItems}"
+                                IsLoading="{Binding Plugins.IsLoadingMoreMarket}"
+                                IsEnabled="{Binding Plugins.CanLoadMoreMarketItems}"
+                                Content="{x:Static s:PluginStrings.MarketLoadMore}"
+                                Command="{Binding Plugins.LoadMoreMarketplaceCommand}" />
                 </StackPanel>
             </StackPanel>
         </arc:ScrollArea>
@@ -237,7 +246,7 @@
         <!-- Footer shortcuts: Skill Authoring + Open Plugins Folder -->
         <Border Grid.Row="4"
                 BorderThickness="0,1,0,0"
-                BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
+                BorderBrush="{DynamicResource OctopusThemeSideBarBorder}"
                 Padding="8,6">
             <Grid ColumnDefinitions="*,*" ColumnSpacing="6">
                 <arc:Button Grid.Column="0" Variant="Secondary" Size="Small"

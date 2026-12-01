@@ -163,22 +163,22 @@ public sealed class ThemeGlassBackdrop : Control
 
             if (_sheen > 0.01f)
             {
-                // Luminous vertical Liquid Glass gradient (bright overhead catch -> clear middle -> subtle bottom bounce).
+                // Luminous vertical Liquid Glass gradient (crystalline top catch -> clear middle -> subtle bottom bounce).
                 var topColor = _isDark
-                    ? new SKColor(255, 255, 255, (byte)Math.Clamp((int)(22 * _sheen), 0, 90))
-                    : new SKColor(255, 255, 255, (byte)Math.Clamp((int)(115 * _sheen), 0, 210));
+                    ? new SKColor(255, 255, 255, (byte)Math.Clamp((int)(18 * _sheen), 0, 72))
+                    : new SKColor(255, 255, 255, (byte)Math.Clamp((int)(88 * _sheen), 0, 175));
                 var midColor = _isDark
-                    ? new SKColor(255, 255, 255, (byte)Math.Clamp((int)(4 * _sheen), 0, 40))
-                    : new SKColor(255, 255, 255, (byte)Math.Clamp((int)(28 * _sheen), 0, 120));
+                    ? new SKColor(255, 255, 255, (byte)Math.Clamp((int)(3 * _sheen), 0, 32))
+                    : new SKColor(255, 255, 255, (byte)Math.Clamp((int)(18 * _sheen), 0, 96));
                 var botColor = _isDark
-                    ? new SKColor(255, 255, 255, (byte)Math.Clamp((int)(14 * _sheen), 0, 70))
-                    : new SKColor(255, 255, 255, (byte)Math.Clamp((int)(68 * _sheen), 0, 165));
+                    ? new SKColor(255, 255, 255, (byte)Math.Clamp((int)(12 * _sheen), 0, 56))
+                    : new SKColor(255, 255, 255, (byte)Math.Clamp((int)(46 * _sheen), 0, 130));
 
                 using var shader = SKShader.CreateLinearGradient(
                     new SKPoint(0, 0),
                     new SKPoint(0, skRect.Height),
                     [topColor, midColor, botColor],
-                    [0f, 0.48f, 1f],
+                    [0f, 0.45f, 1f],
                     SKShaderTileMode.Clamp);
                 using var paint = new SKPaint { Shader = shader, IsAntialias = true };
                 canvas.DrawRoundRect(rrect, paint);

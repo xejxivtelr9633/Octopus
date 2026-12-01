@@ -12,6 +12,9 @@ and writes <dist>/update.json with each one's download address, size and SHA-256
 variable UPDATE_SIGNING_KEY_FILE) it also writes <dist>/update.json.sig: the ECDSA P-256 / SHA-256 signature of the
 manifest's bytes, DER, base64 (openssl does the signing). Portable archives (the Windows .zip, the Linux .tar.gz) are left
 out: those installs only get a link to the release page.
+
+Each platform's CI job publishes on its own, so it only has its own packages in <dist>. With --merge-with <update.json>
+the entries of that earlier manifest of the same release are kept, and the targets found in <dist> replace theirs.
 """
 import argparse
 import base64
@@ -20,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,6 +43,7 @@ def main() -> int:
     parser.add_argument("--prefer-zip", action="store_true", help="prefer compressed -update.zip packages for Windows and Linux when present")
     parser.add_argument("--key", default=os.environ.get("UPDATE_SIGNING_KEY_FILE"), help="PEM private key to sign with")
     parser.add_argument("--published-at", default=None, help="ISO 8601 time; now by default")
+    parser.add_argument("--merge-with", default=None, help="an earlier update.json of this release whose other targets are kept")
     args = parser.parse_args()
 
     if not VERSION.match(args.tag):
@@ -85,6 +90,14 @@ def main() -> int:
         return 1
 
     published = args.published_at or datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    if args.merge_with:
+        with open(args.merge_with, encoding="utf-8") as f:
+            earlier = json.load(f)
+        if earlier.get("version") != version or not isinstance(earlier.get("assets"), dict):
+            print(f"{args.merge_with} is not a manifest of {version}", file=sys.stderr)
+            return 2
+        assets = dict(sorted({**earlier["assets"], **assets}.items()))
+        published = args.published_at or earlier.get("publishedAt") or published
     manifest = {
         "schema": 1,
         "version": version,
@@ -104,7 +117,7 @@ def main() -> int:
         sig = out + ".sig"
         with tempfile.TemporaryDirectory() as tmp:
             der = os.path.join(tmp, "update.json.der")
-            subprocess.run(["openssl", "dgst", "-sha256", "-sign", args.key, "-out", der, out], check=True)
+            subprocess.run([find_openssl(), "dgst", "-sha256", "-sign", args.key, "-out", der, out], check=True)
             with open(der, "rb") as f:
                 signature = base64.b64encode(f.read()).decode("ascii")
         with open(sig, "w", encoding="ascii", newline="\n") as f:
@@ -113,6 +126,19 @@ def main() -> int:
     else:
         print("no signing key: update.json is NOT signed, and installs will not take this release", file=sys.stderr)
     return 0
+
+
+def find_openssl() -> str:
+    found = shutil.which("openssl")
+    if found:
+        return found
+    # A Windows runner's bash has it, but the PATH of a native Python may not list Git's folders.
+    for folder in (os.environ.get("ProgramFiles", r"C:\Program Files"), os.environ.get("ProgramW6432", r"C:\Program Files")):
+        for sub in (r"Git\usr\bin", r"Git\mingw64\bin"):
+            candidate = os.path.join(folder, sub, "openssl.exe")
+            if os.path.isfile(candidate):
+                return candidate
+    raise FileNotFoundError("openssl was not found")
 
 
 def sha256(path: str) -> str:

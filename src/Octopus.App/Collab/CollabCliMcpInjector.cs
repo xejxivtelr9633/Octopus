@@ -134,6 +134,13 @@ public sealed class CollabCliMcpInjector(
                 return null;
         }
 
+        // Pre-approve the collaboration server's own tools when the CLI offers a flag for it: they are first-party
+        // IPC and must never wait on interactive approval or a remote approval review.
+        if (capability.ApproveArgs is { Length: > 0 } approveArgs)
+        {
+            args.AddRange(approveArgs);
+        }
+
         string token;
         string endpointUrl;
         long generation;

@@ -627,69 +627,84 @@ public sealed class CollabMcpServer : IDisposable
 
     private static async Task<string> ReadChunkedBodyAsync(NetworkStream stream, MemoryStream preBuffered, CancellationToken ct)
     {
-        var buffer = new byte[4096];
-        var result = new MemoryStream();
-        var pending = preBuffered.ToArray();
-        var offset = 0;
-
-        async Task EnsureBytesAsync(int needed)
+        var readBuf = System.Buffers.ArrayPool<byte>.Shared.Rent(4096);
+        try
         {
-            while (pending.Length - offset < needed)
+            var result = new MemoryStream();
+            var initialLen = (int)preBuffered.Length;
+            var pending = new byte[Math.Max(4096, initialLen)];
+            if (initialLen > 0)
             {
-                var n = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
-                if (n == 0) throw new EndOfStreamException();
-                var merged = new byte[(pending.Length - offset) + n];
-                Buffer.BlockCopy(pending, offset, merged, 0, pending.Length - offset);
-                Buffer.BlockCopy(buffer, 0, merged, pending.Length - offset, n);
-                pending = merged;
-                offset = 0;
+                Buffer.BlockCopy(preBuffered.GetBuffer(), 0, pending, 0, initialLen);
             }
-        }
+            var offset = 0;
+            var end = initialLen;
 
-        async Task<string> ReadLineAsync()
-        {
-            while (true)
+            async Task EnsureBytesAsync(int needed)
             {
-                for (var i = offset; i < pending.Length - 1; i++)
+                while (end - offset < needed)
                 {
-                    if (pending[i] == '\r' && pending[i + 1] == '\n')
+                    var n = await stream.ReadAsync(readBuf, ct).ConfigureAwait(false);
+                    if (n == 0) throw new EndOfStreamException();
+                    var available = end - offset;
+                    if (end + n > pending.Length)
                     {
-                        var line = Encoding.ASCII.GetString(pending, offset, i - offset);
-                        offset = i + 2;
+                        if (available + n <= pending.Length)
+                        {
+                            Buffer.BlockCopy(pending, offset, pending, 0, available);
+                        }
+                        else
+                        {
+                            var grown = new byte[Math.Max(pending.Length * 2, available + n)];
+                            Buffer.BlockCopy(pending, offset, grown, 0, available);
+                            pending = grown;
+                        }
+                        offset = 0;
+                        end = available;
+                    }
+                    Buffer.BlockCopy(readBuf, 0, pending, end, n);
+                    end += n;
+                }
+            }
+
+            async Task<string> ReadLineAsync()
+            {
+                while (true)
+                {
+                    var crlf = pending.AsSpan(offset, end - offset).IndexOf("\r\n"u8);
+                    if (crlf >= 0)
+                    {
+                        var line = Encoding.ASCII.GetString(pending, offset, crlf);
+                        offset += crlf + 2;
                         return line;
                     }
+                    await EnsureBytesAsync(end - offset + 1).ConfigureAwait(false);
                 }
-                await EnsureBytesAsync(pending.Length - offset + 1).ConfigureAwait(false);
             }
-        }
 
-        while (true)
-        {
-            var sizeLine = (await ReadLineAsync().ConfigureAwait(false)).Split(';')[0].Trim();
-            if (!int.TryParse(sizeLine, System.Globalization.NumberStyles.HexNumber, null, out var chunkSize) || chunkSize < 0)
+            while (true)
             {
-                break;
+                var sizeLine = (await ReadLineAsync().ConfigureAwait(false)).Split(';')[0].Trim();
+                if (!int.TryParse(sizeLine, System.Globalization.NumberStyles.HexNumber, null, out var chunkSize) || chunkSize < 0)
+                {
+                    break;
+                }
+                if (chunkSize == 0) break;
+                if (result.Length + chunkSize > MaxBodyBytes) break;
+                await EnsureBytesAsync(chunkSize + 2).ConfigureAwait(false);
+                result.Write(pending, offset, chunkSize);
+                offset += chunkSize + 2;
             }
-            if (chunkSize == 0) break;
-            if (result.Length + chunkSize > MaxBodyBytes) break;
-            await EnsureBytesAsync(chunkSize + 2).ConfigureAwait(false);
-            result.Write(pending, offset, chunkSize);
-            offset += chunkSize + 2;
+            return Encoding.UTF8.GetString(result.GetBuffer(), 0, (int)result.Length);
         }
-        return Encoding.UTF8.GetString(result.GetBuffer(), 0, (int)result.Length);
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(readBuf);
+        }
     }
 
-    private static int FindHeaderTerminator(byte[] data, int length)
-    {
-        for (var i = 0; i <= length - 4; i++)
-        {
-            if (data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n')
-            {
-                return i;
-            }
-        }
-        return -1;
-    }
+    private static int FindHeaderTerminator(byte[] data, int length) =>
+        data.AsSpan(0, length).IndexOf("\r\n\r\n"u8);
 
     private static async Task WriteHttpResponseAsync(NetworkStream stream, int statusCode, string reason, string body, CancellationToken ct)
     {

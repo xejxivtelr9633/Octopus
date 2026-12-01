@@ -150,7 +150,6 @@ public sealed class BotDockController : IDisposable
         {
             Id = key,
             Title = (control.DataContext as DiffTabViewModel)?.Title ?? Path.GetFileName(request.Path),
-            Icon = ArcIcons.FileText,
             CanFloat = false,
             Content = control,
         };
@@ -435,7 +434,6 @@ public sealed class BotDockController : IDisposable
         {
             Id = item.Id,
             Title = item.DisplayTitle,
-            Icon = item.Kind == ProjectItemKind.File ? ArcIcons.FileText : ArcIcons.Sparkles,
             CanFloat = false,
             Content = content ?? _registry.GetOrCreate(_backing, item),
         };

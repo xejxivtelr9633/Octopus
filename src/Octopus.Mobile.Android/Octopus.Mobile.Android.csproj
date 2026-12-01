@@ -33,6 +33,8 @@
         <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
         <DebugSymbols>false</DebugSymbols>
         <DebugType>none</DebugType>
+        <AndroidIncludeDebugSymbols>false</AndroidIncludeDebugSymbols>
+        <PublishReadyToRunEmitSymbols>false</PublishReadyToRunEmitSymbols>
     </PropertyGroup>
     <ItemGroup Condition="'$(Configuration)' == 'Release'">
         <!-- The SVG library used by Mermaid diagrams looks up unit converters by reflection (TypeDescriptor); kept whole so ILLink never drops one. -->

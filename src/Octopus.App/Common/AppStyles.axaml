@@ -34,12 +34,23 @@
         <Style Selector="^.selected /template/ Border#PART_Row">
             <Setter Property="Background" Value="{DynamicResource OctopusThemeListActiveBackground}" />
         </Style>
+        <Style Selector="^.waiting /template/ Border#PART_Row">
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource WarningSubtle}" />
+        </Style>
     </Style>
 
     <!-- A project square: the project's color fills it; a picture is clipped to its rounded corners. -->
     <Style Selector="Button.chip">
         <Setter Property="Padding" Value="0" />
         <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="RenderTransform" Value="scale(1)" />
+        <Setter Property="RenderTransformOrigin" Value="50%,50%" />
+        <Setter Property="Transitions">
+            <Transitions>
+                <DoubleTransition Property="Opacity" Duration="0:0:0.18" Easing="CubicEaseOut" />
+                <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.12" Easing="CubicEaseOut" />
+            </Transitions>
+        </Setter>
         <Setter Property="Template">
             <ControlTemplate>
                 <Border Background="{TemplateBinding Background}" ClipToBounds="True"
@@ -49,6 +60,12 @@
                 </Border>
             </ControlTemplate>
         </Setter>
+        <Style Selector="^:pointerover">
+            <Setter Property="RenderTransform" Value="scale(1.06)" />
+        </Style>
+        <Style Selector="^:pressed">
+            <Setter Property="RenderTransform" Value="scale(0.94)" />
+        </Style>
     </Style>
 
     <!-- The circular device badge at the top of the rail (Option B): clearly distinguished from square project chips. -->
@@ -276,47 +293,60 @@
         <Setter Property="RenderTransform" Value="scale(1)" />
     </Style>
 
-    <!-- Top-bar account capsule (Scheme B): compact pill showing Sign in, waiting device code, or signed-in avatar + relay dot. -->
-    <Style Selector="Button.account-capsule">
-        <Setter Property="Height" Value="26" />
+    <!-- Sidebar top-left account entry: a flat row (brand or avatar + name) plus a sign-in chip while signed out. -->
+    <Style Selector="Button.sidebar-account">
+        <Setter Property="Height" Value="28" />
         <Setter Property="MinHeight" Value="0" />
-        <Setter Property="Padding" Value="7,0,9,0" />
-        <Setter Property="Background" Value="{DynamicResource OctopusThemeCapsuleBackground}" />
-        <Setter Property="BorderBrush" Value="{DynamicResource OctopusThemeCapsuleBorder}" />
-        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Padding" Value="6,0,8,0" />
+        <Setter Property="Background" Value="Transparent" />
         <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="Template">
             <ControlTemplate>
-                <Border Name="PART_Pill"
+                <Border Name="PART_Row"
                         Background="{TemplateBinding Background}"
-                        BorderBrush="{TemplateBinding BorderBrush}"
-                        BorderThickness="{TemplateBinding BorderThickness}"
-                        CornerRadius="999"
+                        CornerRadius="{arc:ArcDesignTokenResource RadiusControl}"
                         Padding="{TemplateBinding Padding}">
                     <ContentPresenter Content="{TemplateBinding Content}"
-                                      HorizontalContentAlignment="Center"
+                                      HorizontalContentAlignment="Left"
                                       VerticalContentAlignment="Center" />
                 </Border>
             </ControlTemplate>
         </Setter>
-        <Style Selector="^:pointerover /template/ Border#PART_Pill">
-            <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Accent}" />
+        <Style Selector="^:pointerover /template/ Border#PART_Row">
+            <Setter Property="Background" Value="{DynamicResource OctopusThemeListHoverBackground}" />
         </Style>
-        <Style Selector="^.cta">
-            <Setter Property="Padding" Value="9,0,10,0" />
+        <Style Selector="^ Border.sidebar-account-chip">
+            <Setter Property="Padding" Value="7,2" />
+            <Setter Property="CornerRadius" Value="999" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Background" Value="{DynamicResource OctopusThemeCapsuleBackground}" />
             <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Accent}" />
-            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource AccentStrong}" />
+            <Setter Property="TextElement.Foreground" Value="{arc:ArcDesignTokenResource AccentStrong}" />
         </Style>
-        <Style Selector="^.signing">
-            <Setter Property="Padding" Value="9,0,10,0" />
-            <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Accent}" />
-            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource AccentStrong}" />
-        </Style>
-        <Style Selector="^.ended">
-            <Setter Property="Padding" Value="9,0,10,0" />
+        <Style Selector="^.ended Border.sidebar-account-chip">
             <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Danger}" />
-            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Danger}" />
+            <Setter Property="TextElement.Foreground" Value="{arc:ArcDesignTokenResource Danger}" />
+        </Style>
+    </Style>
+
+    <!-- A picture that is also a button (the account picture in the account menu): no chrome, a hand cursor, a soft hover. -->
+    <Style Selector="Button.avatar-edit">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Border Name="PART_Frame" Background="Transparent" CornerRadius="999">
+                    <ContentPresenter Content="{TemplateBinding Content}" />
+                </Border>
+            </ControlTemplate>
+        </Setter>
+        <Style Selector="^:pointerover /template/ Border#PART_Frame">
+            <Setter Property="Opacity" Value="0.85" />
+        </Style>
+        <Style Selector="^:disabled /template/ Border#PART_Frame">
+            <Setter Property="Opacity" Value="0.6" />
         </Style>
     </Style>
 
@@ -528,9 +558,9 @@
     <!-- Defensive tooltip surface styling (#50): Arc has no ControlTheme for Avalonia's built-in ToolTip,
          and both ToolTip and arc:Tooltip must always render an opaque solid surface with crisp border and shadow. -->
     <Style Selector="ToolTip">
-        <Setter Property="Background" Value="{arc:ArcDesignTokenResource Surface}" />
+        <Setter Property="Background" Value="{DynamicResource OctopusThemeTooltipBackground}" />
         <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
-        <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Border}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource OctopusThemeTooltipBorder}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="CornerRadius" Value="{arc:ArcDesignTokenResource RadiusControl}" />
         <Setter Property="Padding" Value="8,4" />
@@ -579,7 +609,7 @@
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="BorderThickness" Value="0" />
         <Setter Property="CornerRadius" Value="4" />
-        <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextMuted}" />
+        <Setter Property="Foreground" Value="{DynamicResource OctopusThemeStatusBarMutedForeground}" />
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="Focusable" Value="False" />
         <Setter Property="FocusAdorner" Value="{x:Null}" />
@@ -598,25 +628,51 @@
             </ControlTemplate>
         </Setter>
         <Style Selector="^:pointerover">
-            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
+            <Setter Property="Foreground" Value="{DynamicResource OctopusThemeStatusBarHoverForeground}" />
         </Style>
         <Style Selector="^:pointerover /template/ Border#PART_Bg">
-            <Setter Property="Background" Value="{arc:ArcDesignTokenResource BorderSubtle}" />
+            <Setter Property="Background" Value="{DynamicResource OctopusThemeStatusBarHoverBackground}" />
         </Style>
         <Style Selector="^.active">
-            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextSecondary}" />
+            <Setter Property="Foreground" Value="{DynamicResource OctopusThemeStatusBarForeground}" />
         </Style>
     </Style>
 
     <!-- ========================================================================= -->
     <!-- Chrome Geometry & Apple Liquid Glass Overrides (zero cost when inactive)  -->
     <!-- ========================================================================= -->
-    <!-- Floating islands elevation shadows (macOS 26/27 Finder / Notes style) -->
+    <!-- When specular rim is enabled, ThemeGlassRimOverlay owns the concentric outer+inner optical rim so BorderBrush never double-stacks. -->
+    <Style Selector="Window.chrome-floating-islands.glass-specular-rim Border.chrome-island">
+        <Setter Property="BorderThickness" Value="0" />
+    </Style>
+    <Style Selector="Window.glass-specular-rim Border#ComposerCard:not(:focus-within)">
+        <Setter Property="BorderBrush" Value="Transparent" />
+    </Style>
+    <Style Selector="Window.glass-specular-rim Border.group-composer-card:not(:focus-within)">
+        <Setter Property="BorderBrush" Value="Transparent" />
+    </Style>
+
+    <!-- Floating islands elevation shadows (macOS 26/27 Finder / Notes style) with inactive-window breathing -->
     <Style Selector="Window.chrome-floating-islands.glass-dark Border.chrome-island">
-        <Setter Property="BoxShadow" Value="0 12 36 0 #42000000, 0 2 8 0 #26000000" />
+        <Setter Property="BoxShadow" Value="0 8 28 0 #48000000, 0 1 4 0 #2E000000" />
     </Style>
     <Style Selector="Window.chrome-floating-islands.glass-light Border.chrome-island">
-        <Setter Property="BoxShadow" Value="0 8 28 0 #180F172A, 0 1 4 0 #120F172A" />
+        <Setter Property="BoxShadow" Value="0 4 18 0 #140F172A, 0 1 3 0 #0F0F172A" />
+    </Style>
+    <Style Selector="Window.chrome-floating-islands.glass-dark.glass-inactive Border.chrome-island">
+        <Setter Property="BoxShadow" Value="0 4 16 0 #2C000000, 0 1 3 0 #1C000000" />
+    </Style>
+    <Style Selector="Window.chrome-floating-islands.glass-light.glass-inactive Border.chrome-island">
+        <Setter Property="BoxShadow" Value="0 2 10 0 #0B0F172A, 0 1 2 0 #080F172A" />
+    </Style>
+
+    <!-- Floating-island interior framing: inset rail hairline before rounded bottom edge & floating left-edge pill -->
+    <Style Selector="Window.chrome-floating-islands Border.rail-divider">
+        <Setter Property="Margin" Value="0,4,0,12" />
+    </Style>
+    <Style Selector="Window.chrome-floating-islands Border#ActiveProjectPill">
+        <Setter Property="Margin" Value="2,0,0,0" />
+        <Setter Property="CornerRadius" Value="99" />
     </Style>
 
     <!-- Capsule pill tabs (Apple Safari / macOS 26 Liquid Glass tab bar) -->
@@ -627,6 +683,8 @@
     <!-- Recessed capsule search fields (macOS native pill search input) -->
     <Style Selector="Window.chrome-input-pill arc|SearchField">
         <Setter Property="CornerRadius" Value="999" />
+        <Setter Property="Background" Value="{DynamicResource OctopusThemeInputBackground}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource OctopusThemeInputBorder}" />
     </Style>
 
     <!-- Elevated Liquid Glass primary buttons (Apple System Blue instead of solid neutral black) -->
@@ -635,33 +693,145 @@
         <Setter Property="Foreground" Value="{DynamicResource OctopusThemeButtonPrimaryForeground}" />
     </Style>
 
-    <!-- Elevated Liquid Glass account capsule -->
-    <Style Selector="Window.glass-theme.glass-dark Button.account-capsule /template/ Border#PART_Pill">
-        <Setter Property="BoxShadow" Value="0 6 18 0 #48000000, inset 0 1 0 0 #38FFFFFF" />
-    </Style>
-    <Style Selector="Window.glass-theme.glass-light Button.account-capsule /template/ Border#PART_Pill">
-        <Setter Property="BoxShadow" Value="0 4 14 0 #1C0F172A, inset 0 1 0 0 #CCFFFFFF" />
-    </Style>
-
     <!-- Elevated Liquid Glass selected sidebar rows -->
     <Style Selector="Window.glass-theme.glass-dark Button.row.selected /template/ Border#PART_Row">
-        <Setter Property="BoxShadow" Value="0 2 10 0 #2A000000, inset 0 1 0 0 #2EFFFFFF" />
+        <Setter Property="BoxShadow" Value="0 2 10 0 #2A000000, inset 0 1 0 0 #28FFFFFF" />
     </Style>
     <Style Selector="Window.glass-theme.glass-light Button.row.selected /template/ Border#PART_Row">
-        <Setter Property="BoxShadow" Value="0 2 8 0 #140F172A, inset 0 1 0 0 #D9FFFFFF" />
+        <Setter Property="BoxShadow" Value="0 1 6 0 #120F172A, inset 0 1 0 0 #CCFFFFFF" />
     </Style>
 
-    <!-- Elevated Liquid Glass composer card & tooltips -->
+    <!-- Elevated Liquid Glass composer cards & tooltips -->
     <Style Selector="Window.glass-theme.glass-dark Border#ComposerCard">
-        <Setter Property="BoxShadow" Value="0 16 42 0 #58000000" />
+        <Setter Property="BoxShadow" Value="0 12 34 0 #4E000000, 0 2 6 0 #2C000000" />
     </Style>
     <Style Selector="Window.glass-theme.glass-light Border#ComposerCard">
-        <Setter Property="BoxShadow" Value="0 12 32 0 #200F172A" />
+        <Setter Property="BoxShadow" Value="0 8 24 0 #180F172A, 0 1 4 0 #0F0F172A" />
+    </Style>
+    <Style Selector="Window.glass-theme.glass-dark Border.group-composer-card">
+        <Setter Property="BoxShadow" Value="0 12 34 0 #4E000000, 0 2 6 0 #2C000000" />
+    </Style>
+    <Style Selector="Window.glass-theme.glass-light Border.group-composer-card">
+        <Setter Property="BoxShadow" Value="0 8 24 0 #180F172A, 0 1 4 0 #0F0F172A" />
     </Style>
     <Style Selector="Window.glass-theme.glass-dark arc|Tooltip /template/ Border#PART_Frame">
-        <Setter Property="BoxShadow" Value="0 10 28 0 #58000000, inset 0 1 0 0 #34FFFFFF" />
+        <Setter Property="BoxShadow" Value="0 10 28 0 #58000000, inset 0 1 0 0 #28FFFFFF" />
     </Style>
     <Style Selector="Window.glass-theme.glass-light arc|Tooltip /template/ Border#PART_Frame">
-        <Setter Property="BoxShadow" Value="0 8 24 0 #1E0F172A, inset 0 1 0 0 #CCFFFFFF" />
+        <Setter Property="BoxShadow" Value="0 6 20 0 #180F172A, inset 0 1 0 0 #CCFFFFFF" />
+    </Style>
+    <Style Selector="Window.glass-theme.glass-dark ToolTip /template/ Border#PART_LayoutRoot">
+        <Setter Property="BoxShadow" Value="0 10 28 0 #58000000, inset 0 1 0 0 #28FFFFFF" />
+    </Style>
+    <Style Selector="Window.glass-theme.glass-light ToolTip /template/ Border#PART_LayoutRoot">
+        <Setter Property="BoxShadow" Value="0 6 20 0 #180F172A, inset 0 1 0 0 #CCFFFFFF" />
+    </Style>
+
+    <!-- ========================================================================= -->
+    <!-- Tahoe Focus Shell: Ultra-Slim Collapsed Capsule & Edge-Hover Peek Card    -->
+    <!-- ========================================================================= -->
+    <Style Selector="Border.collapsed-lead-capsule">
+        <Setter Property="Height" Value="26" />
+        <Setter Property="Padding" Value="3,0,10,0" />
+        <Setter Property="CornerRadius" Value="999" />
+        <Setter Property="Background" Value="{DynamicResource OctopusThemeCapsuleBackground}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource OctopusThemeCapsuleBorder}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="BoxShadow" Value="0 2 8 0 #140F172A" />
+    </Style>
+    <Style Selector="Window.glass-theme.glass-dark Border.collapsed-lead-capsule">
+        <Setter Property="BoxShadow" Value="0 6 18 0 #48000000, inset 0 1 0 0 #34FFFFFF" />
+    </Style>
+    <Style Selector="Window.glass-theme.glass-light Border.collapsed-lead-capsule">
+        <Setter Property="BoxShadow" Value="0 4 14 0 #1A0F172A, inset 0 1 0 0 #CCFFFFFF" />
+    </Style>
+
+    <Style Selector="Button.collapsed-expand-btn">
+        <Setter Property="Width" Value="20" />
+        <Setter Property="Height" Value="20" />
+        <Setter Property="MinWidth" Value="0" />
+        <Setter Property="MinHeight" Value="0" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="CornerRadius" Value="999" />
+        <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextSecondary}" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="FocusAdorner" Value="{x:Null}" />
+        <Setter Property="RenderTransform" Value="scale(1)" />
+        <Setter Property="RenderTransformOrigin" Value="50%,50%" />
+        <Setter Property="Transitions">
+            <Transitions>
+                <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.10" Easing="CubicEaseOut" />
+            </Transitions>
+        </Setter>
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Border Name="PART_ExpandBg"
+                        Background="{TemplateBinding Background}"
+                        CornerRadius="{TemplateBinding CornerRadius}">
+                    <ContentPresenter Content="{TemplateBinding Content}"
+                                      HorizontalContentAlignment="Center"
+                                      VerticalContentAlignment="Center" />
+                </Border>
+            </ControlTemplate>
+        </Setter>
+        <Style Selector="^:pointerover">
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
+        </Style>
+        <Style Selector="^:pointerover /template/ Border#PART_ExpandBg">
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource SurfaceMuted}" />
+        </Style>
+        <Style Selector="^:pressed">
+            <Setter Property="RenderTransform" Value="scale(0.92)" />
+        </Style>
+    </Style>
+
+    <!-- Left-edge magnetic hover bar visible only when sidebar is collapsed -->
+    <Style Selector="Border.left-edge-hint-bar">
+        <Setter Property="Width" Value="3.5" />
+        <Setter Property="Height" Value="42" />
+        <Setter Property="Margin" Value="3,0,0,0" />
+        <Setter Property="CornerRadius" Value="99" />
+        <Setter Property="Background" Value="{arc:ArcDesignTokenResource BorderStrong}" />
+        <Setter Property="Opacity" Value="0.45" />
+        <Setter Property="Transitions">
+            <Transitions>
+                <DoubleTransition Property="Height" Duration="0:0:0.18" Easing="CubicEaseOut" />
+                <DoubleTransition Property="Opacity" Duration="0:0:0.16" />
+                <arc:ArcBrushTransition Property="Background" Duration="0:0:0.16" />
+            </Transitions>
+        </Setter>
+    </Style>
+    <Style Selector="Border#LeftEdgePeekZone:pointerover Border.left-edge-hint-bar">
+        <Setter Property="Height" Value="68" />
+        <Setter Property="Opacity" Value="0.95" />
+        <Setter Property="Background" Value="{arc:ArcDesignTokenResource Accent}" />
+    </Style>
+
+    <!-- Elevated Tahoe floating peek card state for SidebarIsland while hovering left edge -->
+    <Style Selector="Border#SidebarIsland.peeking">
+        <Setter Property="Margin" Value="0" />
+        <Setter Property="CornerRadius" Value="16" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="BorderBrush" Value="{arc:ArcDesignTokenResource Border}" />
+        <Setter Property="Background" Value="{arc:ArcDesignTokenResource Surface}" />
+        <Setter Property="BoxShadow" Value="0 20 52 0 #380F172A, 0 4 14 0 #180F172A" />
+    </Style>
+    <Style Selector="Window.glass-theme Border#SidebarIsland.peeking">
+        <Setter Property="CornerRadius" Value="{DynamicResource OctopusThemeIslandCornerRadius}" />
+        <Setter Property="Background" Value="{arc:ArcDesignTokenResource SurfaceRaised}" />
+    </Style>
+    <Style Selector="Window.glass-specular-rim Border#SidebarIsland.peeking">
+        <Setter Property="BorderThickness" Value="0" />
+    </Style>
+    <Style Selector="Window.glass-light Border#SidebarIsland.peeking">
+        <Setter Property="BoxShadow" Value="0 16 44 0 #240F172A, 0 3 10 0 #120F172A" />
+    </Style>
+    <Style Selector="Window.glass-dark Border#SidebarIsland.peeking">
+        <Setter Property="BoxShadow" Value="0 20 56 0 #70000000, 0 4 14 0 #38000000" />
+    </Style>
+    <Style Selector="Border#SidebarIsland.peeking Border#SidebarLeadTrafficInset">
+        <Setter Property="IsVisible" Value="False" />
     </Style>
 </Styles>

@@ -8,6 +8,7 @@
              xmlns:bots="using:Octopus.App.Bots"
              xmlns:botGroups="using:Octopus.App.Bots.Groups"
              xmlns:launcher="using:Octopus.App.Launcher"
+             xmlns:runconfigs="using:Octopus.App.RunConfigs"
              xmlns:sidebar="using:Octopus.App.Sidebar"
              xmlns:workspace="using:Octopus.App.Workspace"
              xmlns:chrome="using:Octopus.App.Shell.Chrome"
@@ -16,13 +17,14 @@
              xmlns:marketplace="using:Octopus.App.Plugins.Marketplace"
              xmlns:star="using:Octopus.App.StarPrompt"
              xmlns:cowork="using:Octopus.App.CoWorkPrompt"
+             xmlns:onboarding="using:Octopus.App.Onboarding"
              xmlns:updates="using:Octopus.App.Updates"
              xmlns:vm="using:Octopus.App.Shell"
              x:Class="Octopus.App.Shell.ShellView"
              x:DataType="vm:ShellViewModel">
     <Grid x:Name="Root" Background="{DynamicResource OctopusThemeWindowBackground}">
         <appearance:ThemeAmbientGridOverlay />
-        <Grid x:Name="ShellFrame" RowDefinitions="*,Auto,Auto">
+        <Grid x:Name="ShellFrame" RowDefinitions="*,Auto">
         <Grid x:Name="Main" Grid.Row="0">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="0" />
@@ -33,8 +35,10 @@
             </Grid.ColumnDefinitions>
 
             <!-- Left column: the traffic-light row, then the project rail and the project panel. -->
-            <!-- The clip is what the slide animation narrows; the area inside keeps its full width meanwhile (ShellView.axaml.cs). -->
-            <Border x:Name="LeftClip" ClipToBounds="True">
+            <!-- ClipToBounds stays off at rest so floating island and peek shadows never get razor-clipped; ShellView.axaml.cs enables clipping during slide animations. -->
+            <Border x:Name="LeftClip" ClipToBounds="False"
+                    PointerEntered="OnLeftCardPointerEntered"
+                    PointerExited="OnLeftCardPointerExited">
             <Border x:Name="SidebarIsland"
                     Classes="chrome-island"
                     Margin="{DynamicResource OctopusThemeSidebarIslandMargin}"
@@ -49,12 +53,56 @@
                                            SheenOpacity="0.82" />
             <Grid x:Name="LeftArea" RowDefinitions="Auto,*" HorizontalAlignment="Stretch" ClipToBounds="True">
                 <Grid x:Name="SidebarLead" Height="{DynamicResource OctopusTopRowHeight}" ColumnDefinitions="Auto,*,Auto" Margin="0,0,6,0">
-                    <Border Width="{Binding LeftInset}" />
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" Margin="10,0,0,0" VerticalAlignment="Center">
-                        <Image Width="{DynamicResource OctopusLogoSize}" Height="{DynamicResource OctopusLogoSize}" Source="avares://Octopus/Assets/Icon/logo.png"
-                               RenderOptions.BitmapInterpolationMode="HighQuality" />
-                        <TextBlock Classes="body" FontWeight="SemiBold" VerticalAlignment="Center" Text="Octopus" />
-                    </StackPanel>
+                    <Border x:Name="SidebarLeadTrafficInset" Width="{Binding LeftInset}" />
+                    <!-- Account entry: signed in with the activity bar hidden shows avatar + name + relay dot and opens the merged menu;
+                         otherwise the Octopus brand (the signed-in account then lives on the rail's device badge), plus a sign-in chip while signed out. -->
+                    <Button x:Name="AccountCapsuleButton" Grid.Column="1"
+                            Classes="sidebar-account"
+                            Classes.cta="{Binding Account.ShowSignedOutCapsule}"
+                            Classes.signing="{Binding Account.IsSigningIn}"
+                            Classes.ended="{Binding Account.ShowEndedCapsule}"
+                            IsHitTestVisible="{Binding IsAccountCapsuleInteractive}"
+                            Focusable="{Binding IsAccountCapsuleInteractive}"
+                            Margin="4,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center"
+                            Command="{Binding Account.ActivateCapsuleCommand}"
+                            AutomationProperties.Name="{Binding Account.CapsuleLabel}"
+                            arc:Tooltip.Tip="{Binding Account.CapsuleTooltip}" arc:Tooltip.Side="Bottom">
+                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <!-- Signed out: brand logo + name -->
+                            <Image Width="{DynamicResource OctopusLogoSize}" Height="{DynamicResource OctopusLogoSize}" Source="avares://Octopus/Assets/Icon/logo.png"
+                                   RenderOptions.BitmapInterpolationMode="HighQuality"
+                                   IsVisible="{Binding ShowBrandInCapsule}" VerticalAlignment="Center" />
+                            <TextBlock Classes="body" FontWeight="SemiBold" VerticalAlignment="Center" Text="Octopus"
+                                       IsVisible="{Binding ShowBrandInCapsule}" />
+                            <!-- Signed in: initial avatar with the relay status dot on its corner -->
+                            <Panel Width="20" Height="20" IsVisible="{Binding ShowAccountInCapsule}" VerticalAlignment="Center">
+                                <account:AccountAvatarView Width="20" Height="20" DataContext="{Binding Account}" />
+                                <Border Width="9" Height="9" CornerRadius="5" Margin="0,0,-2,-2"
+                                        HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                                        Background="{arc:ArcDesignTokenResource Surface}" IsHitTestVisible="False">
+                                    <Panel>
+                                        <Ellipse Width="6" Height="6" IsVisible="{Binding Account.IsRelayOnline}" Fill="{arc:ArcDesignTokenResource Success}" />
+                                        <Ellipse Width="6" Height="6" IsVisible="{Binding Account.IsRelayConnecting}" Fill="{arc:ArcDesignTokenResource Warning}" />
+                                        <Ellipse Width="6" Height="6" IsVisible="{Binding Account.IsRelayOff}" Fill="{arc:ArcDesignTokenResource TextMuted}" Opacity="0.6" />
+                                    </Panel>
+                                </Border>
+                            </Panel>
+                            <TextBlock x:Name="AccountCapsuleLabel" Classes="body" FontWeight="SemiBold"
+                                       Text="{Binding Account.AccountName}" IsVisible="{Binding ShowAccountInCapsule}"
+                                       MaxWidth="120" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                            <lucide:LucideIcon Kind="ChevronDown" Size="11" Foreground="{arc:ArcDesignTokenResource TextMuted}"
+                                               IsVisible="{Binding ShowAccountInCapsule}" VerticalAlignment="Center" />
+                            <!-- Not signed in / signing in / session ended: compact action chip -->
+                            <Border Classes="sidebar-account-chip" IsVisible="{Binding !Account.IsSignedIn}" VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                    <lucide:LucideIcon Kind="TriangleAlert" Size="11" IsVisible="{Binding Account.ShowEndedCapsule}" VerticalAlignment="Center" />
+                                    <arc:ArcSpinner Width="10" Height="10" IsVisible="{Binding Account.IsSigningIn}" VerticalAlignment="Center" />
+                                    <TextBlock Text="{Binding Account.CapsuleLabel}" FontSize="11" FontWeight="Medium"
+                                               MaxWidth="96" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </Button>
                     <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
                         <arc:Button Classes="icon" Variant="Ghost" VerticalAlignment="Center"
                                     Command="{Binding ToggleSidebarCommand}"
@@ -65,9 +113,15 @@
                     </StackPanel>
                 </Grid>
                 <Grid Grid.Row="1" ColumnDefinitions="Auto,*">
-                    <Border IsVisible="{Binding ShowActivityBar}" BorderThickness="0,0,1,0" BorderBrush="{DynamicResource OctopusThemeActivityBarBorder}">
+                    <Panel IsVisible="{Binding ShowActivityBar}">
                         <sidebar:ProjectRailView DataContext="{Binding Rail}" />
-                    </Border>
+                        <Border Classes="rail-divider"
+                                Width="1"
+                                HorizontalAlignment="Right"
+                                VerticalAlignment="Stretch"
+                                Background="{DynamicResource OctopusThemeActivityBarBorder}"
+                                IsHitTestVisible="False" />
+                    </Panel>
                     <Panel Grid.Column="1" IsVisible="{Binding ShowClassicProjectSidebar}">
                         <sidebar:ProjectPanelView DataContext="{Binding Panel}" />
                     </Panel>
@@ -95,7 +149,7 @@
                           DragCompleted="OnSplitterDragCompleted" />
 
             <!-- The workspace reaches the window's top edge: its tab strips are the top row. -->
-            <Grid Grid.Column="2" x:Name="WorkspaceArea" ClipToBounds="True">
+            <Grid Grid.Column="2" x:Name="WorkspaceArea" ClipToBounds="False" RowDefinitions="*,Auto">
                 <Border x:Name="WorkspaceIsland"
                         Classes="chrome-island"
                         Margin="{DynamicResource OctopusThemeWorkspaceIslandMargin}"
@@ -110,25 +164,65 @@
                         <Panel IsVisible="{Binding IsPluginMarketplaceMode}">
                             <marketplace:PluginMarketplaceWorkspaceView x:Name="PluginMarketplaceHost" DataContext="{Binding PluginMarketplace}" />
                         </Panel>
+                        <!-- First-run setup guide: over the workspace only, so the sidebar stays usable. -->
+                        <Panel IsVisible="{Binding Onboarding.IsOpen, FallbackValue=False}">
+                            <onboarding:OnboardingView DataContext="{Binding Onboarding}" />
+                        </Panel>
                         <appearance:ThemeGlassRimOverlay CornerRadius="{DynamicResource OctopusThemeIslandRadiusValue}" IntensityScale="0.65" />
                     </Panel>
                 </Border>
 
-                <!-- Collapsed sidebar: the traffic-light room, the name and the toggle join the first tab strip. -->
+                <!-- Ultra-Simplified Collapsed Top-Left Capsule: native traffic lights stay outside in bare corner;
+                     capsule holds ONLY Expand (+ tiny silent amber pip on attention) + Active Session Title + Compact CLI meta. -->
                 <!-- Hidden while expanded; kept in layout during slides and shown once collapsed (ShellView.axaml.cs). -->
                 <StackPanel x:Name="CollapsedLead" Orientation="Horizontal" Height="{DynamicResource OctopusTopRowHeight}"
                             HorizontalAlignment="Left" VerticalAlignment="Top"
+                            Margin="{DynamicResource OctopusThemeCollapsedLeadMargin}"
                             IsVisible="False" Opacity="0" IsHitTestVisible="False">
                     <Border Width="{Binding LeftInset}" />
-                    <Image Width="{DynamicResource OctopusLogoSize}" Height="{DynamicResource OctopusLogoSize}" Margin="10,0,0,0" Source="avares://Octopus/Assets/Icon/logo.png"
-                           RenderOptions.BitmapInterpolationMode="HighQuality" />
-                    <TextBlock Classes="body" FontWeight="SemiBold" VerticalAlignment="Center" Margin="6,0,4,0" Text="Octopus" />
-                    <arc:Button Classes="icon" Variant="Ghost" VerticalAlignment="Center" Margin="0,0,6,0"
-                                Command="{Binding ToggleSidebarCommand}"
-                                AutomationProperties.Name="{l:AppLangResource ToggleSidebar}"
-                                arc:Tooltip.Tip="{l:AppLangResource ToggleSidebar}" arc:Tooltip.Side="Bottom">
-                        <lucide:LucideIcon Kind="PanelLeftOpen" Size="{DynamicResource OctopusTopIconSize}" />
-                    </arc:Button>
+                    <Border x:Name="CollapsedLeadCapsule"
+                            Classes="collapsed-lead-capsule"
+                            Margin="4,0,6,0"
+                            VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                            <Button x:Name="CollapsedExpandButton"
+                                    Classes="collapsed-expand-btn"
+                                    Command="{Binding ToggleSidebarCommand}"
+                                    PointerEntered="OnCollapsedExpandPointerEntered"
+                                    PointerExited="OnLeftEdgePeekExited"
+                                    AutomationProperties.Name="{l:AppLangResource ToggleSidebar}"
+                                    arc:Tooltip.Tip="{l:AppLangResource ToggleSidebar}" arc:Tooltip.Side="Bottom">
+                                <Panel Width="20" Height="20">
+                                    <lucide:LucideIcon Kind="PanelLeftOpen" Size="13.5" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Ellipse x:Name="CollapsedAttentionPip"
+                                             Width="5.5" Height="5.5"
+                                             HorizontalAlignment="Right" VerticalAlignment="Top"
+                                             Margin="0,1,1,0"
+                                             Fill="{arc:ArcDesignTokenResource Warning}"
+                                             IsVisible="{Binding HasSidebarAttention}" />
+                                </Panel>
+                            </Button>
+                            <TextBlock x:Name="CollapsedLeadTitleText"
+                                       Text="{Binding CollapsedLeadTitle}"
+                                       FontSize="12" FontWeight="SemiBold"
+                                       Foreground="{arc:ArcDesignTokenResource Foreground}"
+                                       MaxWidth="190" TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center" />
+                            <TextBlock Text="·"
+                                       FontSize="11"
+                                       Foreground="{arc:ArcDesignTokenResource TextMuted}"
+                                       Opacity="0.6"
+                                       IsVisible="{Binding HasCollapsedLeadSubtitle}"
+                                       VerticalAlignment="Center" />
+                            <TextBlock x:Name="CollapsedLeadSubtitleText"
+                                       Text="{Binding CollapsedLeadSubtitle}"
+                                       FontSize="11" FontWeight="Medium"
+                                       Foreground="{arc:ArcDesignTokenResource TextMuted}"
+                                       MaxWidth="150" TextTrimming="CharacterEllipsis"
+                                       IsVisible="{Binding HasCollapsedLeadSubtitle}"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
 
                 <!-- Split, over the right end of the top row. The "+" lives in each group's own tab strip (WorkspaceView). -->
@@ -137,20 +231,54 @@
                             IsVisible="{Binding ShowWorkspaceToolbar}">
                     <!-- Plugin indicators (design/plugins/05-界面能力.md §7), e.g. the agents' usage. -->
                     <plugins:IndicatorStrip Margin="0,0,4,0" />
-                    <arc:Button Classes="icon" Variant="Ghost" VerticalAlignment="Center"
-                                Command="{Binding SplitRightCommand}"
-                                AutomationProperties.Name="{l:AppLangResource SplitRight}"
-                                arc:Tooltip.Tip="{l:AppLangResource SplitRight}" arc:Tooltip.Side="Bottom">
-                        <lucide:LucideIcon Kind="Columns2" Size="{DynamicResource OctopusTopIconSize}" />
+                    <arc:Button x:Name="RunConfigsToolbarButton" Classes="icon" Variant="Ghost" VerticalAlignment="Center"
+                                IsVisible="{Binding ShowRunConfigsButton}"
+                                Click="OnRunConfigsToolbarClick"
+                                AutomationProperties.Name="{Binding RunConfigsButtonTip}"
+                                arc:Tooltip.Tip="{Binding RunConfigsButtonTip}" arc:Tooltip.Side="Bottom">
+                        <lucide:LucideIcon Kind="Play" Size="{DynamicResource OctopusTopIconSize}" />
                     </arc:Button>
                 </StackPanel>
+
+            <!-- Minimal 24px status bar under the workspace column only (the sidebar runs full height): plugin telemetry on the left, mode/panel/settings controls on the right. -->
+            <Border x:Name="StatusBar" Grid.Row="1" Height="24"
+                    IsVisible="{Binding ShowStatusBar}"
+                    Background="{DynamicResource OctopusThemeStatusBarBackground}"
+                    BorderBrush="{DynamicResource OctopusThemeStatusBarBorder}"
+                    BorderThickness="{DynamicResource OctopusThemeStatusBarBorderThickness}"
+                    Padding="6,0">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <!-- Left-aligned plugin status bar items (e.g. live session TPS & cache hit rate) -->
+                        <plugins:StatusBarPluginStrip x:Name="LeftStatusBarPluginStrip" Alignment="Left" Margin="4,0,0,0" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                        <!-- Right-aligned plugin status bar items -->
+                        <plugins:StatusBarPluginStrip x:Name="RightStatusBarPluginStrip" Alignment="Right" Margin="0,0,4,0" />
+                        <TextBlock Foreground="{DynamicResource OctopusThemeStatusBarMutedForeground}" Classes="hint" FontSize="11" Text="{Binding StatusModeText}"
+                                   IsVisible="{Binding ShowStatusModeText}"
+                                   Margin="0,0,4,0" VerticalAlignment="Center" />
+                        <Button Classes="status-bar-btn"
+                                IsVisible="{Binding ShowStatusSettingsButton}"
+                                Command="{Binding OpenSettingsPageCommand}"
+                                AutomationProperties.Name="{l:AppLangResource Settings}"
+                                arc:Tooltip.Tip="{l:AppLangResource Settings}" arc:Tooltip.Side="Top">
+                            <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                <lucide:LucideIcon Kind="Settings" Size="11" VerticalAlignment="Center" />
+                                <TextBlock FontSize="11" Text="{l:AppLangResource Settings}" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                </Grid>
+            </Border>
             </Grid>
 
             <GridSplitter x:Name="RightSplitter" Grid.Column="3" Width="{DynamicResource OctopusSplitterWidth}" IsVisible="False"
                           Background="{DynamicResource OctopusThemeSplitterBackground}"
                           DragCompleted="OnRightSplitterDragCompleted" />
             <!-- The right panel switches between Project Explorer, single-Bot panel, and Bot Group panel. -->
-            <Border x:Name="RightClip" Grid.Column="4" ClipToBounds="True">
+            <Border x:Name="RightClip" Grid.Column="4" IsVisible="False" ClipToBounds="False">
                 <Border x:Name="RightIsland"
                         Classes="chrome-island"
                         Margin="{DynamicResource OctopusThemeRightIslandMargin}"
@@ -173,6 +301,24 @@
                 <appearance:ThemeGlassRimOverlay CornerRadius="{DynamicResource OctopusThemeIslandRadiusValue}" IntensityScale="0.8" />
                 </Panel>
                 </Border>
+            </Border>
+
+            <!-- Left-edge magnetic hover hotzone (active ONLY when sidebar is collapsed): hover to float the unified left card overlay -->
+            <Border x:Name="LeftEdgePeekZone"
+                    Grid.Column="0" Grid.ColumnSpan="3"
+                    ZIndex="28"
+                    Width="12"
+                    Margin="0,42,0,12"
+                    HorizontalAlignment="Left"
+                    VerticalAlignment="Stretch"
+                    Background="Transparent"
+                    IsVisible="False"
+                    PointerEntered="OnLeftEdgePeekEntered"
+                    PointerExited="OnLeftEdgePeekExited">
+                <Border x:Name="LeftEdgeHintBar"
+                        Classes="left-edge-hint-bar"
+                        HorizontalAlignment="Left"
+                        VerticalAlignment="Center" />
             </Border>
         </Grid>
 
@@ -197,116 +343,12 @@
             </Grid>
         </Border>
 
-        <!-- Minimal 24px bottom status bar: quiet context + plugin telemetry on the left, mode/layout/panel/settings controls on the right. -->
-        <Border x:Name="StatusBar" Grid.Row="2" Height="24"
-                IsVisible="{Binding ShowStatusBar}"
-                Background="{DynamicResource OctopusThemeStatusBarBackground}"
-                BorderBrush="{DynamicResource OctopusThemeStatusBarBorder}"
-                BorderThickness="{DynamicResource OctopusThemeStatusBarBorderThickness}"
-                Padding="6,0">
-            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                    <Button Classes="status-bar-btn" Classes.active="{Binding IsSidebarVisible}"
-                            Command="{Binding ToggleSidebarCommand}"
-                            AutomationProperties.Name="{l:AppLangResource ToggleSidebar}"
-                            arc:Tooltip.Tip="{l:AppLangResource ToggleSidebar}" arc:Tooltip.Side="Top">
-                        <Panel>
-                            <lucide:LucideIcon Kind="PanelLeftClose" Size="12" IsVisible="{Binding IsSidebarVisible}" />
-                            <lucide:LucideIcon Kind="PanelLeftOpen" Size="12" IsVisible="{Binding IsSidebarCollapsed}" />
-                        </Panel>
-                    </Button>
-                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center"
-                                IsVisible="{Binding ShowStatusProjectContext}">
-                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                            <lucide:LucideIcon Kind="Laptop" Size="11" Foreground="{arc:ArcDesignTokenResource TextMuted}" VerticalAlignment="Center" />
-                            <TextBlock Classes="hint" FontSize="11" Text="{Binding StatusDeviceName}"
-                                       MaxWidth="140" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                        </StackPanel>
-                        <TextBlock Classes="hint" FontSize="11" Text="·" IsVisible="{Binding HasStatusContext}" VerticalAlignment="Center" />
-                        <TextBlock Classes="hint" FontSize="11" Foreground="{arc:ArcDesignTokenResource TextSecondary}"
-                                   IsVisible="{Binding HasStatusContext}" Text="{Binding StatusContextName}"
-                                   MaxWidth="220" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                        <StackPanel Orientation="Horizontal" Spacing="3" VerticalAlignment="Center"
-                                    IsVisible="{Binding HasCurrentWorkspaceBranch}">
-                            <TextBlock Classes="hint" FontSize="11" Text="·" Margin="0,0,3,0" VerticalAlignment="Center" />
-                            <lucide:LucideIcon Kind="GitBranch" Size="11" Foreground="{arc:ArcDesignTokenResource AccentStrong}" VerticalAlignment="Center" />
-                            <TextBlock Classes="hint" FontSize="11" Foreground="{arc:ArcDesignTokenResource AccentStrong}"
-                                       Text="{Binding CurrentWorkspaceBranch}"
-                                       MaxWidth="180" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                        </StackPanel>
-                    </StackPanel>
-                    <!-- Left-aligned plugin status bar items (e.g. live session TPS & cache hit rate) -->
-                    <plugins:StatusBarPluginStrip x:Name="LeftStatusBarPluginStrip" Alignment="Left" Margin="4,0,0,0" />
-                </StackPanel>
-
-                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                    <!-- Right-aligned plugin status bar items -->
-                    <plugins:StatusBarPluginStrip x:Name="RightStatusBarPluginStrip" Alignment="Right" Margin="0,0,4,0" />
-                    <TextBlock Classes="hint" FontSize="11" Text="{Binding StatusModeText}"
-                               IsVisible="{Binding ShowStatusModeText}"
-                               Margin="0,0,4,0" VerticalAlignment="Center" />
-                    <Button Classes="status-bar-btn" Classes.active="{Binding IsRightPanelOpen}"
-                            IsVisible="{Binding ShowStatusRightPanelButton}"
-                            Command="{Binding ToggleRightPanelCommand}"
-                            AutomationProperties.Name="{l:AppLangResource ToggleRightPanel}"
-                            arc:Tooltip.Tip="{l:AppLangResource ToggleRightPanel}" arc:Tooltip.Side="Top">
-                        <lucide:LucideIcon Kind="PanelRight" Size="12" />
-                    </Button>
-                    <Button Classes="status-bar-btn"
-                            IsVisible="{Binding ShowStatusSettingsButton}"
-                            Command="{Binding OpenSettingsPageCommand}"
-                            AutomationProperties.Name="{l:AppLangResource Settings}"
-                            arc:Tooltip.Tip="{l:AppLangResource Settings}" arc:Tooltip.Side="Top">
-                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                            <lucide:LucideIcon Kind="Settings" Size="11" VerticalAlignment="Center" />
-                            <TextBlock FontSize="11" Text="{l:AppLangResource Settings}" VerticalAlignment="Center" />
-                        </StackPanel>
-                    </Button>
-                </StackPanel>
-            </Grid>
-        </Border>
         </Grid>
 
-        <!-- Top right corner, always: the account capsule (Scheme B), the right panel switch, and caption buttons. -->
-        <StackPanel x:Name="TopRight" Orientation="Horizontal" Height="{DynamicResource OctopusTopRowHeight}" Spacing="4" Margin="0,0,6,0"
+        <!-- Top right corner, always: the right panel switch and caption buttons (the account entry lives in the sidebar's top-left). -->
+        <StackPanel x:Name="TopRight" Orientation="Horizontal" Height="{DynamicResource OctopusTopRowHeight}" Spacing="4"
+                    Margin="{DynamicResource OctopusThemeTopRightMargin}"
                     HorizontalAlignment="Right" VerticalAlignment="Top">
-            <Panel VerticalAlignment="Center">
-            <Button x:Name="AccountCapsuleButton"
-                    Classes="account-capsule"
-                    Classes.cta="{Binding Account.ShowSignedOutCapsule}"
-                    Classes.signing="{Binding Account.IsSigningIn}"
-                    Classes.ended="{Binding Account.ShowEndedCapsule}"
-                    VerticalAlignment="Center"
-                    Command="{Binding Account.ActivateCapsuleCommand}"
-                    AutomationProperties.Name="{Binding Account.CapsuleLabel}"
-                    arc:Tooltip.Tip="{Binding Account.CapsuleTooltip}" arc:Tooltip.Side="Bottom">
-                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                    <!-- Signed out: user icon -->
-                    <lucide:LucideIcon Kind="User" Size="12" IsVisible="{Binding Account.ShowSignedOutCapsule}" VerticalAlignment="Center" />
-                    <!-- Session ended: alert icon -->
-                    <lucide:LucideIcon Kind="TriangleAlert" Size="12" IsVisible="{Binding Account.ShowEndedCapsule}" VerticalAlignment="Center" />
-                    <!-- Signing in: spinner -->
-                    <arc:ArcSpinner Width="11" Height="11" IsVisible="{Binding Account.IsSigningIn}" VerticalAlignment="Center" />
-                    <!-- Signed in: mini initial circle -->
-                    <Border Width="17" Height="17" CornerRadius="9"
-                            Background="{arc:ArcDesignTokenResource Accent}"
-                            IsVisible="{Binding Account.IsSignedIn}" VerticalAlignment="Center">
-                        <TextBlock Text="{Binding Account.AccountInitial}" Foreground="White" FontSize="9.5" FontWeight="Bold"
-                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
-                    </Border>
-                    <TextBlock x:Name="AccountCapsuleLabel" Text="{Binding Account.CapsuleLabel}"
-                               FontSize="12" FontWeight="Medium" TextTrimming="CharacterEllipsis" MaxWidth="112"
-                               VerticalAlignment="Center" />
-                    <!-- Signed-in relay live dot -->
-                    <Panel Width="7" Height="7" IsVisible="{Binding Account.IsSignedIn}" VerticalAlignment="Center">
-                        <Ellipse Width="7" Height="7" IsVisible="{Binding Account.IsRelayOnline}" Fill="{arc:ArcDesignTokenResource Success}" />
-                        <Ellipse Width="7" Height="7" IsVisible="{Binding Account.IsRelayConnecting}" Fill="{arc:ArcDesignTokenResource Warning}" />
-                        <Ellipse Width="7" Height="7" IsVisible="{Binding Account.IsRelayOff}" Fill="{arc:ArcDesignTokenResource TextMuted}" Opacity="0.6" />
-                    </Panel>
-                </StackPanel>
-            </Button>
-            <appearance:ThemeGlassRimOverlay CornerRadius="13" IntensityScale="0.9" />
-            </Panel>
             <arc:Button Classes="icon" Variant="Ghost" VerticalAlignment="Center"
                         Command="{Binding ToggleRightPanelCommand}"
                         AutomationProperties.Name="{l:AppLangResource ToggleRightPanel}"
@@ -320,12 +362,22 @@
             <launcher:LauncherMenu x:Name="LauncherMenuView" DataContext="{Binding Launcher}" />
         </arc:Popover>
 
-        <arc:Popover x:Name="DevicePopover" Placement="Right" Alignment="Start">
-            <sidebar:DeviceSwitcherView x:Name="DeviceSwitcherMenuView" DataContext="{Binding DeviceSwitcher}" />
+        <arc:Popover x:Name="RunConfigsPopover" Placement="Bottom" Alignment="End">
+            <runconfigs:RunConfigsView x:Name="RunConfigsPopoverView" DataContext="{Binding RunConfigs}" />
         </arc:Popover>
 
-        <arc:Popover x:Name="AccountPopover" Placement="Bottom" Alignment="End">
-            <account:AccountMenuView x:Name="AccountMenuView" DataContext="{Binding Account}" />
+        <!-- One merged identity menu: who (account + relay), where (device list), then account actions. Opened from the rail's
+             device badge, the panel's device pill, or the top-left capsule when the activity bar is hidden. -->
+        <arc:Popover x:Name="DevicePopover" Placement="Right" Alignment="Start">
+            <StackPanel Width="300" Spacing="8">
+                <account:AccountMenuHeaderView x:Name="AccountMenuHeader" DataContext="{Binding Account}" />
+                <Border Height="1" Background="{arc:ArcDesignTokenResource BorderSubtle}" />
+                <sidebar:DeviceSwitcherView x:Name="DeviceSwitcherMenuView" DataContext="{Binding DeviceSwitcher}" />
+                <StackPanel Spacing="8" IsVisible="{Binding Account.IsSignedIn}">
+                    <Border Height="1" Background="{arc:ArcDesignTokenResource BorderSubtle}" />
+                    <account:AccountMenuActionsView x:Name="AccountMenuActions" DataContext="{Binding Account}" />
+                </StackPanel>
+            </StackPanel>
         </arc:Popover>
 
         <!-- Centered account sign-in dialog (Scheme B). -->
@@ -343,6 +395,12 @@
 
         <!-- The settings page covers the whole window. -->
         <Grid x:Name="Overlay" />
+
+        <!-- Global Quick Jump / Command Palette overlay (⌘P / ⌘⇧P). -->
+        <Panel IsVisible="{Binding QuickJump.IsOpen}">
+            <vm:QuickJumpOverlay x:Name="QuickJumpModal"
+                                 DataContext="{Binding QuickJump}" />
+        </Panel>
 
         <!-- A new version: found, downloading, ready (design/10-自动更新.md §10). Over the settings page too. -->
         <updates:UpdateCardView x:Name="UpdateCard" DataContext="{Binding UpdateCard}"

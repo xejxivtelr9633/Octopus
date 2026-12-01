@@ -84,4 +84,31 @@ public sealed class CollabEnvelopeTests
         Assert.Equal("task_1_ab", back.CollabTaskId);
         Assert.Equal("dlv_9_ef", back.CollabDeliveryId);
     }
+
+    [Fact]
+    public void TryExtractCorrelation_preserves_sender_label_across_envelope_kinds()
+    {
+        var delegation = CollabEnvelope.Delegation("task_1_ab", "t_2_cd", "Claude Code · Origin lead", "Run tests", [],
+            fromDevice: "Origin Mac", deliveryId: "dlv_3_ef");
+        var delCorr = CollabEnvelope.TryExtractCorrelation(delegation);
+        Assert.NotNull(delCorr);
+        Assert.Equal("t_2_cd", delCorr.Value.ThreadId);
+        Assert.Equal("task_1_ab", delCorr.Value.TaskId);
+        Assert.Equal("Claude Code · Origin lead", delCorr.Value.FromLabel);
+        Assert.True(delCorr.Value.ExpectsReply);
+
+        var message = CollabEnvelope.Message("t_2_cd", "Claude Code · Reviewer B", 2, 6, "Continue.", expectReply: true, toRemote: true, deliveryId: "dlv_4_gh");
+        var msgCorr = CollabEnvelope.TryExtractCorrelation(message);
+        Assert.NotNull(msgCorr);
+        Assert.Equal("t_2_cd", msgCorr.Value.ThreadId);
+        Assert.Equal("Claude Code · Reviewer B", msgCorr.Value.FromLabel);
+        Assert.True(msgCorr.Value.ExpectsReply);
+
+        var reply = CollabEnvelope.Reply("t_2_cd", "Schema Review", "Codex · Worker", 3, 6, "continue", "Next step.");
+        var replyCorr = CollabEnvelope.TryExtractCorrelation(reply);
+        Assert.NotNull(replyCorr);
+        Assert.Equal("t_2_cd", replyCorr.Value.ThreadId);
+        Assert.Equal("Codex · Worker", replyCorr.Value.FromLabel);
+        Assert.True(replyCorr.Value.ExpectsReply);
+    }
 }

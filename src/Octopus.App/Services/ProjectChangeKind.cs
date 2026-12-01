@@ -33,4 +33,6 @@ public enum ProjectChangeKind
     Device,
     /// <summary>A project's sandbox configuration changed.</summary>
     ProjectSandbox,
+    /// <summary>A project's named Run/Test command configurations changed.</summary>
+    RunConfigurations,
 }

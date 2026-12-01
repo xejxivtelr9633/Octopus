@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using Octopus.Core.Common;
 
 namespace Octopus.App.Services;
 
@@ -16,12 +17,16 @@ namespace Octopus.App.Services;
 /// </summary>
 public static class StartupTrace
 {
+    private const long MaxLogBytes = 2 * 1024 * 1024;
+
     private static readonly Lock Gate = new();
     private static readonly List<PosixSignalRegistration> Signals = [];
     private static StreamWriter? s_writer;
     private static FileStream? s_stream;
     private static string? s_path;
     private static int s_installed;
+    private static long s_bytesWritten;
+    private static bool s_truncated;
 
     /// <summary>Where the log for this run is written; null before <see cref="Install"/> or when the file could not be opened.</summary>
     public static string? Path => s_path;
@@ -52,11 +57,11 @@ public static class StartupTrace
 
         try
         {
-            AppDomain.CurrentDomain.ProcessExit += (_, _) => Log("process-exit");
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => Log("process-exit", flushToDisk: true);
             AppDomain.CurrentDomain.UnhandledException += (_, e) =>
             {
                 if (e.ExceptionObject is Exception ex) LogException("appdomain-unhandled", ex);
-                else Log("appdomain-unhandled", e.ExceptionObject?.ToString());
+                else Log("appdomain-unhandled", e.ExceptionObject?.ToString(), flushToDisk: true);
             };
         }
         catch
@@ -67,26 +72,45 @@ public static class StartupTrace
         // The desktop app is a GUI process: when the OS (or a shell that started it) hangs it up with SIGHUP, the managed
         // runtime's default is to terminate silently. A native handler records who sent it (siginfo.si_pid) and keeps the
         // app alive; it is installed last so it replaces anything the runtime set up for SIGHUP.
-        InstallHangupWatcher(s_path);
+        if (OperatingSystem.IsMacOS())
+        {
+            InstallHangupWatcher(s_path);
+        }
         WatchTerminate();
         TryWatch(PosixSignal.SIGINT);
         TryWatch(PosixSignal.SIGQUIT);
     }
 
-    public static void Log(string phase, string? detail = null)
+    public static void Log(string phase, string? detail = null, bool flushToDisk = false)
     {
+        var safeDetail = string.IsNullOrEmpty(detail) ? detail : DeepLinkRedactor.RedactText(detail);
+        CrashBreadcrumbs.Record(phase, safeDetail);
         if (s_writer is null) return;
         try
         {
             var now = DateTimeOffset.Now.ToString("O", CultureInfo.InvariantCulture);
             var thread = Thread.CurrentThread;
             var line = string.Create(CultureInfo.InvariantCulture,
-                $"{now} [pid {Environment.ProcessId} t{Environment.CurrentManagedThreadId}{(string.IsNullOrEmpty(thread.Name) ? string.Empty : " " + thread.Name)}] {phase}{(string.IsNullOrEmpty(detail) ? string.Empty : ": " + detail)}");
+                $"{now} [pid {Environment.ProcessId} t{Environment.CurrentManagedThreadId}{(string.IsNullOrEmpty(thread.Name) ? string.Empty : " " + thread.Name)}] {phase}{(string.IsNullOrEmpty(safeDetail) ? string.Empty : ": " + safeDetail)}");
             lock (Gate)
             {
+                if (!flushToDisk && s_bytesWritten >= MaxLogBytes)
+                {
+                    if (!s_truncated)
+                    {
+                        s_truncated = true;
+                        s_writer.WriteLine($"{now} [pid {Environment.ProcessId}] trace:size-cap-reached ({MaxLogBytes} bytes; high-priority events continue)");
+                        s_writer.Flush();
+                    }
+                    return;
+                }
                 s_writer.WriteLine(line);
+                s_bytesWritten += line.Length + 2;
                 s_writer.Flush();
-                s_stream?.Flush(flushToDisk: true);
+                if (flushToDisk)
+                {
+                    s_stream?.Flush(flushToDisk: true);
+                }
             }
         }
         catch
@@ -97,8 +121,8 @@ public static class StartupTrace
 
     public static void LogException(string phase, Exception exception)
     {
-        Log(phase, $"{exception.GetType().FullName}: {exception.Message}");
-        Log(phase + "-stack", "\n" + exception);
+        Log(phase, $"{exception.GetType().FullName}: {exception.Message}", flushToDisk: true);
+        Log(phase + "-stack", "\n" + exception, flushToDisk: true);
     }
 
     // macOS signal numbers / sigaction layout (verified against <signal.h> on arm64):
@@ -108,8 +132,13 @@ public static class StartupTrace
     private const int SaSiginfo = 0x40;
     private const int SaRestart = 0x2;
     private const int OpenWriteAppend = 0x0001 | 0x0008;
+    private const int FGetFl = 3;
+    private const int FSetFl = 4;
+    private const int ONonBlock = 0x0004;
 
     private static int s_signalFd = -1;
+    private static int s_wakeReadFd = -1;
+    private static int s_wakeWriteFd = -1;
     private static IntPtr s_signalBuffer;
     private static int s_hangupPid;
     private static int s_hangupUid;
@@ -141,6 +170,15 @@ public static class StartupTrace
     [DllImport("libSystem.dylib", EntryPoint = "write", SetLastError = true)]
     private static extern nint NativeWrite(int fd, IntPtr buffer, nint count);
 
+    [DllImport("libSystem.dylib", EntryPoint = "read", SetLastError = true)]
+    private static extern nint NativeRead(int fd, IntPtr buffer, nint count);
+
+    [DllImport("libSystem.dylib", EntryPoint = "pipe", SetLastError = true)]
+    private static extern unsafe int NativePipe(int* fds);
+
+    [DllImport("libSystem.dylib", EntryPoint = "fcntl", SetLastError = true)]
+    private static extern int NativeFcntl(int fd, int cmd, int arg);
+
     /// <summary>Installs the native SIGHUP handler and a thread that names the sender once a signal was seen.</summary>
     private static unsafe void InstallHangupWatcher(string? path)
     {
@@ -150,6 +188,19 @@ public static class StartupTrace
             {
                 s_signalFd = NativeOpen(path, OpenWriteAppend, 0x1A4);
                 s_signalBuffer = Marshal.AllocHGlobal(256);
+            }
+
+            // Self-pipe so the watcher thread blocks in the kernel with zero idle wakeups until SIGHUP actually fires.
+            var fds = stackalloc int[2];
+            if (NativePipe(fds) == 0)
+            {
+                s_wakeReadFd = fds[0];
+                s_wakeWriteFd = fds[1];
+                var writeFlags = NativeFcntl(s_wakeWriteFd, FGetFl, 0);
+                if (writeFlags >= 0)
+                {
+                    _ = NativeFcntl(s_wakeWriteFd, FSetFl, writeFlags | ONonBlock);
+                }
             }
 
             var act = Marshal.AllocHGlobal(16);
@@ -184,6 +235,12 @@ public static class StartupTrace
             Volatile.Write(ref s_hangupPid, pid);
             Volatile.Write(ref s_hangupUid, uid);
             Interlocked.Increment(ref s_hangupCount);
+
+            if (s_wakeWriteFd >= 0)
+            {
+                byte wake = 1;
+                _ = NativeWrite(s_wakeWriteFd, (nint)(&wake), 1);
+            }
 
             if (s_signalFd < 0 || s_signalBuffer == IntPtr.Zero) return;
             var buffer = (byte*)s_signalBuffer;
@@ -228,8 +285,9 @@ public static class StartupTrace
         while (count > 0) buffer[n++] = digits[--count];
     }
 
-    private static void WatchSignalFlag()
+    private static unsafe void WatchSignalFlag()
     {
+        var wakeBuf = stackalloc byte[16];
         while (true)
         {
             NoteHangups();
@@ -238,9 +296,18 @@ public static class StartupTrace
             {
                 Volatile.Write(ref s_hangupPid, 0);
                 var uid = Volatile.Read(ref s_hangupUid);
-                Log("signal:sighup-sender", Describe(pid, uid));
+                Log("signal:sighup-sender", Describe(pid, uid), flushToDisk: true);
             }
-            Thread.Sleep(100);
+
+            if (s_wakeReadFd >= 0)
+            {
+                // Blocks in the kernel with zero CPU wakeups until OnHangup writes a byte to the self-pipe.
+                _ = NativeRead(s_wakeReadFd, (nint)wakeBuf, 16);
+            }
+            else
+            {
+                Thread.Sleep(1000);
+            }
         }
     }
 
@@ -353,7 +420,11 @@ public static class StartupTrace
         sb.AppendLine($"Started: {DateTimeOffset.Now:O}");
         sb.AppendLine($"Version: {AppVersion}");
         sb.AppendLine($"Process: {Environment.ProcessId} ({Environment.ProcessPath})");
-        sb.AppendLine($"Args: {string.Join(' ', args.Select(a => a.Contains(' ') ? '"' + a + '"' : a))}");
+        sb.AppendLine($"Args: {string.Join(' ', args.Select(a =>
+        {
+            var safe = DeepLinkRedactor.RedactArgument(a);
+            return safe.Contains(' ') ? '"' + safe + '"' : safe;
+        }))}");
         sb.AppendLine($"Cwd: {Environment.CurrentDirectory}");
         sb.AppendLine($"OS: {RuntimeInformation.OSDescription} ({RuntimeInformation.ProcessArchitecture})");
         sb.AppendLine($"Runtime: {RuntimeInformation.FrameworkDescription}");

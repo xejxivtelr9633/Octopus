@@ -38,6 +38,14 @@ public sealed partial class PluginsSettingsViewModel : ObservableObject, IDispos
     private readonly List<MarketplacePluginRowViewModel> _allMarketItems = [];
     private bool _loadingThemes;
     private bool _marketLoadedOnce;
+    private bool _suppressMarketFilterRefresh;
+    private int _marketPage = 1;
+    private int _marketTotal;
+    private int _marketRequestEpoch;
+    private CancellationTokenSource? _marketRequestCts;
+
+    public const int DefaultMarketPageSize = 24;
+    internal int MarketPageSize { get; set; } = DefaultMarketPageSize;
 
     public PluginsSettingsViewModel(
         IPluginCatalog catalog,
@@ -92,7 +100,9 @@ public sealed partial class PluginsSettingsViewModel : ObservableObject, IDispos
     public bool HasActiveMarketFilters =>
         !string.Equals(MarketCategory, "all", StringComparison.OrdinalIgnoreCase)
         || !string.IsNullOrWhiteSpace(MarketQuery);
-    public string MarketCountLabel => PluginText.Get($"共 {MarketItems.Count} 项", $"{MarketItems.Count} plugins");
+    public string MarketCountLabel => _marketTotal > MarketItems.Count
+        ? PluginText.Get($"已显示 {MarketItems.Count} / {_marketTotal} 项", $"{MarketItems.Count} / {_marketTotal} plugins")
+        : PluginText.Get($"共 {MarketItems.Count} 项", $"{MarketItems.Count} plugins");
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsInstalledTab))]
@@ -106,6 +116,9 @@ public sealed partial class PluginsSettingsViewModel : ObservableObject, IDispos
     [ObservableProperty] public partial string MarketCategory { get; set; } = "all";
     [ObservableProperty] public partial string MarketSort { get; set; } = "downloads";
     [ObservableProperty] public partial bool IsMarketLoading { get; private set; }
+    [ObservableProperty] public partial bool IsLoadingMoreMarket { get; private set; }
+    [ObservableProperty] public partial bool HasMoreMarketItems { get; private set; }
+    public bool CanLoadMoreMarketItems => HasMoreMarketItems && !IsMarketLoading && !IsLoadingMoreMarket;
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasMarketError))]
     public partial string? MarketError { get; private set; }
@@ -135,7 +148,11 @@ public sealed partial class PluginsSettingsViewModel : ObservableObject, IDispos
         }
     }
 
-    partial void OnMarketQueryChanged(string value) => ApplyMarketFilters();
+    partial void OnMarketQueryChanged(string value)
+    {
+        if (_suppressMarketFilterRefresh) return;
+        OnMarketFilterOrSortChanged();
+    }
 
     partial void OnMarketCategoryChanged(string value)
     {
@@ -143,10 +160,42 @@ public sealed partial class PluginsSettingsViewModel : ObservableObject, IDispos
         {
             chip.IsSelected = string.Equals(chip.Value, value, StringComparison.OrdinalIgnoreCase);
         }
-        ApplyMarketFilters();
+        if (_suppressMarketFilterRefresh) return;
+        OnMarketFilterOrSortChanged();
     }
 
-    partial void OnMarketSortChanged(string value) => ApplyMarketFilters();
+    partial void OnMarketSortChanged(string value)
+    {
+        if (_suppressMarketFilterRefresh) return;
+        OnMarketFilterOrSortChanged();
+    }
+
+    partial void OnIsMarketLoadingChanged(bool value)
+    {
+        OnPropertyChanged(nameof(CanLoadMoreMarketItems));
+        LoadMoreMarketplaceCommand.NotifyCanExecuteChanged();
+    }
+
+    partial void OnIsLoadingMoreMarketChanged(bool value)
+    {
+        OnPropertyChanged(nameof(CanLoadMoreMarketItems));
+        LoadMoreMarketplaceCommand.NotifyCanExecuteChanged();
+    }
+
+    partial void OnHasMoreMarketItemsChanged(bool value)
+    {
+        OnPropertyChanged(nameof(CanLoadMoreMarketItems));
+        LoadMoreMarketplaceCommand.NotifyCanExecuteChanged();
+    }
+
+    private void OnMarketFilterOrSortChanged()
+    {
+        _marketPage = 1;
+        _marketTotal = 0;
+        HasMoreMarketItems = false;
+        ApplyMarketFilters();
+        _ = RefreshMarketplaceAsync();
+    }
 
     partial void OnSkillScopeKeyChanged(string value) => RefreshSkillTargets();
 
@@ -199,47 +248,142 @@ public sealed partial class PluginsSettingsViewModel : ObservableObject, IDispos
     [RelayCommand]
     private void ResetMarketFilters()
     {
-        MarketQuery = "";
-        MarketCategory = "all";
+        var changed = !string.IsNullOrEmpty(MarketQuery) || !string.Equals(MarketCategory, "all", StringComparison.Ordinal);
+        _suppressMarketFilterRefresh = true;
+        try
+        {
+            MarketQuery = "";
+            MarketCategory = "all";
+        }
+        finally
+        {
+            _suppressMarketFilterRefresh = false;
+        }
+        if (changed)
+        {
+            OnMarketFilterOrSortChanged();
+        }
+        else
+        {
+            ApplyMarketFilters();
+        }
     }
 
     [RelayCommand]
-    private async Task RefreshMarketplaceAsync()
+    private Task RefreshMarketplaceAsync() => FetchMarketplacePageAsync(page: 1, append: false);
+
+    [RelayCommand(CanExecute = nameof(CanLoadMoreMarketItems))]
+    private Task LoadMoreMarketplaceAsync() => FetchMarketplacePageAsync(page: _marketPage + 1, append: true);
+
+    private async Task FetchMarketplacePageAsync(int page, bool append)
     {
-        IsMarketLoading = true;
+        if (append && (IsMarketLoading || IsLoadingMoreMarket || !HasMoreMarketItems))
+        {
+            return;
+        }
+
+        _marketLoadedOnce = true;
+        var epoch = ++_marketRequestEpoch;
+        var prevCts = Interlocked.Exchange(ref _marketRequestCts, new CancellationTokenSource());
+        if (prevCts is not null)
+        {
+            try { prevCts.Cancel(); } catch (ObjectDisposedException) { }
+            prevCts.Dispose();
+        }
+        var ct = _marketRequestCts!.Token;
+
+        if (append)
+        {
+            IsLoadingMoreMarket = true;
+        }
+        else
+        {
+            IsMarketLoading = true;
+            IsLoadingMoreMarket = false;
+        }
         MarketError = null;
+
         try
         {
             var (serverUrl, isConfigured) = ActiveServerEndpoint();
-            var page = await _marketplace.SearchAsync(
+            var query = string.IsNullOrWhiteSpace(MarketQuery) ? null : MarketQuery.Trim();
+            var category = string.IsNullOrWhiteSpace(MarketCategory) || string.Equals(MarketCategory, "all", StringComparison.OrdinalIgnoreCase)
+                ? null
+                : MarketCategory;
+            var sort = string.IsNullOrWhiteSpace(MarketSort) ? null : MarketSort;
+
+            var catalogPage = await _marketplace.SearchAsync(
                 serverUrl,
+                query: query,
+                category: category,
+                sort: sort,
                 apiVersion: PluginApi.CurrentVersion,
+                cancellationToken: ct,
                 trustConfiguredServer: isConfigured,
-                engineVersion: PluginApi.CurrentEngineVersion.ToString());
+                engineVersion: PluginApi.CurrentEngineVersion.ToString(),
+                page: page,
+                pageSize: MarketPageSize);
+
+            if (epoch != _marketRequestEpoch || ct.IsCancellationRequested)
+            {
+                return;
+            }
+
             var installedMap = _catalog.Packages
                 .Where(p => p.Status != PluginStatus.Shadowed && p.Manifest is not null)
                 .ToDictionary(p => p.Id, p => p, StringComparer.OrdinalIgnoreCase);
 
-            _allMarketItems.Clear();
-            foreach (var entry in page.Items)
+            if (!append)
             {
+                _allMarketItems.Clear();
+            }
+
+            var seen = new HashSet<string>(_allMarketItems.Select(i => i.Id), StringComparer.OrdinalIgnoreCase);
+            var added = 0;
+            foreach (var entry in catalogPage.Items)
+            {
+                if (!seen.Add(entry.Plugin.Id))
+                {
+                    continue;
+                }
                 installedMap.TryGetValue(entry.Plugin.Id, out var installedPkg);
                 var installedVer = installedPkg?.Manifest?.Version;
                 var localIcon = installedPkg is null
                     ? null
                     : Rendering.UiIcons.TryLoadPackageBitmap(installedPkg.Directory, installedPkg.Manifest?.Icon ?? entry.Plugin.Icon);
                 _allMarketItems.Add(new MarketplacePluginRowViewModel(entry, installedVer, localIcon, this));
+                added++;
             }
+
+            _marketPage = catalogPage.Page > 0 ? catalogPage.Page : page;
+            _marketTotal = catalogPage.Total > 0 ? catalogPage.Total : _allMarketItems.Count;
+            var effectivePageSize = catalogPage.PageSize > 0 ? catalogPage.PageSize : MarketPageSize;
+            var reachedEndByCount = catalogPage.Total > 0 && _allMarketItems.Count >= catalogPage.Total;
+            var reachedEndByPage = catalogPage.Total > 0 && (_marketPage * effectivePageSize) >= catalogPage.Total;
+            HasMoreMarketItems = catalogPage.Items.Count > 0
+                && !reachedEndByCount
+                && !reachedEndByPage
+                && (!append || added > 0);
+
             UpdateCategoryChipCounts();
             ApplyMarketFilters();
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || epoch != _marketRequestEpoch)
+        {
+            // Superseded by a newer filter/refresh request.
+        }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException or InvalidDataException or InvalidOperationException)
         {
+            if (epoch != _marketRequestEpoch) return;
             MarketError = PluginText.Get($"无法连接插件市场（{ActiveServerUrl()}）：{ex.Message}", $"Could not reach marketplace ({ActiveServerUrl()}): {ex.Message}");
         }
         finally
         {
-            IsMarketLoading = false;
+            if (epoch == _marketRequestEpoch)
+            {
+                IsMarketLoading = false;
+                IsLoadingMoreMarket = false;
+            }
         }
     }
 
@@ -904,6 +1048,12 @@ public sealed partial class PluginsSettingsViewModel : ObservableObject, IDispos
 
     public void Dispose()
     {
+        var cts = Interlocked.Exchange(ref _marketRequestCts, null);
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
+            cts.Dispose();
+        }
         _catalog.Changed -= OnCatalogChanged;
         _state.Changed -= OnStateChanged;
         _manager.HostChanged -= OnHostChanged;

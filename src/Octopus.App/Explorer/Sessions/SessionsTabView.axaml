@@ -4,6 +4,7 @@
              xmlns:l="using:Octopus.App.Localization"
              xmlns:lucide="https://github.com/AIDotNet/TKCode.Arc/lucide"
              xmlns:common="using:Octopus.App.Common"
+             xmlns:gui="using:Octopus.App.AgentGui"
              xmlns:s="using:Octopus.App.Explorer.Sessions"
              x:Class="Octopus.App.Explorer.Sessions.SessionsTabView"
              x:DataType="s:SessionsPanelViewModel">
@@ -53,7 +54,7 @@
             <Setter Property="Padding" Value="6,0" />
             <Setter Property="VerticalAlignment" Value="Center" />
         </Style>
-        <Style Selector="Border.ses-chip TextBlock">
+        <Style Selector="Border.ses-chip > TextBlock">
             <Setter Property="FontSize" Value="{arc:ArcDesignTokenResource TypeXS}" />
             <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextSecondary}" />
             <Setter Property="LineHeight" Value="16" />
@@ -255,7 +256,7 @@
                                                 <Border Classes="ex-row ses-session" Padding="{DynamicResource OctopusSessionRowPadding}" Margin="0,1"
                                                         Cursor="Arrow" DoubleTapped="OnSessionDoubleTapped"
                                                         arc:Tooltip.Tip="{Binding Tip}">
-                                                    <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="6">
+                                                    <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto" ColumnSpacing="6">
                                                         <Grid ColumnDefinitions="Auto,*">
                                                             <Ellipse Width="7" Height="7" Margin="0,0,6,0" VerticalAlignment="Center" IsVisible="{Binding IsLive}"
                                                                      Fill="{arc:ArcDesignTokenResource Success}"
@@ -263,7 +264,7 @@
                                                             <TextBlock Grid.Column="1" Classes="ex-body" Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
                                                         </Grid>
                                                         <TextBlock Grid.Column="1" Classes="ex-hint ses-when" VerticalAlignment="Center" Text="{Binding WhenText}" />
-                                                        <StackPanel Grid.Column="1" Grid.RowSpan="2" Classes="ses-actions" Orientation="Horizontal"
+                                                        <StackPanel Grid.Column="1" Grid.RowSpan="3" Classes="ses-actions" Orientation="Horizontal"
                                                                     Spacing="2" VerticalAlignment="Center">
                                                             <arc:Button Classes="ses-act" Variant="Secondary" Command="{Binding ContinueCommand}"
                                                                         AutomationProperties.Name="{Binding ContinueTip}" arc:Tooltip.Tip="{Binding ContinueTip}">
@@ -287,6 +288,19 @@
                                                                         arc:Tooltip.Tip="{l:AppLangResource SessionsMigrate}">
                                                                 <lucide:LucideIcon Kind="ArrowLeftRight" Size="12" />
                                                             </arc:Button>
+                                                            <arc:Button Classes="ses-act" Variant="Secondary"
+                                                                        IsVisible="{Binding CanExport}"
+                                                                        AutomationProperties.Name="{x:Static gui:AgentGuiLabels.ExportSession}"
+                                                                        arc:Tooltip.Tip="{x:Static gui:AgentGuiLabels.ExportSessionTip}">
+                                                                <arc:Button.Flyout>
+                                                                    <MenuFlyout Placement="BottomEdgeAlignedRight">
+                                                                        <MenuItem Header="{x:Static gui:AgentGuiLabels.ExportMarkdown}" Command="{Binding ExportMarkdownCommand}" />
+                                                                        <MenuItem Header="{x:Static gui:AgentGuiLabels.ExportJson}" Command="{Binding ExportJsonCommand}" />
+                                                                        <MenuItem Header="{x:Static gui:AgentGuiLabels.ExportHtml}" Command="{Binding ExportHtmlCommand}" />
+                                                                    </MenuFlyout>
+                                                                </arc:Button.Flyout>
+                                                                <lucide:LucideIcon Kind="Download" Size="12" />
+                                                            </arc:Button>
                                                         </StackPanel>
                                                         <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="5" Margin="0,2,0,0">
                                                             <Border Classes="ses-ws-wt" IsVisible="{Binding ShowWorkspaceBadge}">
@@ -307,6 +321,12 @@
                                                             </Border>
                                                             <TextBlock Classes="ex-hint" VerticalAlignment="Center" Text="{Binding MetaText}" TextTrimming="CharacterEllipsis" />
                                                         </StackPanel>
+                                                        <TextBlock Grid.Row="2"
+                                                                   Classes="ex-hint mono"
+                                                                   IsVisible="{Binding HasStatsSummary}"
+                                                                   Text="{Binding StatsSummaryText}"
+                                                                   TextTrimming="CharacterEllipsis"
+                                                                   Margin="0,1,0,0" />
                                                     </Grid>
                                                 </Border>
                                             </DataTemplate>

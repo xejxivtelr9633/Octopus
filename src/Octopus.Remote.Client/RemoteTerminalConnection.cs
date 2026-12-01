@@ -244,6 +244,7 @@ internal sealed class RemoteTerminalConnection : ITerminalMirrorConnection
         }
         catch (Exception e) when (e is IOException or RemoteException or OperationCanceledException) { }
         _exit.TrySetResult(new TerminalExit(null, null));
+        _closed.Dispose();
     }
 
     private async Task<AttachedMessage> AttachAsync(bool claim, CancellationToken cancellationToken)

@@ -264,7 +264,19 @@ public sealed partial class DemoWorkspace : IRemoteWorkspace, IMobileMarkdownSer
         if (!_factories.TryGetValue(session.Id, out var factory))
         {
             var create = _screens.GetValueOrDefault(session.Id) ?? (() => new DemoTerminalConnection("> ", Echo));
-            _factories[session.Id] = factory = new DemoTerminalFactory(create);
+            _factories[session.Id] = factory = new DemoTerminalFactory(() =>
+            {
+                var connection = create();
+                connection.Resized += () => Dispatcher.UIThread.Post(() =>
+                {
+                    // Opening or resizing the composer can change the grid after the phone takes ownership.
+                    if (session.SizeOwner is null && ReferenceEquals(ConnectionOf(session), connection))
+                    {
+                        (session.Columns, session.Rows) = connection.Size;
+                    }
+                });
+                return connection;
+            });
         }
         return factory;
     }

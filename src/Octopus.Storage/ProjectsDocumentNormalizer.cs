@@ -41,6 +41,27 @@ internal static class ProjectsDocumentNormalizer
             {
                 project.AgentAccounts.Remove(key);
             }
+            project.RunConfigurations ??= [];
+            var runConfigIds = new HashSet<string>(StringComparer.Ordinal);
+            project.RunConfigurations.RemoveAll(c => c is null || string.IsNullOrWhiteSpace(c.Id) || !runConfigIds.Add(c.Id));
+            foreach (var config in project.RunConfigurations)
+            {
+                config.Name = config.Name?.Trim() ?? "";
+                config.Command = config.Command?.Trim() ?? "";
+                config.WorkingDirectory = string.IsNullOrWhiteSpace(config.WorkingDirectory) ? null : config.WorkingDirectory.Trim();
+                config.SecretEnvKeys ??= [];
+                config.SecretEnvKeys = config.SecretEnvKeys
+                    .Where(k => !string.IsNullOrWhiteSpace(k))
+                    .Select(k => k.Trim())
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+                var secretSet = new HashSet<string>(config.SecretEnvKeys, StringComparer.Ordinal);
+                config.Env ??= new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var key in config.Env.Keys.Where(k => string.IsNullOrWhiteSpace(k) || secretSet.Contains(k.Trim())).ToList())
+                {
+                    config.Env.Remove(key);
+                }
+            }
         }
         if (document.ActiveProjectId is not null && !projectIds.Contains(document.ActiveProjectId))
             document.ActiveProjectId = null;

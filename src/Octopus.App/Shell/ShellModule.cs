@@ -1,11 +1,13 @@
 using Microsoft.Extensions.DependencyInjection;
 using Octopus.App.Dialogs;
 using Octopus.App.Launcher;
+using Octopus.App.RunConfigs;
 using Octopus.App.Services;
 using Octopus.App.Shell.Chrome;
 using Octopus.App.Shell.Keymap;
 using Octopus.App.Sidebar;
 using Octopus.App.Workspace;
+using Octopus.Storage;
 
 namespace Octopus.App.Shell;
 
@@ -16,7 +18,7 @@ internal static class ShellModule
     {
         // Platform differences
         services.AddSingleton(_ => WindowChromeFactory.Create());
-        services.AddSingleton(_ => AppKeymapFactory.Create());
+        services.AddSingleton(sp => AppKeymapFactory.Create(sp.GetService<ISettingsStore>()));
 
         // Services
         services.AddSingleton<SettingsNavigator>();
@@ -30,10 +32,15 @@ internal static class ShellModule
         services.AddSingleton<IProjectService, ProjectService>();
         services.AddSingleton<WorkbenchLayoutService>();
         services.AddSingleton<IItemLaunchService, ItemLaunchService>();
-        services.AddSingleton<Octopus.App.Activity.IItemActivityService, Octopus.App.Activity.ItemActivityService>();
+        services.AddSingleton<Octopus.App.Activity.IItemActivityService>(sp => new Octopus.App.Activity.ItemActivityService(
+            sp.GetRequiredService<IProjectService>(),
+            sp.GetRequiredService<Octopus.Agents.IAgentCatalog>(),
+            sp.GetService<Octopus.Agents.Signals.ISignalHub>(),
+            () => sp.GetService<Octopus.App.Bots.IBotService>()));
         services.AddSingleton<Octopus.App.Activity.ISessionTelemetryService, Octopus.App.Activity.SessionTelemetryService>();
         services.AddSingleton<Octopus.App.Activity.ISubagentService, Octopus.App.Activity.SubagentService>();
         services.AddSingleton<IItemOpener, ItemOpener>();
+        services.AddSingleton<IRunConfigurationService, RunConfigurationService>();
         services.AddSingleton<Octopus.App.Files.Lsp.ILanguageServerManager, Octopus.App.Files.Lsp.LanguageServerManager>();
         services.AddSingleton<Octopus.App.Services.Workspaces.IGitHubTaskProvider, Octopus.App.Services.Workspaces.GhCliTaskProvider>();
         services.AddSingleton<Octopus.App.Services.Forge.IPullRequestProvider, Octopus.App.Services.Forge.GhCliPullRequestProvider>();
@@ -73,10 +80,14 @@ internal static class ShellModule
         services.AddSingleton<ProjectPanelViewModel>();
         services.AddSingleton<CodexSidebarViewModel>();
         services.AddSingleton<LauncherViewModel>();
+        services.AddSingleton<RunConfigsViewModel>();
         services.AddSingleton<Octopus.App.StarPrompt.StarPromptOptions>();
         services.AddSingleton<Octopus.App.StarPrompt.StarPromptViewModel>();
         services.AddSingleton<Octopus.App.CoWorkPrompt.CoWorkPromptOptions>();
         services.AddSingleton<Octopus.App.CoWorkPrompt.CoWorkPromptViewModel>();
+        services.AddSingleton<Octopus.App.Onboarding.OnboardingViewModel>();
+        services.AddSingleton<Octopus.App.Onboarding.IOnboardingLauncher>(p => p.GetRequiredService<Octopus.App.Onboarding.OnboardingViewModel>());
+        services.AddSingleton<QuickJump.QuickJumpViewModel>();
         services.AddSingleton<ShellViewModel>();
     }
 }

@@ -1,4 +1,5 @@
 using Octopus.Core.Sandboxes;
+using Octopus.Sandbox.Security;
 
 namespace Octopus.Sandbox.Git;
 
@@ -25,9 +26,9 @@ public static class SandboxGitMountHelper
         }
 
         var dotGitPath = Path.Combine(workingDirectory, ".git");
-        if (!File.Exists(dotGitPath))
+        if (!File.Exists(dotGitPath) || SandboxSecurityBuilder.IsReparsePoint(dotGitPath))
         {
-            // Regular repository (.git is a directory inside workingDirectory) or non-git folder: already mounted.
+            // Regular repository (.git is a directory inside workingDirectory), symlinked .git file, or non-git folder.
             return [];
         }
 
@@ -37,7 +38,7 @@ public static class SandboxGitMountHelper
             return [];
         }
 
-        // A worktree gitdir lives at <mainRepo>/.git/worktrees/<name>; its commondir is <mainRepo>/.git.
+        // A worktree gitdir lives at <mainRepo>/.git/worktrees/<name>; its commondir must resolve back to <mainRepo>/.git.
         var commonGitDir = ResolveCommonGitDir(gitDir);
         if (string.IsNullOrWhiteSpace(commonGitDir) || !Directory.Exists(commonGitDir))
         {
@@ -66,16 +67,13 @@ public static class SandboxGitMountHelper
                     return null;
                 }
 
-                return Path.IsPathFullyQualified(target)
+                var resolved = Path.IsPathFullyQualified(target)
                     ? Path.GetFullPath(target)
                     : Path.GetFullPath(Path.Combine(baseDirectory, target));
+                return Path.TrimEndingDirectorySeparator(resolved);
             }
         }
-        catch (IOException)
-        {
-            return null;
-        }
-        catch (UnauthorizedAccessException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or PathTooLongException)
         {
             return null;
         }
@@ -85,35 +83,102 @@ public static class SandboxGitMountHelper
 
     internal static string? ResolveCommonGitDir(string gitDir)
     {
-        var commondirFile = Path.Combine(gitDir, "commondir");
-        if (File.Exists(commondirFile))
+        if (string.IsNullOrWhiteSpace(gitDir))
         {
-            try
-            {
-                var relative = File.ReadAllText(commondirFile).Trim();
-                if (!string.IsNullOrWhiteSpace(relative))
-                {
-                    return Path.IsPathFullyQualified(relative)
-                        ? Path.GetFullPath(relative)
-                        : Path.GetFullPath(Path.Combine(gitDir, relative));
-                }
-            }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
-            {
-            }
+            return null;
         }
 
-        // Standard layout: <repo>/.git/worktrees/<name> -> climb two levels to <repo>/.git.
-        var parent = Directory.GetParent(gitDir);
-        if (parent is not null && string.Equals(parent.Name, "worktrees", StringComparison.OrdinalIgnoreCase))
+        string normalizedGitDir;
+        string canonicalGitDir;
+        try
         {
-            return parent.Parent?.FullName;
+            normalizedGitDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(gitDir));
+            if (!Directory.Exists(normalizedGitDir) || SandboxSecurityBuilder.IsReparsePoint(normalizedGitDir))
+            {
+                return null;
+            }
+
+            canonicalGitDir = SandboxSecurityBuilder.ResolveCanonicalPath(normalizedGitDir);
+            if (!Directory.Exists(canonicalGitDir))
+            {
+                return null;
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
         }
 
-        return gitDir;
+        // Semantic validation: gitdir must live at <repo>/.git/worktrees/<name> without symlink escapes.
+        var worktreesDir = Directory.GetParent(normalizedGitDir);
+        var repoGitDir = worktreesDir?.Parent;
+        var canonicalWorktreesDir = Directory.GetParent(canonicalGitDir);
+        var canonicalRepoGitDir = canonicalWorktreesDir?.Parent;
+
+        if (worktreesDir is null
+            || repoGitDir is null
+            || canonicalWorktreesDir is null
+            || canonicalRepoGitDir is null
+            || !string.Equals(worktreesDir.Name, "worktrees", StringComparison.Ordinal)
+            || !string.Equals(repoGitDir.Name, ".git", StringComparison.Ordinal)
+            || !string.Equals(canonicalWorktreesDir.Name, "worktrees", StringComparison.Ordinal)
+            || !string.Equals(canonicalRepoGitDir.Name, ".git", StringComparison.Ordinal)
+            || SandboxSecurityBuilder.IsReparsePoint(worktreesDir.FullName)
+            || SandboxSecurityBuilder.IsReparsePoint(repoGitDir.FullName)
+            || SandboxSecurityBuilder.IsReparsePoint(canonicalWorktreesDir.FullName)
+            || SandboxSecurityBuilder.IsReparsePoint(canonicalRepoGitDir.FullName))
+        {
+            return null;
+        }
+
+        // Require a real commondir file inside gitdir that resolves back to the same <repo>/.git directory.
+        var commondirFile = Path.Combine(canonicalGitDir, "commondir");
+        if (!File.Exists(commondirFile) || SandboxSecurityBuilder.IsReparsePoint(commondirFile))
+        {
+            return null;
+        }
+
+        try
+        {
+            var relative = File.ReadAllText(commondirFile).Trim();
+            if (string.IsNullOrWhiteSpace(relative))
+            {
+                return null;
+            }
+
+            var resolvedCommon = Path.TrimEndingDirectorySeparator(
+                Path.IsPathFullyQualified(relative)
+                    ? Path.GetFullPath(relative)
+                    : Path.GetFullPath(Path.Combine(normalizedGitDir, relative)));
+
+            if (!Directory.Exists(resolvedCommon) || SandboxSecurityBuilder.IsReparsePoint(resolvedCommon))
+            {
+                return null;
+            }
+
+            var canonicalCommon = SandboxSecurityBuilder.ResolveCanonicalPath(resolvedCommon);
+            if (!Directory.Exists(canonicalCommon))
+            {
+                return null;
+            }
+
+            if (!SandboxSecurityBuilder.ArePathsEqual(canonicalCommon, canonicalRepoGitDir.FullName)
+                || !SandboxSecurityBuilder.ArePathsEqual(resolvedCommon, repoGitDir.FullName))
+            {
+                return null;
+            }
+
+            if (SandboxSecurityBuilder.IsSensitiveHostPath(canonicalCommon))
+            {
+                return null;
+            }
+
+            return resolvedCommon;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
     }
 
     private static string ToContainerPosixPath(string hostPath)

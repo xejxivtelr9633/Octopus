@@ -1,8 +1,10 @@
+using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Octopus.App.Localization;
 using Octopus.App.Remote;
+using Octopus.App.Services;
 using Octopus.App.Shell;
 using Octopus.Core;
 using Octopus.Platform;
@@ -24,6 +26,7 @@ public sealed partial class AccountViewModel : ObservableObject, IDisposable
     private readonly ISettingsNavigator _navigator;
     private readonly IFileOpener? _opener;
     private readonly CoWorkIntegrationService? _cowork;
+    private readonly IPickerService? _pickers;
     private CancellationTokenSource? _signIn;
     private string? _loginPage;
     private bool _disposed;
@@ -36,8 +39,10 @@ public sealed partial class AccountViewModel : ObservableObject, IDisposable
         RemoteHostRuntime runtime,
         ISettingsNavigator navigator,
         IFileOpener? opener = null,
-        CoWorkIntegrationService? cowork = null)
+        CoWorkIntegrationService? cowork = null,
+        IPickerService? pickers = null)
     {
+        _pickers = pickers;
         _settings = settings;
         _relay = relay;
         _runtime = runtime;
@@ -58,10 +63,10 @@ public sealed partial class AccountViewModel : ObservableObject, IDisposable
         _ = LoadAsync();
     }
 
-    /// <summary>Raised when the signed-in capsule is clicked and the shell should show the account popover.</summary>
+    /// <summary>Raised when the signed-in account entry is activated and the shell should show the merged account + device popover.</summary>
     public event EventHandler? MenuRequested;
 
-    /// <summary>Raised when an action inside the account popover completes and the popover should close.</summary>
+    /// <summary>Raised when an action inside the merged account + device popover completes and the popover should close.</summary>
     public event EventHandler? MenuCloseRequested;
 
     /// <summary>The ongoing sign-in task (or completed), exposed for tests.</summary>
@@ -85,6 +90,33 @@ public sealed partial class AccountViewModel : ObservableObject, IDisposable
     [ObservableProperty] public partial bool CodeCopied { get; private set; }
 
     [ObservableProperty] public partial string AccountName { get; private set; } = "";
+
+    /// <summary>The account's picture once it has been fetched; null while it has none, so views show the Octopus logo.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasAvatar), nameof(ShowLogoAvatar))]
+    public partial Bitmap? Avatar { get; private set; }
+
+    /// <summary>True while the picture is one that was uploaded to the relay (so it can be removed), not a sign-in provider's.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRemoveAvatar))]
+    public partial bool IsUploadedAvatar { get; private set; }
+
+    /// <summary>True while a picture is being sent to the relay.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRemoveAvatar), nameof(CanChangeAvatar), nameof(AvatarStatusText))]
+    public partial bool AvatarBusy { get; private set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasAvatarError))]
+    public partial string? AvatarError { get; private set; }
+
+    public bool HasAvatarError => !string.IsNullOrEmpty(AvatarError);
+    public bool CanRemoveAvatar => IsUploadedAvatar && !AvatarBusy;
+    public bool CanChangeAvatar => !AvatarBusy && _pickers is not null;
+    public string AvatarStatusText => AppLangResources.Get(AvatarBusy ? AppLangResourceKind.AccountAvatarUploading : AppLangResourceKind.AccountAvatarChange);
+
+    public bool HasAvatar => Avatar is not null;
+    public bool ShowLogoAvatar => Avatar is null;
     [ObservableProperty] public partial string AccountInitial { get; private set; } = "O";
     [ObservableProperty] public partial string AccountMeta { get; private set; } = "";
     [ObservableProperty] public partial string ServerHost { get; private set; } = "octoterm.si";
@@ -362,6 +394,7 @@ public sealed partial class AccountViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         _disposed = true;
+        _avatarLoad?.Cancel();
         _keepFresh.Cancel();
         CancelSignIn();
         _relay.Changed -= OnExternalChanged;
@@ -372,6 +405,105 @@ public sealed partial class AccountViewModel : ObservableObject, IDisposable
     }
 
     private void OnCoWorkChanged(object? sender, EventArgs e) => OnExternalChanged();
+
+    // The picture is fetched once per address (the server puts a version in it), and kept while the address stays the same.
+    private const int MaxAvatarBytes = 2 * 1024 * 1024;
+    private static readonly HttpClient AvatarHttp = new() { Timeout = TimeSpan.FromSeconds(10) };
+    private string? _avatarUrl;
+    private CancellationTokenSource? _avatarLoad;
+
+    private void UpdateAvatar(string? url)
+    {
+        if (string.Equals(url, _avatarUrl, StringComparison.Ordinal)) return;
+        _avatarUrl = url;
+        IsUploadedAvatar = url is not null && Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.AbsolutePath.StartsWith("/api/avatars/", StringComparison.Ordinal);
+        _avatarLoad?.Cancel();
+        _avatarLoad?.Dispose();
+        _avatarLoad = null;
+        if (url is null)
+        {
+            Avatar = null;
+            return;
+        }
+
+        // The old picture stays up until the new one has arrived, so a change does not flash the logo.
+        var load = _avatarLoad = new CancellationTokenSource();
+        _ = LoadAvatarAsync(url, load.Token);
+    }
+
+    [RelayCommand(CanExecute = nameof(CanChangeAvatar))]
+    private async Task ChangeAvatarAsync()
+    {
+        if (_pickers is null) return;
+        var path = await _pickers.PickImageAsync();
+        if (string.IsNullOrWhiteSpace(path)) return;
+        await RunAvatarAsync(async () =>
+        {
+            // Turned down here as the relay would turn it down, without sending a file that cannot be taken.
+            if (new FileInfo(path).Length > RelayAccountClient.MaxAvatarBytes) throw new RelayException(RelayFailure.Rejected, "too large") { Code = "avatar_too_large" };
+            await _relay.UploadAvatarAsync(await File.ReadAllBytesAsync(path));
+        });
+    }
+
+    [RelayCommand(CanExecute = nameof(CanRemoveAvatar))]
+    private Task RemoveAvatarAsync() => RunAvatarAsync(() => _relay.RemoveAvatarAsync());
+
+    private async Task RunAvatarAsync(Func<Task> work)
+    {
+        AvatarBusy = true;
+        AvatarError = null;
+        try
+        {
+            await work();
+        }
+        catch (RelayException e)
+        {
+            AvatarError = AppLangResources.Get(e.Code switch
+            {
+                "avatar_too_large" => AppLangResourceKind.AccountAvatarTooLarge,
+                "avatar_dimensions_too_large" => AppLangResourceKind.AccountAvatarDimensions,
+                "unsupported_image" or "avatar_empty" => AppLangResourceKind.AccountAvatarUnsupported,
+                _ => AppLangResourceKind.AccountAvatarFailed,
+            });
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            AvatarError = AppLangResources.Get(AppLangResourceKind.AccountAvatarFailed);
+        }
+        finally
+        {
+            AvatarBusy = false;
+        }
+    }
+
+    partial void OnAvatarBusyChanged(bool value)
+    {
+        ChangeAvatarCommand.NotifyCanExecuteChanged();
+        RemoveAvatarCommand.NotifyCanExecuteChanged();
+    }
+
+    partial void OnIsUploadedAvatarChanged(bool value) => RemoveAvatarCommand.NotifyCanExecuteChanged();
+
+    private async Task LoadAvatarAsync(string url, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var response = await AvatarHttp.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength > MaxAvatarBytes) return;
+            var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+            if (bytes.Length is 0 or > MaxAvatarBytes) return;
+            using var stream = new MemoryStream(bytes);
+            var bitmap = new Bitmap(stream);
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (!cancellationToken.IsCancellationRequested && !_disposed) Avatar = bitmap;
+            });
+        }
+        catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException or ArgumentException or InvalidOperationException or NotSupportedException)
+        {
+            // No picture: the logo stays. A later refresh tries again only when the address changes.
+        }
+    }
 
     private async Task LoadAsync()
     {
@@ -412,6 +544,8 @@ public sealed partial class AccountViewModel : ObservableObject, IDisposable
         IsRelayConnecting = _runtime.RelayState == RelayLinkState.Connecting;
 
         AccountName = account?.Name ?? "";
+        UpdateAvatar(account?.AvatarUrl);
+        OnPropertyChanged(nameof(AvatarStatusText));
         AccountInitial = string.IsNullOrWhiteSpace(AccountName) ? "O" : char.ToUpperInvariant(AccountName.Trim()[0]).ToString();
 
         var host = HostOf(_relay.Url) ?? HostOf(OfficialServerAddress) ?? "octoterm.si";

@@ -28,12 +28,13 @@ public static class MobileDiagnostics
     private const string SeenNativeExitsFileName = "seen-native-exits.json";
     private const string ConsentFileName = "consent.txt";
 
-    private const int RecoverBurstLimit = 12;
-    private const long RecoverBurstWindowMs = 10_000;
+    private const int RecoverLogBurstLimit = 12;
+    private const long RecoverLogBurstWindowMs = 10_000;
 
     private static readonly Lock Gate = new();
     private static readonly MobileLogRing Ring = new();
-    private static readonly Queue<long> RecoveredAt = new();
+    private static readonly Queue<long> RecoveredLoggedAt = new();
+    private static int s_recoveredSuppressed;
 
     private static IMobileDiagnosticsPlatform s_platform = new DefaultDiagnosticsPlatform();
     private static int s_processHooksInstalled;
@@ -611,25 +612,35 @@ public static class MobileDiagnostics
     }
 
     /// <summary>
-    /// Determines whether a UI-thread exception can be safely swallowed and recovered from:
-    /// refuses process-corrupting faults and stops recovering past <see cref="RecoverBurstLimit"/> within
-    /// <see cref="RecoverBurstWindowMs"/> so an infinite render-loop crash terminates instead of freezing.
+    /// Whether a UI-thread exception may be swallowed: everything except an exception that signals a corrupted process
+    /// (out of memory, bad native memory access, broken code), where continuing could do more harm than ending.
     /// </summary>
-    internal static bool ShouldRecover(Exception exception, long nowMs)
-    {
-        if (exception is OutOfMemoryException or AccessViolationException or InvalidProgramException or BadImageFormatException)
-        {
-            return false;
-        }
+    internal static bool ShouldRecover(Exception exception) =>
+        exception is not (OutOfMemoryException or AccessViolationException or InvalidProgramException or BadImageFormatException);
 
+    /// <summary>
+    /// Whether a recovered exception gets its own crash record: at most <see cref="RecoverLogBurstLimit"/> within
+    /// <see cref="RecoverLogBurstWindowMs"/>, so a failure repeating on every frame neither floods storage nor replaces the
+    /// pending notice with an endless stream of the same report. <paramref name="suppressed"/> is how many were skipped
+    /// since the last one written.
+    /// </summary>
+    internal static bool TryTakeRecoveredLogSlot(long nowMs, out int suppressed)
+    {
         lock (Gate)
         {
-            while (RecoveredAt.Count > 0 && nowMs - RecoveredAt.Peek() > RecoverBurstWindowMs)
+            while (RecoveredLoggedAt.Count > 0 && nowMs - RecoveredLoggedAt.Peek() > RecoverLogBurstWindowMs)
             {
-                RecoveredAt.Dequeue();
+                RecoveredLoggedAt.Dequeue();
             }
-            if (RecoveredAt.Count >= RecoverBurstLimit) return false;
-            RecoveredAt.Enqueue(nowMs);
+            if (RecoveredLoggedAt.Count >= RecoverLogBurstLimit)
+            {
+                s_recoveredSuppressed++;
+                suppressed = 0;
+                return false;
+            }
+            RecoveredLoggedAt.Enqueue(nowMs);
+            suppressed = s_recoveredSuppressed;
+            s_recoveredSuppressed = 0;
             return true;
         }
     }
@@ -647,7 +658,8 @@ public static class MobileDiagnostics
             s_activePage = "Startup";
             s_appState = "foreground";
             s_sessionId = Guid.NewGuid().ToString("N");
-            RecoveredAt.Clear();
+            RecoveredLoggedAt.Clear();
+            s_recoveredSuppressed = 0;
         }
         PendingNoticeChanged?.Invoke(null);
         CollectionEnabledChanged?.Invoke(false);
@@ -728,18 +740,26 @@ public static class MobileDiagnostics
 
     private static void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
-        var recover = !e.Handled && ShouldRecover(e.Exception, Environment.TickCount64);
-        if (IsCollectionEnabled)
+        // A UI-thread exception does not end the app unless the process state can no longer be trusted. A failure that
+        // repeats (a handler that throws on every frame) is still survived; only its crash records are throttled.
+        if (e.Handled)
         {
-            RecordCrash(
-                recover ? "Dispatcher.UIThread (recovered)" : "Dispatcher.UIThread",
-                e.Exception,
-                isTerminating: !e.Handled && !recover,
-                isRecovered: recover);
+            if (IsCollectionEnabled) RecordCrash("Dispatcher.UIThread", e.Exception, isTerminating: false);
+            return;
         }
-        if (recover)
+        if (!ShouldRecover(e.Exception))
         {
-            e.Handled = true;
+            if (IsCollectionEnabled) RecordCrash("Dispatcher.UIThread", e.Exception, isTerminating: true);
+            return;
+        }
+
+        e.Handled = true;
+        if (IsCollectionEnabled && TryTakeRecoveredLogSlot(Environment.TickCount64, out var suppressed))
+        {
+            var source = suppressed > 0
+                ? $"Dispatcher.UIThread (recovered; {suppressed} more suppressed before this)"
+                : "Dispatcher.UIThread (recovered)";
+            RecordCrash(source, e.Exception, isTerminating: false, isRecovered: true);
         }
     }
 

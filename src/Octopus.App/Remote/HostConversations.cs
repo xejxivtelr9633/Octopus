@@ -58,7 +58,8 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
     }
 
     public async Task PromptAsync(Project project, ProjectItem item, string text, IReadOnlyList<string> attachments,
-        IReadOnlyList<AcpMentionMessage>? mentions = null, bool immediate = false, string? collabDeliveryId = null)
+        IReadOnlyList<AcpMentionMessage>? mentions = null, bool immediate = false, string? collabDeliveryId = null,
+        string? collabSenderDevice = null)
     {
         var model = ModelOf(project, item);
         // Only sessions and agents, and only tokens the text really contains: the rest of the prompt path trusts them.
@@ -67,7 +68,7 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
                 && m.Text.StartsWith('@') && text.Contains(m.Text, StringComparison.Ordinal))
             .Select(m => new MentionToken(m.Kind, m.TargetId, m.Text, m.AgentId))
             .ToList();
-        if (!await model.SendExternalPromptAsync(text, attachments, tokens, immediate, collabDeliveryId))
+        if (!await model.SendExternalPromptAsync(text, attachments, tokens, immediate, collabDeliveryId, collabSenderDevice))
         {
             throw new RemoteException(RemoteMethods.NotAllowed, "The agent is not connected on the host yet.");
         }
@@ -659,24 +660,45 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
             }
         }
 
+        private bool _composerDirty;
+        private bool _tasksDirty;
+        private bool _queuedDirty;
+
         private void OnModelChanged(object? sender, PropertyChangedEventArgs e)
         {
             if (e.PropertyName is null || Header.Contains(e.PropertyName)) Schedule();
         }
 
-        private void OnComposerChanged(object? sender, PropertyChangedEventArgs e) => Schedule();
+        private void OnComposerChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            _composerDirty = true;
+            Schedule();
+        }
 
-        private void OnComposerChoicesChanged(object? sender, NotifyCollectionChangedEventArgs e) => Schedule();
+        private void OnComposerChoicesChanged(object? sender, NotifyCollectionChangedEventArgs e)
+        {
+            _composerDirty = true;
+            Schedule();
+        }
 
         private void OnWorkflowTasksChanged(object? sender, NotifyCollectionChangedEventArgs e)
         {
+            _tasksDirty = true;
             WatchWorkflowTasks();
             Schedule();
         }
 
-        private void OnQueuedPromptsChanged(object? sender, NotifyCollectionChangedEventArgs e) => Schedule();
+        private void OnQueuedPromptsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+        {
+            _queuedDirty = true;
+            Schedule();
+        }
 
-        private void OnWorkflowTaskChanged(object? sender, PropertyChangedEventArgs e) => Schedule();
+        private void OnWorkflowTaskChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            _tasksDirty = true;
+            Schedule();
+        }
 
         private void WatchWorkflowTasks()
         {
@@ -769,34 +791,46 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
             if (header.QueuedCount != _sentHeader.QueuedCount) (update.QueuedCount, changed) = (header.QueuedCount, true);
             _sentHeader = header;
 
-            var composer = ComposerNow();
-            var (composerLen, composerHash) = Fingerprint(composer);
-            if (composerLen != _sentComposerLength || composerHash != _sentComposerHash)
+            if (_composerDirty)
             {
-                update.Composer = composer;
-                changed = true;
-                _sentComposerLength = composerLen;
-                _sentComposerHash = composerHash;
+                _composerDirty = false;
+                var composer = ComposerNow();
+                var (composerLen, composerHash) = Fingerprint(composer);
+                if (composerLen != _sentComposerLength || composerHash != _sentComposerHash)
+                {
+                    update.Composer = composer;
+                    changed = true;
+                    _sentComposerLength = composerLen;
+                    _sentComposerHash = composerHash;
+                }
             }
 
-            var tasks = TasksNow();
-            var (tasksLen, tasksHash) = Fingerprint(tasks);
-            if (tasksLen != _sentTasksLength || tasksHash != _sentTasksHash)
+            if (_tasksDirty)
             {
-                update.Tasks = tasks;
-                changed = true;
-                _sentTasksLength = tasksLen;
-                _sentTasksHash = tasksHash;
+                _tasksDirty = false;
+                var tasks = TasksNow();
+                var (tasksLen, tasksHash) = Fingerprint(tasks);
+                if (tasksLen != _sentTasksLength || tasksHash != _sentTasksHash)
+                {
+                    update.Tasks = tasks;
+                    changed = true;
+                    _sentTasksLength = tasksLen;
+                    _sentTasksHash = tasksHash;
+                }
             }
 
-            var queuedPrompts = QueuedPromptsNow();
-            var (queuedLen, queuedHash) = Fingerprint(queuedPrompts);
-            if (queuedLen != _sentQueuedLength || queuedHash != _sentQueuedHash)
+            if (_queuedDirty)
             {
-                update.QueuedPrompts = queuedPrompts;
-                changed = true;
-                _sentQueuedLength = queuedLen;
-                _sentQueuedHash = queuedHash;
+                _queuedDirty = false;
+                var queuedPrompts = QueuedPromptsNow();
+                var (queuedLen, queuedHash) = Fingerprint(queuedPrompts);
+                if (queuedLen != _sentQueuedLength || queuedHash != _sentQueuedHash)
+                {
+                    update.QueuedPrompts = queuedPrompts;
+                    changed = true;
+                    _sentQueuedLength = queuedLen;
+                    _sentQueuedHash = queuedHash;
+                }
             }
 
             if (!changed) return;
