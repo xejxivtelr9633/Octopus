@@ -85,8 +85,9 @@ public sealed partial class RemoteBotChat : ObservableObject
     /// <summary>Wraps this Bot chat as a <see cref="RemoteSession"/> so existing <c>ConversationPage</c> / <c>TerminalPage</c> / <c>SessionWorkspaceOverlay</c> work seamlessly.</summary>
     public RemoteSession ToRemoteSession()
     {
+        var agentId = string.IsNullOrWhiteSpace(AgentId) ? Bot.AgentId : AgentId;
         var existing = Bot.BackingProject.Sessions.FirstOrDefault(s => s.Id == Id);
-        if (existing is not null && existing.IsGui == IsGui)
+        if (existing is not null && existing.IsGui == IsGui && string.Equals(existing.AgentId, agentId, StringComparison.OrdinalIgnoreCase))
         {
             existing.Title = Title;
             existing.Activity = Activity;
@@ -96,7 +97,7 @@ public sealed partial class RemoteBotChat : ObservableObject
         if (existing is not null) Bot.BackingProject.Sessions.Remove(existing);
         var session = new RemoteSession(Bot.BackingProject, Id, SessionKind.Agent, Title)
         {
-            AgentId = AgentId ?? Bot.AgentId,
+            AgentId = agentId,
             Detail = Bot.Name,
             IsGui = IsGui,
             Activity = Activity,

@@ -35,6 +35,59 @@ namespace Octopus.App.Tests;
 public sealed class BotLifecycleTests
 {
     [AvaloniaFact, FreshApp]
+    public async Task PairedClient_AttachesToCurrentAgentAfterLoadingBotWithAnOlderHome()
+    {
+        var bots = AppHost.Get<IBotService>();
+        var settings = AppHost.Get<ISettingsStore>();
+        settings.Update(s => s.Agents.DefaultSurface = AgentSurface.Gui);
+        var scanner = AppHost.Get<IAgentScanner>();
+        var executable = Path.Combine(AppHost.Get<IAppPaths>().CacheDirectory, "hermes");
+        Directory.CreateDirectory(Path.GetDirectoryName(executable)!);
+        File.WriteAllText(executable, "");
+        scanner.Current.Installations.Add(new AgentInstallation { AgentId = "hermes", Path = executable });
+        var bot = bots.CreateBot(new NewBotRequest("Migrated bot", "opencode", "#5b5bd6", "blank", null));
+        var previousId = bot.HomeChatId!;
+        // Earlier builds persisted the new default while the Home still pointed at an old ACP session.
+        AppHost.Get<IBotStore>().Update(document =>
+        {
+            var persisted = document.Bots.Single(b => b.Id == bot.Id);
+            persisted.AgentId = "hermes";
+            var previous = persisted.Chats.Single(c => c.Id == previousId);
+            previous.AgentId = "opencode";
+            previous.SessionId = "opencode-native-history";
+            previous.AcpSessionId = "opencode-acp-history";
+        });
+
+        bots.Load();
+        using var host = CreateHostWorkspace(bots);
+        var advertised = Assert.Single(await host.ListBotsAsync(), b => b.Id == bot.Id);
+        var current = Assert.Single(advertised.Chats, c => c.Kind == "home");
+        Assert.Equal(advertised.HomeChatId, current.Id);
+        Assert.NotEqual(previousId, current.Id);
+        Assert.Equal("hermes", current.AgentId);
+        var oldChat = Assert.Single(advertised.Chats, c => c.Id == previousId);
+        Assert.Equal("chat", oldChat.Kind);
+        Assert.Equal("opencode", oldChat.AgentId);
+
+        bots.Load();
+        Assert.Equal(current.Id, Assert.Single(await host.ListBotsAsync(), b => b.Id == bot.Id).HomeChatId);
+        var saved = bots.Bots.Single(b => b.Id == bot.Id);
+        var history = saved.Chats.Single(c => c.Id == previousId);
+        Assert.Equal("opencode-acp-history", history.AcpSessionId);
+        Assert.Equal("opencode-native-history", history.SessionId);
+
+        var factory = AppHost.Get<FakeAcpSessionFactory>();
+        var started = new TaskCompletionSource<(string Dialect, string? Resume)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        factory.ConfigureNext = session => session.StartHandler = (s, resume) => started.TrySetResult((s.Plan.DialectId, resume));
+        await host.OpenBotChatAsync(bot.Id, current.Id);
+        using var attachment = await host.AttachConversationAsync(current.Id, _ => { });
+        Assert.True(Frames.Until(() => started.Task.IsCompleted, milliseconds: 5000));
+        var launch = await started.Task;
+        Assert.Equal("hermes", launch.Dialect);
+        Assert.Null(launch.Resume);
+    }
+
+    [AvaloniaFact, FreshApp]
     public async Task HostWorkspace_PassiveOperations_DoNotReopenClosedBotChat()
     {
         var bots = AppHost.Get<IBotService>();

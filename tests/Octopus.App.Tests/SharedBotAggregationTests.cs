@@ -372,6 +372,70 @@ public sealed class SharedBotAggregationTests
         }
     }
 
+    [AvaloniaFact]
+    public async Task ReplacingTheRemoteHomeFollowsItsNewAcpSessionAndLeavesAnOpenChildChatAttached()
+    {
+        var shared = AppHost.Get<SharedBotsViewModel>();
+        var runtime = AppHost.Get<RemoteClientRuntime>();
+        var identity = await AppHost.Get<RemoteIdentityProvider>().GetAsync();
+        await using var host = new BotComputer("Studio", identity);
+        runtime.Dial = (_, _) => host.Dial();
+
+        const string child = "history-child";
+        static BotChatMessage Chat(string id, string agent, string kind) => new()
+        {
+            BotId = BotComputer.BotId,
+            Id = id,
+            AgentId = agent,
+            Kind = kind,
+            Title = id,
+            Surface = ItemSurfaces.Gui,
+            IsOpen = kind == "home",
+        };
+        static BotMessage Snapshot(string agent, string home, params BotChatMessage[] history) => new()
+        {
+            Id = BotComputer.BotId,
+            Name = "Studio bot",
+            AgentId = agent,
+            HomeChatId = home,
+            Chats = [Chat(home, agent, "home"), Chat(child, "claude", "chat"), .. history],
+        };
+
+        host.Workspace.PublishBotSnapshot(Snapshot("claude", "original-home"));
+        try
+        {
+            runtime.Hosts.Add(host.Identity.PublicKey, new DeviceDescription("Studio", DeviceKind.Desktop), ["ws://192.0.2.1:47600/"]);
+            await Complete(runtime.ConnectAsync(host.Identity.Id));
+            await Until(() => shared.Bots.Count == 1, "The paired host must publish its bot.");
+            shared.Bots.Single().SelectCommand.Execute(null);
+            await Until(() => shared.Conversation.IsConnected && shared.Conversation.Entries.Any(e => e.Body == "original-home"), "The original Home must attach.");
+            Assert.Equal("original-home", shared.SelectedChat?.Id);
+            Assert.Equal("claude", shared.Conversation.AgentName);
+
+            host.Workspace.PublishBotSnapshot(Snapshot("codex", "new-home", Chat("original-home", "claude", "chat")));
+            await Until(() => shared.SelectedChat?.Id == "new-home" && shared.Conversation.IsConnected && shared.Conversation.AgentName == "codex",
+                "Changing the host's default agent must attach the replacement Home even when the old Home remains in history.");
+            Assert.Equal("new-home", Assert.Single(shared.Conversation.Entries).Body);
+
+            shared.Chats.Single(c => c.Id == child).OpenCommand.Execute(null);
+            await Until(() => shared.Conversation.IsConnected && shared.Conversation.Entries.Any(e => e.Body == child), "The child chat must attach independently.");
+            var originalEntry = Assert.Single(shared.Conversation.Entries);
+            shared.Conversation.InputText = "Unsent child draft";
+            host.Workspace.PublishBotSnapshot(Snapshot("hermes", "third-home", Chat("new-home", "codex", "chat")));
+            await Until(() => shared.SelectedBot?.Message.HomeChatId == "third-home", "The second replacement snapshot must reach the selected bot.");
+            Assert.Equal(child, shared.SelectedChat?.Id);
+            Assert.True(shared.Conversation.IsConnected);
+            Assert.Equal("claude", shared.Conversation.AgentName);
+            Assert.Same(originalEntry, Assert.Single(shared.Conversation.Entries));
+            Assert.Equal("Unsent child draft", shared.Conversation.InputText);
+        }
+        finally
+        {
+            shared.ClearRemoteSelection();
+            await Complete(runtime.DisconnectAllAsync());
+        }
+    }
+
     private static IEnumerable<Button> RemoteButtons(Window window) => window.GetVisualDescendants()
         .OfType<Button>().Where(b => b.DataContext is SharedBotRowViewModel row && ReferenceEquals(b.Command, row.SelectCommand));
 
@@ -573,6 +637,13 @@ public sealed class SharedBotAggregationTests
     private sealed class BotWorkspace(string name, bool supportsGroups) : IHostWorkspace
     {
         private string _botName = name + " bot";
+        private BotMessage? _publishedBot;
+        public void PublishBotSnapshot(BotMessage bot)
+        {
+            _publishedBot = bot;
+            Changed?.Invoke();
+        }
+
         private int _maxHops = 6;
         private readonly List<BotGroupThreadDto> _createdThreads = [];
         private readonly List<BotGroupMessageDto> _createdGroups = [];
@@ -686,7 +757,7 @@ public sealed class SharedBotAggregationTests
         public event Action? Changed;
         public event Action<ItemMessage>? ItemChanged { add { } remove { } }
         private static BotChatMessage Chat() => new() { Id = BotComputer.ChatId, BotId = BotComputer.BotId, Title = "Shared chat", Kind = "home", Surface = ItemSurfaces.Gui };
-        private BotMessage Bot() => new()
+        private BotMessage Bot() => _publishedBot ?? new()
         {
             Id = BotComputer.BotId,
             Name = _botName,
@@ -719,6 +790,7 @@ public sealed class SharedBotAggregationTests
         public Task<BotChatMessage> OpenBotChatAsync(string botId, string chatId)
         {
             Assert.Equal(BotComputer.BotId, botId);
+            if (_publishedBot is { } published) return Task.FromResult(published.Chats.Single(c => c.Id == chatId));
             Assert.Contains(chatId, new[] { BotComputer.ChatId, BotComputer.HiddenChatId, _memberRoom.ItemId });
             return Task.FromResult(chatId == BotComputer.ChatId ? Chat() : new BotChatMessage { Id = chatId, BotId = botId, Title = "Member session", Surface = ItemSurfaces.Gui });
         }
@@ -729,13 +801,14 @@ public sealed class SharedBotAggregationTests
                 _memberUpdated = updated;
                 return Task.FromResult<IAcpAttachment>(new Conversation(_memberRoom));
             }
-            Assert.Contains(itemId, new[] { BotComputer.ChatId, BotComputer.HiddenChatId });
+            var chat = _publishedBot?.Chats.Single(c => c.Id == itemId);
+            if (chat is null) Assert.Contains(itemId, new[] { BotComputer.ChatId, BotComputer.HiddenChatId });
             return Task.FromResult<IAcpAttachment>(new Conversation(new AcpSnapshotMessage
             {
                 ItemId = itemId,
                 State = AcpStates.Ready,
-                AgentName = "Claude",
-                Entries = [new AcpEntryMessage { Id = "same-entry-id", Kind = AcpEntryKinds.Assistant, Text = name + " history" }],
+                AgentName = chat?.AgentId ?? "Claude",
+                Entries = [new AcpEntryMessage { Id = "same-entry-id", Kind = AcpEntryKinds.Assistant, Text = chat?.Id ?? name + " history" }],
             }));
         }
         public Task PromptAsync(AcpPromptMessage prompt)

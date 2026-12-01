@@ -408,7 +408,9 @@ public sealed partial class SharedBotsViewModel : ObservableObject, IDisposable
     {
         if (Hosts.FirstOrDefault(h => h.HostId == hostId) is not { } host) return;
         var selectedId = SelectedBot?.HostId == hostId ? SelectedBot.Id : null;
-        var selectedChatId = selectedId is not null ? SelectedChat?.Id : null;
+        var previousChat = selectedId is not null ? SelectedChat : null;
+        var followedHome = previousChat is not null && previousChat.Id == SelectedBot?.Message.HomeChatId;
+        var previousAgent = previousChat?.Message.AgentId ?? SelectedBot?.Message.AgentId;
         var previous = host.Bots.ToDictionary(b => b.Id, StringComparer.Ordinal);
         host.Bots.Clear();
         foreach (var message in messages)
@@ -429,13 +431,22 @@ public sealed partial class SharedBotsViewModel : ObservableObject, IDisposable
             if (SelectedBot is { } selected)
             {
                 selected.IsSelected = true;
-                PopulateChats(selectedChatId);
+                PopulateChats(followedHome ? selected.Message.HomeChatId ?? previousChat?.Id : previousChat?.Id);
                 RefreshSelectedHostDetails();
             }
         }
         finally { _applying = false; }
-        if (SelectedBot is null) ClearRemoteSelection();
-        else if (selectedChatId is not null && SelectedChat is null) Conversation.Clear();
+        if (SelectedBot is null)
+        {
+            ClearRemoteSelection();
+        }
+        else if (previousChat is not null &&
+            (previousChat.Id != SelectedChat?.Id
+            || previousChat.Message.Surface != SelectedChat?.Message.Surface
+            || !string.Equals(previousAgent, SelectedChat?.Message.AgentId ?? SelectedBot.Message.AgentId, StringComparison.OrdinalIgnoreCase)))
+        {
+            AttachSelectedChat(SelectedChat);
+        }
         NotifyCapabilities();
     }
 
@@ -610,6 +621,11 @@ public sealed partial class SharedBotsViewModel : ObservableObject, IDisposable
         }
         NotifyCapabilities();
         if (_applying) return;
+        AttachSelectedChat(value);
+    }
+
+    private void AttachSelectedChat(SharedBotChatRowViewModel? value)
+    {
         ++_selectionVersion;
         HidePanelFile();
         Conversation.Clear();

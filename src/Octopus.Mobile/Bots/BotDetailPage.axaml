@@ -10,6 +10,52 @@
            IsScrollable="True">
     <arcm:Page.Styles>
         <shell:MobileCardStyles />
+        <Style Selector="ComboBox#DefaultModelOptions">
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Border Background="{arc:ArcDesignTokenResource Surface}"
+                            BorderBrush="{arc:ArcDesignTokenResource Border}" BorderThickness="1"
+                            CornerRadius="10" Padding="12,0">
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock VerticalAlignment="Center" Text="{TemplateBinding SelectedItem}"
+                                       TextTrimming="CharacterEllipsis" />
+                            <Path Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Center"
+                                  Data="M0,0 L5,5 L10,0" StrokeThickness="1.5"
+                                  Stroke="{arc:ArcDesignTokenResource Foreground}" />
+                            <Popup Name="PART_Popup" PlacementTarget="{TemplateBinding}" Placement="Bottom"
+                                   Width="{Binding Bounds.Width, RelativeSource={RelativeSource TemplatedParent}}"
+                                   MaxHeight="{TemplateBinding MaxDropDownHeight}" IsLightDismissEnabled="True"
+                                   IsOpen="{TemplateBinding IsDropDownOpen, Mode=TwoWay}">
+                                <Border Background="{arc:ArcDesignTokenResource Surface}"
+                                        BorderBrush="{arc:ArcDesignTokenResource Border}" BorderThickness="1"
+                                        CornerRadius="10" ClipToBounds="True">
+                                    <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto"
+                                                  ScrollViewer.IsScrollChainingEnabled="False">
+                                        <ItemsPresenter Name="PART_ItemsPresenter" ItemsPanel="{TemplateBinding ItemsPanel}" />
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+        </Style>
+        <Style Selector="ComboBox#DefaultModelOptions > ComboBoxItem">
+            <Setter Property="MinHeight" Value="44" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <Border Padding="12,8" Background="{TemplateBinding Background}">
+                        <ContentPresenter Name="PART_ContentPresenter" VerticalAlignment="Center"
+                                          Content="{TemplateBinding Content}" />
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+        </Style>
+        <Style Selector="ComboBox#DefaultModelOptions > ComboBoxItem:selected">
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource SurfaceMuted}" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
     </arcm:Page.Styles>
     <arcm:Page.Header>
         <arcm:Navbar Title="{Binding BotName}"
@@ -350,11 +396,11 @@
                                    Text="{l:MobileLangResource BotsModelLoading}" />
                         <TextBlock Classes="secondary" IsVisible="{Binding HasDefaultModelError}"
                                    Text="{Binding DefaultModelError}" TextWrapping="Wrap" />
-                        <ScrollViewer MaxHeight="220" HorizontalScrollBarVisibility="Disabled">
-                            <ListBox Name="DefaultModelOptions" Classes="chipPicker"
-                                     ItemsSource="{Binding DefaultModelNames}"
-                                     SelectedIndex="{Binding SelectedDefaultModelIndex, Mode=TwoWay}" />
-                        </ScrollViewer>
+                        <ComboBox Name="DefaultModelOptions" MinHeight="44" MaxDropDownHeight="240"
+                                  HorizontalAlignment="Stretch"
+                                  AutomationProperties.Name="{l:MobileLangResource BotsSettingsModel}"
+                                  ItemsSource="{Binding DefaultModelNames}"
+                                  SelectedIndex="{Binding SelectedDefaultModelIndex, Mode=TwoWay}" />
                     </StackPanel>
                     <arcm:Button Name="SaveDefaultAgentButton" IsEnabled="{Binding CanSaveDefaultSettings}" Variant="Filled"
                                  HorizontalAlignment="Stretch"

@@ -35,6 +35,30 @@ public class ConversationTests
         public override Task SetOptionAsync(ConversationOptionKind kind, string value, CancellationToken cancellationToken = default) => Task.CompletedTask;
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("hermes")]
+    public void Reopening_bot_chat_with_changed_agent_replaces_cached_session(string? reportedAgent)
+    {
+        var host = new RemoteHost("host", "Host", HostLink.Lan, isPaired: true);
+        var bot = new RemoteBot(host, "bot", "Assistant", "/bot") { AgentId = "claude" };
+        var home = new RemoteBotChat(bot, "home", "home", "Home") { AgentId = "claude" };
+        var other = new RemoteBotChat(bot, "other", "chat", "Other") { AgentId = "claude" };
+        var previous = home.ToRemoteSession();
+        var unaffected = other.ToRemoteSession();
+
+        bot.AgentId = "hermes";
+        home.AgentId = reportedAgent;
+        var current = home.ToRemoteSession();
+
+        Assert.NotSame(previous, current);
+        Assert.Equal("hermes", current.AgentId);
+        Assert.Same(current, home.ToRemoteSession());
+        Assert.Same(current, Assert.Single(bot.BackingProject.Sessions, session => session.Id == home.Id));
+        Assert.Same(unaffected, other.ToRemoteSession());
+        Assert.Equal("claude", unaffected.AgentId);
+    }
+
     private static StubConversation CreateStub()
     {
         var host = new RemoteHost("h1", "Mac", HostLink.Lan, isPaired: true);

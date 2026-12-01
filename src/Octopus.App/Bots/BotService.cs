@@ -115,22 +115,35 @@ public sealed class BotService : IBotService
     public void Load()
     {
         _store.Load();
-        _loaded = true;
-        foreach (var bot in _store.Current.Bots)
-        {
-            Home.EnsureHome(bot);
-            EnsureBackingProject(bot);
-        }
+        InitializeBackingProjects(ensureHomes: true);
         Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Bots));
     }
 
     private void EnsureLoaded()
     {
         if (_loaded) return;
+        InitializeBackingProjects(ensureHomes: false);
+    }
+
+    private void InitializeBackingProjects(bool ensureHomes)
+    {
         _loaded = true;
+        var replacedHomes = new Dictionary<string, string>(StringComparer.Ordinal);
+        _store.TryUpdate(document =>
+        {
+            foreach (var bot in document.Bots)
+            {
+                if (ReplaceMismatchedHome(document, bot) is { } oldHomeId)
+                    replacedHomes.Add(bot.Id, oldHomeId);
+            }
+            return replacedHomes.Count > 0;
+        });
         foreach (var bot in _store.Current.Bots)
         {
-            EnsureBackingProject(bot);
+            if (ensureHomes) Home.EnsureHome(bot);
+            var project = EnsureBackingProject(bot);
+            if (replacedHomes.TryGetValue(bot.Id, out var oldHomeId) && project.ActiveItemId == oldHomeId)
+                project.ActiveItemId = bot.HomeChatId;
         }
     }
 
@@ -366,8 +379,7 @@ public sealed class BotService : IBotService
     {
         EnsureLoaded();
         if (FindBot(botId) is null) return;
-        BotChat? newHome = null;
-        var activateNewHome = false;
+        string? replacedHomeId = null;
         _store.Update(d =>
         {
             if (d.Bots.FirstOrDefault(b => b.Id == botId) is not { } target) return;
@@ -379,56 +391,59 @@ public sealed class BotService : IBotService
                 target.Model = null;
             target.Model = string.IsNullOrWhiteSpace(target.Model) ? null : target.Model.Trim();
 
-            var oldHome = target.Chats.FirstOrDefault(c => c.Id == target.HomeChatId);
-            if (!agentChanged || oldHome is null
-                || string.Equals(oldHome.AgentId, target.AgentId, StringComparison.OrdinalIgnoreCase))
+            if (agentChanged)
             {
-                return;
+                // Existing sessions without an explicit agent belong to the former default.
+                foreach (var chat in target.Chats.Where(c => string.IsNullOrWhiteSpace(c.AgentId)))
+                    chat.AgentId = previousAgent;
             }
-
-            // A provider-native/ACP session belongs to its original harness. Keep the old
-            // Home visible as normal history and start a clean Home for the new harness.
-            foreach (var chat in target.Chats.Where(c => string.IsNullOrWhiteSpace(c.AgentId)))
-                chat.AgentId = previousAgent;
-            if (string.IsNullOrWhiteSpace(oldHome.Model)
-                && string.Equals(oldHome.AgentId, previousAgent, StringComparison.OrdinalIgnoreCase))
-            {
-                oldHome.Model = previousModel;
-            }
-            oldHome.Kind = BotChatKind.Chat;
-            var now = DateTimeOffset.UtcNow;
-            newHome = new BotChat
-            {
-                Id = Guid.NewGuid().ToString("N"),
-                Kind = BotChatKind.Home,
-                Title = "Home Chat",
-                Subtitle = AppLangResources.Format(AppLangResourceKind.BotHomeChatSubtitle, target.Name),
-                AgentId = target.AgentId,
-                Surface = ResolveSurface(target.AgentId),
-                Status = BotChatStatus.Idle,
-                IsOpen = true,
-                CreatedAt = now,
-                LastActivityAt = now,
-            };
-            target.Chats.Insert(0, newHome);
-            target.HomeChatId = newHome.Id;
-            if (target.ActiveChatId == oldHome.Id)
-            {
-                target.ActiveChatId = newHome.Id;
-                activateNewHome = true;
-            }
-            if (d.ActiveBotId == target.Id && d.ActiveChatId == oldHome.Id)
-                d.ActiveChatId = newHome.Id;
+            replacedHomeId = ReplaceMismatchedHome(d, target, previousAgent, previousModel);
         });
         var updated = FindBot(botId)!;
-        if (newHome is not null)
+        if (replacedHomeId is not null)
         {
             var backing = EnsureBackingProject(updated);
-            if (activateNewHome) backing.ActiveItemId = newHome.Id;
+            if (backing.ActiveItemId == replacedHomeId) backing.ActiveItemId = updated.HomeChatId;
         }
         SyncBackingItemModels(updated);
         Home.SyncManagedFiles(updated);
         Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Bots, updated));
+    }
+
+    private string? ReplaceMismatchedHome(BotsDocument document, BotDefinition bot, string? previousAgent = null, string? previousModel = null)
+    {
+        var oldHome = bot.Chats.FirstOrDefault(c => c.Id == bot.HomeChatId);
+        // A stored Home without an explicit agent already inherits the bot's default.
+        if (oldHome is null || string.IsNullOrWhiteSpace(oldHome.AgentId)
+            || string.Equals(oldHome.AgentId, bot.AgentId, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        // Preserve the original provider's session, including any in-flight turn, as an ordinary chat.
+        var now = DateTimeOffset.UtcNow;
+        var newHome = new BotChat
+        {
+            Kind = BotChatKind.Home,
+            Title = "Home Chat",
+            Subtitle = AppLangResources.Format(AppLangResourceKind.BotHomeChatSubtitle, bot.Name),
+            AgentId = bot.AgentId,
+            Surface = ResolveSurface(bot.AgentId),
+            CreatedAt = now,
+            LastActivityAt = now,
+        };
+        if (string.IsNullOrWhiteSpace(oldHome.Model)
+            && string.Equals(oldHome.AgentId, previousAgent, StringComparison.OrdinalIgnoreCase))
+        {
+            oldHome.Model = previousModel;
+        }
+        oldHome.Kind = BotChatKind.Chat;
+        bot.Chats.Insert(0, newHome);
+        bot.HomeChatId = newHome.Id;
+        if (bot.ActiveChatId == oldHome.Id) bot.ActiveChatId = newHome.Id;
+        if (document.ActiveBotId == bot.Id && document.ActiveChatId == oldHome.Id)
+            document.ActiveChatId = newHome.Id;
+        return oldHome.Id;
     }
 
     public void DeleteBot(string botId)
