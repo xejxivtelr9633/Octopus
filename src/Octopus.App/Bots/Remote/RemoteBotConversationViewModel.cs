@@ -30,7 +30,9 @@ public sealed partial class RemoteBotConversationViewModel : ObservableObject, I
     private RemoteHostClient? _client;
     private Action<AcpUpdateMessage>? _listener;
     private string? _hostId;
+    private string? _botId;
     private string? _itemId;
+    private bool _needsHostOpen;
     private int _generation;
     private int _attachmentGeneration;
     private bool _attaching;
@@ -160,17 +162,20 @@ public sealed partial class RemoteBotConversationViewModel : ObservableObject, I
         return true;
     }
 
-    public async Task OpenAsync(string hostId, string itemId, string title, CancellationToken ct = default)
+    public async Task OpenAsync(string hostId, string botId, string itemId, string title, CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_hostId == hostId && _itemId == itemId && HasConversation)
+        if (_hostId == hostId && _botId == botId && _itemId == itemId && HasConversation)
         {
             Title = title;
+            if (!IsConnected) await AttachAsync(_generation, ct);
             return;
         }
         Clear();
         _hostId = hostId;
+        _botId = botId;
         _itemId = itemId;
+        _needsHostOpen = true;
         InputText = _drafts.GetValueOrDefault((hostId, itemId)) ?? "";
         OnPropertyChanged(nameof(WorkingDirectoryName));
         OnPropertyChanged(nameof(WorkingDirectory));
@@ -192,6 +197,7 @@ public sealed partial class RemoteBotConversationViewModel : ObservableObject, I
         _lifetime = new CancellationTokenSource();
         Unlisten(detach: true);
         _hostId = null;
+        _botId = null;
         _itemId = null;
         _attaching = false;
         _timeline.Reset();
@@ -222,19 +228,29 @@ public sealed partial class RemoteBotConversationViewModel : ObservableObject, I
 
     private async Task AttachAsync(int generation, CancellationToken ct = default)
     {
-        if (generation != _generation || _attaching || _hostId is not { } hostId || _itemId is not { } itemId) return;
+        if (generation != _generation || _attaching || _hostId is not { } hostId || _botId is not { } botId || _itemId is not { } itemId) return;
         _attaching = true;
-        _attachmentGeneration++;
+        var attachment = ++_attachmentGeneration;
         IsConnected = false;
+        ErrorText = null;
         StatusText = Text("正在连接主机会话…", "Connecting to the host conversation…");
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, ct);
         limit.CancelAfter(TimeSpan.FromSeconds(25));
+        RemoteHostClient? attemptedClient = null;
         try
         {
             await _detaching.WaitAsync(limit.Token);
             var client = await _runtime.ConnectAsync(hostId).WaitAsync(limit.Token);
             if (generation != _generation) return;
+            attemptedClient = client;
             if (!client.SupportsAcpGui) throw new IOException(Text("主机版本不支持远程聊天，请升级主机。", "Update the host to support remote conversations."));
+            if (_needsHostOpen)
+            {
+                var opened = await client.OpenBotChatAsync(botId, itemId, limit.Token);
+                if (generation != _generation || !ReferenceEquals(client, _runtime.ClientOf(hostId))) return;
+                Title = opened.Title;
+                _needsHostOpen = false;
+            }
             Unlisten(detach: false);
             _client = client;
             _timeline.Reset();
@@ -251,7 +267,7 @@ public sealed partial class RemoteBotConversationViewModel : ObservableObject, I
             });
             client.AcpUpdated += _listener;
             var snapshot = await client.AttachConversationAsync(itemId, limit.Token);
-            if (generation != _generation || !ReferenceEquals(_client, client)) return;
+            if (generation != _generation || !ReferenceEquals(client, _runtime.ClientOf(hostId))) return;
             AgentName = string.IsNullOrEmpty(snapshot.AgentName) ? "Bot" : snapshot.AgentName;
             AgentId = _runtime.AgentsOf(hostId).FirstOrDefault(a => a.Name == AgentName)?.Id ?? "remote";
             if (!_timeline.ApplySnapshot(snapshot))
@@ -272,10 +288,15 @@ public sealed partial class RemoteBotConversationViewModel : ObservableObject, I
         }
         finally
         {
-            if (generation == _generation)
+            if (generation == _generation && attachment == _attachmentGeneration)
             {
                 _attaching = false;
                 OnPropertyChanged(nameof(ShowReconnect));
+                // The replacement connection may have arrived while the old request was still unwinding.
+                if (attemptedClient is not null && _runtime.ClientOf(hostId) is { } current && !ReferenceEquals(current, attemptedClient))
+                {
+                    _ = AttachAsync(generation);
+                }
             }
         }
     }

@@ -508,6 +508,61 @@ public sealed class SharedBotAggregationTests
     }
 
     [AvaloniaFact]
+    public async Task A_shared_Home_retries_an_interrupted_first_open_and_reuses_the_attachment_on_reselection()
+    {
+        var runtime = AppHost.Get<RemoteClientRuntime>();
+        var shared = AppHost.Get<SharedBotsViewModel>();
+        var identity = await AppHost.Get<RemoteIdentityProvider>().GetAsync();
+        await using var host = new BotComputer("Studio", identity);
+        var firstOpen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Workspace.HoldFirstChatOpen = firstOpen.Task;
+        runtime.Dial = (_, _) => host.Dial();
+        try
+        {
+            runtime.Hosts.Add(host.Identity.PublicKey, new DeviceDescription("Studio", DeviceKind.Desktop), ["ws://192.0.2.1:47600/"]);
+            await Complete(runtime.ConnectAsync(host.Identity.Id));
+            await Until(() => shared.Bots.Count == 1, "The host must publish its Bot.");
+            var bot = shared.Bots.Single();
+            var home = bot.Chats.Single();
+            bot.SelectCommand.Execute(null);
+            await Until(() => host.Workspace.ChatOpens == 1, "The first Home request must be waiting for its reply.");
+            await Complete(shared.RefreshCommand.ExecuteAsync(null));
+            bot.SelectCommand.Execute(null);
+            bot.SelectCommand.Execute(null);
+            home.OpenCommand.Execute(null);
+            Assert.Same(shared.Bots.Single(), shared.SelectedBot);
+            Assert.Same(shared.Chats.Single(), shared.SelectedChat);
+            Assert.Equal(1, host.Workspace.ChatOpens);
+
+            await Complete(runtime.ClientOf(host.Identity.Id)!.DisposeAsync().AsTask());
+            await Until(() => shared.Conversation.IsConnected, "The replacement connection must open and attach the selected Home automatically.");
+            firstOpen.TrySetResult();
+            var entry = Assert.Single(shared.Conversation.Entries);
+            shared.Conversation.InputText = "Draft";
+            Assert.Equal(2, host.Dials);
+            Assert.Equal(2, host.Workspace.ChatOpens);
+            Assert.Equal(1, host.Workspace.ChatAttachments);
+
+            bot.SelectCommand.Execute(null);
+            bot.SelectCommand.Execute(null);
+            home.OpenCommand.Execute(null);
+            await Complete(shared.RefreshCommand.ExecuteAsync(null));
+            shared.Chats.Single().OpenCommand.Execute(null);
+            Assert.Equal(2, host.Dials);
+            Assert.Equal(2, host.Workspace.ChatOpens);
+            Assert.Equal(1, host.Workspace.ChatAttachments);
+            Assert.Same(entry, Assert.Single(shared.Conversation.Entries));
+            Assert.Equal("Draft", shared.Conversation.InputText);
+        }
+        finally
+        {
+            firstOpen.TrySetResult();
+            shared.ClearRemoteSelection();
+            await Complete(runtime.DisconnectAllAsync());
+        }
+    }
+
+    [AvaloniaFact]
     public async Task A_newly_paired_Bot_host_reconnects_its_existing_connection_after_loss()
     {
         var runtime = AppHost.Get<RemoteClientRuntime>();
@@ -787,15 +842,22 @@ public sealed class SharedBotAggregationTests
             Assert.Equal(BotComputer.BotId, request.BotId);
             return Task.FromResult(new BotChatMessage { BotId = request.BotId, Id = _memberRoom.ItemId, Title = request.Title!, Surface = ItemSurfaces.Gui });
         }
-        public Task<BotChatMessage> OpenBotChatAsync(string botId, string chatId)
+        private int _chatOpens;
+        private int _chatAttachments;
+        public int ChatOpens => Volatile.Read(ref _chatOpens);
+        public int ChatAttachments => Volatile.Read(ref _chatAttachments);
+        public Task? HoldFirstChatOpen { get; set; }
+        public async Task<BotChatMessage> OpenBotChatAsync(string botId, string chatId)
         {
+            if (Interlocked.Increment(ref _chatOpens) == 1 && HoldFirstChatOpen is { } pending) await pending;
             Assert.Equal(BotComputer.BotId, botId);
-            if (_publishedBot is { } published) return Task.FromResult(published.Chats.Single(c => c.Id == chatId));
+            if (_publishedBot is { } published) return published.Chats.Single(c => c.Id == chatId);
             Assert.Contains(chatId, new[] { BotComputer.ChatId, BotComputer.HiddenChatId, _memberRoom.ItemId });
-            return Task.FromResult(chatId == BotComputer.ChatId ? Chat() : new BotChatMessage { Id = chatId, BotId = botId, Title = "Member session", Surface = ItemSurfaces.Gui });
+            return chatId == BotComputer.ChatId ? Chat() : new BotChatMessage { Id = chatId, BotId = botId, Title = "Member session", Surface = ItemSurfaces.Gui };
         }
         public Task<IAcpAttachment> AttachConversationAsync(string itemId, Action<AcpUpdateMessage> updated)
         {
+            Interlocked.Increment(ref _chatAttachments);
             if (itemId == _memberRoom.ItemId)
             {
                 _memberUpdated = updated;

@@ -68,6 +68,68 @@ public class ProtocolTests
     }
 
     [Fact]
+    public async Task Cancelling_a_page_request_during_its_write_preserves_other_requests_on_the_connection()
+    {
+        var (deviceSide, hostSide) = InMemoryTransport.CreatePair();
+        var transport = new PausedWriteTransport(deviceSide);
+        var (device, host) = await Pair(transport, hostSide);
+        await using var deviceConnection = device;
+        await using var hostConnection = host;
+        var attached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Handle("attach", TestJsonContext.Default.EchoMessage, TestJsonContext.Default.EchoMessage, (message, _) =>
+        {
+            attached.TrySetResult();
+            return Task.FromResult(message);
+        });
+        host.Handle("list", TestJsonContext.Default.EchoMessage, TestJsonContext.Default.EchoMessage, (message, _) => Task.FromResult(message));
+        device.Start();
+        host.Start();
+
+        using var page = new CancellationTokenSource();
+        using var prompt = new CancellationTokenSource();
+        transport.PauseWrites = true;
+        var attaching = device.RequestAsync("attach", new EchoMessage(), TestJsonContext.Default.EchoMessage, TestJsonContext.Default.EchoMessage, page.Token);
+        await transport.WriteStarted.Task.WaitAsync(Limit);
+        var queuedPrompt = device.RequestAsync("prompt", new EchoMessage(), TestJsonContext.Default.EchoMessage, TestJsonContext.Default.EchoMessage, prompt.Token);
+        var listing = Echo(device, "list", new EchoMessage { Text = "bots" });
+
+        // Leaving a page completes its local waits even while the shared transport is busy.
+        page.Cancel();
+        prompt.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => attaching.WaitAsync(Limit));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queuedPrompt.WaitAsync(Limit));
+        transport.Resume.TrySetResult();
+
+        Assert.Equal("bots", (await listing).Text);
+        await attached.Task.WaitAsync(Limit);
+        Assert.Equal(2, transport.WritesSincePause);
+        Assert.False(device.Completion.IsCompleted);
+    }
+
+    [Fact]
+    public async Task Closing_the_connection_interrupts_a_request_write_even_after_its_page_was_cancelled()
+    {
+        var (deviceSide, hostSide) = InMemoryTransport.CreatePair();
+        var transport = new PausedWriteTransport(deviceSide);
+        var (device, host) = await Pair(transport, hostSide);
+        await using var deviceConnection = device;
+        await using var hostConnection = host;
+        device.Start();
+        host.Start();
+
+        using var page = new CancellationTokenSource();
+        transport.PauseWrites = true;
+        var attaching = device.RequestAsync("attach", new EchoMessage(), TestJsonContext.Default.EchoMessage, TestJsonContext.Default.EchoMessage, page.Token);
+        await transport.WriteStarted.Task.WaitAsync(Limit);
+        page.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => attaching.WaitAsync(Limit));
+
+        // The transport stays paused. Disposing the connection must interrupt the write and release its resources.
+        await device.DisposeAsync().AsTask().WaitAsync(Limit);
+        await host.Completion.WaitAsync(Limit);
+    }
+
+    [Fact]
     public async Task Errors_come_back_as_errors_with_their_code()
     {
         var (device, host) = await Pair();
@@ -723,6 +785,31 @@ public class ProtocolTests
         await maxA.SendAsync(maxPayload).AsTask().WaitAsync(Limit);
         var receivedMax = await maxB.ReceiveAsync(WebRtcP2pTransport.MaxMessageBytes).AsTask().WaitAsync(Limit);
         Assert.Equal(maxPayload, receivedMax);
+    }
+
+    private sealed class PausedWriteTransport(IMessageTransport inner) : IMessageTransport
+    {
+        private int _writes;
+        public bool PauseWrites { get; set; }
+        public int WritesSincePause => Volatile.Read(ref _writes);
+        public TaskCompletionSource WriteStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async ValueTask SendAsync(ReadOnlyMemory<byte> message, CancellationToken cancellationToken = default)
+        {
+            if (PauseWrites)
+            {
+                Interlocked.Increment(ref _writes);
+                WriteStarted.TrySetResult();
+                await Resume.Task.WaitAsync(cancellationToken);
+            }
+            await inner.SendAsync(message, cancellationToken);
+        }
+
+        public ValueTask<byte[]?> ReceiveAsync(int maxLength, CancellationToken cancellationToken = default) =>
+            inner.ReceiveAsync(maxLength, cancellationToken);
+
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
     private sealed class CustomProvider(string scheme, IMessageTransport transport) : ITransportProvider

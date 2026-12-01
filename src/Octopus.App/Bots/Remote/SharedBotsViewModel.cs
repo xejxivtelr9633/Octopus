@@ -462,13 +462,15 @@ public sealed partial class SharedBotsViewModel : ObservableObject, IDisposable
 
     private SharedBotRowViewModel CreateBotRow(string hostId, BotMessage message)
     {
-        var row = new SharedBotRowViewModel(hostId, message, ToggleBot, async node =>
+        var row = new SharedBotRowViewModel(hostId, message, ToggleBot, async clicked =>
         {
+            if (CurrentBotRow(clicked) is not { HostOnline: true } node) return;
             SelectedBot = node;
             node.IsExpanded = true;
             await NewChatAsync();
-        }, node =>
+        }, clicked =>
         {
+            if (CurrentBotRow(clicked) is not { HostOnline: true } node) return;
             SelectedBot = node;
             node.IsExpanded = true;
             IsSettingsOpen = true;
@@ -480,9 +482,12 @@ public sealed partial class SharedBotsViewModel : ObservableObject, IDisposable
         return row;
     }
 
-    private void ToggleBot(SharedBotRowViewModel row)
+    private SharedBotRowViewModel? CurrentBotRow(SharedBotRowViewModel clicked) =>
+        Bots.FirstOrDefault(bot => bot.HostId == clicked.HostId && bot.Id == clicked.Id);
+
+    private void ToggleBot(SharedBotRowViewModel clicked)
     {
-        if (!row.HostOnline) return;
+        if (CurrentBotRow(clicked) is not { HostOnline: true } row) return;
         if (ReferenceEquals(SelectedBot, row))
         {
             row.IsExpanded = !row.IsExpanded;
@@ -498,16 +503,29 @@ public sealed partial class SharedBotsViewModel : ObservableObject, IDisposable
                 ?? row.Chats.FirstOrDefault(c => c.Id == row.Message.HomeChatId)
                 ?? row.Chats.FirstOrDefault();
         }
+        else if (row.IsExpanded && Conversation.ShowReconnect)
+        {
+            Conversation.ReconnectCommand.Execute(null);
+        }
     }
 
     private SharedBotChatRowViewModel CreateChatRow(SharedBotRowViewModel bot, BotChatMessage message) => new(message,
         chat =>
         {
-            if (!bot.HostOnline) return;
+            if (CurrentBotRow(bot) is not { HostOnline: true } current
+                || current.Chats.FirstOrDefault(c => c.Id == chat.Id) is not { } currentChat)
+            {
+                return;
+            }
             HidePanelFile();
-            SelectedBot = bot;
-            bot.IsExpanded = true;
-            SelectedChat = chat;
+            current.IsExpanded = true;
+            if (ReferenceEquals(SelectedBot, current) && SelectedChat?.Id == currentChat.Id)
+            {
+                if (Conversation.ShowReconnect) Conversation.ReconnectCommand.Execute(null);
+                return;
+            }
+            SelectedBot = current;
+            SelectedChat = currentChat;
         },
         chat => ManageChatAsync(bot, chat, RenameChatAsync),
         chat => ManageChatAsync(bot, chat, CloseChatAsync),
@@ -641,11 +659,8 @@ public sealed partial class SharedBotsViewModel : ObservableObject, IDisposable
             ErrorText = "该会话使用终端模式；共享聊天视图仅支持 ACP 图形会话。";
             return;
         }
-        await RunAsync(async (client, host, ct, valid) =>
-        {
-            var opened = await client.OpenBotChatAsync(bot.Id, chat.Id, ct);
-            if (valid()) await Conversation.OpenAsync(host, opened.Id, opened.Title, ct);
-        });
+        ErrorText = "";
+        await Conversation.OpenAsync(bot.HostId, bot.Id, chat.Id, chat.Title, _lifetime.Token);
     }
 
     [RelayCommand]

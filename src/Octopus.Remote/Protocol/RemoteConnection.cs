@@ -112,22 +112,34 @@ public sealed class RemoteConnection : IAsyncDisposable
         var id = Interlocked.Increment(ref _nextId);
         var answer = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pending[id] = answer;
+        using var registration = cancellationToken.UnsafeRegister(static (state, token) =>
+            ((TaskCompletionSource<JsonElement>)state!).TrySetCanceled(token), answer);
         try
         {
-            await SendJsonAsync(FrameType.Request, writer =>
-            {
-                writer.WriteNumber("id", id);
-                writer.WriteString("method", method);
-                writer.WritePropertyName("params");
-                JsonSerializer.Serialize(writer, parameters, parametersType);
-            }, cancellationToken).ConfigureAwait(false);
-            if (_closed.IsCancellationRequested) answer.TrySetException(new IOException("The connection ended."));
-            var json = await answer.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            _ = SendRequestAsync();
+            var json = await answer.Task.ConfigureAwait(false);
             return json.Deserialize(resultType) ?? throw new RemoteException(RemoteProtocol.InternalError, "The answer is empty.");
         }
         finally
         {
             _pending.TryRemove(id, out _);
+        }
+
+        async Task SendRequestAsync()
+        {
+            try
+            {
+                await SendJsonAsync(FrameType.Request, writer =>
+                {
+                    writer.WriteNumber("id", id);
+                    writer.WriteString("method", method);
+                    writer.WritePropertyName("params");
+                    JsonSerializer.Serialize(writer, parameters, parametersType);
+                }, cancellationToken).ConfigureAwait(false);
+                if (_closed.IsCancellationRequested) answer.TrySetException(new IOException("The connection ended."));
+            }
+            catch (OperationCanceledException e) { answer.TrySetCanceled(e.CancellationToken); }
+            catch (Exception e) { answer.TrySetException(e); }
         }
     }
 
@@ -304,6 +316,7 @@ public sealed class RemoteConnection : IAsyncDisposable
             var (buffer, length) = FrameCodec.PackPooled(header, payload.Span, _compression, _compressThreshold);
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 CancellationTokenSource? transientLimit = null;
                 CancellationTokenSource sendLimit;
                 if (!cancellationToken.CanBeCanceled)
@@ -317,7 +330,11 @@ public sealed class RemoteConnection : IAsyncDisposable
                 }
                 else
                 {
-                    transientLimit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closed.Token);
+                    // A caller can drop a queued request, but interrupting an encrypted record mid-write
+                    // can invalidate the shared connection's record sequence for every other caller.
+                    transientLimit = header.Type == FrameType.Request
+                        ? CancellationTokenSource.CreateLinkedTokenSource(_closed.Token)
+                        : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closed.Token);
                     sendLimit = transientLimit;
                 }
 
@@ -326,7 +343,7 @@ public sealed class RemoteConnection : IAsyncDisposable
                 {
                     await Volatile.Read(ref _channel).SendAsync(buffer.AsMemory(0, length), sendLimit.Token).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && !_closed.IsCancellationRequested)
+                catch (OperationCanceledException) when (!_closed.IsCancellationRequested && (header.Type == FrameType.Request || !cancellationToken.IsCancellationRequested))
                 {
                     // Stalled/half-open socket (e.g. after mobile backgrounding): tear down the dead connection so callers reconnect.
                     _ = Task.Run(() => DisposeAsync().AsTask());
