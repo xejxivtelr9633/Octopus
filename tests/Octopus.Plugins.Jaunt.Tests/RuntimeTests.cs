@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using Octopus.Plugins.Runtime;
 using Xunit;
@@ -176,6 +177,24 @@ public sealed class RuntimeTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Disposing_a_busy_runtime_does_not_report_the_interrupt_as_a_crash()
+    {
+        var package = _h.Plugin("acme.dispose", "export function activate() { console.log('started'); for (;;) {} }");
+        var runtime = new JauntPluginRuntime();
+        var sink = new RecordingSink();
+        await runtime.StartAsync(
+            new PluginRuntimeOptions("acme.dispose", package, "main.js", false, TurnBudgets.Default),
+            sink,
+            TestContext.Current.CancellationToken);
+        runtime.Post(new PluginInbound(InboundKind.Lifecycle, 1, "activate", "{}"));
+        await Harness.WaitUntil(() => sink.Logs.Contains("started"));
+
+        await runtime.DisposeAsync();
+
+        Assert.Empty(sink.Faults);
+    }
+
+    [Fact]
     public async Task Relative_and_json_imports_resolve_inside_the_package_only()
     {
         _h.Plugin("acme.t", """
@@ -328,5 +347,15 @@ public sealed class RuntimeTests : IAsyncDisposable
         {
             Directory.Delete(project, recursive: true);
         }
+    }
+
+    private sealed class RecordingSink : IPluginRuntimeSink
+    {
+        public ConcurrentQueue<string> Logs { get; } = new();
+        public ConcurrentQueue<PluginFault> Faults { get; } = new();
+        public void OnOutbound(in PluginOutbound message) { }
+        public void OnLog(PluginLogLevel level, string text) => Logs.Enqueue(text);
+        public string OnSync(string method, string json) => "";
+        public void OnFault(PluginFault fault) => Faults.Enqueue(fault);
     }
 }

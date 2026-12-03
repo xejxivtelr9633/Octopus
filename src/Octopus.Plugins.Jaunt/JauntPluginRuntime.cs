@@ -27,6 +27,7 @@ public sealed class JauntPluginRuntime : IPluginRuntime
     private long _turns;
     private double _longestTurnMs;
     private volatile bool _faulted;
+    private volatile bool _disposing;
     private int _logBudget;
     private long _logWindowStart;
 
@@ -120,6 +121,7 @@ public sealed class JauntPluginRuntime : IPluginRuntime
 
     public async ValueTask DisposeAsync()
     {
+        _disposing = true;
         _mailbox.Writer.TryComplete();
         if (_engine is { } engine)
         {
@@ -186,7 +188,10 @@ public sealed class JauntPluginRuntime : IPluginRuntime
         }
         catch (Exception e) when (e is JsEngineFaultedException or OperationCanceledException or ObjectDisposedException)
         {
-            Fault(PluginFaultKind.Internal, e.Message);
+            if (!_disposing)
+            {
+                Fault(PluginFaultKind.Internal, e.Message);
+            }
         }
         finally
         {
