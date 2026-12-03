@@ -323,6 +323,7 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
                     ],
                 };
             }
+            var requestedPermission = ResolveRemotePermission(definition, request.Permission);
             item = new ProjectItem
             {
                 Kind = ProjectItemKind.Agent,
@@ -337,6 +338,7 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
                 {
                     Model = Blank(request.Model),
                     Effort = Blank(request.Effort),
+                    Permission = requestedPermission,
                     Prompt = prompt,
                     Surface = requestedSurface,
                     TunnelProvider = tunnelSpec,
@@ -699,6 +701,37 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
             ?? throw new RemoteException(RemoteMethods.NotFound, "No such branch workspace.");
         var sessions = project.Items.Count(i => i.WorkspaceId == workspace.Id && i.Kind is ProjectItemKind.Terminal or ProjectItemKind.Agent);
         return (project, workspace, sessions);
+    }
+
+    private string? ResolveRemotePermission(AgentDefinition definition, string? requested)
+    {
+        var raw = Blank(requested);
+        if (raw is null) return null;
+        var canonical = PermissionModes.All.FirstOrDefault(m => string.Equals(m, raw, StringComparison.OrdinalIgnoreCase))
+            ?? throw new RemoteException(RemoteMethods.NotAllowed, $"Unknown permission mode '{raw}'.");
+        if (canonical == PermissionModes.Full && !_settings.Current.Agents.Collab.AllowRemoteFullAccess)
+        {
+            return null;
+        }
+        if (SupportsPermissionMode(definition, canonical))
+        {
+            return canonical;
+        }
+        if (canonical == PermissionModes.Full)
+        {
+            foreach (var fallback in new[] { PermissionModes.Auto, PermissionModes.DontAsk, PermissionModes.AcceptEdits })
+            {
+                if (SupportsPermissionMode(definition, fallback)) return fallback;
+            }
+        }
+        return null;
+    }
+
+    private static bool SupportsPermissionMode(AgentDefinition definition, string mode)
+    {
+        if (definition.Acp?.PermissionModes?.ContainsKey(mode) == true) return true;
+        if (mode == PermissionModes.Full && definition.Acp?.FullAccessArgs is { Count: > 0 }) return true;
+        return definition.Capabilities.Permission?.Modes.ContainsKey(mode) == true;
     }
 
     private async Task<WorkspaceStatusMessage> StatusOfAsync(ProjectWorkspace workspace, int sessions)

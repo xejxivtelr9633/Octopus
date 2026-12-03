@@ -6747,6 +6747,12 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         }
         var prompt = CollabEnvelope.Delegation(taskId, threadId, callerLabel, goal, request.ContextFiles, fromDevice: LocalDeviceName, deliveryId: initialDeliveryId);
 
+        var configured = _settings.Current.Agents.Collab.DefaultRemotePermission;
+        var remotePermission = requestedIsolation == CollabIsolationMode.ReadOnly
+            ? PermissionModes.Plan
+            : PermissionModes.All.FirstOrDefault(m => string.Equals(m, configured, StringComparison.OrdinalIgnoreCase))
+                ?? PermissionModes.Full;
+
         ItemMessage created;
         try
         {
@@ -6759,6 +6765,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
                 AgentId = definition.Id,
                 Model = request.Model,
                 Effort = request.Effort,
+                Permission = remotePermission,
                 Prompt = prompt,
                 CollabDeliveryId = initialDeliveryId,
                 Surface = ItemSurfaces.Gui,

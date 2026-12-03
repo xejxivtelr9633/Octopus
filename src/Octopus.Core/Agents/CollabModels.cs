@@ -48,6 +48,19 @@ public sealed class CollabSettings
     public bool AllowRemoteHosts { get; set; } = true;
 
     /// <summary>
+    /// Default unified permission mode requested when delegating an agent on another computer (design/27 P4).
+    /// Defaults to <see cref="PermissionModes.Full"/> so remote delegated agents can build, test, and commit without
+    /// stalling on routine approval prompts.
+    /// </summary>
+    public string DefaultRemotePermission { get; set; } = PermissionModes.Full;
+
+    /// <summary>
+    /// Host-side policy: when true (default), paired controllers may start delegated agents on this computer in
+    /// <see cref="PermissionModes.Full"/> mode; when false, remote requests for <c>full</c> fall back to the host default.
+    /// </summary>
+    public bool AllowRemoteFullAccess { get; set; } = true;
+
+    /// <summary>
     /// Per paired device (key: its device id): whether the device and its agents are offered in <c>@</c> mentions and
     /// accept delegations that make a branch workspace there (design/27-跨设备分支工作区与设备智能体.md §7.1).
     /// A device not listed is off.
