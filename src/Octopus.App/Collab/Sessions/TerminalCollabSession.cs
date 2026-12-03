@@ -98,6 +98,8 @@ internal sealed class TerminalCollabSession(
     private bool _primitivesDisposed;
 
     public string ItemId => itemId;
+    public Octopus.Core.Projects.ProjectItem? LocalBotItem { get; init; }
+    public string? LaunchedWorkingDirectory => terminals.Find(itemId)?.Spec.WorkingDirectory;
     public string AgentId => agentId;
     public string DisplayTitle => title;
     public string WorkingDirectory => workingDirectory;

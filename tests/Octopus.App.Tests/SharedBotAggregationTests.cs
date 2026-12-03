@@ -437,6 +437,54 @@ public sealed class SharedBotAggregationTests
         }
     }
 
+    [AvaloniaFact, FreshApp]
+    public async Task RemoteBotDeviceMentionsStayWithTheirOwnerAndResolveIdenticalNamesToTheSelectedDevice()
+    {
+        var runtime = AppHost.Get<RemoteClientRuntime>();
+        var identity = await AppHost.Get<RemoteIdentityProvider>().GetAsync();
+        await using var studio = new BotComputer("Studio", identity);
+        await using var laptop = new BotComputer("Laptop", identity);
+        runtime.Dial = (address, _) => address.Host == "192.0.2.1" ? studio.Dial() : laptop.Dial();
+        using var model = new RemoteBotConversationViewModel(runtime);
+        try
+        {
+            runtime.Hosts.Add(studio.Identity.PublicKey, new DeviceDescription("Studio", DeviceKind.Desktop), ["ws://192.0.2.1:47600/"]);
+            runtime.Hosts.Add(laptop.Identity.PublicKey, new DeviceDescription("Laptop", DeviceKind.Desktop), ["ws://192.0.2.2:47600/"]);
+            await Complete(model.OpenAsync(studio.Identity.Id, BotComputer.BotId, BotComputer.ChatId, "Studio"));
+            model.ToggleDeviceMentionsCommand.Execute(null);
+            await Until(() => model.DeviceMentions.Count == 2, "The remote Bot should offer the devices of its owner.");
+            Assert.All(model.DeviceMentions, m => Assert.Equal("@Mini/Codex", m.DisplayName));
+            Assert.Equal(2, model.DeviceMentions.Select(m => m.Subtitle).Distinct().Count());
+            model.InsertDeviceMention(model.DeviceMentions.Single(m => m.TargetId == "Studio-2/codex"));
+            model.InputText += "review the current branch";
+            var draft = model.InputText;
+            await Complete(model.OpenAsync(laptop.Identity.Id, BotComputer.BotId, BotComputer.ChatId, "Laptop"));
+            Assert.Empty(model.MentionTokens);
+            Assert.Empty(model.InputText);
+            model.ToggleDeviceMentionsCommand.Execute(null);
+            await Until(() => model.DeviceMentions.Count == 2, "The second owner should supply its own devices.");
+            Assert.All(model.DeviceMentions, m => Assert.StartsWith("Laptop-", m.TargetId, StringComparison.Ordinal));
+            var stale = model.DeviceMentions[0];
+            await Complete(model.OpenAsync(studio.Identity.Id, BotComputer.BotId, BotComputer.ChatId, "Studio"));
+            model.InsertDeviceMention(stale);
+            Assert.Equal(draft, model.InputText);
+            Assert.Equal("Studio-2/codex", Assert.Single(model.MentionTokens).TargetId);
+            await Complete(model.SendCommand.ExecuteAsync(null));
+            var prompt = Assert.Single(studio.Workspace.Prompts);
+            Assert.Equal(BotComputer.ChatId, prompt.ItemId);
+            var mention = Assert.Single(prompt.Mentions!);
+            Assert.Equal("device-agent", mention.Kind);
+            Assert.Equal("Studio-2/codex", mention.TargetId);
+            Assert.Contains(mention.Text, prompt.Text, StringComparison.Ordinal);
+            Assert.Empty(laptop.Workspace.Prompts);
+        }
+        finally
+        {
+            model.Clear();
+            await Complete(runtime.DisconnectAllAsync());
+        }
+    }
+
     private static IEnumerable<Button> RemoteButtons(Window window) => window.GetVisualDescendants()
         .OfType<Button>().Where(b => b.DataContext is SharedBotRowViewModel row && ReferenceEquals(b.Command, row.SelectCommand));
 
@@ -891,6 +939,17 @@ public sealed class SharedBotAggregationTests
                 Entries = [new AcpEntryMessage { Id = "same-entry-id", Kind = AcpEntryKinds.Assistant, Text = chat?.Id ?? name + " history" }],
             }));
         }
+        public Task<AcpMentionTargetsMessage> ListMentionTargetsAsync(AcpMentionTargetsRequestMessage request) =>
+            Task.FromResult(new AcpMentionTargetsMessage
+            {
+                Targets =
+                [
+                    new() { Kind = "agent", TargetId = "codex", Name = "Codex" },
+                    new() { Kind = "device-agent", TargetId = name + "-1/codex", Name = "Mini/Codex", AgentId = "codex" },
+                    new() { Kind = "device-agent", TargetId = name + "-2/codex", Name = "Mini/Codex", AgentId = "codex" },
+                ],
+            });
+
         public Task PromptAsync(AcpPromptMessage prompt)
         {
             Assert.Contains(prompt.ItemId, new[] { BotComputer.ChatId, _memberRoom.ItemId });

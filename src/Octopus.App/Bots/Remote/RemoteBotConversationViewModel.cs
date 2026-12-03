@@ -22,8 +22,9 @@ public sealed partial class RemoteBotConversationViewModel : ObservableObject, I
     private readonly RemoteClientRuntime _runtime;
     private readonly RemoteBotTimeline _timeline = new();
     private readonly RemoteBotPromptHistory _promptHistory = new();
-    private readonly Dictionary<(string Host, string Chat), string> _drafts = [];
+    private readonly Dictionary<(string Host, string Chat), (string Text, IReadOnlyList<MentionToken> Mentions)> _drafts = [];
     private bool _applyingHistory;
+    private IReadOnlyList<MentionToken> _historyDraftMentions = [];
     private AcpComposerMessage? _lastComposer;
     private static readonly ICommand UnsupportedComposerAction = new RelayCommand(() => { }, () => false);
     private CancellationTokenSource _lifetime = new();
@@ -72,7 +73,7 @@ public sealed partial class RemoteBotConversationViewModel : ObservableObject, I
     public bool IsInputEnabled => IsConnected;
     public ObservableCollection<AttachmentChipViewModel> Attachments { get; } = [];
     public bool HasAttachments => false;
-    public IReadOnlyList<MentionToken> MentionTokens => [];
+    [ObservableProperty] public partial IReadOnlyList<MentionToken> MentionTokens { get; private set; } = [];
     public bool HasSessionMention => false;
     public bool IsDirectRelayMode => false;
     public string RouteModeLabel => "";
@@ -82,7 +83,7 @@ public sealed partial class RemoteBotConversationViewModel : ObservableObject, I
     public string SendButtonTooltip => ShowComposerLoading ? StopLabel : SendLabel;
     private bool CanExecuteComposerAction => IsConnected && !IsSending && (CanSend || IsWorking);
     ICommand IAgentComposerContext.ToggleCommandPopupCommand => UnsupportedComposerAction;
-    ICommand IAgentComposerContext.ToggleFilePopupCommand => UnsupportedComposerAction;
+    ICommand IAgentComposerContext.ToggleFilePopupCommand => ToggleDeviceMentionsCommand;
     ICommand IAgentComposerContext.ToggleRouteModeCommand => UnsupportedComposerAction;
     ICommand IAgentComposerContext.PickImageCommand => UnsupportedComposerAction;
     ICommand IAgentComposerContext.ComposerActionCommand => ComposerActionCommand;
@@ -117,12 +118,20 @@ public sealed partial class RemoteBotConversationViewModel : ObservableObject, I
     partial void OnIsConnectedChanged(bool value)
     {
         foreach (var entry in Entries) entry.IsConnected = value;
+        Composer.UpdateFromRemote(_timeline.Composer, SupportsDeviceMentions);
+        if (!value) DismissDeviceMentions();
         NotifyComposerState();
     }
 
     partial void OnInputTextChanged(string value)
     {
-        if (!_applyingHistory) _promptHistory.ResetNavigation();
+        if (!_applyingHistory)
+        {
+            _historyDraftMentions = [];
+            _promptHistory.ResetNavigation();
+        }
+        RefreshDeviceMentionTokens();
+        QueryDeviceMentions();
         NotifyComposerState();
     }
 
@@ -154,9 +163,16 @@ public sealed partial class RemoteBotConversationViewModel : ObservableObject, I
 
     private bool ApplyHistory(bool older)
     {
+        var leavingDraft = _promptHistory.IsAtDraft;
         if (!_promptHistory.Navigate(InputText, older, out var text)) return false;
+        if (leavingDraft) _historyDraftMentions = MentionTokens;
+        MentionTokens = _promptHistory.IsAtDraft ? _historyDraftMentions : [];
         _applyingHistory = true;
-        try { InputText = text; }
+        try
+        {
+            InputText = text;
+            ComposerCaretIndex = text.Length;
+        }
         finally { _applyingHistory = false; }
         FocusComposerRequested?.Invoke();
         return true;
@@ -176,7 +192,11 @@ public sealed partial class RemoteBotConversationViewModel : ObservableObject, I
         _botId = botId;
         _itemId = itemId;
         _needsHostOpen = true;
-        InputText = _drafts.GetValueOrDefault((hostId, itemId)) ?? "";
+        if (_drafts.TryGetValue((hostId, itemId), out var draft))
+        {
+            MentionTokens = draft.Mentions;
+            InputText = draft.Text;
+        }
         OnPropertyChanged(nameof(WorkingDirectoryName));
         OnPropertyChanged(nameof(WorkingDirectory));
         Title = title;
@@ -189,8 +209,10 @@ public sealed partial class RemoteBotConversationViewModel : ObservableObject, I
         if (_hostId is { } host && _itemId is { } chat)
         {
             if (InputText.Length == 0) _drafts.Remove((host, chat));
-            else _drafts[(host, chat)] = InputText;
+            else _drafts[(host, chat)] = (InputText, MentionTokens);
         }
+        DismissDeviceMentions();
+        MentionTokens = [];
         _generation++;
         _lifetime.Cancel();
         _lifetime.Dispose();
@@ -375,7 +397,7 @@ public sealed partial class RemoteBotConversationViewModel : ObservableObject, I
         if (!ReferenceEquals(_lastComposer, _timeline.Composer))
         {
             _lastComposer = _timeline.Composer;
-            Composer.UpdateFromRemote(_timeline.Composer);
+            Composer.UpdateFromRemote(_timeline.Composer, SupportsDeviceMentions);
         }
         ErrorText = _timeline.Error;
         StatusText = _timeline.Detail ?? (_timeline.State switch
@@ -431,7 +453,13 @@ public sealed partial class RemoteBotConversationViewModel : ObservableObject, I
         IsSending = true;
         try
         {
-            if (await ExecuteAsync((client, itemId, ct) => client.SendPromptAsync(itemId, prompt, cancellationToken: ct))
+            var mentions = MentionTokens.Select(t => new AcpMentionMessage { Kind = t.Kind, TargetId = t.TargetId, Text = t.Text, AgentId = t.AgentId }).ToList();
+            if (mentions.Count > 0 && !SupportsDeviceMentions)
+            {
+                ErrorText = Text("当前主机不能发送设备提及。", "This host cannot send device mentions.");
+                return;
+            }
+            if (await ExecuteAsync((client, itemId, ct) => client.SendPromptAsync(itemId, prompt, null, mentions.Count > 0 ? mentions : null, ct))
                 && generation == _generation)
             {
                 _promptHistory.RememberAccepted(prompt, knownPrompts);
@@ -460,7 +488,7 @@ public sealed partial class RemoteBotConversationViewModel : ObservableObject, I
         var generation = _generation;
         if (!await ExecuteAsync((client, itemId, ct) => client.SetConversationOptionAsync(itemId, kind, value, ct)) && generation == _generation)
         {
-            Composer.UpdateFromRemote(_timeline.Composer);
+            Composer.UpdateFromRemote(_timeline.Composer, SupportsDeviceMentions);
         }
     }
 
@@ -497,6 +525,7 @@ internal sealed class RemoteBotPromptHistory
     private readonly List<string> _navigation = [];
     private int _cursor = -1;
     private string _draft = "";
+    public bool IsAtDraft => _cursor < 0;
 
     public void Sync(IEnumerable<(string Id, string Text)> prompts)
     {

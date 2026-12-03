@@ -736,6 +736,7 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
 
     // ICollabSessionBridge implementation
     string ICollabSessionBridge.ItemId => _item.Id;
+    ProjectItem? ICollabSessionBridge.LocalBotItem => _project.Id.StartsWith(BotService.BackingProjectPrefix, StringComparison.Ordinal) ? _item : null;
     string ICollabSessionBridge.DisplayTitle => _item.DisplayTitle;
     bool ICollabSessionBridge.IsConnected => _session?.IsConnected == true;
     string? ICollabSessionBridge.CurrentStatusDetail => StatusDetail;

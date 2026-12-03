@@ -9,11 +9,13 @@ using Octopus.Acp.Protocol;
 using Octopus.Agents;
 using Octopus.App.Activity;
 using Octopus.App.AgentGui;
+using Octopus.App.Bots;
 using Octopus.App.Collab;
 using Octopus.App.Common;
 using Octopus.App.Composition;
 using Octopus.App.Remote;
 using Octopus.App.Services;
+using Octopus.App.Services.Workspaces;
 using Octopus.App.Settings.Remote;
 using Octopus.App.Workspace;
 using Octopus.Core.Agents;
@@ -48,7 +50,8 @@ public sealed class CollabRemoteProducerTests
         public HostWorkspace Workspace { get; }
         public RemoteHostService Service { get; }
 
-        public HostSide(ProjectService projects, ICollabCoordinator hostCollab, HelloMessage? hello = null, string name = "Typed host")
+        public HostSide(ProjectService projects, ICollabCoordinator hostCollab, HelloMessage? hello = null, string name = "Typed host",
+            IWorkspaceManager? workspaces = null, IBotService? bots = null)
         {
             Projects = projects;
             Tabs = new TabContentRegistry(
@@ -73,7 +76,7 @@ public sealed class CollabRemoteProducerTests
                 AppHost.Get<IShellResolver>(),
                 AppHost.Get<Octopus.FileSystem.IFileTreeService>(),
                 AppHost.Get<Octopus.Git.IGitService>(),
-                AppHost.Get<PathComparer>());
+                AppHost.Get<PathComparer>(), workspaces, bots: bots);
             Service = new RemoteHostService(
                 Identity,
                 () => new DeviceDescription(name, DeviceKind.Desktop),
@@ -297,12 +300,17 @@ public sealed class CollabRemoteProducerTests
             if (!omitDeliveryId && deliveryId is not null) arguments["delivery_id"] = deliveryId;
             if (artifacts is not null) arguments["artifacts"] = new JsonArray([.. artifacts.Select(a => (JsonNode)JsonValue.Create(a))]);
             if (modifiedFiles is not null) arguments["modified_files"] = new JsonArray([.. modifiedFiles.Select(f => (JsonNode)JsonValue.Create(f))]);
+            return await CallToolAsync(token, "reply_thread", arguments, ct);
+        }
+
+        public async Task<JsonObject> CallToolAsync(string token, string tool, JsonObject arguments, CancellationToken ct)
+        {
             var body = new JsonObject
             {
                 ["jsonrpc"] = "2.0",
                 ["id"] = 1,
                 ["method"] = "tools/call",
-                ["params"] = new JsonObject { ["name"] = "reply_thread", ["arguments"] = arguments },
+                ["params"] = new JsonObject { ["name"] = tool, ["arguments"] = arguments },
             };
             using var req = new HttpRequestMessage(HttpMethod.Post, Endpoint)
             {
@@ -363,6 +371,106 @@ public sealed class CollabRemoteProducerTests
         await Wait(page.Pairing);
         host.Service.ClosePairing();
         return host.Identity.Id;
+    }
+
+    [AvaloniaFact, FreshApp]
+    public async Task Paired_observer_mentions_a_device_on_a_bot_owner_and_the_worker_reports_to_that_bot()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var projects = Assert.IsType<ProjectService>(AppHost.Get<IProjectService>());
+        var coordinator = (CollabCoordinator)AppHost.Get<ICollabCoordinator>();
+        var runtime = AppHost.Get<RemoteClientRuntime>();
+        var settings = AppHost.Get<ISettingsStore>();
+        var source = projects.AddProject(Directory.CreateTempSubdirectory("octopus-device-source-").FullName);
+        CollabDeviceDelegationTests.InitRepository(source.Path);
+        var workerProjects = new ProjectService(new InMemoryProjectStore(), AppHost.Get<PathComparer>());
+        var workerRepo = workerProjects.AddProject(Directory.CreateTempSubdirectory("octopus-device-worker-").FullName);
+        CollabDeviceDelegationTests.InitRepository(workerRepo.Path);
+        var workerRoot = Directory.CreateTempSubdirectory("octopus-device-trees-").FullName;
+        var workspaces = ActivatorUtilities.CreateInstance<WorkspaceManager>(AppHost.Services, workerProjects, new WorkspaceRootOptions(workerRoot));
+        using var workerCollab = new CollabCoordinator(workerProjects, AppHost.Get<IAgentCatalog>(), AppHost.Get<IAgentScanner>(),
+            settings, new CollabMcpServer(), store: new CollabStateStore(new TestPaths(workerRoot)));
+        await using var worker = new HostSide(workerProjects, workerCollab, name: "Worker", workspaces: workspaces);
+        var deviceId = await PairDefaultRuntimeAsync(worker);
+        await Wait(runtime.ConnectAsync(deviceId));
+        await Until(() => runtime.AgentsOf(deviceId).Any(a => a.Id == "codex"), "the owner has the worker's agent catalog");
+        settings.Update(s => s.Agents.Collab.Devices[deviceId] = new CollabDeviceOptions { Mentionable = true });
+        projects.SetDeviceRepo(source, new DeviceRepoBinding { HostId = deviceId, RemoteProjectId = workerRepo.Id, RemotePath = workerRepo.Path, MatchedBy = "manual" });
+
+        var bots = AppHost.Get<IBotService>();
+        var bot = bots.CreateBot(new NewBotRequest("Delegating Bot", "claude", "#2f9e63", "blank", null, WorkingDirectory: source.Path));
+        var chat = bots.FindItem(bot.HomeChatId!)!;
+        chat.Surface = AgentSurface.Gui;
+        var prompts = new ConcurrentQueue<string>();
+        var launch = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var http = new HttpClient(new SocketsHttpHandler { UseProxy = false });
+        Assert.True(coordinator.Server.Start());
+        AppHost.Get<FakeAcpSessionFactory>().ConfigureNext = session => session.PromptHandler = async (agent, prompt, _, token) =>
+        {
+            prompts.Enqueue(prompt);
+            if (prompt.Contains("<device-agent ", StringComparison.Ordinal))
+            {
+                try
+                {
+                    var mcp = Assert.Single(agent.Callbacks.McpServers, config => config.Name == CollabMcpServer.ServerName);
+                    var authorization = AuthenticationHeaderValue.Parse(mcp.Headers["Authorization"]);
+                    var receipt = await new HostMcpClient(mcp.Url!, http).CallToolAsync(authorization.Parameter!, "delegate_task", new JsonObject
+                    {
+                        ["device"] = deviceId,
+                        ["target"] = "codex",
+                        ["goal"] = "Review this source checkout.",
+                    }, token);
+                    launch.TrySetResult(receipt);
+                }
+                catch (Exception error)
+                {
+                    launch.TrySetException(error);
+                    throw;
+                }
+            }
+            else if (CollabEnvelope.TryExtractCorrelation(prompt) is { ExpectsReply: true })
+            {
+                agent.Emit(new AcpTextDeltaEvent("assistant", "Result from worker checkout", null));
+            }
+            return new AcpPromptResult { StopReason = "end_turn" };
+        };
+        await using var owner = new HostSide(projects, coordinator, name: "Bot owner", bots: bots);
+        await using var observer = await PairedOriginPeer.CreateAndPairAsync(owner, "Observer", "Observer session", source, "Bot owner", ct);
+        try
+        {
+            await Wait(observer.Client.OpenBotChatAsync(bot.Id, chat.Id, ct));
+            await Wait(observer.Client.AttachConversationAsync(chat.Id, ct));
+            var ownerVm = Assert.IsType<AgentGuiTabViewModel>(owner.Tabs.GetOrCreate(bots.GetBackingProject(bot), chat).DataContext);
+            await Until(() => ownerVm.State == AgentGuiState.Ready, "the Bot GUI has connected to the fake agent on its owner");
+            var targets = await Wait(observer.Client.ListMentionTargetsAsync(chat.Id, "codex", ct));
+            var device = Assert.Single(targets.Targets, t => t.Kind == CollabMentionKinds.DeviceAgent);
+            Assert.Equal(CollabMentionKinds.DeviceAgentTarget(deviceId, "codex"), device.TargetId);
+            var label = "@" + device.Name;
+            await Wait(observer.Client.SendPromptAsync(chat.Id, label + " review this branch", null,
+                [new AcpMentionMessage { Kind = device.Kind, TargetId = device.TargetId, AgentId = device.AgentId, Text = label }], ct));
+            await Until(() => prompts.Any(p => p.Contains($"device_id=\"{deviceId}\"", StringComparison.Ordinal)), "the owner formats the device token for its Bot agent");
+
+            var receipt = await Wait(launch.Task);
+            Assert.False(McpIsError(receipt), receipt["result"]?["content"]?[0]?["text"]?.GetValue<string>());
+            var delegated = McpBody(receipt);
+            var taskId = delegated["task_id"]!.GetValue<string>();
+            var childId = delegated["session_id"]!.GetValue<string>();
+            var workspace = Assert.Single(workerRepo.Workspaces);
+            Assert.Equal(workspace.Id, workerProjects.FindItem(childId)!.WorkspaceId);
+            Assert.Equal(workspace.Branch, delegated["worktree_branch"]!.GetValue<string>());
+            Assert.Equal(await AppHost.Get<Octopus.Git.IGitService>().GetHeadHashAsync(source.Path, ct),
+                await AppHost.Get<Octopus.Git.IGitService>().GetHeadHashAsync(workspace.Path, ct));
+            await Until(() => coordinator.GetTasksForItem(chat.Id).Any(t => t.TaskId == taskId && t.Status == CollabTaskStatus.Completed),
+                "the worker's ACP response completes the Bot's task on its owner");
+            Assert.Empty(observer.Coordinator.GetTasksForItem(observer.Caller.Id));
+            Assert.Equal(chat.Id, projects.FindItem(childId)!.ParentItemId);
+            Assert.Contains(coordinator.FindThread(delegated["thread_id"]!.GetValue<string>())!.Messages,
+                m => m.Text.Contains("Result from worker checkout", StringComparison.Ordinal));
+        }
+        finally
+        {
+            await Wait(runtime.DisconnectAllAsync());
+        }
     }
 
     [AvaloniaFact, FreshApp]

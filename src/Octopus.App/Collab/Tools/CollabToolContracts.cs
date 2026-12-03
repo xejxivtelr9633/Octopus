@@ -33,6 +33,8 @@ public interface ICollabOperations
     IReadOnlyList<CollabRemoteProjectInfo> ListRemoteProjects();
     /// <summary>Paired computers whose agents may be delegated to (their switch is on); empty when none.</summary>
     IReadOnlyList<CollabDeviceInfo> ListDevices() => [];
+    Task<IReadOnlyList<CollabSourceProject>> ListDeviceSourceProjectsAsync(string callerItemId, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<CollabSourceProject>>([]);
     CollabIsolationMode DefaultIsolation { get; }
 
     Task<JsonObject> ReadSessionAsync(string callerItemId, string targetSessionId, int maxTurns, CancellationToken ct);
@@ -132,6 +134,8 @@ public sealed record CollabReplyRequest(string ThreadId, string Message)
 }
 
 /// <summary>A project of a paired computer, as <c>list_peers</c> reports it.</summary>
+public sealed record CollabSourceProject(string ProjectId, string Name);
+
 public sealed record CollabRemoteProjectInfo(string ProjectId, string Name, string Host, string Path);
 
 /// <summary>

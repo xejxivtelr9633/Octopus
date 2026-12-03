@@ -132,7 +132,10 @@ internal sealed class TerminalSessionProvider : ICollabSessionProvider
                 : null,
             _deliveryAccepted is { } acceptedCallback
                 ? (deliveryId, linkId) => acceptedCallback(item.Id, deliveryId, linkId)
-                : null);
+                : null)
+        {
+            LocalBotItem = project.Id.StartsWith(Bots.BotService.BackingProjectPrefix, StringComparison.Ordinal) ? item : null,
+        };
         if (hasInitial && _terminals!.Find(item.Id) is { } term)
         {
             bridge.ReserveInitialTurn(term, initialThreadId, initialTaskId, expectReply: true, initialDeliveryId);

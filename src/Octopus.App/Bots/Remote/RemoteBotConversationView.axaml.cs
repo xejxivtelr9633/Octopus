@@ -51,7 +51,7 @@ public partial class RemoteBotConversationView : UserControl
     private void FocusComposer() => Dispatcher.UIThread.Post(() =>
     {
         ComposerInput.Focus();
-        ComposerInput.CaretIndex = ComposerInput.Text?.Length ?? 0;
+        ComposerInput.CaretIndex = _model?.ComposerCaretIndex ?? ComposerInput.Text?.Length ?? 0;
     });
 
     private void OnComposerKeyDown(object? sender, KeyEventArgs e)
@@ -64,6 +64,27 @@ public partial class RemoteBotConversationView : UserControl
             return;
         }
         if (ComposerInput.GetVisualDescendants().OfType<TextPresenter>().Any(p => !string.IsNullOrEmpty(p.PreeditText))) return;
+        if (model.IsDeviceMentionPickerOpen && e.KeyModifiers == KeyModifiers.None)
+        {
+            switch (e.Key)
+            {
+                case Key.Up:
+                case Key.Down:
+                    model.MoveDeviceMentionSelection(e.Key == Key.Up ? -1 : 1);
+                    break;
+                case Key.Tab:
+                case Key.Enter:
+                    model.InsertDeviceMention(model.DeviceMentions.FirstOrDefault(m => m.IsSelected));
+                    break;
+                case Key.Escape:
+                    model.DismissDeviceMentions();
+                    break;
+                default:
+                    return;
+            }
+            e.Handled = true;
+            return;
+        }
         if (e.KeyModifiers == KeyModifiers.None && model.IsConnected && !ComposerView.IsPickerOpen)
         {
             if ((e.Key == Key.Up && model.NavigateHistoryUp()) || (e.Key == Key.Down && model.NavigateHistoryDown()))

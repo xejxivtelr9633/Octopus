@@ -23,7 +23,7 @@ public sealed class ListPeersTool : ICollabTool
         },
     };
 
-    public Task<JsonObject> CallAsync(ICollabOperations ops, string callerItemId, CollabToolArgs args, CancellationToken ct)
+    public async Task<JsonObject> CallAsync(ICollabOperations ops, string callerItemId, CollabToolArgs args, CancellationToken ct)
     {
         var scope = args.Str("scope") ?? "group";
         var peersArr = new JsonArray();
@@ -108,7 +108,18 @@ public sealed class ListPeersTool : ICollabTool
             }
             payload["devices"] = arr;
             payload["device_hint"] = "Pass device=<device_id> and target=<agent_id> to delegate_task to run that computer's agent in a new git worktree of your project there.";
+            var sources = await ops.ListDeviceSourceProjectsAsync(callerItemId, ct).ConfigureAwait(false);
+            if (sources.Count > 0)
+            {
+                var local = new JsonArray();
+                foreach (var source in sources)
+                {
+                    local.Add((JsonNode)new JsonObject { ["project_id"] = source.ProjectId, ["name"] = source.Name });
+                }
+                payload["local_projects"] = local;
+                payload["device_hint"] = payload["device_hint"]!.GetValue<string>() + " A Bot may pass a project_id from local_projects to choose its source repository.";
+            }
         }
-        return Task.FromResult(CollabToolResult.Ok(payload));
+        return CollabToolResult.Ok(payload);
     }
 }

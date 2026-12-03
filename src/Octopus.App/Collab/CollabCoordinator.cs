@@ -214,7 +214,7 @@ public interface ICollabCoordinator
     }
 }
 
-public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, ICollabOperations, IDisposable
+public sealed partial class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, ICollabOperations, IDisposable
 {
     private static readonly Dictionary<string, string[]> ExtraAliases = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -374,7 +374,10 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         Octopus.Sandbox.ISandboxManager? sandboxes = null,
         Octopus.Acp.Process.AcpLaunchResolver? acpLaunchResolver = null,
         Octopus.Platform.ITerminalEnvironment? terminalEnvironment = null,
-        Func<IWorkspaceCleanupService?>? workspaceCleanupFactory = null)
+        Func<IWorkspaceCleanupService?>? workspaceCleanupFactory = null,
+        Octopus.Git.IGitService? git = null,
+        Octopus.App.Common.PathComparer? paths = null,
+        Func<Octopus.App.Bots.IBotService?>? botService = null)
     {
         _projects = projects;
         // Subscribed before this coordinator's own handler, so that handler already sees the new snapshot.
@@ -389,6 +392,9 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         _tabRegistryFactory = tabRegistryFactory;
         _workspaceManagerFactory = workspaceManagerFactory;
         _remoteHostsFactory = remoteHostsFactory;
+        _git = git;
+        _paths = paths;
+        _botService = botService;
         _budgetGuard = budgetGuard;
         _accounts = accounts;
         _backends = backends;
@@ -654,7 +660,11 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
 
     public IReadOnlyList<ProjectItem> GetSpawnedChildren(string parentItemId)
     {
-        if (_index.FindProjectOf(parentItemId) is not { } home) return [];
+        if (_index.FindProjectOf(parentItemId) is not { } home)
+        {
+            return _sessions.Find(parentItemId)?.LocalBotItem is null ? [] :
+                _index.Projects.SelectMany(_index.ItemsOf).Where(i => i.ParentItemId == parentItemId).ToList();
+        }
         // Children in the parent's own project first (sidebar order), then delegates on other computers.
         return _index.ItemsOf(home)
             .Concat(_index.Projects.Where(p => !ReferenceEquals(p, home)).SelectMany(_index.ItemsOf))
@@ -1704,10 +1714,6 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
             if (!string.IsNullOrWhiteSpace(request.Account))
             {
                 return ToolError("Account selection applies to agents started on this computer; another computer uses its own accounts.");
-            }
-            if (!string.IsNullOrWhiteSpace(request.ProjectId))
-            {
-                return ToolError("Pass either 'device' (a branch workspace of your project on that computer) or 'project_id' (a remote project), not both.");
             }
             return await DelegateToDeviceAsync(callerItemId, request.Device.Trim(), target, request, callerActiveTurn, callerTerminalLinkId, ct).ConfigureAwait(false);
         }
@@ -5973,8 +5979,13 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         string? reservedDeliveryId = null,
         bool requireIdle = false)
     {
-        if (_index.FindItem(targetItemId) is not { } targetItem || _index.FindProjectOf(targetItemId) is not { } targetProject) return false;
-        if (await _sessions.EnsureAsync(targetProject, targetItem, ct).ConfigureAwait(false) is not { } bridge) return false;
+        var bridge = _sessions.Find(targetItemId);
+        if (bridge?.LocalBotItem is null)
+        {
+            if (_index.FindItem(targetItemId) is not { } targetItem || _index.FindProjectOf(targetItemId) is not { } targetProject) return false;
+            bridge = await _sessions.EnsureAsync(targetProject, targetItem, ct).ConfigureAwait(false);
+            if (bridge is null) return false;
+        }
 
         var deliveryId = wakeup?.DeliveryId ?? reservedDeliveryId ?? _ledger.NextId("dlv");
         var lifetime = _deliveryTracker.GetOrCreateLifetime(bridge);
@@ -6342,7 +6353,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         {
             return ToolError($"Isolation '{IsolationToKey(wanted)}' cannot be enforced on {hostName}; omit isolation there, or delegate locally to use it.");
         }
-        var callerItem = _index.FindItem(callerItemId);
+        var callerItem = device?.CallerItem ?? _index.FindItem(callerItemId);
         if (callerItem is null)
         {
             return ToolError("Caller session could not be resolved.");
@@ -6573,7 +6584,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
     }
 
     /// <summary>A branch workspace of the caller's project made on another computer for one delegate.</summary>
-    private sealed record DeviceDelegation(string HostId, ProjectWorkspace Workspace, string BaseCommit, LlmTunnelProviderMessage? TunnelProvider, string? BackendRef);
+    private sealed record DeviceDelegation(ProjectItem CallerItem, string HostId, ProjectWorkspace Workspace, string BaseCommit, LlmTunnelProviderMessage? TunnelProvider, string? BackendRef);
 
     private static string ShortSha(string sha) => sha.Length > 10 ? sha[..10] : sha;
 
@@ -6621,6 +6632,20 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         }
         var project = _index.FindProjectOf(callerItemId);
         var callerItem = _index.FindItem(callerItemId);
+        string? botDirectory = null;
+        var botSession = await FindBotCallerAsync(callerItemId).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(request.ProjectId) && botSession is null)
+        {
+            return ToolError("Pass either 'device' (a branch workspace of your project on that computer) or 'project_id' (a remote project), not both.");
+        }
+        if (botSession?.LocalBotItem is { } botItem)
+        {
+            var source = await ResolveBotDeviceSourceAsync(botSession, request, ct).ConfigureAwait(false);
+            if (source.Error is not null) return ToolError(source.Error);
+            project = source.Project;
+            botDirectory = source.Directory;
+            callerItem = botItem;
+        }
         if (project is null || callerItem is null || !ProjectLocation.IsOnThisComputer(project))
         {
             return ToolError("Delegating to another computer starts from a project on this computer; your session is not in one.");
@@ -6630,7 +6655,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         {
             return ToolError("Your session already runs on another computer; delegate from there, or from a session on this computer.");
         }
-        var baseDirectory = callerWorkspace?.Path ?? callerItem.WorkingDirectory ?? project.Path;
+        var baseDirectory = botDirectory ?? callerWorkspace?.Path ?? callerItem.WorkingDirectory ?? project.Path;
         var branch = $"collab/{agent.AgentId.ToLowerInvariant()}-{Guid.NewGuid().ToString("N")[..4]}";
 
         CollabDeviceWorkspace prepared;
@@ -6646,7 +6671,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         var definition = _catalog.Find(agent.AgentId) ?? new AgentDefinition { Id = agent.AgentId, Name = agent.Name };
         return await DelegateToRemoteAsync(
             callerItemId, project, definition, request, callerActiveTurn, callerTerminalLinkId, ct,
-            new DeviceDelegation(device.DeviceId, prepared.Workspace, prepared.BaseCommit, prepared.TunnelProvider, prepared.BackendRef)).ConfigureAwait(false);
+            new DeviceDelegation(callerItem, device.DeviceId, prepared.Workspace, prepared.BaseCommit, prepared.TunnelProvider, prepared.BackendRef)).ConfigureAwait(false);
     }
 
     /* ==================== Cancellation, Terminal Lifecycle & Aborted Turns ==================== */

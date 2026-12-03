@@ -1106,13 +1106,14 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
     }
 
     /// <summary>Shows only choices exported by an existing host-owned conversation, using the same desktop pickers.</summary>
-    internal void UpdateFromRemote(Octopus.Remote.Protocol.AcpComposerMessage composer)
+    internal void UpdateFromRemote(Octopus.Remote.Protocol.AcpComposerMessage composer, bool supportsMentions = false)
     {
         _syncing = true;
         try
         {
             _sessionInitialized = true;
-            SupportsSlashCommands = SupportsFileMentions = SupportsImageAttachments = false;
+            SupportsSlashCommands = SupportsImageAttachments = false;
+            SupportsFileMentions = supportsMentions;
             ShowPermissionSelector = ShowFastToggle = ShowThinkingToggle = ShowCustomOptionsButton = false;
             AllCommands.Clear();
             PermissionChoices.Clear();

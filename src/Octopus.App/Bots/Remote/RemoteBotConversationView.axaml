@@ -38,6 +38,24 @@
         <Border Grid.Row="3" Padding="{DynamicResource OctopusAgentGuiComposerMargin}" IsVisible="{Binding HasConversation}">
             <StackPanel MaxWidth="860" HorizontalAlignment="Stretch" Spacing="5">
                 <TextBlock Text="{Binding QueueLabel}" Classes="hint" IsVisible="{Binding QueueLabel, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                <ScrollViewer IsVisible="{Binding IsDeviceMentionPickerOpen}" MaxHeight="180"
+                              HorizontalScrollBarVisibility="Disabled">
+                    <ItemsControl ItemsSource="{Binding DeviceMentions}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="gui:FileMentionSuggestion">
+                                <Button Classes="row" Classes.selected="{Binding IsSelected}"
+                                        HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                                        Command="{Binding $parent[vm:RemoteBotConversationView].((vm:RemoteBotConversationViewModel)DataContext).InsertDeviceMentionCommand}"
+                                        CommandParameter="{Binding}">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <TextBlock Text="{Binding DisplayName}" />
+                                        <TextBlock Classes="hint" Text="{Binding Subtitle}" IsVisible="{Binding HasSubtitle}" />
+                                    </StackPanel>
+                                </Button>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
                 <gui:AgentComposerView x:Name="ComposerView" />
             </StackPanel>
         </Border>

@@ -329,6 +329,8 @@ public enum CollabReportPublication
 public interface ICollabSessionBridge
 {
     string ItemId { get; }
+    /// <summary>The private Bot chat item of a live session on its owning host, including a group member chat.</summary>
+    Octopus.Core.Projects.ProjectItem? LocalBotItem => null;
     string AgentId { get; }
     string DisplayTitle { get; }
     string WorkingDirectory { get; }
