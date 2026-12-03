@@ -36,7 +36,7 @@
             <gui:AgentConversationEmptyView IsVisible="{Binding ShowEmptyState}" />
         </Grid>
         <Border Grid.Row="3" Padding="{DynamicResource OctopusAgentGuiComposerMargin}" IsVisible="{Binding HasConversation}">
-            <StackPanel MaxWidth="860" HorizontalAlignment="Stretch" Spacing="5">
+            <StackPanel HorizontalAlignment="Stretch" Spacing="5">
                 <TextBlock Text="{Binding QueueLabel}" Classes="hint" IsVisible="{Binding QueueLabel, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
                 <gui:AgentComposerView x:Name="ComposerView" />
             </StackPanel>

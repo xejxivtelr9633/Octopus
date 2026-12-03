@@ -309,6 +309,7 @@
         <Panel Grid.Row="2">
             <gui:AgentTimelineView x:Name="TimelineView"
                                    ItemsSource="{Binding Timeline}"
+                                   StreamPadding="{DynamicResource OctopusAgentGuiStreamMargin}"
                                    WorkingDirectory="{Binding WorkingDirectory}"
                                    IsPinnedToBottom="{Binding IsPinnedToBottom, Mode=TwoWay}"
                                    ShowJumpToBottom="{Binding ShowJumpToBottom}"
@@ -327,8 +328,8 @@
         </Panel>
 
         <!-- Bottom Composer Area -->
-        <Border Grid.Row="3" Padding="14,6,14,12">
-            <StackPanel MaxWidth="860" HorizontalAlignment="Stretch" Spacing="0">
+        <Border Grid.Row="3" Padding="{DynamicResource OctopusAgentGuiComposerMargin}">
+            <StackPanel HorizontalAlignment="Stretch" Spacing="0">
                 <!-- Docked Session Tasks Tray -->
                 <Border Classes="activityTray" IsVisible="{Binding HasWorkflowTasks}">
                     <StackPanel>

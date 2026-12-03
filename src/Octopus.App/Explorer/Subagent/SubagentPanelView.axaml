@@ -126,7 +126,6 @@
                                    IsVisible="{Binding IsMounted}"
                                    ItemsSource="{Binding Timeline}"
                                    StreamPadding="12,10,12,14"
-                                   MaxContentWidth="760"
                                    IsPinnedToBottom="{Binding IsPinnedToBottom, Mode=TwoWay}"
                                    ShowJumpToBottom="{Binding ShowJumpToBottom}"
                                    JumpToBottomCommand="{Binding JumpToBottomCommand}"

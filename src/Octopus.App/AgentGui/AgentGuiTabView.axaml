@@ -1417,11 +1417,11 @@
             </ContentControl>
         </StackPanel>
 
-        <!-- Centered Editorial Document Stream + SubAgent Slide-Over Drawer -->
+        <!-- Full-Width Editorial Document Stream + SubAgent Slide-Over Drawer -->
         <Grid Grid.Row="2">
             <Grid RowDefinitions="Auto,*">
                 <!-- Status banners & collapsible diagnostics stay compact at top -->
-                <StackPanel Grid.Row="0" MaxWidth="860" HorizontalAlignment="Stretch" Margin="14,6,14,0" Spacing="6">
+                <StackPanel Grid.Row="0" HorizontalAlignment="Stretch" Margin="14,6,14,0" Spacing="6">
                     <!-- Auth required banner -->
                     <arc:Alert IsVisible="{Binding IsAuthRequired}"
                                Tone="Warning"
@@ -1513,7 +1513,7 @@
 
         <!-- Compact Floating Dynamic Agent-Driven Composer -->
         <Border Grid.Row="3" Padding="{DynamicResource OctopusAgentGuiComposerMargin}" Background="{arc:ArcDesignTokenResource Background}">
-            <StackPanel MaxWidth="860" HorizontalAlignment="Stretch" Spacing="0">
+            <StackPanel HorizontalAlignment="Stretch" Spacing="0">
                 <!-- Scheme A: Docked Live Activity Tray above composer (SubAgents, Background Bash & Workflow Tasks) -->
                 <common:SmoothCollapse IsExpanded="{Binding HasActivityTray}">
                     <Border x:Name="ActivityTray" Classes="activityTray" Margin="0,5,0,0">

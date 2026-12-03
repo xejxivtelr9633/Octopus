@@ -94,7 +94,7 @@ public partial class AgentTimelineView : UserControl
         AvaloniaProperty.Register<AgentTimelineView, Thickness>(nameof(StreamPadding), new Thickness(14, 10, 14, 12));
 
     public static readonly StyledProperty<double> MaxContentWidthProperty =
-        AvaloniaProperty.Register<AgentTimelineView, double>(nameof(MaxContentWidth), 860.0);
+        AvaloniaProperty.Register<AgentTimelineView, double>(nameof(MaxContentWidth), double.PositiveInfinity);
 
     public static readonly StyledProperty<bool> IsPinnedToBottomProperty =
         AvaloniaProperty.Register<AgentTimelineView, bool>(nameof(IsPinnedToBottom), true, defaultBindingMode: BindingMode.TwoWay);
