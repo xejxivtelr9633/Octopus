@@ -184,6 +184,8 @@ internal sealed class RemoteNativeBotGroupSession : IBotGroupService, IBotGroupC
             ReplyModeKind = request.ReplyMode?.Kind.ToString().ToLowerInvariant(),
             ReplyModeBotId = request.ReplyMode?.BotId,
             MaxHops = request.MaxHops,
+            WorkingDirectory = request.WorkingDirectory,
+            UpdateWorkingDirectory = request.UpdateWorkingDirectory,
         }, ct), cancellationToken);
         return MapGroup(result, _host.HostId);
     }
@@ -325,6 +327,7 @@ internal sealed class RemoteNativeBotGroupSession : IBotGroupService, IBotGroupC
         Revision = source.Revision,
         ReplyMode = new BotGroupReplyMode { Kind = source.ReplyModeKind switch { "all" => BotGroupReplyModeKind.All, "bot" => BotGroupReplyModeKind.Bot, _ => BotGroupReplyModeKind.Mentions }, BotId = source.ReplyModeBotId },
         MaxHops = source.MaxHops,
+        WorkingDirectory = source.WorkingDirectory,
         Members = source.Members.Select(MapMember).ToList(),
         Threads = source.Threads.Select(MapThread).ToList(),
         IsUnread = source.IsUnread,

@@ -186,6 +186,7 @@ internal sealed class CollabLedger : IDisposable
     private readonly Dictionary<(string Caller, string Tool, string Key), string> _idempotency = new();
     /// <summary>Delivery id → the durable report event that reserved it. Held from reservation through projection.</summary>
     private readonly Dictionary<string, string> _deliveryClaimByEvent = new(StringComparer.Ordinal);
+    private HashSet<string> _persistedBatchIds = new(StringComparer.Ordinal);
 
     /// <summary>
     /// Raised under <see cref="Gate"/> when a task enters a terminal state. Handlers must not re-enter the ledger; the
@@ -339,21 +340,88 @@ internal sealed class CollabLedger : IDisposable
             string.Equals(b.CallerItemId, callerItemId, StringComparison.Ordinal)
             && string.Equals(b.SealKey, key, StringComparison.Ordinal));
 
+    private static int RequiredMilestoneMemberCount(int memberCount, double ratio)
+    {
+        if (memberCount <= 0 || double.IsNaN(ratio) || ratio <= 0) return memberCount + 1;
+        for (var required = 1; required <= memberCount; required++)
+        {
+            if (required / (double)memberCount >= ratio) return required;
+        }
+        return memberCount + 1;
+    }
+
+    /// <summary>An any batch can only settle if a member already reported or one can still report.</summary>
+    public bool AnyCriterionReachable(CollabBatchRecord batch) =>
+        batch.Members.Any(member => member.Reported
+            || (Tasks.TryGetValue(member.TaskId, out var task)
+                && task.Status is CollabTaskStatus.Queued
+                    or CollabTaskStatus.Running
+                    or CollabTaskStatus.WaitingApproval));
+
+    /// <summary>True when at least one OR-ed milestone alternative can still be reached by the sealed membership.</summary>
+    public bool MilestoneCriterionReachable(CollabBatchRecord batch)
+    {
+        bool CountedOrCanStillCount(CollabBatchMember member)
+        {
+            if (member.Reported) return true;
+            if (!Tasks.TryGetValue(member.TaskId, out var task)) return false;
+            return task.Status is CollabTaskStatus.Queued
+                or CollabTaskStatus.Running
+                or CollabTaskStatus.WaitingApproval
+                or CollabTaskStatus.Completed;
+        }
+
+        var reachableMembers = batch.Members.Count(CountedOrCanStillCount);
+        if (batch.MilestoneCount is { } count && count <= reachableMembers) return true;
+        if (batch.MilestoneRatio is { } ratio
+            && RequiredMilestoneMemberCount(batch.Members.Count, ratio) <= reachableMembers)
+        {
+            return true;
+        }
+        if (batch.MilestoneTasks.Count > 0)
+        {
+            var wanted = new HashSet<string>(batch.MilestoneTasks, StringComparer.Ordinal);
+            if (batch.Members.Any(m => CountedOrCanStillCount(m) && (wanted.Contains(m.TaskId) || wanted.Contains(m.SessionId))))
+            {
+                return true;
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(batch.MilestoneStage)
+            && batch.Members.Any(m => CountedOrCanStillCount(m)
+                && string.Equals(m.Stage, batch.MilestoneStage.Trim(), StringComparison.Ordinal)))
+        {
+            return true;
+        }
+        return false;
+    }
+
     /// <summary>
     /// Counts the members' latest task states and applies the join policy. Only a sealed batch can settle; the caller
     /// decides what to persist and which single wake to send.
     /// </summary>
     public BatchEvaluation EvaluateBatch(CollabBatchRecord batch)
     {
-        int settled = 0, failed = 0, running = 0, queued = 0, reported = 0, tentative = 0;
+        int settled = 0, failed = 0, running = 0, queued = 0, reported = 0, tentative = 0, reached = 0;
         foreach (var member in batch.Members)
         {
-            if (member.Reported) reported++;
+            // Only explicit reports count; a terminal success is the compatible completion proof. Failed or
+            // cancelled members never substitute for a report, and tentative turn-end reports never count.
+            if (member.Reported)
+            {
+                reported++;
+                reached++;
+            }
             if (member.TentativeReported) tentative++;
             if (!Tasks.TryGetValue(member.TaskId, out var task))
             {
-                failed++;
+                // The task was pruned; a retained explicit report still tells how the member ended.
+                if (member.Reported && member.ReportStatus != "blocked") settled++;
+                else failed++;
                 continue;
+            }
+            if (!member.Reported && task.Status == CollabTaskStatus.Completed)
+            {
+                reached++;
             }
             switch (task.Status)
             {
@@ -382,15 +450,57 @@ internal sealed class CollabLedger : IDisposable
             Running: running,
             Queued: queued,
             Reported: reported,
-            Tentative: tentative);
+            Tentative: tentative,
+            Reached: reached);
         if (batch.State != CollabBatchState.Sealed) return evaluation;
 
         var (trigger, reason) = batch.JoinPolicy switch
         {
             CollabBatchJoinPolicy.All => (evaluation.AllTerminal, "all_members_settled"),
+            CollabBatchJoinPolicy.Any => (evaluation.Reported > 0, "first_report"),
+            CollabBatchJoinPolicy.Milestone => MilestoneReached(batch, evaluation),
             _ => (false, null),
         };
         return evaluation with { ShouldTrigger = trigger, Reason = reason };
+    }
+
+    /// <summary>Evaluates milestone alternatives in order; any one reached criterion can settle the batch.</summary>
+    private (bool Trigger, string? Reason) MilestoneReached(CollabBatchRecord batch, BatchEvaluation evaluation)
+    {
+        if (batch.MilestoneCount is { } count && evaluation.Reached >= count)
+        {
+            return (true, "milestone_count");
+        }
+        if (batch.MilestoneRatio is { } ratio)
+        {
+            var required = RequiredMilestoneMemberCount(batch.ExpectedMemberCount, ratio);
+            if (required > 0 && evaluation.Reached >= required)
+            {
+                return (true, "milestone_ratio");
+            }
+        }
+
+        bool MemberReached(CollabBatchMember member) =>
+            member.Reported
+            || (Tasks.TryGetValue(member.TaskId, out var task) && task.Status == CollabTaskStatus.Completed);
+
+        if (batch.MilestoneTasks.Count > 0)
+        {
+            var wanted = new HashSet<string>(batch.MilestoneTasks, StringComparer.Ordinal);
+            if (batch.Members.Any(m => MemberReached(m) && (wanted.Contains(m.TaskId) || wanted.Contains(m.SessionId))))
+            {
+                return (true, "milestone_task");
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(batch.MilestoneStage))
+        {
+            var stage = batch.MilestoneStage.Trim();
+            if (batch.Members.Any(m => MemberReached(m) && string.Equals(m.Stage, stage, StringComparison.Ordinal)))
+            {
+                return (true, "milestone_stage");
+            }
+        }
+        return (false, null);
     }
 
     /// <summary>Adds one delegated task to a batch. A task belongs to at most one batch.</summary>
@@ -2036,15 +2146,89 @@ internal sealed class CollabLedger : IDisposable
     }
 
     /// <summary>Writes dirty state synchronously. Returns false when the store rejected the write.</summary>
-    public bool Flush() => FlushCore(isDisposing: false);
+    public bool Flush() => FlushCore(isDisposing: false, requiredBatchId: null);
 
-    private bool FlushCore(bool isDisposing)
+    /// <summary>
+    /// Writes dirty state synchronously only if <paramref name="batchId"/> is included in the candidate snapshot.
+    /// Returns false without overwriting the previously persisted store document if retention would omit it or the store rejects the write.
+    /// </summary>
+    public bool FlushBatch(string batchId) => FlushCore(isDisposing: false, requiredBatchId: batchId);
+
+    /// <summary>
+    /// Atomically stages a batch transition under <see cref="Gate"/> while holding <see cref="_persistGate"/> so no
+    /// concurrent or background flush can observe or persist the staged transition (or a coupled keyed-report dispatch
+    /// marker) before it either saves with <paramref name="batchId"/> included in the snapshot or rolls back under
+    /// <see cref="Gate"/>. Slow JSON serialization and store I/O run outside <see cref="Gate"/>.
+    /// </summary>
+    public bool TryCommitBatchTransition(
+        string batchId,
+        Func<bool> stageLocked,
+        Action rollbackLocked,
+        Action? onCommittedLocked,
+        out bool staged)
+    {
+        staged = false;
+        lock (_persistGate)
+        {
+            CollabLedgerDocument doc;
+            long snapshotVersion;
+            HashSet<string> snapshotBatchIds;
+            lock (Gate)
+            {
+                if (!stageLocked()) return true;
+                staged = true;
+
+                if (_store is null)
+                {
+                    onCommittedLocked?.Invoke();
+                    return true;
+                }
+                if (_disposed || _preserveStoreDocument)
+                {
+                    rollbackLocked();
+                    return false;
+                }
+
+                snapshotVersion = _dirtyVersion;
+                PruneInMemoryIfOversizedLocked();
+                doc = ToDocument();
+                snapshotBatchIds = doc.Batches.Select(b => b.BatchId).ToHashSet(StringComparer.Ordinal);
+                if (!snapshotBatchIds.Contains(batchId))
+                {
+                    rollbackLocked();
+                    return false;
+                }
+            }
+
+            // Serialize and save outside Gate so concurrent collab operations never stall behind I/O,
+            // while _persistGate prevents any other flush from capturing the staged transition before commit or rollback.
+            // Stream straight into the file like FlushCore does: a whole-ledger string plus its UTF-8 copy cost about three times the file per save.
+            var saved = _store.Save(stream => JsonSerializer.Serialize(stream, doc, Json.CollabLedgerDocument));
+
+            lock (Gate)
+            {
+                if (saved)
+                {
+                    RecordPersistSuccessLocked(snapshotVersion, snapshotBatchIds);
+                    onCommittedLocked?.Invoke();
+                    return true;
+                }
+
+                rollbackLocked();
+                RecordPersistFailureLocked(snapshotVersion, isDisposing: false);
+                return false;
+            }
+        }
+    }
+
+    private bool FlushCore(bool isDisposing, string? requiredBatchId = null)
     {
         if (_store is null) return true;
         lock (_persistGate)
         {
             CollabLedgerDocument doc;
             long snapshotVersion;
+            HashSet<string> snapshotBatchIds;
             lock (Gate)
             {
                 if (_disposed && !isDisposing) return false;
@@ -2054,57 +2238,73 @@ internal sealed class CollabLedger : IDisposable
                     _consecutivePersistFailures = 0;
                     _failedRetryVersion = 0;
                     if (!_disposed) _persistTimer?.Change(Timeout.Infinite, Timeout.Infinite);
-                    return true;
+                    return requiredBatchId is null || _persistedBatchIds.Contains(requiredBatchId);
                 }
                 snapshotVersion = _dirtyVersion;
                 PruneInMemoryIfOversizedLocked();
                 doc = ToDocument();
+                snapshotBatchIds = doc.Batches.Select(b => b.BatchId).ToHashSet(StringComparer.Ordinal);
+                if (requiredBatchId is not null && !snapshotBatchIds.Contains(requiredBatchId))
+                {
+                    return false;
+                }
             }
 
-            // Serialize outside Gate so concurrent collab operations never stall behind multi-megabyte JSON formatting.
-            var json = JsonSerializer.Serialize(doc, Json.CollabLedgerDocument);
-            var saved = _store.Save(json);
+            // Serialize outside Gate so concurrent collab operations never stall behind multi-megabyte JSON formatting, and
+            // straight into the file: a whole-ledger string plus its UTF-8 copy cost about three times the file per save.
+            var saved = _store.Save(stream => JsonSerializer.Serialize(stream, doc, Json.CollabLedgerDocument));
 
             lock (Gate)
             {
                 if (saved)
                 {
-                    if (snapshotVersion > _persistedVersion) _persistedVersion = snapshotVersion;
-                    _consecutivePersistFailures = 0;
-                    _failedRetryVersion = 0;
-                    if (!_disposed && _dirtyVersion <= _persistedVersion)
-                    {
-                        _persistTimer?.Change(Timeout.Infinite, Timeout.Infinite);
-                    }
+                    RecordPersistSuccessLocked(snapshotVersion, snapshotBatchIds);
                 }
                 else
                 {
-                    if (_dirtyVersion > snapshotVersion)
-                    {
-                        _consecutivePersistFailures = 0;
-                        _failedRetryVersion = snapshotVersion;
-                        if (!_disposed && !isDisposing) ArmTimerLocked(PersistDebounceMs);
-                    }
-                    else
-                    {
-                        if (snapshotVersion > _failedRetryVersion)
-                        {
-                            _consecutivePersistFailures = 1;
-                            _failedRetryVersion = snapshotVersion;
-                        }
-                        else
-                        {
-                            _consecutivePersistFailures++;
-                        }
-                        if (!_disposed && !isDisposing && _consecutivePersistFailures <= MaxPersistRetries)
-                        {
-                            ArmTimerLocked(ComputeRetryDelayMs(_consecutivePersistFailures));
-                        }
-                    }
+                    RecordPersistFailureLocked(snapshotVersion, isDisposing);
                 }
             }
 
             return saved;
+        }
+    }
+
+    private void RecordPersistSuccessLocked(long snapshotVersion, HashSet<string> snapshotBatchIds)
+    {
+        if (snapshotVersion > _persistedVersion) _persistedVersion = snapshotVersion;
+        _persistedBatchIds = snapshotBatchIds;
+        _consecutivePersistFailures = 0;
+        _failedRetryVersion = 0;
+        if (!_disposed && _dirtyVersion <= _persistedVersion)
+        {
+            _persistTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+        }
+    }
+
+    private void RecordPersistFailureLocked(long snapshotVersion, bool isDisposing)
+    {
+        if (_dirtyVersion > snapshotVersion)
+        {
+            _consecutivePersistFailures = 0;
+            _failedRetryVersion = snapshotVersion;
+            if (!_disposed && !isDisposing) ArmTimerLocked(PersistDebounceMs);
+        }
+        else
+        {
+            if (snapshotVersion > _failedRetryVersion)
+            {
+                _consecutivePersistFailures = 1;
+                _failedRetryVersion = snapshotVersion;
+            }
+            else
+            {
+                _consecutivePersistFailures++;
+            }
+            if (!_disposed && !isDisposing && _consecutivePersistFailures <= MaxPersistRetries)
+            {
+                ArmTimerLocked(ComputeRetryDelayMs(_consecutivePersistFailures));
+            }
         }
     }
 
@@ -2192,6 +2392,7 @@ internal sealed class CollabLedger : IDisposable
             try
             {
                 FromDocument(doc, maxEventSeq);
+                _persistedBatchIds = Batches.Keys.ToHashSet(StringComparer.Ordinal);
             }
             finally
             {
@@ -2351,6 +2552,7 @@ internal sealed class CollabLedger : IDisposable
                 || !IsOptionalBoolean(batch, "triggered")
                 || !IsOptionalString(batch, "triggered_reason", allowNull: true)
                 || !IsOptionalString(batch, "wake_delivery_id", allowNull: true)
+                || !IsOptionalEnumValue(batch, "wake_delivery_state", BatchWakeDeliveryStateKeys)
                 || !IsOptionalString(batch, "open_key", allowNull: true)
                 || !IsOptionalString(batch, "seal_key", allowNull: true)
                 || !IsOptionalStringArray(batch, "notified_exceptions")
@@ -2401,6 +2603,7 @@ internal sealed class CollabLedger : IDisposable
                 || !IsOptionalBoolean(member, "reported")
                 || !IsOptionalBoolean(member, "tentative_reported")
                 || !IsOptionalString(member, "report_status", allowNull: true)
+                || !IsOptionalString(member, "report_text", allowNull: true)
                 || !IsOptionalDateTimeOffset(member, "reported_at"))
             {
                 return false;
@@ -2550,13 +2753,13 @@ internal sealed class CollabLedger : IDisposable
         "batch_id", "caller", "title", "join_policy", "wake_policy", "state", "milestone_count",
         "milestone_ratio", "milestone_tasks", "milestone_stage", "exceptional_rules", "members",
         "expected_member_count", "created", "sealed", "settled", "triggered", "triggered_reason",
-        "wake_delivery_id", "open_key", "seal_key", "notified_exceptions", "seq",
+        "wake_delivery_id", "wake_delivery_state", "open_key", "seal_key", "notified_exceptions", "seq",
     ];
 
     private static readonly HashSet<string> BatchMemberFields =
     [
         "task_id", "session_id", "thread_id", "stage", "reported", "tentative_reported",
-        "report_status", "reported_at",
+        "report_status", "report_text", "reported_at",
     ];
 
     private static readonly HashSet<string> BatchRuleFields =
@@ -2566,6 +2769,7 @@ internal sealed class CollabLedger : IDisposable
 
     private static readonly HashSet<string> BatchJoinPolicyKeys = ["all", "any", "milestone", "manual"];
     private static readonly HashSet<string> BatchWakePolicyKeys = ["idle_only", "immediate", "none"];
+    private static readonly HashSet<string> BatchWakeDeliveryStateKeys = ["delivered", "queued_for_idle", "failed", "skipped", "ambiguous"];
     private static readonly HashSet<string> BatchStateKeys = ["open", "sealed", "paused", "settled", "cancelled"];
     private static readonly HashSet<string> BatchExceptionKindKeys =
         ["error", "timeout", "process_exit", "approval_required", "disconnect", "retries_exhausted"];
@@ -2780,9 +2984,14 @@ internal sealed class CollabLedger : IDisposable
                 })],
             Batches = [.. Batches.Values.Where(b => !b.IsFinished)
                 .Concat(Batches.Values.Where(b => b.IsFinished)
-                    .OrderByDescending(b => b.CreatedAt)
+                    .OrderByDescending(b => b.UpdatedSeq)
+                    .ThenByDescending(b => b.SettledAt ?? b.CreatedAt)
+                    .ThenByDescending(b => b.CreatedAt)
+                    .ThenByDescending(b => b.BatchId, StringComparer.Ordinal)
                     .Take(MaxPersistedFinishedBatches))
                 .OrderBy(b => b.CreatedAt)
+                .ThenBy(b => b.UpdatedSeq)
+                .ThenBy(b => b.BatchId, StringComparer.Ordinal)
                 .Select(b => new CollabBatchDocument
                 {
                     BatchId = b.BatchId,
@@ -2809,6 +3018,7 @@ internal sealed class CollabLedger : IDisposable
                         Reported = m.Reported,
                         TentativeReported = m.TentativeReported,
                         ReportStatus = m.ReportStatus,
+                        ReportText = m.ReportText,
                         ReportedAt = m.ReportedAt,
                     })],
                     ExpectedMemberCount = b.ExpectedMemberCount,
@@ -2818,6 +3028,7 @@ internal sealed class CollabLedger : IDisposable
                     Triggered = b.Triggered,
                     TriggeredReason = b.TriggeredReason,
                     WakeDeliveryId = b.WakeDeliveryId,
+                    WakeDeliveryState = b.WakeDeliveryState,
                     OpenKey = b.OpenKey,
                     SealKey = b.SealKey,
                     NotifiedExceptions = [.. b.NotifiedExceptions],
@@ -3036,6 +3247,7 @@ internal sealed class CollabLedger : IDisposable
                 Triggered = b.Triggered,
                 TriggeredReason = b.TriggeredReason,
                 WakeDeliveryId = b.WakeDeliveryId,
+                WakeDeliveryState = b.WakeDeliveryState,
                 OpenKey = b.OpenKey,
                 SealKey = b.SealKey,
                 NotifiedExceptions = [.. b.NotifiedExceptions ?? []],
@@ -3053,6 +3265,7 @@ internal sealed class CollabLedger : IDisposable
                     Reported = m.Reported,
                     TentativeReported = m.TentativeReported,
                     ReportStatus = m.ReportStatus,
+                    ReportText = m.ReportText,
                     ReportedAt = m.ReportedAt,
                 });
                 _batchByTask[m.TaskId] = batch.BatchId;

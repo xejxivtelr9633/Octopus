@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json.Nodes;
 using Avalonia.Headless.XUnit;
 using Octopus.Agents;
@@ -27,6 +28,7 @@ public sealed class CollabBatchWakeTests
     {
         private readonly object _gate = new();
         private readonly List<string> _queuedWhileBusy = [];
+        private int _deliveryAttempts;
 
         public string ItemId => itemId;
         public string AgentId => agentId;
@@ -35,11 +37,17 @@ public sealed class CollabBatchWakeTests
         public bool IsBusy { get; set; }
         public bool IsConnected { get; set; } = true;
         public string? CurrentStatusDetail { get; set; }
+        public bool Accept { get; set; } = true;
+        public bool ThrowOnDelivery { get; set; }
         public List<string> DeliveredPrompts { get; } = [];
         public List<string> QueuedPrompts { get; } = [];
+        public int DeliveryAttempts => Volatile.Read(ref _deliveryAttempts);
 
         public Task<bool> DeliverCollabPromptAsync(CollabDeliveryRequest request, CancellationToken cancellationToken = default)
         {
+            Interlocked.Increment(ref _deliveryAttempts);
+            if (ThrowOnDelivery) throw new IOException("fixture bridge failed");
+            if (!Accept) return Task.FromResult(false);
             lock (_gate)
             {
                 if (IsBusy)
@@ -191,6 +199,17 @@ public sealed class CollabBatchWakeTests
         }
     }
 
+    private static async Task<bool> PollUntilAsync(Func<bool> condition, CancellationToken ct, int timeoutMs)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        while (!condition())
+        {
+            if (Environment.TickCount64 > deadline) return false;
+            await Task.Delay(20, ct);
+        }
+        return true;
+    }
+
     private static async Task<string> OpenBatchAsync(CollabCoordinator coordinator, ProjectItem parent, CancellationToken ct, string? key = null)
     {
         var opened = Body(await coordinator.CallToolAsync(
@@ -232,6 +251,39 @@ public sealed class CollabBatchWakeTests
         if (key is not null) args["idempotency_key"] = key;
         return coordinator.CallToolAsync(worker.Id, "reply_thread", args, ct);
     }
+
+    private static async Task<string> ArrangeDeferredTerminalWakeAsync(
+        Fixture f,
+        ProjectItem parent,
+        string message,
+        CancellationToken ct)
+    {
+        var batchId = await OpenBatchAsync(f.Coordinator, parent, ct);
+        var task = Body(await DelegateAsync(f.Coordinator, parent, f.Workers[0], "Work.", batchId, ct));
+        await f.Coordinator.CallToolAsync(parent.Id, "batch_seal", new JsonObject { ["batch_id"] = batchId }, ct);
+        var reported = Body(await ReportAsync(f.Coordinator, f.Workers[0], task["thread_id"]!.GetValue<string>(), message, ct));
+        Assert.Equal("queued_for_idle", reported["delivery"]!.GetValue<string>());
+        Assert.Equal("queued_for_idle", ReadBatch(f.Store, batchId)?.WakeDeliveryState);
+        return batchId;
+    }
+
+    private static void WriteBatchWakeStateForTests(CollabCoordinator coordinator, string batchId, string state)
+    {
+        var ledger = (CollabLedger)typeof(CollabCoordinator)
+            .GetField("_ledger", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .GetValue(coordinator)!;
+        CollabBatchRecord batch;
+        lock (ledger.Gate)
+        {
+            batch = ledger.FindBatch(batchId)!;
+        }
+        typeof(CollabCoordinator)
+            .GetMethod("SetBatchWakeState", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(coordinator, [batch, state]);
+    }
+
+    private static void ReplayInitialQueuedWakeWrite(CollabCoordinator coordinator, string batchId) =>
+        WriteBatchWakeStateForTests(coordinator, batchId, "queued_for_idle");
 
     [AvaloniaFact, FreshApp]
     public async Task Three_workers_reporting_out_of_order_wake_the_parent_exactly_once_at_the_threshold()
@@ -700,6 +752,158 @@ public sealed class CollabBatchWakeTests
         Assert.Contains("1/1", TerminalText(pty), StringComparison.Ordinal);
         Assert.Contains("terminal result", TerminalText(pty), StringComparison.Ordinal);
         Assert.EndsWith("\r", TerminalText(pty), StringComparison.Ordinal);
+        await WaitUntilAsync(() => ReadBatch(f.Store, batchId)?.WakeDeliveryState == "delivered", ct);
+    }
+
+    [AvaloniaFact, FreshApp]
+    public async Task A_rejected_deferred_terminal_wake_is_recorded_as_failed_and_not_retried()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var f = await CreateAsync(1);
+        using var _ = f.Coordinator;
+        var parent = AddTerminalParent(f.Project, "CLI Parent");
+        StartTerminal(f.Project, parent);
+        var activity = AppHost.Get<IItemActivityService>();
+        activity.ReportStatus(parent.Id, ItemActivity.Working);
+        var batchId = await ArrangeDeferredTerminalWakeAsync(f, parent, "deferred rejection", ct);
+
+        var rejecting = new RecordingBridge(parent.Id, "claude", parent.Title, f.Project.Path) { Accept = false };
+        f.Coordinator.RegisterGuiSession(rejecting);
+        activity.ReportStatus(parent.Id, ItemActivity.Idle);
+
+        await WaitUntilAsync(() => ReadBatch(f.Store, batchId)?.WakeDeliveryState == "failed", ct);
+        Assert.Equal(1, rejecting.DeliveryAttempts);
+        Assert.Empty(rejecting.DeliveredPrompts);
+
+        activity.ReportStatus(parent.Id, ItemActivity.Working);
+        activity.ReportStatus(parent.Id, ItemActivity.Idle);
+        await Task.Delay(120, ct);
+        Assert.Equal(1, rejecting.DeliveryAttempts);
+        Assert.Equal("failed", ReadBatch(f.Store, batchId)?.WakeDeliveryState);
+    }
+
+    [AvaloniaFact, FreshApp]
+    public async Task A_throwing_deferred_terminal_wake_is_recorded_as_uncertain_and_not_retried()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var f = await CreateAsync(1);
+        using var _ = f.Coordinator;
+        var parent = AddTerminalParent(f.Project, "CLI Parent");
+        StartTerminal(f.Project, parent);
+        var activity = AppHost.Get<IItemActivityService>();
+        activity.ReportStatus(parent.Id, ItemActivity.Working);
+        var batchId = await ArrangeDeferredTerminalWakeAsync(f, parent, "deferred throw", ct);
+
+        var throwing = new RecordingBridge(parent.Id, "claude", parent.Title, f.Project.Path) { ThrowOnDelivery = true };
+        f.Coordinator.RegisterGuiSession(throwing);
+        activity.ReportStatus(parent.Id, ItemActivity.Idle);
+
+        await WaitUntilAsync(() => throwing.DeliveryAttempts > 0, ct);
+        await PollUntilAsync(() => ReadBatch(f.Store, batchId)?.WakeDeliveryState == "ambiguous", ct, timeoutMs: 1000);
+        Assert.Equal("ambiguous", ReadBatch(f.Store, batchId)?.WakeDeliveryState);
+        Assert.Equal(1, throwing.DeliveryAttempts);
+        Assert.Empty(throwing.DeliveredPrompts);
+
+        activity.ReportStatus(parent.Id, ItemActivity.Working);
+        activity.ReportStatus(parent.Id, ItemActivity.Idle);
+        await Task.Delay(120, ct);
+        Assert.Equal(1, throwing.DeliveryAttempts);
+        Assert.Equal("ambiguous", ReadBatch(f.Store, batchId)?.WakeDeliveryState);
+    }
+
+    [AvaloniaFact, FreshApp]
+    public async Task A_stale_initial_queue_write_cannot_rewind_a_consumed_deferred_wake()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var f = await CreateAsync(1);
+        var store = f.Store;
+        var parent = AddTerminalParent(f.Project, "CLI Parent");
+        StartTerminal(f.Project, parent);
+        var activity = AppHost.Get<IItemActivityService>();
+        activity.ReportStatus(parent.Id, ItemActivity.Working);
+
+        var opened = Body(await f.Coordinator.CallToolAsync(
+            parent.Id,
+            "batch_open",
+            new JsonObject { ["title"] = "Manual terminal wave", ["join_policy"] = "manual", ["wake_policy"] = "idle_only" },
+            ct));
+        var batchId = opened["batch_id"]!.GetValue<string>();
+        var task = Body(await DelegateAsync(f.Coordinator, parent, f.Workers[0], "Work.", batchId, ct));
+        await f.Coordinator.CallToolAsync(parent.Id, "batch_seal", new JsonObject { ["batch_id"] = batchId }, ct);
+        await ReportAsync(f.Coordinator, f.Workers[0], task["thread_id"]!.GetValue<string>(), "consumed deferred overwrite", ct);
+
+        var initial = Body(await f.Coordinator.CallToolAsync(
+            parent.Id,
+            "batch_resume",
+            new JsonObject { ["batch_id"] = batchId },
+            ct));
+        Assert.Equal("queued_for_idle", initial["delivery"]!.GetValue<string>());
+        Assert.Equal("queued_for_idle", ReadBatch(store, batchId)?.WakeDeliveryState);
+
+        var throwing = new RecordingBridge(parent.Id, "claude", parent.Title, f.Project.Path) { ThrowOnDelivery = true };
+        f.Coordinator.RegisterGuiSession(throwing);
+        activity.ReportStatus(parent.Id, ItemActivity.Idle);
+        await WaitUntilAsync(() => ReadBatch(store, batchId)?.WakeDeliveryState == "ambiguous", ct);
+        Assert.Equal(1, throwing.DeliveryAttempts);
+
+        ReplayInitialQueuedWakeWrite(f.Coordinator, batchId);
+
+        Assert.Equal("ambiguous", ReadBatch(store, batchId)?.WakeDeliveryState);
+        var receipt = Body(await f.Coordinator.CallToolAsync(
+            parent.Id,
+            "batch_resume",
+            new JsonObject { ["batch_id"] = batchId },
+            ct));
+        Assert.True(receipt["deduplicated"]!.GetValue<bool>());
+        Assert.Equal("ambiguous", receipt["delivery"]!.GetValue<string>());
+        Assert.Equal("ambiguous", receipt["wake_delivery_state"]!.GetValue<string>());
+
+        f.Coordinator.Dispose();
+        Assert.Equal("ambiguous", ReadBatch(store, batchId)?.WakeDeliveryState);
+        var reopened = new CollabCoordinator(
+            AppHost.Get<IProjectService>(),
+            AppHost.Get<IAgentCatalog>(),
+            AppHost.Get<IAgentScanner>(),
+            AppHost.Get<ISettingsStore>(),
+            new CollabMcpServer(),
+            store: store);
+        reopened.Server.Start();
+        using var _ = reopened;
+        var restoredReceipt = Body(await reopened.CallToolAsync(
+            parent.Id,
+            "batch_resume",
+            new JsonObject { ["batch_id"] = batchId },
+            ct));
+        Assert.True(restoredReceipt["deduplicated"]!.GetValue<bool>());
+        Assert.Equal("ambiguous", restoredReceipt["delivery"]!.GetValue<string>());
+        Assert.Equal("ambiguous", restoredReceipt["wake_delivery_state"]!.GetValue<string>());
+        Assert.Equal(1, throwing.DeliveryAttempts);
+    }
+
+    [AvaloniaTheory, FreshApp]
+    [InlineData("delivered")]
+    [InlineData("failed")]
+    [InlineData("ambiguous")]
+    public async Task A_stale_initial_queue_write_cannot_rewind_a_terminal_wake_state(string terminalState)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var f = await CreateAsync(1);
+        using var _ = f.Coordinator;
+        var batchId = await OpenBatchAsync(f.Coordinator, f.Parent, ct);
+        var task = Body(await DelegateAsync(f.Coordinator, f.Parent, f.Workers[0], "Work.", batchId, ct));
+        await f.Coordinator.CallToolAsync(f.Parent.Id, "batch_seal", new JsonObject { ["batch_id"] = batchId }, ct);
+        await ReportAsync(f.Coordinator, f.Workers[0], task["thread_id"]!.GetValue<string>(), "terminal overwrite control", ct);
+        var wakeDeliveryId = ReadBatch(f.Store, batchId)?.WakeDeliveryId;
+        Assert.NotNull(wakeDeliveryId);
+        Assert.Equal("delivered", ReadBatch(f.Store, batchId)?.WakeDeliveryState);
+
+        WriteBatchWakeStateForTests(f.Coordinator, batchId, terminalState);
+        Assert.Equal(terminalState, ReadBatch(f.Store, batchId)?.WakeDeliveryState);
+        ReplayInitialQueuedWakeWrite(f.Coordinator, batchId);
+
+        var batch = ReadBatch(f.Store, batchId);
+        Assert.Equal(wakeDeliveryId, batch?.WakeDeliveryId);
+        Assert.Equal(terminalState, batch?.WakeDeliveryState);
     }
 
     [AvaloniaFact, FreshApp]
@@ -978,12 +1182,22 @@ public sealed class CollabBatchWakeTests
             Assert.Contains("idle_only", Message(result), StringComparison.Ordinal);
         }
 
+        foreach (var policy in new[] { "all", "any", "milestone", "manual" })
+        {
+            var extra = new JsonObject { ["join_policy"] = policy };
+            if (policy == "milestone") extra["milestone_count"] = 1;
+            var supportedJoin = await f.Coordinator.CallToolAsync(f.Parent.Id, "batch_open", extra, ct);
+            Assert.False(supportedJoin["isError"]?.GetValue<bool>() == true, Message(supportedJoin));
+            Assert.Equal(policy, Body(supportedJoin)["join_policy"]!.GetValue<string>());
+        }
+
         var unsupportedJoin = await f.Coordinator.CallToolAsync(
             f.Parent.Id,
             "batch_open",
-            new JsonObject { ["join_policy"] = "any" },
+            new JsonObject { ["join_policy"] = "bogus" },
             ct);
         Assert.True(unsupportedJoin["isError"]?.GetValue<bool>());
+        Assert.Contains("manual", Message(unsupportedJoin), StringComparison.Ordinal);
     }
 
     [AvaloniaFact, FreshApp]

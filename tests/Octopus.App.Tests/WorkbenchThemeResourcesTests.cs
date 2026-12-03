@@ -19,6 +19,38 @@ public class WorkbenchThemeResourcesTests
             Workbench: new Dictionary<string, string> { ["input.background"] = inputBackground });
 
     [AvaloniaFact, FreshApp]
+    public void A_window_focus_change_announces_no_resource_change()
+    {
+        // Each resource write makes Avalonia look up every dynamic resource in every window again. Focus changes used to
+        // rewrite all workbench resources with equal values: ~25 ms per 1000 elements, on every activation, including
+        // the restore of a minimized window.
+        var app = Application.Current!;
+        PluginThemes.UpdateWindowGlassRuntime(nativeBackdropActive: false, windowActive: true, reduceTransparency: false, reduceMotion: false);
+        WorkbenchThemeResources.Apply(app, PluginThemes.ActiveComposed);
+        var announced = 0;
+        void Count(object? sender, Avalonia.Controls.ResourcesChangedEventArgs e) => announced++;
+        app.ResourcesChanged += Count;
+        try
+        {
+            PluginThemes.UpdateWindowGlassRuntime(nativeBackdropActive: false, windowActive: false, reduceTransparency: false, reduceMotion: false);
+            PluginThemes.UpdateWindowGlassRuntime(nativeBackdropActive: false, windowActive: true, reduceTransparency: false, reduceMotion: false);
+            WorkbenchThemeResources.Apply(app, PluginThemes.ActiveComposed);
+            Assert.Equal(0, announced);
+
+            // A value that differs is still written.
+            WorkbenchThemeResources.Apply(app, Theme(ThemeAppearance.Light, "#102030FF"));
+            Assert.True(announced > 0);
+            var input = Assert.IsType<Avalonia.Media.Immutable.ImmutableSolidColorBrush>(app.Resources["OctopusThemeInputBackground"]);
+            Assert.Equal(Avalonia.Media.Color.FromRgb(0x10, 0x20, 0x30), input.Color);
+        }
+        finally
+        {
+            app.ResourcesChanged -= Count;
+            WorkbenchThemeResources.Apply(app, PluginThemes.ActiveComposed);
+        }
+    }
+
+    [AvaloniaFact, FreshApp]
     public void Reduce_transparency_does_not_turn_black_tinted_input_background_into_a_black_slab()
     {
         PluginThemes.UpdateWindowGlassRuntime(nativeBackdropActive: false, windowActive: true, reduceTransparency: true, reduceMotion: false);

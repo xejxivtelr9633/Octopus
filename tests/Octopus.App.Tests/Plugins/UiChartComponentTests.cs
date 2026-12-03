@@ -128,7 +128,7 @@ public sealed class UiChartComponentTests
     public void LineChart_And_ProgressLevel_RenderMultiSeriesAndTone()
     {
         var renderer = new UiRenderer(new NoopSink());
-        var line = Assert.IsType<LineChart>(renderer.Render(Node("""
+        var host = Assert.IsType<LineChartHost>(renderer.Render(Node("""
             {
               "t": "LineChart",
               "p": {
@@ -143,6 +143,9 @@ public sealed class UiChartComponentTests
             }
             """), null));
 
+        Assert.True(host.ArcChart.IsVisible);
+        Assert.False(host.LiveChart.IsVisible);
+        var line = host.ArcChart;
         Assert.Equal(2, line.Series.Count);
         Assert.Equal("claude", line.Series[0].Name);
         Assert.Equal("codex", line.Series[1].Name);
@@ -166,7 +169,7 @@ public sealed class UiChartComponentTests
         Assert.Equal("909.37M", BarChartComponent.FormatMetric(909_370_000, "", compact: true, exactUsd: false));
 
         var renderer = new UiRenderer(new NoopSink());
-        var line = Assert.IsType<LineChart>(renderer.Render(Node("""
+        var lineHost = Assert.IsType<LineChartHost>(renderer.Render(Node("""
             {
               "t": "LineChart",
               "p": {
@@ -181,6 +184,7 @@ public sealed class UiChartComponentTests
               }
             }
             """), null));
+        var line = lineHost.ArcChart;
 
         Assert.Equal("$100", line.TickFormatter!(100));
         Assert.Equal("", line.Unit);
@@ -265,5 +269,179 @@ public sealed class UiChartComponentTests
             """), null));
         var detailText = Assert.IsType<TextBlock>(stat.Children[2]);
         Assert.Equal(TextWrapping.Wrap, detailText.TextWrapping);
+    }
+
+    [AvaloniaFact]
+    public void LiveTelemetryLineChart_And_Sparkline_RenderFixedBounds_Units_AndSeriesToggle()
+    {
+        Assert.Equal("42.5%", TelemetryChartHelpers.FormatMetric(42.5, "%", compact: true, exact: true));
+        Assert.Equal("1.5 MB/s", TelemetryChartHelpers.FormatMetric(1.5 * 1024 * 1024, "bytes/s", compact: true, exact: true));
+        Assert.Equal("2.5 GB", TelemetryChartHelpers.FormatMetric(2.5 * 1024 * 1024 * 1024, "bytes", compact: true, exact: true));
+
+        var renderer = new UiRenderer(new NoopSink());
+        var lineHost = Assert.IsType<LineChartHost>(renderer.Render(Node("""
+            {
+              "t": "LineChart",
+              "p": {
+                "mode": "live",
+                "categories": ["12:00:00", "12:00:02", "12:00:04"],
+                "series": [
+                  { "key": "total", "name": "Total", "color": "#3B82F6", "values": [24.5, 51.2, 38.0], "area": true },
+                  { "key": "sys", "name": "System", "color": "#F59E0B", "values": [6.0, 11.4, 8.2], "dashed": true }
+                ],
+                "yMin": 0,
+                "yMax": 100,
+                "unit": "%",
+                "threshold": 90,
+                "plotHeight": 170,
+                "showLegend": true
+              }
+            }
+            """), null));
+
+        var window = new Window { Width = 640, Height = 360, Content = lineHost };
+        window.Show();
+        try
+        {
+            Frames.Pump();
+            Assert.False(lineHost.ArcChart.IsVisible);
+            Assert.True(lineHost.LiveChart.IsVisible);
+            Assert.Equal(2, lineHost.LiveChart.Series.Count);
+            Assert.Equal(0, lineHost.LiveChart.Plot.ComputedYMin);
+            Assert.Equal(100, lineHost.LiveChart.Plot.ComputedYMax);
+
+            // Legend toggles series 1 and survives a live data update without losing toggle state.
+            lineHost.LiveChart.ToggleSeries(1);
+            Assert.Contains(1, lineHost.LiveChart.HiddenSeries);
+            renderer.Render(Node("""
+                {
+                  "t": "LineChart",
+                  "p": {
+                    "mode": "live",
+                    "categories": ["12:00:02", "12:00:04", "12:00:06"],
+                    "series": [
+                      { "key": "total", "name": "Total", "color": "#3B82F6", "values": [51.2, 38.0, 44.1], "area": true },
+                      { "key": "sys", "name": "System", "color": "#F59E0B", "values": [11.4, 8.2, 9.0], "dashed": true }
+                    ],
+                    "yMin": 0,
+                    "yMax": 100,
+                    "unit": "%",
+                    "threshold": 90,
+                    "plotHeight": 170,
+                    "showLegend": true
+                  }
+                }
+                """), lineHost);
+            Frames.Pump();
+            Assert.Contains(1, lineHost.LiveChart.HiddenSeries);
+        }
+        finally
+        {
+            window.Close();
+            Frames.Pump();
+        }
+
+        // Sparkline renders with fixed max, secondary overlay, and custom height.
+        var spark = Assert.IsType<TelemetrySparklinePlot>(renderer.Render(Node("""
+            {
+              "t": "Sparkline",
+              "p": {
+                "values": [10, 25, 40, 32],
+                "secondaryValues": [4, 8, 12, 9],
+                "min": 0,
+                "max": 100,
+                "threshold": 90,
+                "level": "accent",
+                "secondaryColor": "#10B981",
+                "unit": "%",
+                "height": 44
+              }
+            }
+            """), null));
+        Assert.Equal(4, spark.Values.Count);
+        Assert.Equal(4, spark.SecondaryValues.Count);
+        Assert.Equal(44, spark.DesiredPlotHeight);
+    }
+
+    [AvaloniaFact]
+    public void Meter_Ring_BarColors_ListEmptyAndTableFormats_ApplyTelemetryProps()
+    {
+        var renderer = new UiRenderer(new NoopSink());
+
+        var meter = Assert.IsType<Progress>(renderer.Render(Node("""
+            { "t": "Meter", "p": { "value": 92, "max": 100, "level": "danger", "detail": "14.7 GB / 16 GB", "height": 6 } }
+            """), null));
+        Assert.Equal("14.7 GB / 16 GB", meter.Label);
+        Assert.Equal(92, meter.Value);
+
+        var ring = Assert.IsType<Gauge>(renderer.Render(Node("""
+            { "t": "Ring", "p": { "value": 64, "label": "CPU", "detail": "64%", "level": "warning", "size": 68 } }
+            """), null));
+        Assert.Equal(68, ring.Width);
+        Assert.Equal("64%", ring.Detail);
+        Assert.Equal(GaugeTone.Warning, ring.Tone);
+
+        var barHost = Assert.IsType<BarChartHost>(renderer.Render(Node("""
+            {
+              "t": "BarChart",
+              "p": {
+                "categories": ["C0", "C1", "C2"],
+                "series": [
+                  { "name": "Load", "values": [20, 75, 95], "colors": ["#10B981", "#F59E0B", "#EF4444"] }
+                ],
+                "yMax": 100,
+                "unit": "%",
+                "showLegend": false,
+                "plotHeight": 120
+              }
+            }
+            """), null));
+        var win = new Window { Width = 420, Height = 220, Content = barHost };
+        win.Show();
+        try
+        {
+            Frames.Pump();
+            Assert.True(barHost.MultiChart.IsVisible);
+            var segs = barHost.MultiChart.Plot.RenderedSegments;
+            Assert.Equal(3, segs.Count);
+            Assert.Equal(Color.Parse("#10B981"), segs[0].Color);
+            Assert.Equal(Color.Parse("#F59E0B"), segs[1].Color);
+            Assert.Equal(Color.Parse("#EF4444"), segs[2].Color);
+        }
+        finally
+        {
+            win.Close();
+            Frames.Pump();
+        }
+
+        var listHost = Assert.IsType<Grid>(renderer.Render(Node("""
+            { "t": "List", "p": { "emptyText": "No matching processes", "items": [] } }
+            """), null));
+        var emptyLabel = Assert.IsType<TextBlock>(listHost.Children[1]);
+        Assert.True(emptyLabel.IsVisible);
+        Assert.Equal("No matching processes", emptyLabel.Text);
+
+        var table = Assert.IsType<Table>(renderer.Render(Node("""
+            {
+              "t": "Table",
+              "p": {
+                "emptyText": "No processes",
+                "onActivate": { "$h": "r/1:onActivate" },
+                "columns": [
+                  { "id": "cpu", "title": "CPU", "type": "number", "format": "percent" },
+                  { "id": "rss", "title": "RSS", "type": "number", "format": "bytes" }
+                ],
+                "rows": [
+                  { "id": 123, "cells": [37.5, 1073741824] }
+                ]
+              }
+            }
+            """), null));
+        Assert.True(table.IsSelectable);
+        Assert.True(table.SelectsOnRowClick);
+        Assert.Equal("No processes", table.EmptyMessage);
+        var row = Assert.Single(table.ItemsSource!.Cast<TableRow>());
+        Assert.Equal("37.5%", table.Columns[0].ValueSelector!(row));
+        Assert.Equal("1 GB", table.Columns[1].ValueSelector!(row));
     }
 }

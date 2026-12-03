@@ -215,4 +215,45 @@ public class GitWorktreeTests : IDisposable
         Assert.True(dirtyProbe.HasUncommittedChanges);
         Assert.Equal(1, dirtyProbe.UncommittedChangeCount);
     }
+
+    [Fact]
+    public async Task RepairWorktrees_repairs_external_and_internal_linked_worktrees_after_repo_move_without_deleting_files()
+    {
+        if (_git is null) return;
+        Init();
+
+        var externalWt = Path.Combine(_wtBase, "ext-feature");
+        var internalOldWt = Path.Combine(_work, ".worktrees", "intr-feature");
+        Assert.True((await _service.AddWorktreeAsync(_work, externalWt, "feat/external", "main", createBranch: true, cancellationToken: _ct)).Succeeded);
+        Assert.True((await _service.AddWorktreeAsync(_work, internalOldWt, "feat/internal", "main", createBranch: true, cancellationToken: _ct)).Succeeded);
+
+        // Leave uncommitted user files in both worktrees to verify repair is strictly non-destructive.
+        File.WriteAllText(Path.Combine(externalWt, "ext-wip.txt"), "keep-ext\n");
+        File.WriteAllText(Path.Combine(internalOldWt, "intr-wip.txt"), "keep-intr\n");
+
+        // Move the main repository directory on disk.
+        var movedRepo = Path.Combine(_root, "work-moved");
+        Directory.Move(_work, movedRepo);
+        var internalMovedWt = Path.Combine(movedRepo, ".worktrees", "intr-feature");
+
+        // Before repair: both linked worktrees fail git status because their .git files still point at the old repo path.
+        Assert.Null(await _service.GetStatusAsync(externalWt, _ct));
+        Assert.Null(await _service.GetStatusAsync(internalMovedWt, _ct));
+
+        // Non-existent candidate paths are skipped safely without failing repair of real worktrees.
+        var missingCandidate = Path.Combine(_root, "does-not-exist");
+        var repair = await _service.RepairWorktreesAsync(movedRepo, [externalWt, internalMovedWt, missingCandidate], _ct);
+        Assert.True(repair.Succeeded, repair.Error);
+
+        // After repair: both linked worktrees work again and preserve all user files.
+        var extStatus = await _service.GetStatusAsync(externalWt, _ct);
+        var intrStatus = await _service.GetStatusAsync(internalMovedWt, _ct);
+        Assert.NotNull(extStatus);
+        Assert.Equal("feat/external", extStatus!.Branch);
+        Assert.NotNull(intrStatus);
+        Assert.Equal("feat/internal", intrStatus!.Branch);
+
+        Assert.Equal("keep-ext\n", File.ReadAllText(Path.Combine(externalWt, "ext-wip.txt")));
+        Assert.Equal("keep-intr\n", File.ReadAllText(Path.Combine(internalMovedWt, "intr-wip.txt")));
+    }
 }

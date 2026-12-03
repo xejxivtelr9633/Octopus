@@ -121,6 +121,8 @@ public interface IUsageBudgetGuard
     void UpdateSettings(UsageBudgetSettings settings);
     void ReportSpend(UsageSpendSnapshot snapshot);
     void ReportTurnTokens(long totalTokens);
+    /// <summary>Re-normalizes already-reported per-project spend keys (e.g. after a local project is relocated).</summary>
+    void ReevaluateProjectKeys() { }
 
     UsageBudgetDecision CheckLaunch(string? agentId = null, string? projectPath = null, bool isBackground = false, bool consumeOneTimeBypass = false);
 
@@ -196,12 +198,38 @@ public sealed class UsageBudgetGuard : IUsageBudgetGuard
         {
             var wasTripped = _status.IsTripped;
             _settings = settings ?? new UsageBudgetSettings();
+            RebindProjectSpendLocked();
             next = EvaluateLocked(_clock());
             _status = next;
             newlyTripped = !wasTripped && next.IsTripped && !next.IsBypassActive;
         }
         Changed?.Invoke(this, next);
         if (newlyTripped) Tripped?.Invoke(this, next);
+    }
+
+    public void ReevaluateProjectKeys()
+    {
+        UsageBudgetStatus next;
+        bool newlyTripped;
+        lock (_gate)
+        {
+            var wasTripped = _status.IsTripped;
+            RebindProjectSpendLocked();
+            next = EvaluateLocked(_clock());
+            _status = next;
+            newlyTripped = !wasTripped && next.IsTripped && !next.IsBypassActive;
+        }
+        Changed?.Invoke(this, next);
+        if (newlyTripped) Tripped?.Invoke(this, next);
+    }
+
+    private void RebindProjectSpendLocked()
+    {
+        if (_projectKeyResolver is null || _spend.PerProjectTodayUsd is not { Count: > 0 } existing)
+        {
+            return;
+        }
+        _spend = _spend with { PerProjectTodayUsd = NormalizeProjectSpend(existing) };
     }
 
     public void ReportSpend(UsageSpendSnapshot snapshot)

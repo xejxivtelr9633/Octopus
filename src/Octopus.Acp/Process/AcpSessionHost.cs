@@ -53,6 +53,18 @@ public interface IAcpSession : IAsyncDisposable
         Task.FromResult(new AcpSessionListResult());
     Task<AcpSessionStartResult> ForkSessionAsync(string? workingDirectory = null, string? cursorId = null, CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("ACP session/fork is not supported by this session.");
+    /// <summary>
+    /// Forks the saved session <paramref name="sourceSessionId"/> in a short-lived second agent process that starts
+    /// with this session's launch environment changed by <paramref name="environmentOverrides"/> (a null value unsets
+    /// the variable). For an agent that reads the transcript to copy from its own environment while a wrapper
+    /// launcher put the transcript elsewhere, which this process cannot be pointed at once it runs.
+    /// </summary>
+    Task<AcpSessionStartResult> ForkSessionInSeparateProcessAsync(
+        string sourceSessionId,
+        string workingDirectory,
+        IReadOnlyDictionary<string, string?> environmentOverrides,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("Forking in a separate process is not supported by this session.");
     Task CloseSessionAsync(CancellationToken cancellationToken = default) =>
         Task.CompletedTask;
     Task DeleteSessionAsync(string sessionId, CancellationToken cancellationToken = default) =>
@@ -119,6 +131,8 @@ public sealed class AcpProcessSession : IAcpSession
     private AcpSessionRuntime? _runtime;
     private AcpTerminalHandler? _terminalHandler;
     private bool _disposed;
+    // Hands a process started on the thread pool over to this session, or to nothing when it was disposed meanwhile.
+    private readonly Lock _processGate = new();
 
     public AcpProcessSession(AcpLaunchPlan plan, IAcpDialect dialect, AcpSessionCallbacks callbacks)
     {
@@ -159,55 +173,28 @@ public sealed class AcpProcessSession : IAcpSession
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        var effectiveCwd = Directory.Exists(workingDirectory) ? workingDirectory : _plan.WorkingDirectory;
-        var psi = new ProcessStartInfo
+        // Creating the process (and looking at the folder) can take tens of milliseconds: not on the caller's thread,
+        // which is usually the UI thread.
+        var (proc, onExited, effectiveCwd) = await Task.Run(() => StartProcess(workingDirectory), cancellationToken).ConfigureAwait(false);
+        var adopted = false;
+        lock (_processGate)
         {
-            FileName = _plan.Executable,
-            WorkingDirectory = effectiveCwd,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-        foreach (var arg in _plan.Arguments)
-        {
-            psi.ArgumentList.Add(arg);
+            if (!_disposed)
+            {
+                _processExitedHandler = onExited;
+                _process = proc;
+                adopted = true;
+            }
         }
-        psi.Environment.Clear();
-        foreach (var (k, v) in _plan.Environment)
+        if (!adopted)
         {
-            psi.Environment[k] = v;
-        }
-        foreach (var unset in _plan.UnsetEnvironment)
-        {
-            psi.Environment.Remove(unset);
-        }
-
-        var proc = new System.Diagnostics.Process { StartInfo = psi, EnableRaisingEvents = true };
-        EventHandler onExited = (_, _) => _processExited.TrySetResult();
-        proc.Exited += onExited;
-        bool started;
-        try
-        {
-            started = proc.Start();
-        }
-        catch
-        {
+            // Disposed while it was starting: nothing else would stop it.
             try { proc.Exited -= onExited; } catch { }
+            try { proc.Kill(entireProcessTree: true); } catch { }
             proc.Dispose();
             _processExited.TrySetResult();
-            throw;
+            throw new ObjectDisposedException(GetType().FullName);
         }
-        if (!started)
-        {
-            try { proc.Exited -= onExited; } catch { }
-            proc.Dispose();
-            _processExited.TrySetResult();
-            throw new InvalidOperationException($"Failed to start ACP process '{_plan.Executable}'.");
-        }
-        _processExitedHandler = onExited;
-        _process = proc;
         if (SafeHasExited(proc))
         {
             _processExited.TrySetResult();
@@ -274,6 +261,58 @@ public sealed class AcpProcessSession : IAcpSession
         }
     }
 
+    private (System.Diagnostics.Process Process, EventHandler OnExited, string WorkingDirectory) StartProcess(string workingDirectory)
+    {
+        var effectiveCwd = Directory.Exists(workingDirectory) ? workingDirectory : _plan.WorkingDirectory;
+        var psi = new ProcessStartInfo
+        {
+            FileName = _plan.Executable,
+            WorkingDirectory = effectiveCwd,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        foreach (var arg in _plan.Arguments)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+        psi.Environment.Clear();
+        foreach (var (k, v) in _plan.Environment)
+        {
+            psi.Environment[k] = v;
+        }
+        foreach (var unset in _plan.UnsetEnvironment)
+        {
+            psi.Environment.Remove(unset);
+        }
+
+        var proc = new System.Diagnostics.Process { StartInfo = psi, EnableRaisingEvents = true };
+        EventHandler onExited = (_, _) => _processExited.TrySetResult();
+        proc.Exited += onExited;
+        bool started;
+        try
+        {
+            started = proc.Start();
+        }
+        catch
+        {
+            try { proc.Exited -= onExited; } catch { }
+            proc.Dispose();
+            _processExited.TrySetResult();
+            throw;
+        }
+        if (!started)
+        {
+            try { proc.Exited -= onExited; } catch { }
+            proc.Dispose();
+            _processExited.TrySetResult();
+            throw new InvalidOperationException($"Failed to start ACP process '{_plan.Executable}'.");
+        }
+        return (proc, onExited, effectiveCwd);
+    }
+
     public Task<AcpPromptResult> PromptAsync(
         string text,
         IReadOnlyList<AcpPromptAttachment>? attachments = null,
@@ -306,6 +345,45 @@ public sealed class AcpProcessSession : IAcpSession
     public Task<AcpSessionStartResult> ForkSessionAsync(string? workingDirectory = null, string? cursorId = null, CancellationToken cancellationToken = default) =>
         RequireRuntime().ForkSessionAsync(sessionId: null, workingDirectory: workingDirectory, cursorId: cursorId, cancellationToken: cancellationToken);
 
+    public async Task<AcpSessionStartResult> ForkSessionInSeparateProcessAsync(
+        string sourceSessionId,
+        string workingDirectory,
+        IReadOnlyDictionary<string, string?> environmentOverrides,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceSessionId);
+        var environment = new Dictionary<string, string>(_plan.Environment);
+        var unset = new List<string>(_plan.UnsetEnvironment);
+        foreach (var (name, value) in environmentOverrides)
+        {
+            unset.RemoveAll(u => string.Equals(u, name, StringComparison.Ordinal));
+            if (value is null)
+            {
+                environment.Remove(name);
+                unset.Add(name);
+            }
+            else
+            {
+                environment[name] = value;
+            }
+        }
+
+        // Only the fork runs here: no MCP servers, client tools, or prompts to the user.
+        var callbacks = new AcpSessionCallbacks
+        {
+            PreferredProtocolVersion = _callbacks.PreferredProtocolVersion,
+            EnableFormElicitation = false,
+            EnableUrlElicitation = false,
+            EnableTerminalAuth = false,
+            GetActivePermissionMode = _callbacks.GetActivePermissionMode,
+        };
+        await using var helper = new AcpProcessSession(_plan with { Environment = environment, UnsetEnvironment = unset }, _dialect, callbacks);
+        await helper.StartAsync(workingDirectory, cancellationToken: cancellationToken).ConfigureAwait(false);
+        return await helper.RequireRuntime()
+            .ForkSessionAsync(sessionId: sourceSessionId, workingDirectory: workingDirectory, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+    }
+
     public Task CloseSessionAsync(CancellationToken cancellationToken = default) =>
         _runtime?.CloseSessionAsync(cancellationToken: cancellationToken) ?? Task.CompletedTask;
 
@@ -317,10 +395,14 @@ public sealed class AcpProcessSession : IAcpSession
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed) return;
-        _disposed = true;
+        System.Diagnostics.Process? proc;
+        lock (_processGate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            proc = _process;
+        }
         var rt = _runtime;
-        var proc = _process;
         var termHandler = _terminalHandler;
 
         if (rt is not null)
@@ -328,7 +410,7 @@ public sealed class AcpProcessSession : IAcpSession
             try { await rt.CancelAsync().ConfigureAwait(false); } catch { }
             try
             {
-                using var closeCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+                using var closeCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(600));
                 await rt.CloseSessionAsync(cancellationToken: closeCts.Token).ConfigureAwait(false);
             }
             catch { }
@@ -348,14 +430,14 @@ public sealed class AcpProcessSession : IAcpSession
             {
                 if (!proc.HasExited)
                 {
-                    using var graceCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
+                    using var graceCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
                     try { await proc.WaitForExitAsync(graceCts.Token).ConfigureAwait(false); }
                     catch (OperationCanceledException)
                     {
                         try { proc.Kill(entireProcessTree: true); } catch { }
                         try
                         {
-                            using var reapCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+                            using var reapCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(800));
                             await proc.WaitForExitAsync(reapCts.Token).ConfigureAwait(false);
                         }
                         catch { }

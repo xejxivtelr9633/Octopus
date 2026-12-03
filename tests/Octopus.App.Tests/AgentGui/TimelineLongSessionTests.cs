@@ -46,6 +46,48 @@ public sealed class TimelineLongSessionTests
     }
 
     [AvaloniaFact]
+    public void A_new_turn_past_the_window_swaps_only_the_rows_that_change()
+    {
+        var history = new List<AgentTimelineItem>();
+        for (var i = 0; i < AgentTimelineView.DefaultVisibleItems + 20; i++)
+        {
+            var (u, a) = CreateCompletedTurn(i, toolCount: i % 2);
+            history.Add(u);
+            history.Add(a);
+        }
+        var timeline = new AgentTimelineCollection();
+        var announced = 0;
+        timeline.CollectionChanged += (_, _) => announced++;
+        timeline.AddRange(history);
+        Assert.Equal(1, announced);
+
+        var view = new AgentTimelineView { ItemsSource = timeline };
+        var window = new Window { Width = 900, Height = 700, Content = view };
+        window.Show();
+        try
+        {
+            Flush(window);
+            var before = view.VisibleItems.ToList();
+            var changes = 0;
+            view.VisibleItems.CollectionChanged += (_, _) => changes++;
+
+            // A prompt is sent: the window moves by one turn and one more turn leaves the recent expanded ones.
+            timeline.Add(new UserTurnItem("One more prompt"));
+            timeline.Add(new AssistantTurnItem("claude", "Claude", isReplay: false));
+            Flush(window);
+
+            Assert.Equal(AgentTimelineView.DefaultVisibleItems + 21, view.TotalTurnCount);
+            Assert.InRange(changes, 1, 8);
+            var after = new HashSet<object>(view.VisibleItems, ReferenceEqualityComparer.Instance);
+            Assert.True(before.Count(after.Contains) >= before.Count - 3, "rows that are still shown keep their objects");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
     public void Auto_collapses_older_completed_turns_while_keeping_recent_and_active_turns_expanded()
     {
         var timeline = new ObservableCollection<AgentTimelineItem>();

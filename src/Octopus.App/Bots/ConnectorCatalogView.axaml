@@ -158,10 +158,20 @@
                                         </StackPanel>
                                         <TextBlock Classes="hint" Text="{Binding Description}" TextTrimming="CharacterEllipsis" />
                                     </StackPanel>
-                                    <arc:Button Grid.Column="2" Size="Small" VerticalAlignment="Center"
-                                                Variant="Secondary"
-                                                Content="{Binding ActionLabel}"
-                                                Command="{Binding ToggleCommand}" />
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                        <arc:Button IsVisible="{Binding HasTokenUrl}" Size="Small" Variant="Ghost"
+                                                    VerticalAlignment="Center"
+                                                    Command="{Binding OpenTokenPageCommand}">
+                                            <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                                <lucide:LucideIcon Kind="ExternalLink" Size="12" VerticalAlignment="Center" />
+                                                <TextBlock Text="{l:AppLangResource BotConnectorGetToken}" VerticalAlignment="Center" />
+                                            </StackPanel>
+                                        </arc:Button>
+                                        <arc:Button Size="Small" VerticalAlignment="Center"
+                                                    Variant="Secondary"
+                                                    Content="{Binding ActionLabel}"
+                                                    Command="{Binding ToggleCommand}" />
+                                    </StackPanel>
                                 </Grid>
                             </Border>
                         </DataTemplate>

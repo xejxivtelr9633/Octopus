@@ -555,8 +555,14 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
         _agentMenuSignature = AgentMenuSignature();
         var current = IsBotMode || IsPluginMarketplaceMode ? null : _projects.Current?.Id;
         var activeDeviceKey = _projects.ActiveDeviceKey;
-        var choices = _projects.Groups.Select(g => new GroupChoice(g.Id, g.Name)).ToList();
-        var members = _projects.Groups.ToDictionary(g => g.Id, _ => new List<ProjectChipViewModel>());
+        var (activeKind, activeTarget) = DeviceKeys.Parse(activeDeviceKey);
+        var scopedGroups = _projects.Groups
+            .Where(g => activeKind == ProjectLocationKind.Remote
+                ? string.Equals(g.RemoteHost, activeTarget, StringComparison.Ordinal)
+                : g.RemoteHost is null)
+            .ToList();
+        var choices = scopedGroups.Select(g => new GroupChoice(g.Id, g.Name)).ToList();
+        var members = scopedGroups.ToDictionary(g => g.Id, _ => new List<ProjectChipViewModel>());
         var ungrouped = new List<ProjectChipViewModel>();
         Chips.Clear();
         Entries.Clear();
@@ -570,7 +576,7 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
             var chip = new ProjectChipViewModel(
                 project, project.Id == current, Select, Rename, Reveal, RemoveAsync, ChangeIconAsync, _icons?.Load(project.Image),
                 choices, MoveToGroup, NewGroupAsync, BuildAgentAccountMenus(project), SetProjectAgentAccount, ConfigureSandboxAsync, SetProjectHidden,
-                MoveProjectUp, MoveProjectDown)
+                MoveProjectUp, MoveProjectDown, relocate: RelocateAsync)
             {
                 IsWorking = IsWorking(project),
                 NeedsInput = NeedsInput(project),
@@ -595,6 +601,7 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
         }
         for (var i = 0; i < ungrouped.Count; i++)
         {
+            if (ungrouped[i].IsRemoteHost) continue;
             ungrouped[i].CanMoveUp = i > 0;
             ungrouped[i].CanMoveDown = i < ungrouped.Count - 1;
         }
@@ -602,6 +609,7 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
         {
             for (var i = 0; i < list.Count; i++)
             {
+                if (list[i].IsRemoteHost) continue;
                 list[i].CanMoveUp = i > 0;
                 list[i].CanMoveDown = i < list.Count - 1;
             }
@@ -614,9 +622,11 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
         }
         var expanded = _projects.ExpandedGroupId;
         var visibleGroups = new List<ProjectGroupViewModel>();
-        foreach (var group in _projects.Groups)
+        foreach (var group in scopedGroups)
         {
-            if (members[group.Id].Count == 0 && _projects.Projects.Any(p => p.GroupId == group.Id))
+            if (activeKind != ProjectLocationKind.Remote
+                && members[group.Id].Count == 0
+                && _projects.Projects.Any(p => p.GroupId == group.Id))
             {
                 continue;
             }
@@ -637,6 +647,7 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
         }
         for (var i = 0; i < visibleGroups.Count; i++)
         {
+            if (visibleGroups[i].IsRemoteHost) continue;
             visibleGroups[i].CanMoveUp = i > 0;
             visibleGroups[i].CanMoveDown = i < visibleGroups.Count - 1;
         }
@@ -656,14 +667,29 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
 
     private void Rename(ProjectChipViewModel chip)
     {
+        if (chip.IsRemoteHost)
+        {
+            return;
+        }
         _projects.SetCurrent(chip.Id);
         WeakReferenceMessenger.Default.Send(new RenameProjectRequested(chip.Id));
     }
+
+    private Task RelocateAsync(ProjectChipViewModel chip) => _opener.PickAndRelocateProjectAsync(chip.Id);
 
     private void Reveal(ProjectChipViewModel chip) => _files.Reveal(chip.Path);
 
     private async Task RemoveAsync(ProjectChipViewModel chip)
     {
+        if (chip.IsRemoteHost)
+        {
+            return;
+        }
+        var project = _projects.Projects.FirstOrDefault(p => p.Id == chip.Id);
+        if (project is null || ProjectLocation.IsOnRemoteHost(project))
+        {
+            return;
+        }
         var confirmed = await _dialogs.ConfirmAsync(
             AppLangResources.Format(AppLangResourceKind.RemoveProjectTitle, chip.Name),
             AppLangResources.Get(AppLangResourceKind.RemoveProjectBody),
@@ -672,12 +698,8 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
         if (confirmed)
         {
             // Closing the items first ends their processes; the dock layout of the project goes with the project.
-            var project = _projects.Projects.FirstOrDefault(p => p.Id == chip.Id);
-            var image = project?.Image;
-            if (project is not null)
-            {
-                _ = DestroyProjectSandboxesBestEffortAsync(project);
-            }
+            var image = project.Image;
+            _ = DestroyProjectSandboxesBestEffortAsync(project);
             _projects.RemoveProject(chip.Id);
             _icons?.Delete(image);
         }
@@ -685,7 +707,11 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
 
     private async Task ChangeIconAsync(ProjectChipViewModel chip)
     {
-        if (_projects.Projects.FirstOrDefault(p => p.Id == chip.Id) is not { } project)
+        if (chip.IsRemoteHost)
+        {
+            return;
+        }
+        if (_projects.Projects.FirstOrDefault(p => p.Id == chip.Id) is not { } project || ProjectLocation.IsOnRemoteHost(project))
         {
             return;
         }
@@ -763,33 +789,24 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
         if (isRemoteHost)
         {
             if (_providers is null) return [];
-            var isCloudHost = Composition.AppHost.Get<Remote.CloudAutoStartService>().IsCloudHost(project.RemoteHost);
             var remoteMenus = new List<ProjectAgentAccountMenu>();
             foreach (var remoteAgent in Composition.AppHost.Get<Remote.RemoteClientRuntime>().AgentsOf(project.RemoteHost!))
             {
                 var def = _catalog.Find(remoteAgent.Id);
                 if (def is null || !def.SupportsManagedProviders) continue;
                 var tunnelProviders = _providers.ListCompatibleProviders(def, requireRemoteTunnel: true);
-                if (isCloudHost)
-                {
-                    tunnelProviders = tunnelProviders.Where(p => CoWorkProviderIds.IsCoWorkProvider(p.Id)).ToList();
-                }
                 if (tunnelProviders.Count == 0) continue;
 
                 string? currentRef = null;
                 project.AgentBackends?.TryGetValue(def.Id, out currentRef);
-                var options = new List<ProjectAgentAccountOption>();
-                if (!isCloudHost)
+                var options = new List<ProjectAgentAccountOption>
                 {
-                    options.Add(new(null, AppLangResources.Get(AppLangResourceKind.BackendFollowGlobal), string.IsNullOrEmpty(currentRef)));
-                }
+                    new(null, AppLangResources.Get(AppLangResourceKind.BackendFollowGlobal), string.IsNullOrEmpty(currentRef)),
+                };
                 foreach (var prov in tunnelProviders)
                 {
                     var refVal = AgentBackendRefs.Tunnel(prov.Id);
-                    var selected = isCloudHost
-                        ? (refVal == currentRef || (string.IsNullOrEmpty(currentRef) && prov == tunnelProviders[0]))
-                        : refVal == currentRef;
-                    options.Add(new ProjectAgentAccountOption(refVal, $"⚡ {prov.Name}", selected));
+                    options.Add(new ProjectAgentAccountOption(refVal, $"⚡ {prov.Name}", refVal == currentRef));
                 }
                 remoteMenus.Add(new ProjectAgentAccountMenu(def.Id, remoteAgent.Name, options));
             }
@@ -930,6 +947,12 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
     /// <summary>A square dropped on a group's folder or capsule: the project goes into that group.</summary>
     public void DropOnGroup(string projectId, string groupId)
     {
+        var project = _projects.Projects.FirstOrDefault(p => p.Id == projectId);
+        var group = _projects.Groups.FirstOrDefault(g => g.Id == groupId);
+        if (project is null || group is null || !string.Equals(project.RemoteHost, group.RemoteHost, StringComparison.Ordinal))
+        {
+            return;
+        }
         EnsureUnhidden(projectId);
         _projects.MoveProjectToGroup(projectId, groupId);
     }
@@ -947,6 +970,12 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
     /// <summary>A square dropped on the upper or lower edge of another: it goes right before or after it, in its group.</summary>
     public void DropProjectNextTo(string projectId, string anchorProjectId, bool after)
     {
+        var project = _projects.Projects.FirstOrDefault(p => p.Id == projectId);
+        var anchor = _projects.Projects.FirstOrDefault(p => p.Id == anchorProjectId);
+        if (project is null || anchor is null || ProjectLocation.IsOnRemoteHost(project) || ProjectLocation.IsOnRemoteHost(anchor))
+        {
+            return;
+        }
         EnsureUnhidden(projectId);
         _projects.MoveProject(projectId, anchorProjectId, after);
     }
@@ -959,7 +988,7 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
     {
         if (delta == 0) return false;
         var chip = Chips.FirstOrDefault(c => c.Id == projectId);
-        if (chip is null || chip.IsHidden) return false;
+        if (chip is null || chip.IsHidden || chip.IsRemoteHost) return false;
 
         var siblings = chip.GroupId is { } groupId
             ? Entries.OfType<ProjectGroupViewModel>().FirstOrDefault(g => g.Id == groupId)?.Chips
@@ -996,10 +1025,11 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
         var groups = Entries.OfType<ProjectGroupViewModel>().ToList();
         var index = groups.FindIndex(g => g.Id == groupId);
         if (index < 0) return false;
+        var group = groups[index];
+        if (group.IsRemoteHost) return false;
         var targetIndex = index + (delta < 0 ? -1 : 1);
         if (targetIndex < 0 || targetIndex >= groups.Count) return false;
 
-        var group = groups[index];
         _projects.MoveGroup(groupId, groups[targetIndex].Id, after: delta > 0);
         Announce(delta < 0
             ? ProjectRailAccessibilityText.Get($"已将项目组 {group.Name} 上移到第 {targetIndex + 1} 位", $"Moved group {group.Name} up to position {targetIndex + 1} of {groups.Count}")
@@ -1021,7 +1051,7 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
     /// <summary>A folder dropped on the rail below the groups: it goes last.</summary>
     public void DropGroupLast(string groupId)
     {
-        if (_projects.Groups.LastOrDefault() is { } last)
+        if (_projects.Groups.LastOrDefault(g => g.RemoteHost is null) is { } last)
         {
             _projects.MoveGroup(groupId, last.Id, after: true);
         }
@@ -1033,8 +1063,13 @@ public sealed partial class ProjectRailViewModel : ObservableObject, IDisposable
     /// </summary>
     public Task DropOnProjectAsync(string projectId, string targetId)
     {
+        var project = _projects.Projects.FirstOrDefault(p => p.Id == projectId);
         var target = _projects.Projects.FirstOrDefault(p => p.Id == targetId);
-        if (target is null || projectId == targetId || _projects.Projects.All(p => p.Id != projectId))
+        if (project is null || target is null || projectId == targetId)
+        {
+            return Task.CompletedTask;
+        }
+        if (!string.Equals(project.RemoteHost, target.RemoteHost, StringComparison.Ordinal))
         {
             return Task.CompletedTask;
         }

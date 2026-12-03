@@ -437,4 +437,115 @@ public class CatalogTests
         Assert.Equal(["--acp"], def.Acp.Args);
         Assert.Contains(def.Capabilities.Env!.Known, v => v.Name == "QODERCN_CONFIG_DIR");
     }
+
+    [Fact]
+    public void User_override_with_a_stale_permission_mode_map_inherits_missing_modes()
+    {
+        // The devin case: an editor snapshot written before "plan" was added to the catalog froze with four of the
+        // five mappings, which brought the duplicate Mode picker back. Missing entries heal from the built-in.
+        using var dir = new TempDir();
+        var agents = Path.Combine(dir.Path, "data", "agents");
+        Directory.CreateDirectory(agents);
+        File.WriteAllText(Path.Combine(agents, "devin.json"),
+            """
+            {
+              "id": "devin",
+              "name": "Devin CLI",
+              "detect": { "executables": ["devin"] },
+              "acp": {
+                "mode": "native",
+                "args": ["acp"],
+                "permissionModes": {
+                  "default": "ask",
+                  "acceptEdits": "accept-edits",
+                  "auto": "smart",
+                  "full": "bypass"
+                }
+              }
+            }
+            """);
+
+        var catalog = new AgentCatalog(new TestPaths(dir.Path));
+        var modes = catalog.Find("devin")!.Acp!.PermissionModes!;
+
+        Assert.Equal("plan", modes["plan"]);
+        Assert.Equal("ask", modes["default"]);
+        Assert.Equal(5, modes.Count);
+    }
+
+    [Fact]
+    public void User_override_permission_mode_values_win_over_the_built_in()
+    {
+        using var dir = new TempDir();
+        var agents = Path.Combine(dir.Path, "data", "agents");
+        Directory.CreateDirectory(agents);
+        File.WriteAllText(Path.Combine(agents, "devin.json"),
+            """
+            {
+              "id": "devin",
+              "name": "Devin CLI",
+              "detect": { "executables": ["devin"] },
+              "acp": {
+                "mode": "native",
+                "args": ["acp"],
+                "permissionModes": { "full": "my-own-bypass" }
+              }
+            }
+            """);
+
+        var catalog = new AgentCatalog(new TestPaths(dir.Path));
+        var modes = catalog.Find("devin")!.Acp!.PermissionModes!;
+
+        Assert.Equal("my-own-bypass", modes["full"]);
+        Assert.Equal("plan", modes["plan"]);
+    }
+
+    [Fact]
+    public void Saving_an_unchanged_copy_of_a_built_in_writes_no_freezing_file()
+    {
+        using var dir = new TempDir();
+        var paths = new TestPaths(dir.Path);
+        var catalog = new AgentCatalog(paths);
+        var store = new AgentDefinitionStore(paths, catalog);
+
+        store.Save(store.Clone(catalog.FindBuiltIn("devin")!));
+
+        Assert.False(store.HasUserFile("devin"));
+        Assert.False(File.Exists(Path.Combine(dir.Path, "data", "agents", "devin.json")));
+    }
+
+    [Fact]
+    public void Saving_an_unchanged_copy_of_a_built_in_drops_the_stale_file()
+    {
+        using var dir = new TempDir();
+        var paths = new TestPaths(dir.Path);
+        var agents = Path.Combine(dir.Path, "data", "agents");
+        Directory.CreateDirectory(agents);
+        var stale = Path.Combine(agents, "devin.json");
+        File.WriteAllText(stale, "{ \"id\": \"devin\", \"name\": \"Devin CLI\" }");
+        var catalog = new AgentCatalog(paths);
+        var store = new AgentDefinitionStore(paths, catalog);
+        Assert.True(store.HasUserFile("devin"));
+
+        store.Save(store.Clone(catalog.FindBuiltIn("devin")!));
+
+        Assert.False(store.HasUserFile("devin"));
+        Assert.False(File.Exists(stale));
+    }
+
+    [Fact]
+    public void Saving_a_real_customization_still_writes_the_file()
+    {
+        using var dir = new TempDir();
+        var paths = new TestPaths(dir.Path);
+        var catalog = new AgentCatalog(paths);
+        var store = new AgentDefinitionStore(paths, catalog);
+        var customized = store.Clone(catalog.FindBuiltIn("devin")!);
+        customized.Name = "My Devin";
+
+        store.Save(customized);
+
+        Assert.True(store.HasUserFile("devin"));
+        Assert.Equal("My Devin", catalog.Find("devin")!.Name);
+    }
 }

@@ -233,6 +233,10 @@ public sealed partial class ExplorerPanelViewModel : ObservableObject, IDisposab
     public bool IsTunnelsTab => HasProject && IsSshProject && !IsPluginPanelTab && Tab == ExplorerTab.Tunnels;
     /// <summary>Sessions are read from this computer: a project on an SSH host has none here.</summary>
     public bool IsSessionsTab => HasProject && !IsSshProject && !IsHostProject && !IsPluginPanelTab && Tab == ExplorerTab.Sessions;
+    public bool IsFilesTabRealized => _isActive && IsFilesTab;
+    public bool IsGitTabRealized => _isActive && IsGitTab;
+    public bool IsTunnelsTabRealized => _isActive && IsTunnelsTab;
+    public bool IsSessionsTabRealized => _isActive && IsSessionsTab;
     public bool HasChanges => ChangeCount > 0;
     /// <summary>Shown above Files and Git tabs when the right panel is following a non-default git worktree.</summary>
     public bool HasWorkspaceBanner => !string.IsNullOrEmpty(WorkspaceBranch) && (IsFilesTab || IsGitTab);
@@ -443,6 +447,10 @@ public sealed partial class ExplorerPanelViewModel : ObservableObject, IDisposab
         OnPropertyChanged(nameof(IsGitTab));
         OnPropertyChanged(nameof(IsTunnelsTab));
         OnPropertyChanged(nameof(IsSessionsTab));
+        OnPropertyChanged(nameof(IsFilesTabRealized));
+        OnPropertyChanged(nameof(IsGitTabRealized));
+        OnPropertyChanged(nameof(IsTunnelsTabRealized));
+        OnPropertyChanged(nameof(IsSessionsTabRealized));
         OnPropertyChanged(nameof(HasWorkspaceBanner));
         OnPropertyChanged(nameof(TabKey));
         Sessions.IsActive = _isActive && IsSessionsTab;
@@ -568,6 +576,16 @@ public sealed partial class ExplorerPanelViewModel : ObservableObject, IDisposab
 
     private void OnProjectServiceChanged(object? sender, ProjectChangedEventArgs e)
     {
+        if (e.Kind == ProjectChangeKind.Projects && e.PreviousPath is not null)
+        {
+            var previousPath = e.PreviousPath;
+            var nextPath = e.Project?.Path;
+            _ui.Post(() =>
+            {
+                InvalidateLocalPathCache(previousPath);
+                if (nextPath is not null) InvalidateLocalPathCache(nextPath);
+            });
+        }
         if (e.Kind is ProjectChangeKind.Device or ProjectChangeKind.CurrentProject)
         {
             var nextDeviceKey = DeviceKeys.Normalize(_projectService?.ActiveDeviceKey);
@@ -577,6 +595,25 @@ public sealed partial class ExplorerPanelViewModel : ObservableObject, IDisposab
                 _ui.Post(() => RefreshPluginPanels(forceNotify: false));
             }
         }
+    }
+
+    /// <summary>Evicts cached file-tree, git and real-path entries for a directory (e.g. after relocating a project).</summary>
+    public void InvalidateLocalPathCache(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        string normalized;
+        try { normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)); }
+        catch { normalized = path.TrimEnd('/', '\\'); }
+
+        if (_fileTreeCache.Remove(normalized, out var treeNode))
+        {
+            _fileTreeCacheOrder.Remove(treeNode);
+        }
+        if (_gitCache.Remove(normalized, out var gitNode))
+        {
+            _gitCacheOrder.Remove(gitNode);
+        }
+        _realPathCache.TryRemove(normalized, out _);
     }
 
     private void OnPluginPanelsChanged(object? sender, EventArgs e) => _ui.Post(() => RefreshPluginPanels(forceNotify: true));
@@ -705,6 +742,10 @@ public sealed partial class ExplorerPanelViewModel : ObservableObject, IDisposab
             _isActive = value;
             Sessions.IsActive = value && IsSessionsTab;
             Subagent.IsActive = value && IsSubagentTab;
+            OnPropertyChanged(nameof(IsFilesTabRealized));
+            OnPropertyChanged(nameof(IsGitTabRealized));
+            OnPropertyChanged(nameof(IsTunnelsTabRealized));
+            OnPropertyChanged(nameof(IsSessionsTabRealized));
             OnPropertyChanged(nameof(MountedSubagent));
             if (value) _ = ResumeAsync();
             else Pause();
@@ -1336,6 +1377,7 @@ public sealed partial class ExplorerPanelViewModel : ObservableObject, IDisposab
         StopWatching(synchronous: true);
         Subagent.PropertyChanged -= OnSubagentPropertyChanged;
         Subagent.Dispose();
+        Sessions.Dispose();
         // It listens to the projects and the tunnels, which live longer than the panel.
         Tunnels.Dispose();
     }

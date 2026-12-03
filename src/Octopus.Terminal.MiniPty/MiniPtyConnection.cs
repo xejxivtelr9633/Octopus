@@ -54,17 +54,20 @@ public sealed class MiniPtyConnection : ITerminalConnection
     /// <inheritdoc />
     public ValueTask ResizeAsync(int columns, int rows, int pixelWidth, int pixelHeight)
     {
-        // Resizing is best effort: it races the child's exit, and on Windows ResizePseudoConsole fails with
-        // ERROR_NO_DATA (0x800700E8) once conhost's pipe is closing. A failed resize must never reach the caller,
-        // which runs inside the UI layout pass.
+        // A resize races the child's exit, and on Windows ResizePseudoConsole fails with ERROR_NO_DATA (0x800700E8)
+        // once conhost's pipe is closing: that is harmless and not reported. Any other failure of a process that still
+        // runs is returned as a faulted task, never thrown: the caller runs inside the UI layout pass, and it needs to
+        // know the process did not get the size, so that it asks again.
         if (_session.HasExited) return ValueTask.CompletedTask;
         try
         {
             _session.Resize(new PtySize(columns, rows), new PtyPixelSize(Math.Max(0, pixelWidth), Math.Max(0, pixelHeight)));
         }
         catch (ObjectDisposedException) { }
-        catch (System.ComponentModel.Win32Exception) { }
-        catch (IOException) { }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException)
+        {
+            return _session.HasExited ? ValueTask.CompletedTask : ValueTask.FromException(ex);
+        }
         return ValueTask.CompletedTask;
     }
 

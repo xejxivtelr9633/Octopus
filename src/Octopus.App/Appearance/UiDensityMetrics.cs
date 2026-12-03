@@ -266,7 +266,7 @@ public sealed record UiDensityMetrics
         SettingsSurfacePreviewHeight = 82,
 
         AgentGuiHeaderHeight = 28,
-        AgentGuiStreamMargin = new Thickness(14, 8, 14, 10),
+        AgentGuiStreamMargin = new Thickness(12, 8, 12, 10),
         AgentGuiTurnSpacing = 5,
         AgentGuiComposerMargin = new Thickness(12, 4, 12, 8),
         AgentGuiComposerPadding = new Thickness(8, 6, 8, 5),
@@ -420,7 +420,7 @@ public sealed record UiDensityMetrics
         SettingsSurfacePreviewHeight = 104,
 
         AgentGuiHeaderHeight = 34,
-        AgentGuiStreamMargin = new Thickness(20, 12, 20, 16),
+        AgentGuiStreamMargin = new Thickness(18, 12, 18, 16),
         AgentGuiTurnSpacing = 8,
         AgentGuiComposerMargin = new Thickness(18, 6, 18, 12),
         AgentGuiComposerPadding = new Thickness(10, 8, 10, 7),

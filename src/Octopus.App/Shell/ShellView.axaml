@@ -19,12 +19,13 @@
              xmlns:cowork="using:Octopus.App.CoWorkPrompt"
              xmlns:onboarding="using:Octopus.App.Onboarding"
              xmlns:updates="using:Octopus.App.Updates"
+             xmlns:common="using:Octopus.App.Common"
              xmlns:vm="using:Octopus.App.Shell"
              x:Class="Octopus.App.Shell.ShellView"
              x:DataType="vm:ShellViewModel">
     <Grid x:Name="Root" Background="{DynamicResource OctopusThemeWindowBackground}">
         <appearance:ThemeAmbientGridOverlay />
-        <Grid x:Name="ShellFrame" RowDefinitions="*,Auto">
+        <Grid x:Name="ShellFrame" RowDefinitions="*,Auto,Auto">
         <Grid x:Name="Main" Grid.Row="0">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="0" />
@@ -131,11 +132,20 @@
                     <Panel Grid.Column="1" IsVisible="{Binding ShowPluginSidebarLayout}">
                         <ContentControl x:Name="PluginSidebarLayoutHost" />
                     </Panel>
+                    <!-- Built on first use (DeferredContent): most sessions never open the bots or the marketplace. -->
                     <Panel Grid.Column="1" IsVisible="{Binding ShowBotSidebar}">
-                        <bots:BotPanelView x:Name="BotPanel" DataContext="{Binding BotPanel}" />
+                        <common:DeferredContent IsRealized="{Binding ShowBotSidebar}">
+                            <DataTemplate x:DataType="vm:ShellViewModel">
+                                <bots:BotPanelView x:Name="BotPanel" DataContext="{Binding BotPanel}" />
+                            </DataTemplate>
+                        </common:DeferredContent>
                     </Panel>
                     <Panel Grid.Column="1" IsVisible="{Binding IsPluginMarketplaceMode}">
-                        <marketplace:PluginMarketplaceSidebarView DataContext="{Binding PluginMarketplace}" />
+                        <common:DeferredContent IsRealized="{Binding IsPluginMarketplaceMode}">
+                            <DataTemplate x:DataType="vm:ShellViewModel">
+                                <marketplace:PluginMarketplaceSidebarView DataContext="{Binding PluginMarketplace}" />
+                            </DataTemplate>
+                        </common:DeferredContent>
                     </Panel>
                 </Grid>
             </Grid>
@@ -149,7 +159,7 @@
                           DragCompleted="OnSplitterDragCompleted" />
 
             <!-- The workspace reaches the window's top edge: its tab strips are the top row. -->
-            <Grid Grid.Column="2" x:Name="WorkspaceArea" ClipToBounds="False" RowDefinitions="*,Auto">
+            <Grid Grid.Column="2" x:Name="WorkspaceArea" ClipToBounds="False">
                 <Border x:Name="WorkspaceIsland"
                         Classes="chrome-island"
                         Margin="{DynamicResource OctopusThemeWorkspaceIslandMargin}"
@@ -162,11 +172,19 @@
                             <workspace:WorkspaceView x:Name="WorkspaceHost" DataContext="{Binding Workspace}" />
                         </Panel>
                         <Panel IsVisible="{Binding IsPluginMarketplaceMode}">
-                            <marketplace:PluginMarketplaceWorkspaceView x:Name="PluginMarketplaceHost" DataContext="{Binding PluginMarketplace}" />
+                            <common:DeferredContent x:Name="PluginMarketplaceHostSlot" IsRealized="{Binding IsPluginMarketplaceMode}">
+                                <DataTemplate x:DataType="vm:ShellViewModel">
+                                    <marketplace:PluginMarketplaceWorkspaceView x:Name="PluginMarketplaceHost" DataContext="{Binding PluginMarketplace}" />
+                                </DataTemplate>
+                            </common:DeferredContent>
                         </Panel>
-                        <!-- First-run setup guide: over the workspace only, so the sidebar stays usable. -->
+                        <!-- First-run setup guide: over the workspace only, so the sidebar stays usable. Built only when it opens. -->
                         <Panel IsVisible="{Binding Onboarding.IsOpen, FallbackValue=False}">
-                            <onboarding:OnboardingView DataContext="{Binding Onboarding}" />
+                            <common:DeferredContent IsRealized="{Binding Onboarding.IsOpen, FallbackValue=False}">
+                                <DataTemplate x:DataType="vm:ShellViewModel">
+                                    <onboarding:OnboardingView DataContext="{Binding Onboarding}" />
+                                </DataTemplate>
+                            </common:DeferredContent>
                         </Panel>
                         <appearance:ThemeGlassRimOverlay CornerRadius="{DynamicResource OctopusThemeIslandRadiusValue}" IntensityScale="0.65" />
                     </Panel>
@@ -239,39 +257,6 @@
                         <lucide:LucideIcon Kind="Play" Size="{DynamicResource OctopusTopIconSize}" />
                     </arc:Button>
                 </StackPanel>
-
-            <!-- Minimal 24px status bar under the workspace column only (the sidebar runs full height): plugin telemetry on the left, mode/panel/settings controls on the right. -->
-            <Border x:Name="StatusBar" Grid.Row="1" Height="24"
-                    IsVisible="{Binding ShowStatusBar}"
-                    Background="{DynamicResource OctopusThemeStatusBarBackground}"
-                    BorderBrush="{DynamicResource OctopusThemeStatusBarBorder}"
-                    BorderThickness="{DynamicResource OctopusThemeStatusBarBorderThickness}"
-                    Padding="6,0">
-                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                        <!-- Left-aligned plugin status bar items (e.g. live session TPS & cache hit rate) -->
-                        <plugins:StatusBarPluginStrip x:Name="LeftStatusBarPluginStrip" Alignment="Left" Margin="4,0,0,0" />
-                    </StackPanel>
-
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                        <!-- Right-aligned plugin status bar items -->
-                        <plugins:StatusBarPluginStrip x:Name="RightStatusBarPluginStrip" Alignment="Right" Margin="0,0,4,0" />
-                        <TextBlock Foreground="{DynamicResource OctopusThemeStatusBarMutedForeground}" Classes="hint" FontSize="11" Text="{Binding StatusModeText}"
-                                   IsVisible="{Binding ShowStatusModeText}"
-                                   Margin="0,0,4,0" VerticalAlignment="Center" />
-                        <Button Classes="status-bar-btn"
-                                IsVisible="{Binding ShowStatusSettingsButton}"
-                                Command="{Binding OpenSettingsPageCommand}"
-                                AutomationProperties.Name="{l:AppLangResource Settings}"
-                                arc:Tooltip.Tip="{l:AppLangResource Settings}" arc:Tooltip.Side="Top">
-                            <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                                <lucide:LucideIcon Kind="Settings" Size="11" VerticalAlignment="Center" />
-                                <TextBlock FontSize="11" Text="{l:AppLangResource Settings}" VerticalAlignment="Center" />
-                            </StackPanel>
-                        </Button>
-                    </StackPanel>
-                </Grid>
-            </Border>
             </Grid>
 
             <GridSplitter x:Name="RightSplitter" Grid.Column="3" Width="{DynamicResource OctopusSplitterWidth}" IsVisible="False"
@@ -292,10 +277,18 @@
                         <explorer:ExplorerPanelView x:Name="RightPanel" />
                     </Panel>
                     <Panel IsVisible="{Binding ShowSingleBotRightPanel}">
-                        <bots:BotRightPanelView x:Name="BotRightPanel" DataContext="{Binding BotRightPanel}" />
+                        <common:DeferredContent x:Name="BotRightPanelSlot" IsRealized="{Binding ShowSingleBotRightPanel}">
+                            <DataTemplate x:DataType="vm:ShellViewModel">
+                                <bots:BotRightPanelView x:Name="BotRightPanel" DataContext="{Binding BotRightPanel}" />
+                            </DataTemplate>
+                        </common:DeferredContent>
                     </Panel>
                     <Panel IsVisible="{Binding ShowGroupRightPanel}">
-                        <botGroups:BotGroupRightPanelView x:Name="BotGroupRightPanel" DataContext="{Binding ActiveGroupRightPanel}" />
+                        <common:DeferredContent x:Name="BotGroupRightPanelSlot" IsRealized="{Binding ShowGroupRightPanel}">
+                            <DataTemplate x:DataType="vm:ShellViewModel">
+                                <botGroups:BotGroupRightPanelView x:Name="BotGroupRightPanel" DataContext="{Binding ActiveGroupRightPanel}" />
+                            </DataTemplate>
+                        </common:DeferredContent>
                     </Panel>
                 </Grid>
                 <appearance:ThemeGlassRimOverlay CornerRadius="{DynamicResource OctopusThemeIslandRadiusValue}" IntensityScale="0.8" />
@@ -343,6 +336,39 @@
             </Grid>
         </Border>
 
+        <!-- Optional full-width 24px status bar (hidden by default; spans full window width when enabled so sidebar and workspace stay flush). -->
+        <Border x:Name="StatusBar" Grid.Row="2" Height="24"
+                IsVisible="{Binding ShowStatusBar}"
+                Background="{DynamicResource OctopusThemeStatusBarBackground}"
+                BorderBrush="{DynamicResource OctopusThemeStatusBarBorder}"
+                BorderThickness="{DynamicResource OctopusThemeStatusBarBorderThickness}"
+                Padding="8,0">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <!-- Left-aligned plugin status bar items (e.g. live session TPS & cache hit rate) -->
+                    <plugins:StatusBarPluginStrip x:Name="LeftStatusBarPluginStrip" Alignment="Left" Margin="2,0,0,0" />
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                    <!-- Right-aligned plugin status bar items -->
+                    <plugins:StatusBarPluginStrip x:Name="RightStatusBarPluginStrip" Alignment="Right" Margin="0,0,4,0" />
+                    <TextBlock Foreground="{DynamicResource OctopusThemeStatusBarMutedForeground}" Classes="hint" FontSize="11" Text="{Binding StatusModeText}"
+                               IsVisible="{Binding ShowStatusModeText}"
+                               Margin="0,0,4,0" VerticalAlignment="Center" />
+                    <Button Classes="status-bar-btn"
+                            IsVisible="{Binding ShowStatusSettingsButton}"
+                            Command="{Binding OpenSettingsPageCommand}"
+                            AutomationProperties.Name="{l:AppLangResource Settings}"
+                            arc:Tooltip.Tip="{l:AppLangResource Settings}" arc:Tooltip.Side="Top">
+                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                            <lucide:LucideIcon Kind="Settings" Size="11" VerticalAlignment="Center" />
+                            <TextBlock FontSize="11" Text="{l:AppLangResource Settings}" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
+
         </Grid>
 
         <!-- Top right corner, always: the right panel switch and caption buttons (the account entry lives in the sidebar's top-left). -->
@@ -358,32 +384,49 @@
             <chrome:CaptionButtonsView IsVisible="{Binding ShowsCaptionButtons}" Margin="6,0,0,0" />
         </StackPanel>
 
+        <!-- The popover menus are built the first time they open (ShellView.axaml.cs realizes them before ShowAt). -->
         <arc:Popover x:Name="LauncherPopover" Placement="Bottom" Alignment="Start">
-            <launcher:LauncherMenu x:Name="LauncherMenuView" DataContext="{Binding Launcher}" />
+            <common:DeferredContent x:Name="LauncherMenuSlot" IsRealized="{Binding #LauncherPopover.IsOpen}">
+                <DataTemplate x:DataType="vm:ShellViewModel">
+                    <launcher:LauncherMenu x:Name="LauncherMenuView" DataContext="{Binding Launcher}" />
+                </DataTemplate>
+            </common:DeferredContent>
         </arc:Popover>
 
         <arc:Popover x:Name="RunConfigsPopover" Placement="Bottom" Alignment="End">
-            <runconfigs:RunConfigsView x:Name="RunConfigsPopoverView" DataContext="{Binding RunConfigs}" />
+            <common:DeferredContent x:Name="RunConfigsSlot" IsRealized="{Binding #RunConfigsPopover.IsOpen}">
+                <DataTemplate x:DataType="vm:ShellViewModel">
+                    <runconfigs:RunConfigsView x:Name="RunConfigsPopoverView" DataContext="{Binding RunConfigs}" />
+                </DataTemplate>
+            </common:DeferredContent>
         </arc:Popover>
 
         <!-- One merged identity menu: who (account + relay), where (device list), then account actions. Opened from the rail's
              device badge, the panel's device pill, or the top-left capsule when the activity bar is hidden. -->
         <arc:Popover x:Name="DevicePopover" Placement="Right" Alignment="Start">
-            <StackPanel Width="300" Spacing="8">
-                <account:AccountMenuHeaderView x:Name="AccountMenuHeader" DataContext="{Binding Account}" />
-                <Border Height="1" Background="{arc:ArcDesignTokenResource BorderSubtle}" />
-                <sidebar:DeviceSwitcherView x:Name="DeviceSwitcherMenuView" DataContext="{Binding DeviceSwitcher}" />
-                <StackPanel Spacing="8" IsVisible="{Binding Account.IsSignedIn}">
-                    <Border Height="1" Background="{arc:ArcDesignTokenResource BorderSubtle}" />
-                    <account:AccountMenuActionsView x:Name="AccountMenuActions" DataContext="{Binding Account}" />
-                </StackPanel>
-            </StackPanel>
+            <common:DeferredContent x:Name="DeviceMenuSlot" IsRealized="{Binding #DevicePopover.IsOpen}">
+                <DataTemplate x:DataType="vm:ShellViewModel">
+                    <StackPanel Width="332" Spacing="8">
+                        <account:AccountMenuHeaderView x:Name="AccountMenuHeader" DataContext="{Binding Account}" />
+                        <Border Height="1" Background="{arc:ArcDesignTokenResource BorderSubtle}" />
+                        <sidebar:DeviceSwitcherView x:Name="DeviceSwitcherMenuView" DataContext="{Binding DeviceSwitcher}" />
+                        <StackPanel Spacing="8" IsVisible="{Binding Account.IsSignedIn}">
+                            <Border Height="1" Background="{arc:ArcDesignTokenResource BorderSubtle}" />
+                            <account:AccountMenuActionsView x:Name="AccountMenuActions" DataContext="{Binding Account}" />
+                        </StackPanel>
+                    </StackPanel>
+                </DataTemplate>
+            </common:DeferredContent>
         </arc:Popover>
 
-        <!-- Centered account sign-in dialog (Scheme B). -->
-        <account:AccountSignInOverlay x:Name="AccountSignInModal"
-                                      DataContext="{Binding Account}"
-                                      IsVisible="{Binding IsSignInDialogOpen}" />
+        <!-- Centered account sign-in dialog (Scheme B), built the first time it opens. -->
+        <common:DeferredContent IsRealized="{Binding Account.IsSignInDialogOpen}">
+            <DataTemplate x:DataType="vm:ShellViewModel">
+                <account:AccountSignInOverlay x:Name="AccountSignInModal"
+                                              DataContext="{Binding Account}"
+                                              IsVisible="{Binding IsSignInDialogOpen}" />
+            </DataTemplate>
+        </common:DeferredContent>
 
         <!-- Non-intrusive GitHub Star floating pill at the bottom right (Scheme C); yields to UpdateCard and Settings. -->
         <star:StarPromptView x:Name="StarPrompt" DataContext="{Binding StarPrompt}"
@@ -397,13 +440,16 @@
         <Grid x:Name="Overlay" />
 
         <!-- Global Quick Jump / Command Palette overlay (⌘P / ⌘⇧P). -->
-        <Panel IsVisible="{Binding QuickJump.IsOpen}">
-            <vm:QuickJumpOverlay x:Name="QuickJumpModal"
-                                 DataContext="{Binding QuickJump}" />
-        </Panel>
+        <vm:QuickJumpOverlay x:Name="QuickJumpModal"
+                             DataContext="{Binding QuickJump}"
+                             IsVisible="{Binding IsOpen}" />
 
-        <!-- A new version: found, downloading, ready (design/10-自动更新.md §10). Over the settings page too. -->
-        <updates:UpdateCardView x:Name="UpdateCard" DataContext="{Binding UpdateCard}"
-                                HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,24,24" />
+        <!-- A new version: found, downloading, ready (design/10-自动更新.md §10). Over the settings page too; built on first offer. -->
+        <common:DeferredContent IsRealized="{Binding UpdateCard.IsOpen}"
+                                HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,24,24">
+            <DataTemplate x:DataType="vm:ShellViewModel">
+                <updates:UpdateCardView x:Name="UpdateCard" DataContext="{Binding UpdateCard}" />
+            </DataTemplate>
+        </common:DeferredContent>
     </Grid>
 </UserControl>

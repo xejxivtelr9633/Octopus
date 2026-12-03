@@ -17,7 +17,8 @@ public sealed record BotGroupDialogResult(
     string Name,
     IReadOnlyList<string> BotIds,
     BotGroupReplyMode ReplyMode,
-    int MaxHops);
+    int MaxHops,
+    string? WorkingDirectory);
 
 /// <summary>Selectable bot row inside <see cref="BotGroupDialogViewModel"/>.</summary>
 public sealed partial class BotGroupMemberOptionViewModel : ObservableObject
@@ -103,6 +104,7 @@ public sealed partial class BotGroupDialogViewModel : ObservableObject
     {
         IsEditing = existingGroup is not null;
         Name = existingGroup?.Name ?? "";
+        WorkingDirectory = existingGroup?.WorkingDirectory ?? "";
         options ??= new(availableBots.Select(b => new BotGroupBotOption(b, "本机")).ToArray(), existingGroup);
 
         var preselected = existingGroup is not null
@@ -168,6 +170,7 @@ public sealed partial class BotGroupDialogViewModel : ObservableObject
     public event EventHandler? ValidationChanged;
 
     [ObservableProperty] public partial string Name { get; set; } = "";
+    [ObservableProperty] public partial string WorkingDirectory { get; set; } = "";
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowDefaultBotPicker))]
@@ -181,6 +184,9 @@ public sealed partial class BotGroupDialogViewModel : ObservableObject
     [ObservableProperty] public partial bool HasValidationError { get; private set; }
 
     public bool ShowDefaultBotPicker => string.Equals(SelectedReplyModeKind, "bot", StringComparison.Ordinal) && DefaultBotOptions.Count > 0;
+
+    [RelayCommand]
+    private void ClearWorkingDirectory() => WorkingDirectory = "";
 
     partial void OnSelectedReplyModeKindChanged(string value)
     {
@@ -222,7 +228,8 @@ public sealed partial class BotGroupDialogViewModel : ObservableObject
             ? Math.Clamp(parsed, 1, 30)
             : BotGroupDefinition.DefaultMaxHops;
 
-        return new BotGroupDialogResult(trimmedName, selectedIds, mode, maxHops);
+        return new BotGroupDialogResult(trimmedName, selectedIds, mode, maxHops,
+            string.IsNullOrWhiteSpace(WorkingDirectory) ? null : WorkingDirectory.Trim());
     }
 
     private void OnMemberSelectionChanged()

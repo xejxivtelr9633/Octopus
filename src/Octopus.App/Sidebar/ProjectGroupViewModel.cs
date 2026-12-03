@@ -57,6 +57,7 @@ public sealed partial class ProjectGroupViewModel : ObservableObject
         Name = group.Name;
         Color = group.Color;
         MergeWorkspaces = group.MergeWorkspaces;
+        IsRemoteHost = group.RemoteHost is not null;
         IsExpanded = isExpanded;
         Chips = chips;
         var tint = Avalonia.Media.Color.TryParse(group.Color, out var color) ? color : Colors.Gray;
@@ -82,6 +83,8 @@ public sealed partial class ProjectGroupViewModel : ObservableObject
     public string? Color { get; }
     /// <summary>True when agents launched in this group receive the group's other local project folders as additional directories.</summary>
     public bool MergeWorkspaces { get; }
+    /// <summary>True when this group belongs to a paired remote Octopus host (group rail order is host-authoritative).</summary>
+    public bool IsRemoteHost { get; }
     /// <summary>Open on the rail. Changed in place when another group opens, so the view can animate the change.</summary>
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsCollapsed), nameof(HasCurrent), nameof(FolderOpacity), nameof(Tip), nameof(AccessibleName), nameof(AccessibleHelpText))]

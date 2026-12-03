@@ -270,7 +270,7 @@
         <Grid x:Name="BotSettingsPage" Grid.Row="2" IsVisible="{Binding IsHomeSettings}" RowDefinitions="Auto,*">
             <!-- Back header -->
             <Border BorderThickness="0,0,0,1" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" Padding="6,6,10,8">
-                <Button Classes="row" Padding="6,4" HorizontalAlignment="Left" Command="{Binding CloseSettingsCommand}">
+                <Button x:Name="SettingsBackButton" Classes="row" Padding="6,4" HorizontalAlignment="Left" Command="{Binding CloseSettingsCommand}">
                     <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                         <lucide:LucideIcon Kind="ChevronLeft" Size="15" Foreground="{arc:ArcDesignTokenResource TextSecondary}" VerticalAlignment="Center" />
                         <TextBlock Classes="body" Foreground="{arc:ArcDesignTokenResource TextSecondary}" Text="{Binding BotName}" VerticalAlignment="Center" />
@@ -342,6 +342,35 @@
                                                              EnableSearch="True" Alignment="End"
                                                              ItemsSource="{Binding PermissionOptions}"
                                                              IsEnabled="{Binding CanChangeExtendedSettings}" SelectedValue="{Binding SelectedPermissionMode, Mode=TwoWay}" />
+                                </Grid>
+                                <Border Classes="bot-settings-sep" />
+                                <Grid IsVisible="{Binding IsLocal}" ColumnDefinitions="Auto,Auto,*" ColumnSpacing="10" Margin="12,6">
+                                    <lucide:LucideIcon Kind="Tags" Size="15" Foreground="{arc:ArcDesignTokenResource TextSecondary}" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Classes="body" Text="{l:AppLangResource BotSettingsGroupLabel}" VerticalAlignment="Center" />
+                                    <common:SearchableSelect x:Name="BotGroupSelect" Grid.Column="2" HorizontalAlignment="Stretch" MinWidth="104"
+                                                             EnableSearch="True" Alignment="End"
+                                                             ItemsSource="{Binding BotGroupOptions}"
+                                                             SelectedValue="{Binding SelectedBotGroup, Mode=TwoWay}" />
+                                </Grid>
+                                <Border Classes="bot-settings-sep" />
+                                <Grid IsVisible="{Binding IsLocal}" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10" Margin="12,7">
+                                    <lucide:LucideIcon Kind="FolderOpen" Size="15" Foreground="{arc:ArcDesignTokenResource TextSecondary}" VerticalAlignment="Top" Margin="0,4,0,0" />
+                                    <arc:Input x:Name="BotWorkingDirectoryInput" Grid.Column="1" Size="Small"
+                                               Label="{l:AppLangResource BotSettingsWorkingDirectoryLabel}"
+                                               Placeholder="{l:AppLangResource BotSettingsWorkingDirectoryPlaceholder}"
+                                               Text="{Binding BotWorkingDirectory, Mode=TwoWay, UpdateSourceTrigger=LostFocus}"
+                                               KeyDown="OnSettingsInputKeyDown"
+                                               MaxLength="512" />
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2" VerticalAlignment="Bottom" Margin="0,0,0,6">
+                                        <arc:Button Classes="ex-icon" Variant="Ghost" Command="{Binding ChooseBotWorkingDirectoryCommand}"
+                                                    arc:Tooltip.Tip="{l:AppLangResource BotSettingsWorkingDirectoryChoose}">
+                                            <lucide:LucideIcon Kind="FolderOpen" Size="14" />
+                                        </arc:Button>
+                                        <arc:Button Classes="ex-icon" Variant="Ghost" Command="{Binding ClearBotWorkingDirectoryCommand}"
+                                                    arc:Tooltip.Tip="{l:AppLangResource BotSettingsWorkingDirectoryClear}">
+                                            <lucide:LucideIcon Kind="X" Size="14" />
+                                        </arc:Button>
+                                    </StackPanel>
                                 </Grid>
                                 <Border Classes="bot-settings-sep" />
                                 <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10" Margin="12,9">
@@ -647,6 +676,15 @@
                                                             Command="{Binding CancelOAuthCommand}" />
                                             </Grid>
 
+                                            <!-- One-click jump to the page where the user creates the token / API key -->
+                                            <arc:Button IsVisible="{Binding ShowQuickTokenBar}" Variant="Primary" Size="Small"
+                                                        HorizontalAlignment="Stretch" Command="{Binding OpenTokenPageCommand}">
+                                                <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                    <lucide:LucideIcon Kind="ExternalLink" Size="13" VerticalAlignment="Center" />
+                                                    <TextBlock Text="{l:AppLangResource BotConnectorGetToken}" FontWeight="Medium" VerticalAlignment="Center" />
+                                                </StackPanel>
+                                            </arc:Button>
+
                                             <!-- Collapsed status feedback (e.g. OAuth progress/error from quick sign-in) -->
                                             <Border IsVisible="{Binding ShowCollapsedFeedback}" Padding="8,6"
                                                     CornerRadius="{arc:ArcDesignTokenResource RadiusControl}"
@@ -762,6 +800,14 @@
                                                                    Placeholder="{l:AppLangResource BotConnectorTokenPlaceholder}"
                                                                    Text="{Binding EditBearerToken, Mode=TwoWay}" />
                                                     </StackPanel>
+
+                                                    <arc:Button IsVisible="{Binding HasTokenUrl}" Variant="Secondary" Size="Small"
+                                                                HorizontalAlignment="Left" Command="{Binding OpenTokenPageCommand}">
+                                                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                                            <lucide:LucideIcon Kind="ExternalLink" Size="13" VerticalAlignment="Center" />
+                                                            <TextBlock Text="{l:AppLangResource BotConnectorGetToken}" VerticalAlignment="Center" />
+                                                        </StackPanel>
+                                                    </arc:Button>
 
                                                     <!-- Action buttons -->
                                                     <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">

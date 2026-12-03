@@ -57,11 +57,24 @@ public sealed partial class AgentDefinitionStore(IAppPaths paths, IAgentCatalog 
     public void Save(AgentDefinition definition)
     {
         if (!IsValidId(definition.Id)) throw new ArgumentException($"'{definition.Id}' is not a valid agent id.", nameof(definition));
-        System.IO.Directory.CreateDirectory(Directory);
         // The file of this id may have another name (written by hand): it is the one replaced.
         var path = FileOf(definition.Id) ?? Path.Combine(Directory, definition.Id + ".json");
+        var json = ToJson(definition);
+        // A copy of a built-in agent that changes nothing only freezes the catalog as it is today: every upstream
+        // fix stops reaching the agent. Instead of writing such a file, drop any stale one so the built-in applies.
+        if (catalog.FindBuiltIn(definition.Id) is { } builtIn
+            && string.Equals(json, ToJson(builtIn), StringComparison.Ordinal))
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+                catalog.Reload();
+            }
+            return;
+        }
+        System.IO.Directory.CreateDirectory(Directory);
         var temporary = path + ".tmp";
-        File.WriteAllText(temporary, ToJson(definition), new UTF8Encoding(false));
+        File.WriteAllText(temporary, json, new UTF8Encoding(false));
         File.Move(temporary, path, overwrite: true);
         catalog.Reload();
     }

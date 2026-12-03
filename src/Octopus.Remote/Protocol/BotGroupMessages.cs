@@ -10,6 +10,7 @@ public sealed class BotGroupMessageDto
     public string ReplyModeKind { get; set; } = "mentions";
     public string? ReplyModeBotId { get; set; }
     public int MaxHops { get; set; } = 6;
+    public string? WorkingDirectory { get; set; }
     public bool IsUnread { get; set; }
     public string? LatestAuthorName { get; set; }
     public string? LatestText { get; set; }
@@ -123,6 +124,7 @@ public sealed class BotGroupRoomSnapshotMessage
 public sealed class CreateBotGroupMessage
 {
     public string Name { get; set; } = "";
+    public string? WorkingDirectory { get; set; }
     public List<string> BotIds { get; set; } = [];
     public string? ReplyModeKind { get; set; }
     public string? ReplyModeBotId { get; set; }
@@ -137,6 +139,8 @@ public sealed class UpdateBotGroupMessage
     public string? ReplyModeKind { get; set; }
     public string? ReplyModeBotId { get; set; }
     public int? MaxHops { get; set; }
+    public string? WorkingDirectory { get; set; }
+    public bool UpdateWorkingDirectory { get; set; }
 }
 
 public sealed class BotGroupRefMessage

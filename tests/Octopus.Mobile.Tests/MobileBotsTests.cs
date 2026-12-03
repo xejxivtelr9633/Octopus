@@ -107,6 +107,53 @@ public sealed class MobileBotsTests
     }
 
     [AvaloniaFact]
+    public async Task BotConnectors_AddLuckinWithTokenFromThePhone_AndForgetTheTokenAfterwards()
+    {
+        using var phone = new Phone();
+        var bot = phone.Workspace.Hosts.SelectMany(h => h.Bots).Single(b => b.Id == "bot-xigua");
+        phone.Shell.ShowBot(bot, BotDetailTab.Connectors);
+        var vm = Assert.IsType<BotDetailViewModel>(phone.Top<BotDetailPage>().DataContext);
+
+        vm.OpenAddConnectorCommand.Execute(null);
+        Assert.True(vm.IsAddConnectorOpen);
+        // OAuth-only apps need a sign-in on the computer, so the phone only offers token / key / no-auth ones.
+        var luckin = Octopus.Core.Bots.BotCatalog.ConnectorApps.Where(a => a.AuthMode != "oauth" && !string.IsNullOrWhiteSpace(a.McpUrl))
+            .Select((a, i) => (a.Id, Index: i)).Single(a => a.Id == "luckin").Index;
+        vm.SelectedConnectorAppIndex = luckin;
+        Assert.True(vm.ShowConnectorToken);
+        Assert.False(vm.CanSaveConnector);
+
+        vm.ConnectorToken = "secret-token";
+        Assert.True(vm.CanSaveConnector);
+        await vm.SaveConnectorCommand.ExecuteAsync(null);
+
+        var connector = Assert.Single(bot.Connectors, c => c.AppId == "luckin");
+        Assert.True(connector.HasSecret);
+        Assert.True(connector.Enabled);
+        Assert.False(vm.IsAddConnectorOpen);
+        Assert.Equal("", vm.ConnectorToken);
+    }
+
+    [AvaloniaFact]
+    public async Task BotConnectors_TappingAConnectedRow_ReopensItsTokenSheet()
+    {
+        using var phone = new Phone();
+        var bot = phone.Workspace.Hosts.SelectMany(h => h.Bots).Single(b => b.Id == "bot-xigua");
+        await phone.Workspace.ConfigureBotConnectorAsync(bot, "luckin", null, "t1");
+        phone.Shell.ShowBot(bot, BotDetailTab.Connectors);
+        var vm = Assert.IsType<BotDetailViewModel>(phone.Top<BotDetailPage>().DataContext);
+        var row = Assert.Single(vm.Connectors, c => c.Connector.AppId == "luckin");
+
+        Assert.True(row.CanEdit);
+        row.EditCommand.Execute(null);
+
+        Assert.True(vm.IsAddConnectorOpen);
+        Assert.True(vm.ShowConnectorToken);
+        Assert.Contains("luckin", Octopus.Core.Bots.BotCatalog.ConnectorApps.Select(a => a.Id));
+        Assert.False(vm.CanSaveConnector);
+    }
+
+    [AvaloniaFact]
     public void BotSettings_ScrollsLongModelMenuAndSavesOrClearsTheSelectedModel()
     {
         using var phone = new Phone();
@@ -121,32 +168,25 @@ public sealed class MobileBotsTests
         Assert.True(Phone.Until(() => row.Bounds.Width > 0));
         TapWhenReady(phone, row);
         Assert.True(Phone.Until(() => vm.IsDefaultAgentPickerOpen));
-        var picker = page.FindControl<ComboBox>("DefaultModelOptions")!;
-        Assert.False(picker.IsDropDownOpen);
-        TapWhenReady(phone, picker, touch: true);
-        Assert.True(Phone.Until(() => picker.IsDropDownOpen && picker.ContainerFromIndex(0) is Control { Bounds.Height: > 0 }));
+        var modelButton = page.FindControl<Control>("DefaultModelButton")!;
+        var menu = page.FindControl<Avalonia.Controls.Primitives.Popup>("DefaultModelMenu")!;
+        var picker = page.FindControl<ListBox>("DefaultModelOptions")!;
+        Assert.False(menu.IsOpen);
+        var triggerText = Assert.Single(modelButton.GetVisualDescendants().OfType<TextBlock>());
+        Assert.Equal(vm.DefaultModelNames[vm.SelectedDefaultModelIndex], triggerText.Text);
+        TapWhenReady(phone, modelButton, touch: true);
+        Assert.True(Phone.Until(() => menu.IsOpen && picker.ContainerFromIndex(0) is Control { Bounds.Height: > 0 }),
+            $"Model popup open={menu.IsOpen}, width={menu.Width}, options={picker.ItemCount}, list bounds={picker.Bounds}.");
         var scroller = picker.ContainerFromIndex(0)!.GetVisualAncestors().OfType<ScrollViewer>().First();
         Assert.True(scroller.Extent.Height > scroller.Viewport.Height);
-        Assert.True(scroller.Bounds.Height <= picker.MaxDropDownHeight);
-        var popup = TopLevel.GetTopLevel(scroller)!;
-        var start = scroller.TranslatePoint(new Point(scroller.Bounds.Width / 2, scroller.Bounds.Height * .8), popup)!.Value;
-        using (var finger = popup.TouchBegin(start))
-        {
-            var end = start - new Point(0, scroller.Bounds.Height * .5);
-            popup.TouchMove(finger, start - new Point(0, 16));
-            Phone.Pump();
-            popup.TouchMove(finger, end);
-            Phone.Pump();
-            popup.TouchEnd(finger, end);
-        }
-        Assert.True(Phone.Until(() => scroller.Offset.Y > 0));
-        scroller.ScrollToEnd();
-        var last = models.Length; // Index 0 follows the host default.
-        Assert.True(Phone.Until(() => picker.ContainerFromIndex(last) is Control { Bounds.Height: > 0 }));
-        TapWhenReady(phone, picker.ContainerFromIndex(last)!, touch: true);
-        Assert.True(Phone.Until(() => !picker.IsDropDownOpen && vm.SelectedDefaultModelIndex == last));
-        Assert.Null(bot.DefaultModelId);
+        Assert.True(scroller.Bounds.Height <= menu.MaxHeight);
         var save = page.FindControl<Control>("SaveDefaultAgentButton")!;
+        var last = models.Length; // Index 0 follows the host default.
+        Assert.False(IsVisibleInPicker(last));
+        SwipeTo(last, towardsEnd: true);
+        TapWhenReady(phone, picker.ContainerFromIndex(last)!, touch: true);
+        Assert.True(Phone.Until(() => !menu.IsOpen && vm.SelectedDefaultModelIndex == last));
+        Assert.Null(bot.DefaultModelId);
         TapWhenReady(phone, save);
         Assert.True(Phone.Until(() => bot.DefaultModelId is not null));
         var chosen = bot.DefaultModelId;
@@ -156,15 +196,51 @@ public sealed class MobileBotsTests
         TapWhenReady(phone, row);
         Assert.True(Phone.Until(() => vm.IsDefaultAgentPickerOpen));
         Assert.True(Phone.Until(() => vm.SelectedDefaultModelIndex == last));
-        TapWhenReady(phone, picker, touch: true);
-        Assert.True(Phone.Until(() => picker.IsDropDownOpen));
-        picker.ScrollIntoView(0);
-        Assert.True(Phone.Until(() => picker.ContainerFromIndex(0) is Control { Bounds.Height: > 0 }));
+        TapWhenReady(phone, modelButton, touch: true);
+        Assert.True(Phone.Until(() => menu.IsOpen));
+        Assert.True(phone.Shell.HandleBackRequest());
+        Assert.False(menu.IsOpen);
+        Assert.True(vm.IsDefaultAgentPickerOpen);
+        TapWhenReady(phone, modelButton, touch: true);
+        Assert.True(Phone.Until(() => menu.IsOpen && picker.ContainerFromIndex(last) is Control { Bounds.Height: > 0 }));
+        scroller = picker.ContainerFromIndex(last)!.GetVisualAncestors().OfType<ScrollViewer>().First();
+        SwipeTo(0, towardsEnd: false);
         TapWhenReady(phone, picker.ContainerFromIndex(0)!, touch: true);
         Assert.True(Phone.Until(() => vm.SelectedDefaultModelIndex == 0));
         TapWhenReady(phone, save);
         Assert.True(Phone.Until(() => bot.DefaultModelId is null));
         Assert.Null(vm.ErrorMessage);
+
+        bool IsVisibleInPicker(int index)
+        {
+            if (picker.ContainerFromIndex(index) is not Control { Bounds.Height: > 0 } item) return false;
+            var center = item.TranslatePoint(new Point(item.Bounds.Width / 2, item.Bounds.Height / 2), scroller);
+            return center is { } point && point.Y > 2 && point.Y < scroller.Bounds.Height - 2;
+        }
+
+        void SwipeTo(int index, bool towardsEnd)
+        {
+            var popup = TopLevel.GetTopLevel(scroller)!;
+            var sheetPosition = save.TranslatePoint(default, phone.Window)!.Value;
+            for (var i = 0; i < models.Length && !IsVisibleInPicker(index); i++)
+            {
+                var direction = towardsEnd ? -1 : 1;
+                var start = scroller.TranslatePoint(new Point(scroller.Bounds.Width / 2,
+                    scroller.Bounds.Height * (towardsEnd ? .8 : .2)), popup)!.Value;
+                var end = start + new Point(0, direction * scroller.Bounds.Height * .6);
+                using var finger = popup.TouchBegin(start);
+                popup.TouchMove(finger, start + new Point(0, direction * 16));
+                Phone.Pump();
+                popup.TouchMove(finger, end);
+                Phone.Pump();
+                // Check before release: the parent sheet could spring back after stealing the drag.
+                Assert.Equal(sheetPosition, save.TranslatePoint(default, phone.Window)!.Value);
+                Assert.True(vm.IsDefaultAgentPickerOpen);
+                popup.TouchEnd(finger, end);
+                Phone.Pump();
+            }
+            Assert.True(IsVisibleInPicker(index), $"Touch swipes did not reveal model {index}.");
+        }
     }
 
     [AvaloniaFact]

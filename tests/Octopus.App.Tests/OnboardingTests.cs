@@ -62,7 +62,7 @@ public class OnboardingTests
         public bool FailNextLaunch { get; set; }
         public string? NextPickedPath { get; set; } = ProjectPath;
 
-        public ProjectItem? OpenAgent(string agentId, AgentLaunchOptions? launch = null, string? workspaceId = null, string? workingDirectory = null)
+        public ProjectItem? OpenAgent(string agentId, AgentLaunchOptions? launch = null, string? workspaceId = null, string? workingDirectory = null, string? parentItemId = null)
         {
             if (FailNextLaunch)
             {

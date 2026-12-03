@@ -242,10 +242,9 @@ public sealed class AccountSignInTests
         Dispatcher.UIThread.RunJobs();
 
         var capsule = window.GetVisualDescendants().OfType<Button>().FirstOrDefault(b => b.Name == "AccountCapsuleButton");
-        var modal = window.GetVisualDescendants().OfType<AccountSignInOverlay>().FirstOrDefault(v => v.Name == "AccountSignInModal");
         Assert.NotNull(capsule);
-        Assert.NotNull(modal);
-        Assert.False(modal!.IsVisible);
+        // The dialog is built the first time it opens, not with the window.
+        Assert.Empty(window.GetVisualDescendants().OfType<AccountSignInOverlay>());
 
         var shellView = Assert.IsType<ShellView>(window.Content);
         var shell = Assert.IsType<ShellViewModel>(shellView.DataContext);
@@ -253,7 +252,9 @@ public sealed class AccountSignInTests
         capsule.Command!.Execute(null);
         Dispatcher.UIThread.RunJobs();
         Assert.True(shell.Account.IsSignInDialogOpen);
-        Assert.True(modal.IsVisible);
+        var modal = window.GetVisualDescendants().OfType<AccountSignInOverlay>().FirstOrDefault(v => v.Name == "AccountSignInModal");
+        Assert.NotNull(modal);
+        Assert.True(modal!.IsVisible);
 
         window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
         Dispatcher.UIThread.RunJobs();

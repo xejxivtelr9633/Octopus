@@ -101,6 +101,8 @@ public sealed class TerminalSession : ITerminalEffects, IAsyncDisposable
         public Queue<long> PendingManualTurns { get; } = new();
         public long EvictedManualTurns;
         public volatile bool StopRequested;
+        /// <summary>The grid last handed to the connection without it failing; null when the last attempt failed.</summary>
+        public TerminalSize? AppliedSize;
         public TaskCompletionSource ReadFinished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public void ReleaseLaunch() => Interlocked.Exchange(ref _launch, null)?.Dispose();
@@ -156,7 +158,10 @@ public sealed class TerminalSession : ITerminalEffects, IAsyncDisposable
     public const long MaxScrollbackBytes = 8L * 1024 * 1024;
     private static readonly TimeSpan MinFrameInterval = TimeSpan.FromMilliseconds(16);
     private static readonly TimeSpan MaxRenderHold = TimeSpan.FromMilliseconds(150);
+    private static readonly TimeSpan HistoryIdleRetention = TimeSpan.FromSeconds(60);
+    private const long SearchRefreshIntervalMs = 200;
 
+    private readonly object _timerGate = new();
     private readonly int _scrollbackLines;
     private ColorScheme _initialScheme;
     private TerminalPalette _initialPalette;
@@ -174,11 +179,17 @@ public sealed class TerminalSession : ITerminalEffects, IAsyncDisposable
     private volatile string? _lastLinkId;
     private readonly List<string> _startedLinkIds = [];
     private InputModes _cachedInputModes = InputModes.Defaults;
+    private int _inputModesDirty;
+    private int _uiGateWaiters;
+    private long _lastScrollbarOffset;
+    private long _lastSearchUpdateTick;
+    private int _titlePostPending;
     private volatile bool _visible;
     private int _flushPending;
     private long _lastFlushTick;
     private Timer? _coalesceTimer;
     private Timer? _renderHoldTimer;
+    private Timer? _historyIdleTimer;
     private volatile bool _renderHeld;
     private volatile bool _dirtyDuringHold;
     private volatile bool _dirtyWhileHidden;
@@ -442,6 +453,7 @@ public sealed class TerminalSession : ITerminalEffects, IAsyncDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed || _core is null, this);
+            CancelHistoryIdleReleaseLocked();
             if (_history is null)
             {
                 _history = new TerminalHistoryRing();
@@ -498,7 +510,34 @@ public sealed class TerminalSession : ITerminalEffects, IAsyncDisposable
     {
         public void Dispose()
         {
-            lock (session._gate) session._taps.Remove(tap);
+            lock (session._gate)
+            {
+                session._taps.Remove(tap);
+                if (session._taps.Count == 0 && !session._disposed && session._history is not null)
+                {
+                    session.ScheduleHistoryIdleReleaseLocked();
+                }
+            }
+        }
+    }
+
+    private void ScheduleHistoryIdleReleaseLocked()
+    {
+        _historyIdleTimer ??= new Timer(static s => ((TerminalSession)s!).ReleaseIdleHistory(), this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        _historyIdleTimer.Change(HistoryIdleRetention, Timeout.InfiniteTimeSpan);
+    }
+
+    private void CancelHistoryIdleReleaseLocked() =>
+        _historyIdleTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+
+    private void ReleaseIdleHistory()
+    {
+        lock (_gate)
+        {
+            if (!_disposed && _taps.Count == 0)
+            {
+                _history = null;
+            }
         }
     }
 
@@ -578,22 +617,63 @@ public sealed class TerminalSession : ITerminalEffects, IAsyncDisposable
     /// <summary>Runs <paramref name="action"/> on the core under the lock. Must not be called from effect callbacks.</summary>
     public T Read<T>(Func<TerminalCore, T> action, T fallback = default!)
     {
-        lock (_gate) return _core is null ? fallback : action(_core);
+        Interlocked.Increment(ref _uiGateWaiters);
+        try
+        {
+            lock (_gate) return _core is null ? fallback : action(_core);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _uiGateWaiters);
+        }
     }
 
     /// <summary>Runs <paramref name="action"/> on the core under the lock, then refreshes the screen.</summary>
     public void Use(Action<TerminalCore> action)
     {
-        lock (_gate)
+        Interlocked.Increment(ref _uiGateWaiters);
+        try
         {
-            if (_core is null) return;
-            action(_core);
+            lock (_gate)
+            {
+                if (_core is null) return;
+                action(_core);
+            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _uiGateWaiters);
         }
         RequestFlush();
     }
 
-    /// <summary>The terminal's latest cached input modes without acquiring the lock or calling native interop.</summary>
-    public InputModes CachedInputModes => _cachedInputModes;
+    /// <summary>
+    /// The terminal's latest cached input modes. Refreshes lazily only when PTY output contained an escape sequence
+    /// since the last read/flush, eliminating ~22 native P/Invokes per PTY chunk in <see cref="PumpAsync"/>.
+    /// </summary>
+    public InputModes CachedInputModes
+    {
+        get
+        {
+            if (Volatile.Read(ref _inputModesDirty) == 0) return _cachedInputModes;
+            Interlocked.Increment(ref _uiGateWaiters);
+            try
+            {
+                lock (_gate)
+                {
+                    if (_core is not null && Interlocked.Exchange(ref _inputModesDirty, 0) != 0)
+                    {
+                        _cachedInputModes = _core.ReadInputModes();
+                    }
+                    return _cachedInputModes;
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _uiGateWaiters);
+            }
+        }
+    }
 
     /// <summary>The terminal's current input modes (cursor keys, mouse, bracketed paste ...).</summary>
     public InputModes ReadInputModes() => Read(c => c.ReadInputModes(), InputModes.Defaults);
@@ -957,44 +1037,71 @@ public sealed class TerminalSession : ITerminalEffects, IAsyncDisposable
             if (_core is null) return false;
             if (IsMirror)
             {
-                if (size == _requested) return true;
+                if (size == _requested && !NeedsConnectionResize(_link, size)) return true;
                 _requested = size;
             }
             else
             {
                 if (!ReferenceEquals(owner, _sizeOwner)) return false;
-                if (size == _size) return true;
-                _size = size;
-                _core.Resize(size);
-                _history?.AppendResize(_head, size);
-                foreach (var tap in _taps) tap.OnResize(_head, size);
-                _head++;
+                if (size == _size)
+                {
+                    // The grid is already right; the process may not be (its resize failed, or it started with an older
+                    // size): then it is told again, or it keeps drawing for a screen this one does not have.
+                    if (!NeedsConnectionResize(_link, size)) return true;
+                }
+                else
+                {
+                    _size = size;
+                    _core.Resize(size);
+                    _history?.AppendResize(_head, size);
+                    foreach (var tap in _taps) tap.OnResize(_head, size);
+                    _head++;
+                }
             }
             link = _link;
         }
-        if (link is not null) ResizeConnection(link.Connection, size);
+        if (link is not null) ResizeConnection(link, size);
         RequestFlush();
         return true;
     }
 
+    private static bool NeedsConnectionResize(Link? link, TerminalSize size) =>
+        link is not null && (link.AppliedSize is not { } applied || applied.Columns != size.Columns || applied.Rows != size.Rows);
+
     /// <summary>
     /// Tells the connection the new size without letting a failure escape: this runs inside the UI layout pass, where
     /// a throw aborts layout and rendering of the whole window, and a resize that loses the race with the process's
-    /// exit is harmless.
+    /// exit is harmless. A failure is remembered (<see cref="Link.AppliedSize"/>), so the next resize to the same grid
+    /// tries again instead of leaving the process at a size the terminal no longer has.
     /// </summary>
-    private static void ResizeConnection(ITerminalConnection connection, TerminalSize size)
+    private void ResizeConnection(Link link, TerminalSize size)
     {
+        void Applied(bool ok)
+        {
+            lock (_gate) link.AppliedSize = ok ? size : null;
+        }
         try
         {
-            var pending = connection.ResizeAsync(size.Columns, size.Rows, size.PixelWidth, size.PixelHeight);
-            if (pending.IsCompletedSuccessfully) return;
+            var pending = link.Connection.ResizeAsync(size.Columns, size.Rows, size.PixelWidth, size.PixelHeight);
+            if (pending.IsCompletedSuccessfully)
+            {
+                Applied(true);
+                return;
+            }
             pending.AsTask().ContinueWith(
-                static t => _ = t.Exception,
+                t =>
+                {
+                    _ = t.Exception;
+                    Applied(!t.IsFaulted);
+                },
                 CancellationToken.None,
-                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default);
         }
-        catch (Exception) { }
+        catch (Exception)
+        {
+            Applied(false);
+        }
     }
 
     /// <summary>
@@ -1125,20 +1232,27 @@ public sealed class TerminalSession : ITerminalEffects, IAsyncDisposable
             }
             _disposed = true;
             Interlocked.Increment(ref _lifecycleEpoch);
-            var coalesce = _coalesceTimer;
-            _coalesceTimer = null;
+            Timer? coalesce;
+            lock (_timerGate)
+            {
+                coalesce = _coalesceTimer;
+                _coalesceTimer = null;
+            }
             var hold = _renderHoldTimer;
             _renderHoldTimer = null;
-            disposeTask = DisposeCoreAsync(coalesce, hold);
+            var historyIdle = _historyIdleTimer;
+            _historyIdleTimer = null;
+            disposeTask = DisposeCoreAsync(coalesce, hold, historyIdle);
             _disposeTask = disposeTask;
         }
         return new ValueTask(disposeTask);
     }
 
-    private async Task DisposeCoreAsync(Timer? coalesce, Timer? hold)
+    private async Task DisposeCoreAsync(Timer? coalesce, Timer? hold, Timer? historyIdle)
     {
         coalesce?.Dispose();
         hold?.Dispose();
+        historyIdle?.Dispose();
         await _lifecycleGate.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -1235,6 +1349,9 @@ public sealed class TerminalSession : ITerminalEffects, IAsyncDisposable
                 || (expectedEpoch is { } epoch && Volatile.Read(ref _lifecycleEpoch) != epoch);
             if (!aborted)
             {
+                // The grid may have changed while the launch was planned and the process started (a restart does not
+                // block the UI): the process is sized for the grid as it is now, not as it was when this began.
+                size = IsMirror ? _requested : _size;
                 _spec = spec;
                 _link = link;
                 _lastLinkId = linkId;
@@ -1262,7 +1379,7 @@ public sealed class TerminalSession : ITerminalEffects, IAsyncDisposable
             TaskScheduler.Default);
         link.WriteLoop = Task.Run(() => WriteLoopAsync(link));
         _ = Task.Run(() => PumpAsync(link));
-        ResizeConnection(connection, size);
+        ResizeConnection(link, size);
         return true;
     }
 
@@ -1392,13 +1509,21 @@ public sealed class TerminalSession : ITerminalEffects, IAsyncDisposable
                         {
                             _inlineImageParser.Feed(chunk.Span);
                         }
-                        _cachedInputModes = _core.ReadInputModes();
+                        if (chunk.Span.IndexOf((byte)0x1B) >= 0)
+                        {
+                            Volatile.Write(ref _inputModesDirty, 1);
+                        }
                         _history?.AppendOutput(_head, chunk.Span);
                         foreach (var tap in _taps) tap.OnOutput(_head, chunk.Span);
                         _head += (ulong)chunk.Length;
                     }
                 }
                 RequestFlush();
+                // Cooperatively yield if the UI thread (Flush/Resize/Input) is waiting on _gate during output floods.
+                if (Volatile.Read(ref _uiGateWaiters) > 0)
+                {
+                    Thread.Yield();
+                }
             }
         }
         catch (OperationCanceledException) { }
@@ -1444,11 +1569,10 @@ public sealed class TerminalSession : ITerminalEffects, IAsyncDisposable
         if (_core is null) return (0, 0);
         try
         {
-            var frame = _core.CaptureFrame(force: true);
-            _dirtyWhileHidden = true;
-            if (frame is null) return (0, 0);
-            var (row, col, _, _, _, _, _) = frame.Cursor;
-            var absRow = frame.Scrollbar.Offset + Math.Max(0, row);
+            // Query cursor directly instead of CaptureFrame(force: true): CaptureFrame throws InvalidOperationException
+            // inside libghostty callbacks (SemanticPrompt/UnknownOsc) and forces an extra full-screen capture for inline images.
+            var (col, row) = _core.Cursor;
+            var absRow = Volatile.Read(ref _lastScrollbarOffset) + Math.Max(0, row);
             return (absRow, Math.Max(0, col));
         }
         catch
@@ -1480,7 +1604,7 @@ public sealed class TerminalSession : ITerminalEffects, IAsyncDisposable
         else
         {
             var delay = Math.Max(1, (long)MinFrameInterval.TotalMilliseconds - elapsedMs);
-            lock (_gate)
+            lock (_timerGate)
             {
                 if (_disposed) return;
                 _coalesceTimer ??= new Timer(static s => ((TerminalSession)s!).OnCoalesceTimer(), this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
@@ -1518,19 +1642,40 @@ public sealed class TerminalSession : ITerminalEffects, IAsyncDisposable
             return;
         }
         FrameSnapshot? frame;
-        lock (_gate)
+        Interlocked.Increment(ref _uiGateWaiters);
+        try
         {
-            Volatile.Write(ref _flushPending, 0);
-            Interlocked.Exchange(ref _lastFlushTick, Environment.TickCount64);
-            if (_core is null) return;
-            _core.ActiveSearch?.Update(); // matches must be current before the frame takes its highlights
-            frame = _core.CaptureFrame(force: _dirtyWhileHidden);
-            _dirtyWhileHidden = false;
-            if (frame is not null && _commandBlocks.HasRunningBlock)
+            lock (_gate)
             {
-                var (row, _, _, _, _, _, _) = frame.Cursor;
-                _commandBlocks.UpdateActiveEndRow(frame.Scrollbar.Offset + Math.Max(0, row));
+                Volatile.Write(ref _flushPending, 0);
+                var now = Environment.TickCount64;
+                Interlocked.Exchange(ref _lastFlushTick, now);
+                if (_core is null) return;
+                if (Interlocked.Exchange(ref _inputModesDirty, 0) != 0)
+                {
+                    _cachedInputModes = _core.ReadInputModes();
+                }
+                if (_core.ActiveSearch is { } activeSearch && now - _lastSearchUpdateTick >= SearchRefreshIntervalMs)
+                {
+                    _lastSearchUpdateTick = now;
+                    activeSearch.Update(); // throttle live search refresh during high-throughput streaming
+                }
+                frame = _core.CaptureFrame(force: _dirtyWhileHidden);
+                _dirtyWhileHidden = false;
+                if (frame is not null)
+                {
+                    Volatile.Write(ref _lastScrollbarOffset, frame.Scrollbar.Offset);
+                    if (_commandBlocks.HasRunningBlock)
+                    {
+                        var (row, _, _, _, _, _, _) = frame.Cursor;
+                        _commandBlocks.UpdateActiveEndRow(frame.Scrollbar.Offset + Math.Max(0, row));
+                    }
+                }
             }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _uiGateWaiters);
         }
         if (frame is not null) FrameReady?.Invoke(frame);
     }
@@ -1578,7 +1723,16 @@ public sealed class TerminalSession : ITerminalEffects, IAsyncDisposable
     {
         if (_title == title) return;
         _title = title;
-        Dispatcher.UIThread.Post(() => TitleChanged?.Invoke(title));
+        // Coalesce rapid OSC 0/2 title bursts (e.g. CLI braille spinners across multiple background terminals)
+        // so at most one UI dispatch is queued in flight per session.
+        if (Interlocked.Exchange(ref _titlePostPending, 1) == 0)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                Volatile.Write(ref _titlePostPending, 0);
+                if (!_disposed) TitleChanged?.Invoke(_title);
+            });
+        }
     }
 
     void ITerminalEffects.Bell() => Dispatcher.UIThread.Post(() => Bell?.Invoke());

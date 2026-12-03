@@ -36,6 +36,11 @@ const BILL_SNAPSHOTS_FILE = 'bill-snapshots.json';
 const MAX_EXPORT_SNAPSHOTS = 50;
 /** Rows per scanJsonLines page: small enough that a reply (~170 bytes a row) stays out of the large-object heap. */
 const SCAN_PAGE_ROWS = 200;
+/**
+ * Rows per scanUsageDb page. Kept large: past the first page the Devin query checks every row against the rows before
+ * its cursor (to drop a reply seen in an earlier scan), so small pages turn one scan quadratic.
+ */
+const DB_PAGE_ROWS = 5000;
 /** How often a scan lists every session file (to notice deleted ones); in between it lists only modified ones. */
 const FULL_LISTING_EVERY = 6 * 60 * 60_000;
 /** Listings ask for files modified since the previous listing minus this, for coarse or skewed file clocks. */
@@ -71,6 +76,8 @@ const dirtyDays = new Set();
 /** Live segment generations as the manifest names them: day → gen; `gen` is the last generation used. */
 let manifest = { gen: 0, segs: new Map() };
 let manifestDirty = false;
+/** False when the store on disk could not be read: nothing is written over it (or removed) this session. */
+let storeWritable = false;
 /** Price entries shared by every row estimated at the same price, so thousands of rows keep a handful of objects. */
 const internedPrices = new Map();
 /** { source, syncedAt?, count, estimatedAt, mixed } of the active historical snapshot. */
@@ -117,14 +124,13 @@ const SOURCES = [
       'message.usage.cache_creation.ephemeral_1h_input_tokens', 'cwd', 'message.id'],
     add(file, [timestamp, requestId, model, input, output, cacheWrite, cacheRead, write1h, cwd, messageId]) {
       // Claude Code 2.1.3x no longer writes requestId: the reply's message id identifies it then (without it, every
-      // content block counted the reply's usage again). Only a small per-file window is needed instead of retaining
-      // every id for 92 days.
+      // content block counted the reply's usage again). A reply's lines are consecutive, so only the last reply id of
+      // the file is kept (the host already drops repeats inside a page); an older per-file window is read once.
       const replyId = requestId || messageId;
       if (replyId) {
-        file.seen ??= new Set();
-        if (file.seen.has(replyId)) return;
-        if (file.seen.size >= 64) file.seen.delete(file.seen.values().next().value);
-        file.seen.add(replyId);
+        if (file.lastReply === replyId || file.seen?.has(replyId)) return;
+        file.lastReply = replyId;
+        delete file.seen;
       }
       // Cache writes cost more for the 1-hour cache than for the 5-minute one; without the split, all are 5-minute.
       const oneHour = Math.min(write1h ?? 0, cacheWrite ?? 0);
@@ -319,7 +325,7 @@ const SOURCES = [
       file.cursor ??= 0;
       let changedAny = false;
       for (;;) {
-        const page = await fs.scanUsageDb(path, { kind: 'devin', afterCursor: file.cursor, sinceMs: cutoff, limit: SCAN_PAGE_ROWS });
+        const page = await fs.scanUsageDb(path, { kind: 'devin', afterCursor: file.cursor, sinceMs: cutoff, limit: DB_PAGE_ROWS });
         const rows = Array.isArray(page?.rows) ? page.rows : [];
         if (rows.length > 0) {
           await ensurePrices(rows.map(r => r[2]));
@@ -355,7 +361,7 @@ const SOURCES = [
       let afterId;
       let changedAny = false;
       for (;;) {
-        const page = await fs.scanUsageDb(path, { kind: 'opencode', afterCursor: file.cursor, afterId, sinceMs: cutoff, limit: SCAN_PAGE_ROWS });
+        const page = await fs.scanUsageDb(path, { kind: 'opencode', afterCursor: file.cursor, afterId, sinceMs: cutoff, limit: DB_PAGE_ROWS });
         const rows = Array.isArray(page?.rows) ? page.rows : [];
         if (rows.length > 0) {
           await ensurePrices(rows.map(r => r[2]));
@@ -631,20 +637,22 @@ function forEachRow(dayList, fn) {
   }
 }
 
-/** Records that a file's scan state changed today: it moves to today's segment, and both segments need saving. */
-function touchFile(path, file) {
-  const today = localDay(Date.now());
-  if (file.seg !== today) {
+/**
+ * Records that a file's scan state changed. It is stored in the segment of `day` (the day the file was last modified,
+ * so today's segment holds only files written today and old sessions are written once); a move dirties both segments.
+ */
+function touchFile(path, file, day) {
+  if (file.seg !== day) {
     if (file.seg) {
       segFiles.get(file.seg)?.delete(path);
       dirtyDays.add(file.seg);
     }
-    file.seg = today;
-    let set = segFiles.get(today);
-    if (!set) segFiles.set(today, set = new Set());
+    file.seg = day;
+    let set = segFiles.get(day);
+    if (!set) segFiles.set(day, set = new Set());
     set.add(path);
   }
-  dirtyDays.add(today);
+  dirtyDays.add(day);
 }
 
 function placeFile(path, file, day) {
@@ -809,15 +817,25 @@ async function ensureLoaded() {
     loadPromise = (async () => {
       const cutoffDay = localDay(Date.now() - MAX_DAYS * DAY);
       let migrated = false;
+      // Set once the store on disk is understood (its manifest read, or rebuilt from its segments, or there is none):
+      // only then may stray files be removed and saves write over it. A store that can't be read is left alone.
+      let storeKnown = false;
       try {
         const manifestPath = dataFile(STORE_DIR, MANIFEST_FILE);
+        let parsed;
         if (manifestPath && await fs.exists(manifestPath)) {
-          const parsed = JSON.parse(await fs.readText(manifestPath));
-          manifest = { gen: num0(parsed?.gen), segs: new Map() };
-          if (parsed?.meta && typeof parsed.meta === 'object') snapshotMeta = parsed.meta;
-          if (typeof parsed?.skipped === 'number' && Number.isFinite(parsed.skipped)) skipped = parsed.skipped;
-          if (typeof parsed?.lastFullListing === 'number') lastFullListing = parsed.lastFullListing;
-          for (const entry of Array.isArray(parsed?.segs) ? parsed.segs : []) {
+          try {
+            parsed = JSON.parse(await fs.readText(manifestPath));
+          } catch {
+            parsed = undefined; // unreadable: rebuilt from the segments below
+          }
+        }
+        if (parsed && typeof parsed === 'object' && Array.isArray(parsed.segs)) {
+          manifest = { gen: num0(parsed.gen), segs: new Map() };
+          if (parsed.meta && typeof parsed.meta === 'object') snapshotMeta = parsed.meta;
+          if (typeof parsed.skipped === 'number' && Number.isFinite(parsed.skipped)) skipped = parsed.skipped;
+          if (typeof parsed.lastFullListing === 'number') lastFullListing = parsed.lastFullListing;
+          for (const entry of parsed.segs) {
             if (!Array.isArray(entry) || typeof entry[0] !== 'string' || typeof entry[1] !== 'number') continue;
             const [day, gen] = entry;
             manifest.segs.set(day, gen);
@@ -832,17 +850,25 @@ async function ensureLoaded() {
               // A segment that can't be read loses only its own day.
             }
           }
+          storeKnown = true;
         } else {
-          const legacyPath = dataFile(LEGACY_SNAPSHOT_FILE);
-          if (legacyPath && await fs.exists(legacyPath)) {
-            const parsed = JSON.parse(await fs.readText(legacyPath));
-            if (parsed && typeof parsed === 'object') await migrateLegacySnapshot(parsed, cutoffDay);
-            migrated = true;
+          const found = await listSegments();
+          if (found.size > 0) {
+            await recoverSegments(found, cutoffDay);
+          } else {
+            const legacyPath = dataFile(LEGACY_SNAPSHOT_FILE);
+            if (legacyPath && await fs.exists(legacyPath)) {
+              const legacy = JSON.parse(await fs.readText(legacyPath));
+              if (legacy && typeof legacy === 'object') await migrateLegacySnapshot(legacy, cutoffDay);
+              migrated = true;
+            }
           }
+          storeKnown = true;
         }
       } catch {
-        // Corrupted or unavailable data file: start from empty state cleanly.
+        // The store could not be read: count in memory this session and leave the files for the next start.
       }
+      storeWritable = storeKnown;
       try {
         const billsPath = dataFile(BILL_SNAPSHOTS_FILE);
         if (billsPath && await fs.exists(billsPath)) {
@@ -855,11 +881,52 @@ async function ensureLoaded() {
       snapshotLoaded = true;
       // The old single file stays as it was (never read again while the manifest exists): a rollback to a version
       // that only knows it resumes from a consistent state instead of counting everything again.
-      if (migrated) await saveSnapshot();
-      await removeStraySegments();
+      if (migrated || manifestDirty) await saveSnapshot();
+      if (storeKnown) await removeStraySegments();
     })();
   }
   await loadPromise;
+}
+
+/** The segment files on disk: day → their generations, newest first. */
+async function listSegments() {
+  const found = new Map();
+  const dir = dataFile(STORE_DIR);
+  if (!dir || !await fs.exists(dir)) return found;
+  const listing = await fs.list(dir);
+  for (const entry of listing?.entries ?? []) {
+    const m = /^(\d{4}-\d{2}-\d{2})\.(\d+)\.json$/.exec(entry.name ?? '');
+    if (!m) continue;
+    const gens = found.get(m[1]) ?? [];
+    gens.push(Number(m[2]));
+    found.set(m[1], gens);
+  }
+  for (const gens of found.values()) gens.sort((a, b) => b - a);
+  return found;
+}
+
+/**
+ * The manifest is missing or unreadable but segments are there: each day's newest generation that reads is taken
+ * (a save writes every changed segment before the manifest, so these belong to the last save), and a new manifest is
+ * written. Generations only grow from the highest one seen, so no later save reuses a file name.
+ */
+async function recoverSegments(found, cutoffDay) {
+  let maxGen = 0;
+  for (const [day, gens] of found) {
+    maxGen = Math.max(maxGen, gens[0]);
+    if (day < cutoffDay) continue;
+    for (const gen of gens) {
+      try {
+        loadSegment(day, await fs.readText(dataFile(STORE_DIR, `${day}.${gen}.json`)));
+        manifest.segs.set(day, gen);
+        break;
+      } catch {
+        // Try the day's next older generation.
+      }
+    }
+  }
+  manifest.gen = maxGen;
+  manifestDirty = true;
 }
 
 /** Deletes segment files the manifest no longer names (an interrupted save, or a superseded generation). */
@@ -913,7 +980,7 @@ function pruneExpiredDays() {
  * (normally only today), not the whole history.
  */
 async function saveSnapshot() {
-  if (!dataFile(STORE_DIR)) return;
+  if (!dataFile(STORE_DIR) || !storeWritable) return;
   return enqueueWrite(async () => {
     pruneExpiredDays();
     if (dirtyDays.size === 0 && !manifestDirty) return;
@@ -1394,7 +1461,8 @@ export function scan({ refreshPrices = false } = {}) {
           // A file being written or removed while we read it: try again on the next scan.
           touched = true;
         }
-        if (touched) touchFile(entry.path, file);
+        // A database's file time can lag its WAL, so its state goes with the day it changed instead.
+        if (touched) touchFile(entry.path, file, localDay(source.kind === 'sqlite' ? listingStarted : Math.min(entry.mtime, listingStarted)));
         progress = { done: progress.done + 1, total: progress.total };
         progressChanged();
         if (Date.now() - lastSave > SCAN_SAVE_EVERY) {

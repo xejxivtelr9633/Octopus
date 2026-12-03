@@ -44,6 +44,7 @@ public sealed class RunConfigurationsStorageTests
                     Id = "p1",
                     Name = "Demo",
                     Path = "/tmp/demo",
+                    PreviousPaths = ["/tmp/demo-before-rename"],
                     RunConfigurations = [config1, config2],
                 },
             ],
@@ -56,6 +57,7 @@ public sealed class RunConfigurationsStorageTests
         Assert.DoesNotContain("SHOULD-BE-STRIPPED", rawJson, StringComparison.Ordinal);
 
         var project = Assert.Single(loaded.Projects);
+        Assert.Equal(["/tmp/demo-before-rename"], project.PreviousPaths);
         Assert.Equal(2, project.RunConfigurations.Count);
 
         var dev = project.RunConfigurations[0];

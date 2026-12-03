@@ -311,6 +311,75 @@ public class RemoteConversationTests
     }
 
     [AvaloniaFact]
+    public async Task A_tool_whose_diff_is_replaced_while_the_turn_streams_shows_the_new_diff_on_the_device()
+    {
+        var fakes = AppHost.Get<FakeAcpSessionFactory>();
+        var replace = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fakes.ConfigureNext = session =>
+        {
+            session.PromptHandler = async (s, _, _, _) =>
+            {
+                s.Emit(new AcpToolCallEvent(new AcpToolCallUpdate
+                {
+                    ToolCallId = "edit-1",
+                    Kind = "edit",
+                    Title = "Edit notes.txt",
+                    Status = "in_progress",
+                    Diffs = [new AcpToolDiff { Path = "notes.txt", OldText = "one", NewText = "two" }],
+                }));
+                s.Emit(new AcpTextDeltaEvent("assistant", "Editing", null));
+                await replace.Task;
+                s.Emit(new AcpTextDeltaEvent("assistant", " still", null));
+                s.Emit(new AcpToolCallEvent(new AcpToolCallUpdate
+                {
+                    ToolCallId = "edit-1",
+                    Status = "completed",
+                    Diffs = [new AcpToolDiff { Path = "notes.txt", OldText = "one", NewText = "three" }],
+                }));
+                await finish.Task;
+                s.Emit(new AcpTextDeltaEvent("assistant", " done", null));
+                return new AcpPromptResult { StopReason = "end_turn" };
+            };
+        };
+        await using var host = new HostSide();
+        using var device = DeviceIdentity.Create();
+        host.Devices.Add(device.PublicKey, Phone);
+        var project = host.Projects.AddProject(Directory.CreateTempSubdirectory("octopus-acp-remote-").FullName);
+        var item = AddGuiAgent(host, project);
+        try
+        {
+            await using var client = await Connect(host, device);
+            var mirror = new Mirror(client, item.Id);
+            mirror.Begin(await Wait(client.AttachConversationAsync(item.Id)));
+            await Until(() => mirror.State == AcpStates.Ready, "the conversation becomes ready on the device");
+            await Wait(client.SendPromptAsync(item.Id, "Edit the notes"));
+
+            static List<string>? DiffOf(Mirror mirror) => mirror.Last(AcpEntryKinds.Assistant)?.Tools?.SingleOrDefault()?.Diff;
+            static bool Shows(List<string>? diff, string added) => diff is not null && diff.Any(line => line.StartsWith('+') && line.EndsWith(added, StringComparison.Ordinal));
+
+            await Until(() => Shows(DiffOf(mirror), "two"), "the first diff reaches the device");
+            // More of the answer arrives while the diff stays: the turn is made again for each update with the same diff.
+            await Pump(250);
+            Assert.True(Shows(DiffOf(mirror), "two"));
+
+            replace.SetResult();
+            await Until(() => Shows(DiffOf(mirror), "three") && !Shows(DiffOf(mirror), "two"), "the replaced diff reaches the device");
+
+            finish.SetResult();
+            await Until(() => mirror.Last(AcpEntryKinds.Assistant) is { IsStreaming: false } && mirror.State == AcpStates.Ready, "the turn ends on the device");
+            Assert.Equal("Editing still done", mirror.Last(AcpEntryKinds.Assistant)!.Text);
+            Assert.True(Shows(DiffOf(mirror), "three"));
+            Assert.False(Shows(DiffOf(mirror), "two"));
+        }
+        finally
+        {
+            fakes.ConfigureNext = null;
+            await host.Tabs.ReleaseAsync(item.Id);
+        }
+    }
+
+    [AvaloniaFact]
     public async Task Cards_answered_on_a_device_close_on_the_computer_and_a_turn_is_stopped_from_it()
     {
         var fakes = AppHost.Get<FakeAcpSessionFactory>();

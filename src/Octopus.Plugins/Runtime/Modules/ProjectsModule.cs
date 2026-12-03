@@ -25,11 +25,21 @@ public sealed class ProjectsModule : IPluginApiModule
             foreach (var plugin in _listListeners.Keys)
             {
                 if (!plugin.Grants.Has("projects")) continue;
-                var all = new JsonArray();
-                foreach (var p in projects.All) all.Add((JsonNode?)Json(p));
-                plugin.Emit("projects.changed", all);
+                plugin.Emit("projects.changed", AllJson());
             }
         };
+    }
+
+    private JsonArray AllJson()
+    {
+        var all = new JsonArray();
+        foreach (var project in _projects.All)
+        {
+            var json = Json(project)!;
+            if (project.Icon is { } icon) json["icon"] = icon;
+            all.Add((JsonNode)json);
+        }
+        return all;
     }
 
     public static JsonObject? Json(PluginProjectInfo? project)
@@ -74,9 +84,24 @@ public sealed class ProjectsModule : IPluginApiModule
         router.Request("projects.all", (call, _) =>
         {
             call.Plugin.Grants.Require("projects");
-            var all = new JsonArray();
-            foreach (var project in _projects.All) all.Add((JsonNode?)Json(project));
-            return Task.FromResult(PluginReply.Of(all));
+            return Task.FromResult(PluginReply.Of(AllJson()));
+        });
+        router.Request("projects.groups", (call, _) =>
+        {
+            call.Plugin.Grants.Require("projects");
+            var groups = new JsonArray();
+            foreach (var group in _projects.Groups)
+            {
+                groups.Add((JsonNode)new JsonObject
+                {
+                    ["id"] = group.Id,
+                    ["name"] = group.Name,
+                    ["color"] = group.Color,
+                    ["mergeWorkspaces"] = group.MergeWorkspaces,
+                    ["projectIds"] = new JsonArray(group.ProjectIds.Select(id => (JsonNode)JsonValue.Create(id)).ToArray()),
+                });
+            }
+            return Task.FromResult(PluginReply.Of(groups));
         });
         router.Request("projects.items", (call, _) =>
         {

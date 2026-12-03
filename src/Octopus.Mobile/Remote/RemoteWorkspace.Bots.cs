@@ -215,6 +215,27 @@ internal sealed partial class RemoteWorkspace
         }
     }
 
+    public async Task ConfigureBotConnectorAsync(RemoteBot bot, string appId, string? variableValue, string? bearerToken, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var client = _connections.ClientOf(bot.Host.Id) ?? await _connections.ConnectAsync(bot.Host.Id).ConfigureAwait(false);
+            if (!client.SupportsBots) throw new IOException("This computer needs an update to support Bots.");
+            var updated = await client.ConfigureBotConnectorAsync(new ConfigureBotConnectorMessage
+            {
+                BotId = bot.Id,
+                AppId = appId,
+                VariableValue = variableValue,
+                BearerToken = bearerToken,
+            }, cancellationToken).ConfigureAwait(false);
+            await UiAsync(() => UpsertBot(bot.Host, updated)).ConfigureAwait(false);
+        }
+        catch (RemoteException e)
+        {
+            throw new IOException(e.Message, e);
+        }
+    }
+
     public async Task ToggleBotConnectorAsync(RemoteBot bot, RemoteBotConnector connector, bool enabled, CancellationToken cancellationToken = default)
     {
         try

@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.IO.Compression;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media.Imaging;
 using Avalonia.VisualTree;
@@ -150,4 +152,95 @@ public sealed class ProjectIconTests : IDisposable
                 && Directory.GetFiles(hostCacheDir, "p1-aaaa1111.png", SearchOption.AllDirectories).Length == 0));
         }
     }
+
+    [AvaloniaFact]
+    public void Icon_cache_rejects_decompression_bombs_from_network_and_legacy_disk_files()
+    {
+        var bombPng = CreateZeroPngBomb(16000, 16000);
+        Assert.InRange(bombPng.Length, 1024, 512 * 1024);
+        var cache = new MobileProjectIconCache(_folder);
+
+        // A hostile host payload is rejected before decoding and is never written to the disk cache.
+        Assert.Null(cache.SaveAndLoad("host-1", "bomb-v1.png", bombPng));
+        var hostDir = Path.Combine(_folder, "project-icons", "host-1");
+        Assert.False(File.Exists(Path.Combine(hostDir, "bomb-v1.png")));
+
+        // A bomb left behind by an older vulnerable build is not a valid disk-cache hit either; it is removed.
+        Directory.CreateDirectory(hostDir);
+        var legacyPath = Path.Combine(hostDir, "legacy-bomb.png");
+        File.WriteAllBytes(legacyPath, bombPng);
+        Assert.Null(cache.TryLoad("host-1", "legacy-bomb.png"));
+        Assert.False(File.Exists(legacyPath));
+
+        // Ordinary small icons still round-trip through the same cache.
+        Assert.NotNull(cache.SaveAndLoad("host-1", "valid-v1.png", RedPng));
+        Assert.NotNull(cache.TryLoad("host-1", "valid-v1.png"));
+    }
+
+    private static byte[] CreateZeroPngBomb(int width, int height)
+    {
+        using var png = new MemoryStream();
+        png.Write([137, 80, 78, 71, 13, 10, 26, 10]);
+
+        var ihdr = new byte[13];
+        BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(0, 4), width);
+        BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(4, 4), height);
+        ihdr[8] = 1; // 1-bit depth
+        ihdr[9] = 0; // grayscale
+        WritePngChunk(png, "IHDR"u8, ihdr);
+
+        byte[] compressed;
+        using (var idatStream = new MemoryStream())
+        {
+            using (var zlib = new ZLibStream(idatStream, CompressionLevel.Fastest, leaveOpen: true))
+            {
+                var rowBytes = 1 + ((width + 7) / 8); // filter byte + packed 1-bit scanline
+                var zeroRow = new byte[rowBytes];
+                for (var y = 0; y < height; y++)
+                {
+                    zlib.Write(zeroRow, 0, zeroRow.Length);
+                }
+            }
+            compressed = idatStream.ToArray();
+        }
+        WritePngChunk(png, "IDAT"u8, compressed);
+        WritePngChunk(png, "IEND"u8, []);
+        return png.ToArray();
+    }
+
+    private static void WritePngChunk(Stream output, ReadOnlySpan<byte> type, ReadOnlySpan<byte> data)
+    {
+        Span<byte> len = stackalloc byte[4];
+        BinaryPrimitives.WriteInt32BigEndian(len, data.Length);
+        output.Write(len);
+        output.Write(type);
+        output.Write(data);
+
+        var crc = ComputeCrc32(type, data);
+        Span<byte> crcBytes = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(crcBytes, crc);
+        output.Write(crcBytes);
+    }
+
+    private static uint ComputeCrc32(ReadOnlySpan<byte> first, ReadOnlySpan<byte> second)
+    {
+        var crc = 0xFFFFFFFFu;
+        crc = UpdateCrc32(crc, first);
+        crc = UpdateCrc32(crc, second);
+        return crc ^ 0xFFFFFFFFu;
+    }
+
+    private static uint UpdateCrc32(uint crc, ReadOnlySpan<byte> bytes)
+    {
+        foreach (var b in bytes)
+        {
+            crc ^= b;
+            for (var bit = 0; bit < 8; bit++)
+            {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
+            }
+        }
+        return crc;
+    }
+
 }

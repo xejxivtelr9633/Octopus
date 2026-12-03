@@ -9,6 +9,9 @@
              x:Class="Octopus.App.AgentGui.AgentTimelineView"
              x:Name="RootControl">
     <UserControl.Styles>
+        <Style Selector="arc|ImageReveal.conversationThumbnail.viewable">
+            <Setter Property="Cursor" Value="Hand" />
+        </Style>
         <Style Selector="Border.diffLine">
             <Setter Property="Padding" Value="6,1" />
         </Style>
@@ -57,6 +60,13 @@
         </Style>
         <Style Selector="Button.workHeader:pointerover > Grid > TextBlock.workCounts">
             <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextSecondary}" />
+        </Style>
+        <Style Selector="Button.workHeader > Grid > lucide|LucideIcon.disclosure-chevron">
+            <Setter Property="Opacity" Value="0.65" />
+        </Style>
+        <Style Selector="Button.workHeader:pointerover > Grid > lucide|LucideIcon.disclosure-chevron">
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextSecondary}" />
+            <Setter Property="Opacity" Value="1" />
         </Style>
 
         <Style Selector="Button.workStep">
@@ -168,20 +178,6 @@
         </Style>
         <Style Selector="StackPanel.userTurn:pointerover > StackPanel.turnActions, StackPanel.userTurn:focus-within > StackPanel.turnActions">
             <Setter Property="Opacity" Value="0.88" />
-        </Style>
-
-        <!-- Smooth rotating chevron -->
-        <Style Selector="lucide|LucideIcon.chevron">
-            <Setter Property="RenderTransform" Value="rotate(0deg)" />
-            <Setter Property="RenderTransformOrigin" Value="50%,50%" />
-            <Setter Property="Transitions">
-                <Transitions>
-                    <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.18" Easing="CubicEaseOut" />
-                </Transitions>
-            </Setter>
-        </Style>
-        <Style Selector="lucide|LucideIcon.chevron.open">
-            <Setter Property="RenderTransform" Value="rotate(90deg)" />
         </Style>
 
         <!-- Permission card smooth resolve exit -->
@@ -681,15 +677,18 @@
                                 </ItemsControl.ItemsPanel>
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate x:DataType="gui:AttachmentChipViewModel">
-                                        <Border Margin="0,0,4,2" Padding="5,1" CornerRadius="5"
-                                                Background="{arc:ArcDesignTokenResource Surface}"
-                                                BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1"
-                                                arc:Tooltip.Tip="{Binding Tooltip}">
-                                            <StackPanel Orientation="Horizontal" Spacing="4">
-                                                <lucide:LucideIcon Kind="{Binding Icon}" Size="11" VerticalAlignment="Center" />
-                                                <TextBlock Classes="hint" Text="{Binding Label}" VerticalAlignment="Center" />
-                                            </StackPanel>
-                                        </Border>
+                                        <Panel>
+                                            <gui:AttachmentThumbnailCard />
+                                            <Border IsVisible="{Binding ShowPlainChip}" Margin="0,0,4,2" Padding="5,1" CornerRadius="5"
+                                                    Background="{arc:ArcDesignTokenResource Surface}"
+                                                    BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1"
+                                                    arc:Tooltip.Tip="{Binding Tooltip}">
+                                                <StackPanel Orientation="Horizontal" Spacing="4">
+                                                    <lucide:LucideIcon Kind="{Binding Icon}" Size="11" VerticalAlignment="Center" />
+                                                    <TextBlock Classes="hint" Text="{Binding Label}" VerticalAlignment="Center" />
+                                                </StackPanel>
+                                            </Border>
+                                        </Panel>
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
@@ -769,10 +768,16 @@
             </Grid>
         </DataTemplate>
 
-        <!-- Inline ACP image generation canvas rendered with TKCode.Arc ImageReveal -->
+        <!-- Inline ACP image as a thumbnail (TKCode.Arc ImageReveal); clicking it opens the full picture in a viewer -->
         <DataTemplate DataType="gui:ImageGenerationItemViewModel">
-            <StackPanel Spacing="4" MaxWidth="420" HorizontalAlignment="Left">
-                <arc:ImageReveal Source="{Binding Source}"
+            <StackPanel Spacing="4" MaxWidth="{x:Static gui:ImageGenerationItemViewModel.ThumbnailMaxWidthDip}" HorizontalAlignment="Left">
+                <arc:ImageReveal Classes="conversationThumbnail"
+                                 Classes.viewable="{Binding CanViewOriginal}"
+                                 Tapped="OnImageThumbnailTapped"
+                                 Width="{Binding DisplayWidth}"
+                                 HorizontalAlignment="Left"
+                                 arc:Tooltip.Tip="{Binding ViewOriginalTip}"
+                                 Source="{Binding Source}"
                                  Status="{Binding RevealStatus}"
                                  Progress="{Binding Progress}"
                                  AspectRatio="{Binding AspectRatio}"
@@ -781,8 +786,7 @@
                                  AllowsRetry="False"
                                  Seed="{Binding Seed}"
                                  Duration="0:0:12"
-                                 Labels="{Binding Labels}"
-                                 MaxWidth="420" />
+                                 Labels="{Binding Labels}" />
                 <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
                     <TextBlock Grid.Column="0"
                                IsVisible="{Binding HasPrompt}"
@@ -815,23 +819,15 @@
                 <Button Classes="workHeader"
                         Command="{Binding ToggleExpandedCommand}"
                         IsHitTestVisible="{Binding CanExpand}">
-                    <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto,Auto" ColumnSpacing="6">
-                        <lucide:LucideIcon Grid.Column="0"
-                                           Classes="chevron"
-                                           Classes.open="{Binding IsExpanded}"
-                                           Kind="ChevronRight"
-                                           Size="11"
-                                           IsVisible="{Binding CanExpand}"
-                                           Foreground="{arc:ArcDesignTokenResource TextMuted}"
-                                           VerticalAlignment="Center" />
-                        <TextBlock Grid.Column="1"
+                    <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto" ColumnSpacing="6">
+                        <TextBlock Grid.Column="0"
                                    Classes="workTitle"
                                    Text="{Binding HeaderTitle}"
                                    FontSize="12.5"
                                    FontWeight="Medium"
                                    Foreground="{arc:ArcDesignTokenResource TextSecondary}"
                                    VerticalAlignment="Center" />
-                        <TextBlock Grid.Column="2"
+                        <TextBlock Grid.Column="1"
                                    Classes="workCounts"
                                    IsVisible="{Binding HasHeaderCounts}"
                                    Text="{Binding HeaderCounts}"
@@ -840,21 +836,21 @@
                                    TextTrimming="CharacterEllipsis"
                                    Foreground="{arc:ArcDesignTokenResource TextMuted}"
                                    VerticalAlignment="Center" />
-                        <TextBlock Grid.Column="3"
+                        <TextBlock Grid.Column="2"
                                    IsVisible="{Binding HasFailures}"
                                    Text="{Binding HeaderFailedText}"
                                    FontSize="12"
                                    FontWeight="Medium"
                                    Foreground="#DC2626"
                                    VerticalAlignment="Center" />
-                        <TextBlock Grid.Column="4"
+                        <TextBlock Grid.Column="3"
                                    IsVisible="{Binding ShowWaitingBadge}"
                                    Text="{l:AppLangResource AgentGuiWorkWaiting}"
                                    FontSize="12"
                                    FontWeight="Medium"
                                    Foreground="{arc:ArcDesignTokenResource Warning}"
                                    VerticalAlignment="Center" />
-                        <TextBlock Grid.Column="5"
+                        <TextBlock Grid.Column="4"
                                    IsVisible="{Binding HasHeaderDuration}"
                                    Text="{Binding HeaderDurationText}"
                                    FontFamily="{arc:ArcDesignTokenResource MonoFontFamily}"
@@ -862,6 +858,14 @@
                                    Foreground="{arc:ArcDesignTokenResource TextMuted}"
                                    Opacity="0.78"
                                    VerticalAlignment="Center" />
+                        <lucide:LucideIcon Grid.Column="5"
+                                           Classes="disclosure-chevron"
+                                           Classes.expanded="{Binding IsExpanded}"
+                                           Kind="ChevronDown"
+                                           Size="11"
+                                           IsVisible="{Binding CanExpand}"
+                                           Foreground="{arc:ArcDesignTokenResource TextMuted}"
+                                           VerticalAlignment="Center" />
                     </Grid>
                 </Button>
 
@@ -872,7 +876,7 @@
                 <Border IsVisible="{Binding IsExpanded}"
                         BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
                         BorderThickness="1.5,0,0,0"
-                        Margin="5,2,0,2"
+                        Margin="1,2,0,2"
                         Padding="12,1,0,1">
                     <ItemsControl ItemsSource="{Binding ExpandedSteps}">
                         <ItemsControl.ItemsPanel>
@@ -1107,40 +1111,35 @@
             <Button Classes="collapsedTurn"
                     Command="{Binding ExpandCommand}"
                     arc:Tooltip.Tip="{x:Static gui:AgentGuiLabels.ExpandTurnTip}">
-                <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto,Auto" ColumnSpacing="8">
-                    <lucide:LucideIcon Grid.Column="0"
-                                       Kind="ChevronRight"
-                                       Size="12"
-                                       Foreground="{arc:ArcDesignTokenResource TextMuted}"
-                                       VerticalAlignment="Center" />
-                    <TextBlock Grid.Column="1"
+                <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto" ColumnSpacing="8">
+                    <TextBlock Grid.Column="0"
                                Text="{Binding TurnNumberLabel}"
                                FontFamily="{arc:ArcDesignTokenResource MonoFontFamily}"
                                FontSize="11"
                                Foreground="{arc:ArcDesignTokenResource TextMuted}"
                                VerticalAlignment="Center" />
-                    <TextBlock Grid.Column="2"
+                    <TextBlock Grid.Column="1"
                                Text="{Binding PromptSnippet}"
                                FontSize="{arc:ArcDesignTokenResource TypeXS}"
                                Foreground="{arc:ArcDesignTokenResource TextSecondary}"
                                MaxLines="1"
                                TextTrimming="CharacterEllipsis"
                                VerticalAlignment="Center" />
-                    <TextBlock Grid.Column="3"
+                    <TextBlock Grid.Column="2"
                                IsVisible="{Binding HasToolCalls}"
                                Text="{Binding ToolCallBadgeText}"
                                FontFamily="{arc:ArcDesignTokenResource MonoFontFamily}"
                                FontSize="11"
                                Foreground="{arc:ArcDesignTokenResource TextMuted}"
                                VerticalAlignment="Center" />
-                    <TextBlock Grid.Column="4"
+                    <TextBlock Grid.Column="3"
                                IsVisible="{Binding HasDuration}"
                                Text="{Binding DurationText}"
                                FontFamily="{arc:ArcDesignTokenResource MonoFontFamily}"
                                FontSize="11"
                                Foreground="{arc:ArcDesignTokenResource TextMuted}"
                                VerticalAlignment="Center" />
-                    <Panel Grid.Column="5" VerticalAlignment="Center">
+                    <Panel Grid.Column="4" VerticalAlignment="Center">
                         <TextBlock IsVisible="{Binding IsSuccessStatus}"
                                    Text="{Binding StatusLabel}"
                                    FontSize="11"
@@ -1158,6 +1157,11 @@
                                    FontSize="11"
                                    Foreground="#DC2626" />
                     </Panel>
+                    <lucide:LucideIcon Grid.Column="5"
+                                       Kind="ChevronDown"
+                                       Size="12"
+                                       Foreground="{arc:ArcDesignTokenResource TextMuted}"
+                                       VerticalAlignment="Center" />
                 </Grid>
             </Button>
         </DataTemplate>
@@ -1247,12 +1251,6 @@
              100+ turn visual-tree memory and close/reopen latency strictly bounded. -->
         <ItemsControl x:Name="TimelineList"
                       ItemsSource="{Binding VisibleItems, ElementName=RootControl}">
-            <ItemsControl.Styles>
-                <Style Selector="StackPanel.timelinePanel > ContentPresenter">
-                    <Setter Property="MaxWidth" Value="{Binding MaxContentWidth, ElementName=RootControl}" />
-                    <Setter Property="HorizontalAlignment" Value="Stretch" />
-                </Style>
-            </ItemsControl.Styles>
             <ItemsControl.ItemsPanel>
                 <ItemsPanelTemplate>
                     <StackPanel Classes="timelinePanel"
@@ -1267,7 +1265,9 @@
                                     HorizontalScrollBarVisibility="Disabled"
                                     BringIntoViewOnFocusChange="False"
                                     Padding="{Binding StreamPadding, ElementName=RootControl}">
-                        <StackPanel Spacing="8">
+                        <StackPanel Spacing="8"
+                                    MaxWidth="{Binding MaxContentWidth, ElementName=RootControl}"
+                                    HorizontalAlignment="Stretch">
                             <Border x:Name="HistoricalTurnsBar"
                                     IsVisible="{Binding ShowHistoricalTurnsBar, ElementName=RootControl}"
                                     MaxWidth="{Binding MaxContentWidth, ElementName=RootControl}"
@@ -1355,6 +1355,36 @@
                 </ControlTemplate>
             </ItemsControl.Template>
         </ItemsControl>
+
+        <!-- Selection bar: shown under a text selection in a message; quote reply / new session with the selection -->
+        <Border x:Name="SelectionBar"
+                IsVisible="False"
+                HorizontalAlignment="Left" VerticalAlignment="Top"
+                Background="{arc:ArcDesignTokenResource Surface}"
+                BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
+                BorderThickness="1"
+                CornerRadius="8"
+                Padding="3"
+                BoxShadow="0 6 18 0 #24000000">
+            <StackPanel Orientation="Horizontal" Spacing="2">
+                <arc:Button x:Name="QuoteSelectionButton"
+                            Variant="Ghost" Size="Small" Focusable="False"
+                            Click="OnQuoteSelectionClick">
+                    <StackPanel Orientation="Horizontal" Spacing="4">
+                        <lucide:LucideIcon Kind="TextQuote" Size="12" VerticalAlignment="Center" />
+                        <TextBlock FontSize="{arc:ArcDesignTokenResource TypeXS}" Text="{l:AppLangResource AgentGuiQuoteReply}" VerticalAlignment="Center" />
+                    </StackPanel>
+                </arc:Button>
+                <arc:Button x:Name="SideQuestSelectionButton"
+                            Variant="Ghost" Size="Small" Focusable="False"
+                            Click="OnSideQuestSelectionClick">
+                    <StackPanel Orientation="Horizontal" Spacing="4">
+                        <lucide:LucideIcon Kind="GitFork" Size="12" VerticalAlignment="Center" />
+                        <TextBlock FontSize="{arc:ArcDesignTokenResource TypeXS}" Text="{l:AppLangResource AgentGuiSideQuest}" VerticalAlignment="Center" />
+                    </StackPanel>
+                </arc:Button>
+            </StackPanel>
+        </Border>
 
         <!-- Smart auto-scroll paused indicator: Jump back to latest -->
         <arc:Button x:Name="JumpToBottomButton"

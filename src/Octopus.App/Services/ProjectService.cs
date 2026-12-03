@@ -134,6 +134,10 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
             Name = string.IsNullOrWhiteSpace(name) ? PathText.NameOf(full) : name.Trim(),
             Color = Palette[_document.Projects.Count % Palette.Length],
         };
+        if (host is null)
+        {
+            ClearPreviousPathClaim(full);
+        }
         _document.Projects.Add(project);
         // Without a current project there is nothing on screen to keep: the new one becomes it either way.
         if (!activate && _document.ActiveProjectId is not null)
@@ -186,6 +190,418 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
         return project;
     }
 
+    public RemoteHostSyncResult SyncRemoteHost(
+        string hostId,
+        IReadOnlyList<RemoteProjectSnapshot> projects,
+        IReadOnlyList<RemoteProjectGroupSnapshot>? groups = null)
+    {
+        if (string.IsNullOrWhiteSpace(hostId))
+        {
+            return new RemoteHostSyncResult(0, 0, 0, new Dictionary<string, Project>(StringComparer.Ordinal));
+        }
+
+        var projectsChanged = false;
+        var groupsChanged = false;
+        var workspacesChanged = false;
+        var currentChanged = false;
+
+        Dictionary<string, string>? remoteToLocalGroupId = null;
+        HashSet<string>? pendingLocalGroupIds = null;
+        if (groups is not null)
+        {
+            var existingGroups = _document.Groups
+                .Where(g => string.Equals(g.RemoteHost, hostId, StringComparison.Ordinal))
+                .ToList();
+            var existingByRemoteGroupId = new Dictionary<string, ProjectGroup>(StringComparer.Ordinal);
+            foreach (var g in existingGroups)
+            {
+                if (!string.IsNullOrWhiteSpace(g.RemoteId))
+                {
+                    existingByRemoteGroupId[g.RemoteId] = g;
+                }
+            }
+
+            remoteToLocalGroupId = new Dictionary<string, string>(StringComparer.Ordinal);
+            var reconciledGroups = new List<ProjectGroup>(groups.Count);
+            foreach (var rg in groups)
+            {
+                if (string.IsNullOrWhiteSpace(rg.RemoteId) || remoteToLocalGroupId.ContainsKey(rg.RemoteId))
+                {
+                    continue;
+                }
+                var name = rg.Name.Trim();
+                var color = string.IsNullOrWhiteSpace(rg.Color) ? null : rg.Color.Trim();
+                if (existingByRemoteGroupId.TryGetValue(rg.RemoteId, out var existing))
+                {
+                    if (!string.Equals(existing.Name, name, StringComparison.Ordinal)
+                        || !string.Equals(existing.Color, color, StringComparison.Ordinal)
+                        || existing.MergeWorkspaces != rg.MergeWorkspaces)
+                    {
+                        existing.Name = name;
+                        existing.Color = color;
+                        existing.MergeWorkspaces = rg.MergeWorkspaces;
+                        groupsChanged = true;
+                    }
+                    reconciledGroups.Add(existing);
+                    remoteToLocalGroupId[rg.RemoteId] = existing.Id;
+                }
+                else
+                {
+                    var created = new ProjectGroup
+                    {
+                        Name = name,
+                        Color = color,
+                        MergeWorkspaces = rg.MergeWorkspaces,
+                        RemoteHost = hostId,
+                        RemoteId = rg.RemoteId,
+                    };
+                    reconciledGroups.Add(created);
+                    remoteToLocalGroupId[rg.RemoteId] = created.Id;
+                    groupsChanged = true;
+                }
+            }
+
+            // Preserve client-created remote groups that have not yet been assigned a host RemoteId (e.g. created while
+            // offline or during a transient failure) rather than silently discarding them on sync.
+            foreach (var pendingGroup in existingGroups)
+            {
+                if (string.IsNullOrWhiteSpace(pendingGroup.RemoteId))
+                {
+                    reconciledGroups.Add(pendingGroup);
+                    (pendingLocalGroupIds ??= new HashSet<string>(StringComparer.Ordinal)).Add(pendingGroup.Id);
+                }
+            }
+
+            var keptGroupSet = new HashSet<ProjectGroup>(reconciledGroups, ReferenceEqualityComparer.Instance);
+            foreach (var oldGroup in existingGroups)
+            {
+                if (!keptGroupSet.Contains(oldGroup))
+                {
+                    groupsChanged = true;
+                    if (_document.ExpandedGroupId == oldGroup.Id)
+                    {
+                        _document.ExpandedGroupId = null;
+                    }
+                }
+            }
+
+            if (!existingGroups.SequenceEqual(reconciledGroups))
+            {
+                groupsChanged = true;
+            }
+
+            if (groupsChanged)
+            {
+                ReplaceScopedEntries(_document.Groups, g => string.Equals(g.RemoteHost, hostId, StringComparison.Ordinal), reconciledGroups);
+            }
+        }
+
+        var existingProjects = _document.Projects
+            .Where(p => string.Equals(p.RemoteHost, hostId, StringComparison.Ordinal))
+            .ToList();
+        var existingByRemoteId = new Dictionary<string, Project>(StringComparer.Ordinal);
+        foreach (var p in existingProjects)
+        {
+            if (!string.IsNullOrWhiteSpace(p.RemoteId))
+            {
+                existingByRemoteId[p.RemoteId] = p;
+            }
+        }
+
+        var reconciledProjects = new List<Project>(projects.Count);
+        var byRemoteId = new Dictionary<string, Project>(StringComparer.Ordinal);
+        var relocatedProjects = new List<(Project Project, string PreviousPath)>();
+        var added = 0;
+        var updated = 0;
+        var removed = 0;
+
+        foreach (var rp in projects)
+        {
+            if (string.IsNullOrWhiteSpace(rp.RemoteId) || byRemoteId.ContainsKey(rp.RemoteId))
+            {
+                continue;
+            }
+            var name = string.IsNullOrWhiteSpace(rp.Name) ? PathText.NameOf(rp.Path) : rp.Name.Trim();
+            var color = string.IsNullOrWhiteSpace(rp.Color) ? null : rp.Color.Trim();
+            var icon = string.IsNullOrWhiteSpace(rp.Icon) ? null : rp.Icon.Trim();
+            string? targetGroupId = null;
+            if (remoteToLocalGroupId is not null
+                && !string.IsNullOrWhiteSpace(rp.RemoteGroupId)
+                && remoteToLocalGroupId.TryGetValue(rp.RemoteGroupId, out var mappedGroupId))
+            {
+                targetGroupId = mappedGroupId;
+            }
+
+            if (existingByRemoteId.TryGetValue(rp.RemoteId, out var existing))
+            {
+                var changed = false;
+                if (!string.Equals(existing.Name, name, StringComparison.Ordinal))
+                {
+                    existing.Name = name;
+                    changed = true;
+                }
+                if (!string.IsNullOrWhiteSpace(rp.Path) && !string.Equals(existing.Path, rp.Path, StringComparison.Ordinal))
+                {
+                    var previousPath = existing.Path;
+                    existing.Path = rp.Path;
+                    relocatedProjects.Add((existing, previousPath));
+                    changed = true;
+                }
+                if (color is not null && !string.Equals(existing.Color, color, StringComparison.Ordinal))
+                {
+                    existing.Color = color;
+                    changed = true;
+                }
+                if (!string.Equals(existing.Icon, icon, StringComparison.Ordinal))
+                {
+                    existing.Icon = icon;
+                    changed = true;
+                }
+                if (string.IsNullOrWhiteSpace(rp.RemoteImage))
+                {
+                    if (existing.Image is not null)
+                    {
+                        existing.Image = null;
+                        changed = true;
+                    }
+                }
+                else if (!string.IsNullOrWhiteSpace(rp.CachedImage) && !string.Equals(existing.Image, rp.CachedImage, StringComparison.Ordinal))
+                {
+                    existing.Image = rp.CachedImage;
+                    changed = true;
+                }
+                if (remoteToLocalGroupId is not null)
+                {
+                    var keepPendingGroup = targetGroupId is null
+                        && existing.GroupId is not null
+                        && pendingLocalGroupIds is not null
+                        && pendingLocalGroupIds.Contains(existing.GroupId);
+                    if (!keepPendingGroup && !string.Equals(existing.GroupId, targetGroupId, StringComparison.Ordinal))
+                    {
+                        existing.GroupId = targetGroupId;
+                        groupsChanged = true;
+                        changed = true;
+                    }
+                }
+                if (SyncProjectWorkspaces(existing, rp.Workspaces))
+                {
+                    workspacesChanged = true;
+                    changed = true;
+                }
+                if (changed)
+                {
+                    updated++;
+                    projectsChanged = true;
+                }
+                reconciledProjects.Add(existing);
+                byRemoteId[rp.RemoteId] = existing;
+            }
+            else
+            {
+                var created = new Project
+                {
+                    Path = rp.Path,
+                    RemoteHost = hostId,
+                    RemoteId = rp.RemoteId,
+                    Name = name,
+                    Color = color ?? Palette[(_document.Projects.Count + added) % Palette.Length],
+                    Icon = icon,
+                    Image = !string.IsNullOrWhiteSpace(rp.RemoteImage) && !string.IsNullOrWhiteSpace(rp.CachedImage)
+                        ? rp.CachedImage
+                        : null,
+                    GroupId = remoteToLocalGroupId is not null ? targetGroupId : null,
+                    Workspaces = rp.Workspaces is { Count: > 0 } ? [.. rp.Workspaces] : [],
+                };
+                reconciledProjects.Add(created);
+                byRemoteId[rp.RemoteId] = created;
+                added++;
+                projectsChanged = true;
+                if (created.GroupId is not null)
+                {
+                    groupsChanged = true;
+                }
+            }
+        }
+
+        var keptProjectSet = new HashSet<Project>(reconciledProjects, ReferenceEqualityComparer.Instance);
+        var removedProjects = new List<Project>();
+        var activeRemoved = false;
+        foreach (var oldProject in existingProjects)
+        {
+            if (keptProjectSet.Contains(oldProject))
+            {
+                continue;
+            }
+            removed++;
+            removedProjects.Add(oldProject);
+            projectsChanged = true;
+            if (oldProject.GroupId is not null)
+            {
+                groupsChanged = true;
+            }
+            foreach (var k in _document.LastProjectByDevice.Where(kv => kv.Value == oldProject.Id).Select(kv => kv.Key).ToList())
+            {
+                _document.LastProjectByDevice.Remove(k);
+            }
+            foreach (var item in oldProject.Items)
+            {
+                _restored.Remove(item.Id);
+            }
+            if (_document.ActiveProjectId == oldProject.Id)
+            {
+                activeRemoved = true;
+            }
+        }
+
+        if (!existingProjects.SequenceEqual(reconciledProjects))
+        {
+            projectsChanged = true;
+            ReplaceScopedEntries(_document.Projects, p => string.Equals(p.RemoteHost, hostId, StringComparison.Ordinal), reconciledProjects);
+        }
+
+        var hostDeviceKey = DeviceKeys.Remote(hostId);
+        if (activeRemoved)
+        {
+            var next = PickProjectForDevice(ActiveDeviceKey);
+            _document.ActiveProjectId = next?.Id;
+            if (next is not null)
+            {
+                _document.LastProjectByDevice[ActiveDeviceKey] = next.Id;
+            }
+            currentChanged = true;
+        }
+        else if (string.Equals(ActiveDeviceKey, hostDeviceKey, StringComparison.Ordinal)
+            && _document.ActiveProjectId is null
+            && reconciledProjects.Count > 0)
+        {
+            var next = PickProjectForDevice(hostDeviceKey);
+            if (next is not null)
+            {
+                _document.ActiveProjectId = next.Id;
+                _document.LastProjectByDevice[hostDeviceKey] = next.Id;
+                currentChanged = true;
+            }
+        }
+
+        if (removedProjects.Count > 0 || relocatedProjects.Count > 0)
+        {
+            // Emit each removed project individually so session/collab cleanup consumers see every gone project even
+            // when no dock controller was ever opened for it, and emit each relocated project with its PreviousPath so
+            // explorer/shell/dock listeners invalidate stale path caches and open tabs.
+            for (var i = 0; i < removedProjects.Count; i++)
+            {
+                var save = i == removedProjects.Count - 1 && relocatedProjects.Count == 0;
+                Raise(ProjectChangeKind.Projects, removedProjects[i], save: save, remoteHost: hostId);
+            }
+            for (var i = 0; i < relocatedProjects.Count; i++)
+            {
+                var (relocatedProject, previousPath) = relocatedProjects[i];
+                var save = i == relocatedProjects.Count - 1;
+                Raise(ProjectChangeKind.Projects, relocatedProject, save: save, remoteHost: hostId, previousPath: previousPath);
+            }
+        }
+        else if (projectsChanged)
+        {
+            Raise(ProjectChangeKind.Projects, remoteHost: hostId);
+        }
+        if (groupsChanged)
+        {
+            Raise(ProjectChangeKind.Groups, save: !projectsChanged, remoteHost: hostId);
+        }
+        if (workspacesChanged)
+        {
+            Raise(ProjectChangeKind.Workspaces, save: !projectsChanged && !groupsChanged, remoteHost: hostId);
+        }
+        if (currentChanged)
+        {
+            Raise(ProjectChangeKind.CurrentProject, Current, save: false, remoteHost: hostId);
+        }
+
+        return new RemoteHostSyncResult(added, updated, removed, byRemoteId);
+    }
+
+    public void SetRemoteProjectImage(string projectId, string? image)
+    {
+        var project = Find(projectId);
+        if (project is null || project.RemoteHost is null)
+        {
+            return;
+        }
+        var normalized = string.IsNullOrWhiteSpace(image) ? null : image.Trim();
+        if (string.Equals(project.Image, normalized, StringComparison.Ordinal))
+        {
+            return;
+        }
+        project.Image = normalized;
+        Raise(ProjectChangeKind.Projects, project, remoteHost: project.RemoteHost);
+    }
+
+    private static void ReplaceScopedEntries<T>(List<T> list, Predicate<T> belongsToScope, List<T> replacement)
+    {
+        var firstIndex = list.FindIndex(belongsToScope);
+        if (firstIndex < 0)
+        {
+            list.AddRange(replacement);
+            return;
+        }
+        list.RemoveAll(belongsToScope);
+        list.InsertRange(Math.Min(firstIndex, list.Count), replacement);
+    }
+
+    private static bool SyncProjectWorkspaces(Project project, IReadOnlyList<ProjectWorkspace>? incoming)
+    {
+        var next = incoming ?? [];
+        if (project.Workspaces.Count == 0 && next.Count == 0)
+        {
+            return false;
+        }
+        var existingById = project.Workspaces.ToDictionary(w => w.Id, StringComparer.Ordinal);
+        var changed = project.Workspaces.Count != next.Count;
+        var merged = new List<ProjectWorkspace>(next.Count);
+        for (var i = 0; i < next.Count; i++)
+        {
+            var src = next[i];
+            if (existingById.TryGetValue(src.Id, out var prev))
+            {
+                if (!changed
+                    && (i >= project.Workspaces.Count
+                        || !ReferenceEquals(project.Workspaces[i], prev)
+                        || !string.Equals(prev.Name, src.Name, StringComparison.Ordinal)
+                        || !string.Equals(prev.Branch, src.Branch, StringComparison.Ordinal)
+                        || !string.Equals(prev.Path, src.Path, StringComparison.Ordinal)
+                        || !TaskLinkEquals(prev.Task, src.Task)))
+                {
+                    changed = true;
+                }
+                prev.Name = src.Name;
+                prev.Branch = src.Branch;
+                prev.Path = src.Path;
+                prev.Task = src.Task;
+                merged.Add(prev);
+            }
+            else
+            {
+                changed = true;
+                merged.Add(src);
+            }
+        }
+        if (!changed)
+        {
+            return false;
+        }
+        project.Workspaces.Clear();
+        project.Workspaces.AddRange(merged);
+        return true;
+    }
+
+    private static bool TaskLinkEquals(WorkspaceTaskLink? a, WorkspaceTaskLink? b) =>
+        ReferenceEquals(a, b)
+        || (a is not null && b is not null
+            && a.Kind == b.Kind
+            && string.Equals(a.Key, b.Key, StringComparison.Ordinal)
+            && string.Equals(a.Title, b.Title, StringComparison.Ordinal)
+            && string.Equals(a.Url, b.Url, StringComparison.Ordinal));
+
     /// <summary>The folder as typed, without a trailing slash (the root stays "/").</summary>
     private static string RemotePath(string path)
     {
@@ -197,7 +613,8 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
     public void RemoveProject(string projectId)
     {
         var project = Find(projectId);
-        if (project is null)
+        // Mirrored remote projects are host-authoritative: only host sync removes them (use Hide locally instead).
+        if (project is null || ProjectLocation.IsOnRemoteHost(project))
         {
             return;
         }
@@ -245,10 +662,101 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
         }
     }
 
+    public int RemoveRemoteHostProjects(string hostId, string? fallbackDeviceKey = null)
+    {
+        if (string.IsNullOrWhiteSpace(hostId))
+        {
+            return 0;
+        }
+
+        var normalizedHostId = hostId.Trim();
+        var deviceKey = DeviceKeys.Remote(normalizedHostId);
+        var toRemove = _document.Projects
+            .Where(p => string.Equals(p.RemoteHost, normalizedHostId, StringComparison.Ordinal))
+            .ToList();
+        var removedIds = toRemove.Select(p => p.Id).ToHashSet(StringComparer.Ordinal);
+        var removedLast = _document.LastProjectByDevice.Remove(deviceKey);
+        foreach (var k in _document.LastProjectByDevice.Where(kv => removedIds.Contains(kv.Value)).Select(kv => kv.Key).ToList())
+        {
+            _document.LastProjectByDevice.Remove(k);
+            removedLast = true;
+        }
+        var removedAppearance = _document.DeviceAppearances.Remove(deviceKey);
+        var wasActiveDevice = string.Equals(ActiveDeviceKey, deviceKey, StringComparison.Ordinal);
+
+        if (toRemove.Count == 0 && !removedLast && !removedAppearance && !wasActiveDevice)
+        {
+            return 0;
+        }
+
+        var wasCurrent = _document.ActiveProjectId is { } activeId && removedIds.Contains(activeId);
+        foreach (var project in toRemove)
+        {
+            _document.Projects.Remove(project);
+            foreach (var item in project.Items)
+            {
+                _restored.Remove(item.Id);
+            }
+            if (secrets?.IsAvailable == true && project.RunConfigurations.Count > 0)
+            {
+                foreach (var config in project.RunConfigurations)
+                {
+                    foreach (var key in config.SecretEnvKeys)
+                    {
+                        _ = secrets.DeleteAsync(RunConfigSecrets.SecretServiceName, RunConfigSecrets.SecretName(project.Id, config.Id, key));
+                    }
+                }
+            }
+        }
+
+        var previousActiveId = _document.ActiveProjectId;
+        if (wasActiveDevice)
+        {
+            var nextDevice = string.IsNullOrWhiteSpace(fallbackDeviceKey)
+                ? DeviceKeys.Local
+                : DeviceKeys.Normalize(fallbackDeviceKey);
+            if (string.Equals(nextDevice, deviceKey, StringComparison.Ordinal))
+            {
+                nextDevice = DeviceKeys.Local;
+            }
+            _document.ActiveDeviceKey = nextDevice;
+            var next = PickProjectForDevice(nextDevice);
+            _document.ActiveProjectId = next?.Id;
+            if (next is not null)
+            {
+                _document.LastProjectByDevice[nextDevice] = next.Id;
+            }
+        }
+        else if (wasCurrent)
+        {
+            var next = PickProjectForDevice(ActiveDeviceKey);
+            _document.ActiveProjectId = next?.Id;
+            if (next is not null)
+            {
+                _document.LastProjectByDevice[ActiveDeviceKey] = next.Id;
+            }
+        }
+
+        if (toRemove.Count > 0)
+        {
+            Raise(ProjectChangeKind.Projects, toRemove[0]);
+        }
+        if (wasActiveDevice || removedAppearance || toRemove.Count == 0)
+        {
+            Raise(ProjectChangeKind.Device, Current, save: toRemove.Count == 0);
+        }
+        if (wasCurrent || !string.Equals(previousActiveId, _document.ActiveProjectId, StringComparison.Ordinal))
+        {
+            Raise(ProjectChangeKind.CurrentProject, Current, save: false);
+        }
+
+        return toRemove.Count;
+    }
+
     public void RenameProject(string projectId, string name)
     {
         var project = Find(projectId);
-        if (project is null || string.IsNullOrWhiteSpace(name) || project.Name == name.Trim())
+        if (project is null || ProjectLocation.IsOnRemoteHost(project) || string.IsNullOrWhiteSpace(name) || project.Name == name.Trim())
         {
             return;
         }
@@ -256,10 +764,435 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
         Raise(ProjectChangeKind.Projects, project);
     }
 
-    public void SetProjectColor(string projectId, string? color)
+    public ProjectRelocateResult RelocateProject(string projectId, string newPath)
     {
         var project = Find(projectId);
         if (project is null)
+        {
+            return new ProjectRelocateResult(false, Error: ProjectRelocateError.ProjectNotFound);
+        }
+        if (!ProjectLocation.IsOnThisComputer(project))
+        {
+            return new ProjectRelocateResult(false, Project: project, Error: ProjectRelocateError.UnsupportedLocation);
+        }
+        if (!TryNormalizeLocalDirectoryPath(newPath, out var normalized, out var pathError))
+        {
+            return new ProjectRelocateResult(false, Project: project, PreviousPath: project.Path, Error: pathError);
+        }
+        if (File.Exists(normalized))
+        {
+            return new ProjectRelocateResult(false, Project: project, PreviousPath: project.Path, NewPath: normalized, Error: ProjectRelocateError.NotADirectory);
+        }
+        if (!Directory.Exists(normalized))
+        {
+            return new ProjectRelocateResult(false, Project: project, PreviousPath: project.Path, NewPath: normalized, Error: ProjectRelocateError.DirectoryNotFound);
+        }
+
+        var normalizedReal = SafeResolveRealPath(normalized);
+        var conflict = _document.Projects.FirstOrDefault(p =>
+            p.Id != project.Id
+            && ProjectLocation.IsOnThisComputer(p)
+            && IsSameLocalDirectory(p.Path, normalized, normalizedReal));
+        if (conflict is not null)
+        {
+            return new ProjectRelocateResult(
+                false,
+                Project: project,
+                PreviousPath: project.Path,
+                NewPath: normalized,
+                Error: ProjectRelocateError.PathAlreadyInUse,
+                ConflictingProject: conflict);
+        }
+
+        var previousPath = project.Path;
+        var pathChanged = !string.Equals(previousPath, normalized, StringComparison.Ordinal);
+        project.Path = normalized;
+
+        if (!string.IsNullOrWhiteSpace(previousPath) && pathChanged)
+        {
+            RecordRelocatedPreviousPath(project, previousPath, normalized);
+            var remappedWorkspaces = RemapProjectWorkspaces(project, previousPath, normalized);
+            RemapProjectItems(project, previousPath, normalized, remappedWorkspaces);
+            MigrateProjectBudgetLimit(previousPath, normalized);
+        }
+
+        Raise(ProjectChangeKind.Projects, project, save: pathChanged, previousPath: previousPath);
+        return new ProjectRelocateResult(true, Project: project, PreviousPath: previousPath, NewPath: normalized);
+    }
+
+    public void UpdateRemoteProjectPath(string projectId, string path)
+    {
+        var project = Find(projectId);
+        if (project is null || !ProjectLocation.IsOnRemoteHost(project) || string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+        var normalized = RemotePath(path);
+        if (string.Equals(project.Path, normalized, StringComparison.Ordinal))
+        {
+            return;
+        }
+        var previousPath = project.Path;
+        project.Path = normalized;
+        Raise(ProjectChangeKind.Projects, project, remoteHost: project.RemoteHost, previousPath: previousPath);
+    }
+
+    /// <summary>Validates and normalizes a local filesystem path for project relocation.</summary>
+    public static bool TryNormalizeLocalDirectoryPath(string? rawPath, out string normalizedPath, out ProjectRelocateError error)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            normalizedPath = "";
+            error = ProjectRelocateError.PathRequired;
+            return false;
+        }
+        var expanded = WorkspacePaths.ExpandHome(rawPath);
+        if (expanded.Length == 0
+            || expanded.Contains('\0')
+            || expanded.IndexOfAny(Path.GetInvalidPathChars()) >= 0
+            || !Path.IsPathFullyQualified(expanded))
+        {
+            normalizedPath = "";
+            error = ProjectRelocateError.InvalidPath;
+            return false;
+        }
+        if (Path.DirectorySeparatorChar == '\\' && HasInvalidWindowsColon(expanded))
+        {
+            normalizedPath = "";
+            error = ProjectRelocateError.InvalidPath;
+            return false;
+        }
+        try
+        {
+            var full = Path.GetFullPath(expanded);
+            normalizedPath = Path.TrimEndingDirectorySeparator(full);
+            if (normalizedPath.Length == 0)
+            {
+                error = ProjectRelocateError.InvalidPath;
+                return false;
+            }
+            error = ProjectRelocateError.None;
+            return true;
+        }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException or System.Security.SecurityException)
+        {
+            normalizedPath = "";
+            error = ProjectRelocateError.InvalidPath;
+            return false;
+        }
+    }
+
+    private static bool HasInvalidWindowsColon(string path)
+    {
+        // Only a drive-letter colon at index 1 (e.g. C:\...) is valid in a standard Windows filesystem path.
+        var start = path.Length >= 2 && char.IsLetter(path[0]) && path[1] == ':' ? 2 : 0;
+        return path.IndexOf(':', start) >= 0;
+    }
+
+    private bool IsSameLocalDirectory(string existingPath, string candidatePath, string? candidateRealPath)
+    {
+        if (string.IsNullOrWhiteSpace(existingPath))
+        {
+            return false;
+        }
+        var normalizedExisting = TryFullPathOrRaw(existingPath);
+        if (paths.Equals(normalizedExisting, candidatePath))
+        {
+            return true;
+        }
+        if (candidateRealPath is not null && Directory.Exists(normalizedExisting))
+        {
+            var existingReal = SafeResolveRealPath(normalizedExisting);
+            if (existingReal is not null && paths.Equals(existingReal, candidateRealPath))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static string TryFullPathOrRaw(string path)
+    {
+        try
+        {
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        }
+        catch
+        {
+            return path;
+        }
+    }
+
+    private static string? SafeResolveRealPath(string path)
+    {
+        try
+        {
+            return Path.TrimEndingDirectorySeparator(RealPath.Resolve(path));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void ClearPreviousPathClaim(string path)
+    {
+        var normalized = TryFullPathOrRaw(path);
+        foreach (var existing in _document.Projects)
+        {
+            if (ProjectLocation.IsOnThisComputer(existing) && existing.PreviousPaths.Count > 0)
+            {
+                existing.PreviousPaths.RemoveAll(p => paths.Equals(TryFullPathOrRaw(p), normalized));
+            }
+        }
+    }
+
+    private void RecordRelocatedPreviousPath(Project project, string previousPath, string newPath)
+    {
+        var normalizedPrevious = TryFullPathOrRaw(previousPath);
+        ClearPreviousPathClaim(newPath);
+        if (!paths.Equals(normalizedPrevious, newPath)
+            && !project.PreviousPaths.Any(p => paths.Equals(TryFullPathOrRaw(p), normalizedPrevious)))
+        {
+            project.PreviousPaths.Add(normalizedPrevious);
+        }
+    }
+
+    private Dictionary<string, (string OldPath, string NewPath)> RemapProjectWorkspaces(Project project, string previousPath, string newPath)
+    {
+        var remapped = new Dictionary<string, (string OldPath, string NewPath)>(StringComparer.Ordinal);
+        if (project.Workspaces.Count == 0)
+        {
+            return remapped;
+        }
+        var normalizedPrevious = TryFullPathOrRaw(previousPath);
+        var newIsInsideOld = !paths.Equals(normalizedPrevious, newPath)
+            && paths.IsUnderOrEqual(normalizedPrevious, newPath);
+
+        foreach (var ws in project.Workspaces)
+        {
+            if (string.IsNullOrWhiteSpace(ws.Path))
+            {
+                continue;
+            }
+            var normalizedWs = TryFullPathOrRaw(ws.Path);
+            if (!paths.IsUnderOrEqual(normalizedPrevious, normalizedWs))
+            {
+                continue;
+            }
+            // When relocating into a subfolder of the old root, leave worktrees that already live under the new root untouched.
+            if (newIsInsideOld && paths.IsUnderOrEqual(newPath, normalizedWs))
+            {
+                continue;
+            }
+            var candidate = RemapSubpath(normalizedPrevious, newPath, normalizedWs);
+            if (candidate is null || paths.Equals(normalizedWs, candidate))
+            {
+                continue;
+            }
+            // Remap when the moved worktree exists at the new location (or when old path vanished and new target exists).
+            if (Directory.Exists(candidate))
+            {
+                var oldWsPath = ws.Path;
+                ws.Path = candidate;
+                remapped[ws.Id] = (TryFullPathOrRaw(oldWsPath), candidate);
+            }
+        }
+        return remapped;
+    }
+
+    private void RemapProjectItems(
+        Project project,
+        string previousPath,
+        string newPath,
+        IReadOnlyDictionary<string, (string OldPath, string NewPath)> remappedWorkspaces)
+    {
+        var normalizedPrevious = TryFullPathOrRaw(previousPath);
+        var newIsInsideOld = !paths.Equals(normalizedPrevious, newPath)
+            && paths.IsUnderOrEqual(normalizedPrevious, newPath);
+
+        foreach (var item in project.Items)
+        {
+            if (!string.IsNullOrEmpty(item.WorkspaceId))
+            {
+                // Worktree-bound items stay linked to their ProjectWorkspace record and only remap when that workspace moved.
+                if (remappedWorkspaces.TryGetValue(item.WorkspaceId, out var wsMove))
+                {
+                    RemapItemPaths(item, wsMove.OldPath, wsMove.NewPath, allowRootFallbackWhenMissing: true);
+                }
+                continue;
+            }
+            RemapItemPaths(item, normalizedPrevious, newPath, allowRootFallbackWhenMissing: true, newIsInsideOld: newIsInsideOld);
+        }
+    }
+
+    private void RemapItemPaths(
+        ProjectItem item,
+        string oldRoot,
+        string newRoot,
+        bool allowRootFallbackWhenMissing,
+        bool newIsInsideOld = false)
+    {
+        if (item.Kind is ProjectItemKind.Terminal or ProjectItemKind.Agent
+            && !string.IsNullOrWhiteSpace(item.WorkingDirectory))
+        {
+            var normalizedDir = TryFullPathOrRaw(item.WorkingDirectory);
+            if (!paths.IsUnderOrEqual(oldRoot, normalizedDir))
+            {
+                return;
+            }
+            if (newIsInsideOld && paths.IsUnderOrEqual(newRoot, normalizedDir))
+            {
+                return;
+            }
+            if (paths.Equals(oldRoot, normalizedDir))
+            {
+                item.WorkingDirectory = newRoot;
+            }
+            else
+            {
+                var remapped = RemapSubpath(oldRoot, newRoot, normalizedDir);
+                if (remapped is not null && Directory.Exists(remapped))
+                {
+                    item.WorkingDirectory = remapped;
+                }
+                else if (allowRootFallbackWhenMissing && !Directory.Exists(normalizedDir))
+                {
+                    item.WorkingDirectory = newRoot;
+                }
+            }
+        }
+        else if (item.Kind == ProjectItemKind.File
+            && item.RemotePath is null
+            && !string.IsNullOrWhiteSpace(item.FilePath))
+        {
+            var normalizedFile = TryFullPathOrRaw(item.FilePath);
+            if (!paths.IsUnderOrEqual(oldRoot, normalizedFile))
+            {
+                return;
+            }
+            if (newIsInsideOld && paths.IsUnderOrEqual(newRoot, normalizedFile))
+            {
+                return;
+            }
+            var remapped = RemapSubpath(oldRoot, newRoot, normalizedFile);
+            if (remapped is not null && File.Exists(remapped))
+            {
+                item.FilePath = remapped;
+            }
+        }
+    }
+
+    private void MigrateProjectBudgetLimit(string previousPath, string newPath)
+    {
+        if (settings is null)
+        {
+            return;
+        }
+        var normalizedPrevious = TryFullPathOrRaw(previousPath);
+        if (paths.Equals(normalizedPrevious, newPath))
+        {
+            return;
+        }
+        var currentLimits = settings.Current.UsageBudget.PerProjectDailyLimits;
+        var hasMatchingKey = false;
+        foreach (var key in currentLimits.Keys)
+        {
+            if (IsMatchingLocalBudgetKey(key, normalizedPrevious))
+            {
+                hasMatchingKey = true;
+                break;
+            }
+        }
+        if (!hasMatchingKey)
+        {
+            return;
+        }
+
+        settings.Update(s =>
+        {
+            var limits = s.UsageBudget.PerProjectDailyLimits;
+            var matchedKeys = new List<string>();
+            double? migratedLimit = null;
+            foreach (var (key, value) in limits)
+            {
+                if (IsMatchingLocalBudgetKey(key, normalizedPrevious))
+                {
+                    matchedKeys.Add(key);
+                    if (value > 0)
+                    {
+                        migratedLimit = migratedLimit is { } current ? Math.Min(current, value) : value;
+                    }
+                }
+            }
+            if (matchedKeys.Count == 0)
+            {
+                return;
+            }
+            foreach (var key in matchedKeys)
+            {
+                limits.Remove(key);
+            }
+            if (migratedLimit is > 0)
+            {
+                double? existingTarget = null;
+                var existingTargetKeys = new List<string>();
+                foreach (var (key, value) in limits)
+                {
+                    if (IsMatchingLocalBudgetKey(key, newPath))
+                    {
+                        existingTargetKeys.Add(key);
+                        if (value > 0)
+                        {
+                            existingTarget = existingTarget is { } current ? Math.Min(current, value) : value;
+                        }
+                    }
+                }
+                foreach (var key in existingTargetKeys)
+                {
+                    limits.Remove(key);
+                }
+                limits[newPath] = existingTarget is > 0
+                    ? Math.Min(existingTarget.Value, migratedLimit.Value)
+                    : migratedLimit.Value;
+            }
+        });
+    }
+
+    private bool IsMatchingLocalBudgetKey(string key, string normalizedPath) =>
+        !string.IsNullOrWhiteSpace(key)
+        && key != "?"
+        && Path.IsPathFullyQualified(key)
+        && paths.Equals(TryFullPathOrRaw(key), normalizedPath);
+
+    private static string? RemapSubpath(string oldRoot, string newRoot, string fullPath)
+    {
+        try
+        {
+            var relative = Path.GetRelativePath(oldRoot, TryFullPathOrRaw(fullPath));
+            if (string.IsNullOrEmpty(relative) || relative == ".")
+            {
+                return newRoot;
+            }
+            if (Path.IsPathRooted(relative)
+                || relative == ".."
+                || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+                || relative.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal))
+            {
+                return null;
+            }
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(newRoot, relative)));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public void SetProjectColor(string projectId, string? color)
+    {
+        var project = Find(projectId);
+        if (project is null || ProjectLocation.IsOnRemoteHost(project))
         {
             return;
         }
@@ -270,7 +1203,7 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
     public void SetProjectAppearance(string projectId, string? color, string? icon, string? image)
     {
         var project = Find(projectId);
-        if (project is null)
+        if (project is null || ProjectLocation.IsOnRemoteHost(project))
         {
             return;
         }
@@ -526,8 +1459,28 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
 
     public ProjectWorkspace AddWorkspace(Project project, ProjectWorkspace workspace)
     {
+        if (workspace.Device is { } device)
+        {
+            // A worktree of another computer: its path is that computer's (kept as it reported it) and it is the
+            // same workspace when it is the same workspace there.
+            var known = ExecutionTargets.FindDeviceWorkspace(project, device.HostId, device.RemoteWorkspaceId);
+            if (known is not null)
+            {
+                var changedDevice = false;
+                if (!string.IsNullOrWhiteSpace(workspace.Branch) && known.Branch != workspace.Branch) { known.Branch = workspace.Branch; changedDevice = true; }
+                if (!string.IsNullOrWhiteSpace(workspace.Path) && known.Path != workspace.Path) { known.Path = workspace.Path; changedDevice = true; }
+                if (workspace.Task is not null) { known.Task = workspace.Task; changedDevice = true; }
+                if (known.Device!.Missing) { known.Device.Missing = false; changedDevice = true; }
+                if (changedDevice) Raise(ProjectChangeKind.Workspaces, project);
+                return known;
+            }
+            if (string.IsNullOrWhiteSpace(workspace.Name)) workspace.Name = workspace.Branch;
+            project.Workspaces.Add(workspace);
+            Raise(ProjectChangeKind.Workspaces, project);
+            return workspace;
+        }
         var full = Path.GetFullPath(workspace.Path);
-        var existing = project.Workspaces.FirstOrDefault(w => paths.Equals(w.Path, full));
+        var existing = project.Workspaces.FirstOrDefault(w => !w.IsOnOtherDevice() && paths.Equals(w.Path, full));
         if (existing is not null)
         {
             var changed = false;
@@ -569,6 +1522,29 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
         Raise(ProjectChangeKind.Workspaces, project);
     }
 
+    public void SetWorkspaceDeviceMissing(Project project, string workspaceId, bool missing)
+    {
+        if (FindWorkspace(project, workspaceId)?.Device is not { } device || device.Missing == missing) return;
+        device.Missing = missing;
+        Raise(ProjectChangeKind.Workspaces, project);
+    }
+
+    public DeviceRepoBinding? FindDeviceRepo(Project project, string hostId) =>
+        project.DeviceRepos.FirstOrDefault(b => string.Equals(b.HostId, hostId, StringComparison.Ordinal));
+
+    public void SetDeviceRepo(Project project, DeviceRepoBinding binding)
+    {
+        project.DeviceRepos.RemoveAll(b => string.Equals(b.HostId, binding.HostId, StringComparison.Ordinal));
+        project.DeviceRepos.Add(binding);
+        Raise(ProjectChangeKind.Workspaces, project);
+    }
+
+    public void RemoveDeviceRepo(Project project, string hostId)
+    {
+        if (project.DeviceRepos.RemoveAll(b => string.Equals(b.HostId, hostId, StringComparison.Ordinal)) == 0) return;
+        Raise(ProjectChangeKind.Workspaces, project);
+    }
+
     public void SetWorkspaceCollapsed(Project project, string workspaceId, bool collapsed)
     {
         var workspace = FindWorkspace(project, workspaceId);
@@ -596,22 +1572,37 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
 
     public ProjectGroup AddGroup(string name, IEnumerable<string>? projectIds = null)
     {
+        var memberProjects = (projectIds ?? [])
+            .Select(Find)
+            .OfType<Project>()
+            .ToList();
+        string? groupRemoteHost = null;
+        if (memberProjects.Count > 0)
+        {
+            var distinctRemoteHosts = memberProjects.Select(p => p.RemoteHost).Distinct(StringComparer.Ordinal).ToList();
+            if (distinctRemoteHosts.Count == 1)
+            {
+                groupRemoteHost = distinctRemoteHosts[0];
+            }
+        }
+
         var group = new ProjectGroup
         {
             Name = name.Trim(),
             Color = Palette[_document.Groups.Count % Palette.Length],
+            RemoteHost = groupRemoteHost,
         };
         _document.Groups.Add(group);
-        foreach (var id in projectIds ?? [])
+        foreach (var project in memberProjects)
         {
-            if (Find(id) is { } project)
+            if (string.Equals(project.RemoteHost, group.RemoteHost, StringComparison.Ordinal))
             {
                 PlaceLast(project, group.Id);
             }
         }
         // Open, so the projects that went into it are still in sight.
         _document.ExpandedGroupId = group.Id;
-        Raise(ProjectChangeKind.Groups);
+        Raise(ProjectChangeKind.Groups, group: group);
         return group;
     }
 
@@ -623,7 +1614,7 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
             return;
         }
         group.Name = name.Trim();
-        Raise(ProjectChangeKind.Groups);
+        Raise(ProjectChangeKind.Groups, group: group);
     }
 
     public void SetGroupColor(string groupId, string? color)
@@ -635,7 +1626,7 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
             return;
         }
         group.Color = value;
-        Raise(ProjectChangeKind.Groups);
+        Raise(ProjectChangeKind.Groups, group: group);
     }
 
     public void SetGroupMergeWorkspaces(string groupId, bool merge)
@@ -646,7 +1637,7 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
             return;
         }
         group.MergeWorkspaces = merge;
-        Raise(ProjectChangeKind.Groups);
+        Raise(ProjectChangeKind.Groups, group: group);
     }
 
     public void RemoveGroup(string groupId)
@@ -665,7 +1656,7 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
         {
             _document.ExpandedGroupId = null;
         }
-        Raise(ProjectChangeKind.Groups);
+        Raise(ProjectChangeKind.Groups, group: group);
     }
 
     public void SetExpandedGroup(string? groupId)
@@ -681,12 +1672,21 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
     public void MoveProjectToGroup(string projectId, string? groupId)
     {
         var project = Find(projectId);
-        if (project is null || project.GroupId == groupId || (groupId is not null && FindGroup(groupId) is null))
+        if (project is null || project.GroupId == groupId)
         {
             return;
         }
+        ProjectGroup? targetGroup = null;
+        if (groupId is not null)
+        {
+            targetGroup = FindGroup(groupId);
+            if (targetGroup is null || !string.Equals(targetGroup.RemoteHost, project.RemoteHost, StringComparison.Ordinal))
+            {
+                return;
+            }
+        }
         PlaceLast(project, groupId);
-        Raise(ProjectChangeKind.Groups, project);
+        Raise(ProjectChangeKind.Groups, project, group: targetGroup);
     }
 
     public void MoveProject(string projectId, string anchorProjectId, bool after)
@@ -694,6 +1694,15 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
         var project = Find(projectId);
         var anchor = Find(anchorProjectId);
         if (project is null || anchor is null || ReferenceEquals(project, anchor))
+        {
+            return;
+        }
+        // Order of mirrored remote projects is authoritative on the host; group changes go through MoveProjectToGroup.
+        if (ProjectLocation.IsOnRemoteHost(project) || ProjectLocation.IsOnRemoteHost(anchor))
+        {
+            return;
+        }
+        if (!string.Equals(project.RemoteHost, anchor.RemoteHost, StringComparison.Ordinal))
         {
             return;
         }
@@ -717,13 +1726,22 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
         {
             return;
         }
+        // Order of mirrored remote groups is authoritative on the host.
+        if (group.RemoteHost is not null || anchor.RemoteHost is not null)
+        {
+            return;
+        }
+        if (!string.Equals(group.RemoteHost, anchor.RemoteHost, StringComparison.Ordinal))
+        {
+            return;
+        }
         var before = _document.Groups.IndexOf(group);
         _document.Groups.Remove(group);
         var index = _document.Groups.IndexOf(anchor) + (after ? 1 : 0);
         _document.Groups.Insert(index, group);
         if (index != before)
         {
-            Raise(ProjectChangeKind.Groups);
+            Raise(ProjectChangeKind.Groups, group: group);
         }
     }
 
@@ -753,7 +1771,8 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
         if (dir.Length > 1) dir = dir.TrimEnd('/', '\\');
         if (dir == "?") return dir;
         // The longest matching root wins, so a branch workspace of one project inside another project's directory is
-        // still counted under the project it was created for.
+        // still counted under the project it was created for. Active project roots always take precedence over
+        // historical pre-relocation paths.
         string? best = null;
         var bestLength = -1;
         foreach (var project in _document.Projects)
@@ -769,6 +1788,21 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
                 }
             }
         }
+        if (best is not null) return best;
+
+        foreach (var project in _document.Projects)
+        {
+            if (!DeviceKeys.Matches(project, DeviceKeys.Local) || project.PreviousPaths.Count == 0) continue;
+            foreach (var previous in project.PreviousPaths)
+            {
+                if (string.IsNullOrWhiteSpace(previous)) continue;
+                if (previous.Length > bestLength && paths.IsUnderOrEqual(previous, dir))
+                {
+                    best = project.Path;
+                    bestLength = previous.Length;
+                }
+            }
+        }
         return best ?? dir;
     }
 
@@ -777,7 +1811,7 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
         if (!string.IsNullOrWhiteSpace(project.Path)) yield return project.Path;
         foreach (var workspace in project.Workspaces)
         {
-            if (!string.IsNullOrWhiteSpace(workspace.Path)) yield return workspace.Path;
+            if (!workspace.IsOnOtherDevice() && !string.IsNullOrWhiteSpace(workspace.Path)) yield return workspace.Path;
         }
     }
 
@@ -1005,12 +2039,19 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
     private static readonly bool TraceProjectSwitch =
         string.Equals(Environment.GetEnvironmentVariable("OCTOPUS_TRACE_SWITCH"), "1", StringComparison.Ordinal);
 
-    private void Raise(ProjectChangeKind kind, Project? project = null, ProjectItem? item = null, bool save = true)
+    private void Raise(
+        ProjectChangeKind kind,
+        Project? project = null,
+        ProjectItem? item = null,
+        bool save = true,
+        ProjectGroup? group = null,
+        string? remoteHost = null,
+        string? previousPath = null)
     {
         var startTs = TraceProjectSwitch && kind == ProjectChangeKind.CurrentProject
             ? System.Diagnostics.Stopwatch.GetTimestamp()
             : 0L;
-        Changed?.Invoke(this, new ProjectChangedEventArgs(kind, project, item));
+        Changed?.Invoke(this, new ProjectChangedEventArgs(kind, project, item, group, remoteHost, previousPath));
         if (startTs != 0L)
         {
             var elapsedMs = System.Diagnostics.Stopwatch.GetElapsedTime(startTs).TotalMilliseconds;
@@ -1071,7 +2112,18 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
             kv => kv.Key,
             kv => new DeviceAppearance { Color = kv.Value.Color, Icon = kv.Value.Icon, Image = kv.Value.Image },
             StringComparer.Ordinal),
-        Groups = [.. _document.Groups],
+        Groups =
+        [
+            .. _document.Groups.Select(g => new ProjectGroup
+            {
+                Id = g.Id,
+                Name = g.Name,
+                Color = g.Color,
+                MergeWorkspaces = g.MergeWorkspaces,
+                RemoteHost = g.RemoteHost,
+                RemoteId = g.RemoteId,
+            }),
+        ],
         Projects = [.. _document.Projects.Select(SnapshotProject)],
     };
 
@@ -1087,6 +2139,7 @@ public sealed class ProjectService(IProjectStore store, PathComparer paths, ISet
             Id = project.Id,
             Name = project.Name,
             Path = project.Path,
+            PreviousPaths = [.. project.PreviousPaths],
             SshHost = project.SshHost,
             RemoteHost = project.RemoteHost,
             RemoteId = project.RemoteId,

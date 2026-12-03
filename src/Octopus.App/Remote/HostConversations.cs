@@ -64,7 +64,7 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
         var model = ModelOf(project, item);
         // Only sessions and agents, and only tokens the text really contains: the rest of the prompt path trusts them.
         var tokens = (mentions ?? [])
-            .Where(m => m.Kind is "session" or "agent" && !string.IsNullOrWhiteSpace(m.TargetId)
+            .Where(m => Octopus.Core.Agents.CollabMentionKinds.IsCollab(m.Kind) && !string.IsNullOrWhiteSpace(m.TargetId)
                 && m.Text.StartsWith('@') && text.Contains(m.Text, StringComparison.Ordinal))
             .Select(m => new MentionToken(m.Kind, m.TargetId, m.Text, m.AgentId))
             .ToList();
@@ -93,8 +93,8 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
         var budget = MessageBudget;
         for (var i = end - 1; i >= 0; i--)
         {
-            if (ToEntry(timeline[i]) is not { } entry) continue;
-            var size = SerializeLength(entry);
+            if (ToMeasuredEntry(timeline[i], null) is not { } measured) continue;
+            var (entry, size, _) = measured;
             if (page.Entries.Count >= request.Limit || (size > budget && page.Entries.Count > 0))
             {
                 page.HasEarlier = true;
@@ -392,6 +392,7 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
             nameof(AssistantTurnItem.LiveElapsedText), nameof(AssistantTurnItem.HasLiveElapsed),
             nameof(AssistantTurnItem.IsWorkExpanded), nameof(AssistantTurnItem.ExpandedWorkSteps),
             nameof(AssistantTurnItem.ShowLiveTicker), nameof(AssistantTurnItem.LiveTicker),
+            nameof(AssistantTurnItem.LiveStatusText),
             nameof(AssistantTurnItem.WorkHeaderTitle), nameof(AssistantTurnItem.WorkHeaderCounts),
             nameof(AssistantTurnItem.HasWorkHeaderCounts), nameof(AssistantTurnItem.WorkHeaderFailedText),
             nameof(AssistantTurnItem.HasWorkFailures), nameof(AssistantTurnItem.WorkHeaderDurationText),
@@ -412,6 +413,7 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
         private readonly Dictionary<AgentTimelineItem, ItemWatcher> _watched = [];
         private readonly HashSet<WorkflowTaskViewModel> _watchedTasks = [];
         private readonly HashSet<AgentTimelineItem> _dirty = [];
+        private readonly ToolPartsCache _toolParts = new();
 
         // What the devices were last told: the ids in order and each entry's byte size + content hash
         // (avoids retaining a duplicate serialized JSON string per timeline turn in memory).
@@ -470,6 +472,7 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
             _watchedTasks.Clear();
             _dirty.Clear();
             _sent.Clear();
+            _toolParts.Clear();
             _attachments.Clear();
             _generation++;
             _scheduled = false;
@@ -494,11 +497,11 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
             var order = new List<string>();
             foreach (var item in Model.Timeline)
             {
-                if (ToEntry(item) is not { } entry) continue;
-                order.Add(entry.Id);
-                var (len, hash) = Fingerprint(entry);
-                _sent[entry.Id] = (entry, len, hash);
+                if (ToMeasuredEntry(item, _toolParts) is not { } measured) continue;
+                order.Add(measured.Entry.Id);
+                _sent[measured.Entry.Id] = measured;
             }
+            _toolParts.Rotate();
             _sentOrder = order;
             _sentHeader = HeaderNow();
             (_sentComposerLength, _sentComposerHash) = Fingerprint(ComposerNow());
@@ -734,6 +737,8 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
 
             var update = new AcpUpdateMessage { ItemId = ItemId };
             var changed = false;
+            // No less than what the upserts add to the update when it is written, from the sizes measured for them.
+            long upsertBytes = 0;
 
             if (_structureChanged || _dirty.Count > 0)
             {
@@ -745,12 +750,12 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
                     var known = _sent.TryGetValue(id, out var prevSent);
                     if (!known || _dirty.Contains(item))
                     {
-                        if (ToEntry(item) is not { } entry) continue;
-                        var (len, hash) = Fingerprint(entry);
+                        if (ToMeasuredEntry(item, _toolParts) is not { } measured) continue;
+                        var (entry, len, hash) = measured;
                         if (!known || prevSent.ByteLength != len || prevSent.Hash != hash)
                         {
                             var prevEntry = known ? prevSent.Entry : null;
-                            _sent[id] = (entry, len, hash);
+                            _sent[id] = measured;
                             if (prevEntry is not null && TryComputeBlockDeltas(prevEntry, entry) is { Count: > 0 } deltas)
                             {
                                 // ACP 2.0 streaming fast path: ship tiny append deltas to v2 peers while keeping
@@ -765,6 +770,7 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
                                 // A device that has the entry ignores this; one that lacks it (it was older than its
                                 // snapshot) puts it in its place.
                                 update.Upserts.Add(Positioned(entry, previous));
+                                upsertBytes += PositionedLengthBound(len, previous);
                             }
                         }
                     }
@@ -780,6 +786,7 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
                 _sentOrder = order;
                 _dirty.Clear();
                 _structureChanged = false;
+                _toolParts.Rotate();
                 changed = update.Upserts.Count > 0 || (update.BlockDeltas?.Count ?? 0) > 0 || update.Removed.Count > 0;
             }
 
@@ -834,11 +841,16 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
             }
 
             if (!changed) return;
-            foreach (var part in Split(update))
+            foreach (var part in Split(update, upsertBytes))
             {
                 foreach (var attachment in _attachments.ToList()) attachment.Send(part);
             }
         }
+
+        // What Positioned(entry, afterId) is written as at most, from what the entry itself is: one more property,
+        // with every character of the id escaped.
+        private static long PositionedLengthBound(int length, string? afterId) =>
+            afterId is null ? length : length + 32L + 6L * afterId.Length;
 
         // The entry as kept for snapshots has no position; the one in an update says where it goes.
         private static AcpEntryMessage Positioned(AcpEntryMessage entry, string? afterId) => afterId is null ? entry : new AcpEntryMessage
@@ -865,9 +877,9 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
         };
 
         // An update that would not fit one message goes as several, each with its own number.
-        private static IEnumerable<AcpUpdateMessage> Split(AcpUpdateMessage update)
+        private static IEnumerable<AcpUpdateMessage> Split(AcpUpdateMessage update, long upsertBytes)
         {
-            if (Serialize(update) <= MessageBudget)
+            if (FitsOneMessage(update, upsertBytes))
             {
                 yield return update;
                 yield break;
@@ -877,7 +889,7 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
             var size = 0;
             foreach (var entry in update.Upserts)
             {
-                var length = SerializeLength(entry);
+                var length = MeasureLength(entry);
                 if (part.Upserts.Count > 0 && size + length > MessageBudget)
                 {
                     yield return first ? WithHeader(part, update) : part;
@@ -889,6 +901,28 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
                 size += length;
             }
             yield return first ? WithHeader(part, update) : part;
+        }
+
+        // Whether the update goes as one message. Its upserts were measured already, so when the rest of it, at most
+        // upsertBytes for them and the commas between them stay within the budget, it is not written out whole to tell.
+        private static bool FitsOneMessage(AcpUpdateMessage update, long upsertBytes)
+        {
+            var upserts = update.Upserts;
+            if (upserts.Count > 0)
+            {
+                int rest;
+                update.Upserts = [];
+                try
+                {
+                    rest = MeasureLength(update);
+                }
+                finally
+                {
+                    update.Upserts = upserts;
+                }
+                if (rest + upsertBytes + upserts.Count <= MessageBudget) return true;
+            }
+            return MeasureLength(update) <= MessageBudget;
         }
 
         private static AcpUpdateMessage WithHeader(AcpUpdateMessage part, AcpUpdateMessage whole)
@@ -970,7 +1004,7 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
                 Text = Tail(q.Text, AcpLimits.TextChars) ?? "",
                 Attachments = q.Attachments.Count > 0
                     ? [.. q.Attachments
-                        .Where(a => a.Kind is not ("session" or "agent"))
+                        .Where(a => !Octopus.Core.Agents.CollabMentionKinds.IsCollab(a.Kind))
                         .Select(a => string.IsNullOrWhiteSpace(a.DisplayName) ? Path.GetFileName(a.Path) : a.DisplayName)]
                     : null,
             })];
@@ -1001,64 +1035,100 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
     // ---- the timeline as entries ----
 
     [ThreadStatic]
-    private static Fnv1aHashingWriter? s_hashingWriter;
+    private static FingerprintSink? s_fingerprintSink;
 
-    private static (int ByteLength, ulong Hash) Fingerprint<T>(T value, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo)
+    private static (int ByteLength, ulong Hash) Write<T>(T value, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo, bool hash)
     {
-        var sink = s_hashingWriter ??= new Fnv1aHashingWriter();
-        sink.Reset();
+        var sink = s_fingerprintSink ??= new FingerprintSink();
+        sink.Reset(hash);
         using (var writer = new Utf8JsonWriter(sink))
         {
             JsonSerializer.Serialize(writer, value, typeInfo);
         }
-        return (sink.ByteLength, sink.Hash);
+        return (sink.ByteLength, hash ? sink.Hash : 0);
     }
 
     private static (int ByteLength, ulong Hash) Fingerprint(AcpEntryMessage entry) =>
-        Fingerprint(entry, RemoteJsonContext.Default.AcpEntryMessage);
+        Write(entry, RemoteJsonContext.Default.AcpEntryMessage, hash: true);
 
     private static (int ByteLength, ulong Hash) Fingerprint(AcpComposerMessage composer) =>
-        Fingerprint(composer, RemoteJsonContext.Default.AcpComposerMessage);
+        Write(composer, RemoteJsonContext.Default.AcpComposerMessage, hash: true);
 
     private static (int ByteLength, ulong Hash) Fingerprint(List<AcpWorkflowTaskMessage> tasks) =>
-        Fingerprint(tasks, RemoteJsonContext.Default.ListAcpWorkflowTaskMessage);
+        Write(tasks, RemoteJsonContext.Default.ListAcpWorkflowTaskMessage, hash: true);
 
     private static (int ByteLength, ulong Hash) Fingerprint(List<AcpQueuedPromptMessage> queuedPrompts) =>
-        Fingerprint(queuedPrompts, RemoteJsonContext.Default.ListAcpQueuedPromptMessage);
+        Write(queuedPrompts, RemoteJsonContext.Default.ListAcpQueuedPromptMessage, hash: true);
 
-    private static int SerializeLength(AcpEntryMessage entry) =>
-        Fingerprint(entry, RemoteJsonContext.Default.AcpEntryMessage).ByteLength;
+    private static int MeasureLength(AcpEntryMessage entry) =>
+        Write(entry, RemoteJsonContext.Default.AcpEntryMessage, hash: false).ByteLength;
 
-    private static int Serialize(AcpUpdateMessage update) =>
-        Fingerprint(update, RemoteJsonContext.Default.AcpUpdateMessage).ByteLength;
+    private static int MeasureLength(AcpUpdateMessage update) =>
+        Write(update, RemoteJsonContext.Default.AcpUpdateMessage, hash: false).ByteLength;
 
-    /// <summary>Zero-allocation streaming FNV-1a + UTF-8 byte-length sink for <see cref="Utf8JsonWriter"/>.</summary>
-    private sealed class Fnv1aHashingWriter : System.Buffers.IBufferWriter<byte>
+    /// <summary>
+    /// Counts the bytes a <see cref="Utf8JsonWriter"/> writes and, when asked, hashes them, without keeping them. The
+    /// hash takes eight bytes at a time (one lane of xxHash64's round, then its final mix) and carries a short tail over
+    /// to the next chunk, so the same JSON hashes the same however the writer happens to cut it into chunks.
+    /// </summary>
+    internal sealed class FingerprintSink : System.Buffers.IBufferWriter<byte>
     {
-        private const ulong OffsetBasis = 14695981039346656037UL;
-        private const ulong Prime = 1099511628211UL;
-        private byte[] _buffer = new byte[4096];
+        private const ulong Prime1 = 0x9E3779B185EBCA87UL;
+        private const ulong Prime2 = 0xC2B2AE3D27D4EB4FUL;
+        private const ulong Prime3 = 0x165667B19E3779F9UL;
+        private byte[] _buffer = new byte[16 * 1024];
+        private bool _hashing;
+        private ulong _state;
+        private ulong _tail;
+        private int _tailBytes;
 
         public int ByteLength { get; private set; }
-        public ulong Hash { get; private set; } = OffsetBasis;
 
-        public void Reset()
+        public ulong Hash
         {
-            ByteLength = 0;
-            Hash = OffsetBasis;
+            get
+            {
+                var hash = _tailBytes > 0 ? Round(_state, _tail) : _state;
+                hash ^= (ulong)ByteLength * Prime3;
+                hash ^= hash >> 33;
+                hash *= Prime2;
+                hash ^= hash >> 29;
+                hash *= Prime3;
+                hash ^= hash >> 32;
+                return hash;
+            }
         }
+
+        public void Reset(bool hash)
+        {
+            _hashing = hash;
+            ByteLength = 0;
+            _state = Prime1;
+            _tail = 0;
+            _tailBytes = 0;
+        }
+
+        private static ulong Round(ulong state, ulong input) => System.Numerics.BitOperations.RotateLeft(state + input * Prime2, 31) * Prime1;
 
         public void Advance(int count)
         {
-            var h = Hash;
-            var buf = _buffer;
-            for (var i = 0; i < count; i++)
-            {
-                h ^= buf[i];
-                h *= Prime;
-            }
-            Hash = h;
             ByteLength += count;
+            if (!_hashing) return;
+            ReadOnlySpan<byte> data = _buffer.AsSpan(0, count);
+            var i = 0;
+            if (_tailBytes > 0)
+            {
+                // Fill up the word the last chunk started.
+                for (; _tailBytes < 8 && i < data.Length; i++, _tailBytes++) _tail |= (ulong)data[i] << (8 * _tailBytes);
+                if (_tailBytes < 8) return;
+                _state = Round(_state, _tail);
+                _tail = 0;
+                _tailBytes = 0;
+            }
+            var state = _state;
+            for (; i + 8 <= data.Length; i += 8) state = Round(state, System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(data[i..]));
+            _state = state;
+            for (; i < data.Length; i++, _tailBytes++) _tail |= (ulong)data[i] << (8 * _tailBytes);
         }
 
         public Memory<byte> GetMemory(int sizeHint = 0)
@@ -1081,7 +1151,13 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
     }
 
     /// <summary>The entry a timeline item shows as on a device; null for what only this computer's window shows.</summary>
-    internal static AcpEntryMessage? ToEntry(AgentTimelineItem item)
+    internal static AcpEntryMessage? ToEntry(AgentTimelineItem item) => ToMeasuredEntry(item, null)?.Entry;
+
+    /// <summary>
+    /// <see cref="ToEntry"/> with the size and hash of what the entry is written as. <paramref name="tools"/>, when
+    /// given, keeps what is costly to make of a tool call from one update to the next.
+    /// </summary>
+    private static (AcpEntryMessage Entry, int ByteLength, ulong Hash)? ToMeasuredEntry(AgentTimelineItem item, ToolPartsCache? tools)
     {
         var entry = item switch
         {
@@ -1092,7 +1168,7 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
                 Attachments = user.Attachments.Count > 0 ? [.. user.Attachments.Select(a => a.Label)] : null,
                 Collab = user.CollabCorrelation,
             },
-            AssistantTurnItem turn => CreateAssistantEntry(turn),
+            AssistantTurnItem turn => CreateAssistantEntry(turn, tools),
             PermissionCardItem card => new AcpEntryMessage
             {
                 Kind = AcpEntryKinds.Permission,
@@ -1150,9 +1226,9 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
 
     private static AcpOptionMessage ToOption(PermissionActionViewModel action) => new() { Id = action.OptionId, Label = action.Label, Detail = action.Kind };
 
-    private static AcpToolMessage ToTool(ToolCallItemViewModel tool)
+    private static AcpToolMessage ToTool(ToolCallItemViewModel tool, ToolPartsCache? tools)
     {
-        var output = string.Join("\n", new[] { tool.Stdout, tool.Stderr, tool.OutputText }.Where(part => !string.IsNullOrWhiteSpace(part)));
+        var parts = tools?.For(tool);
         return new AcpToolMessage
         {
             Id = tool.ToolCallId,
@@ -1164,9 +1240,137 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
             Added = tool.AddedLines,
             Removed = tool.RemovedLines,
             ExitCode = tool.ExitCode,
-            Output = Tail(Blank(output), AcpLimits.ToolOutputChars),
-            Diff = tool.GetRemoteDiffLines(AcpLimits.DiffLines),
+            Output = OutputOf(tool, parts),
+            Diff = DiffOf(tool, parts),
         };
+    }
+
+    // All the tool printed as one text (stdout, stderr, then the rest), cut to its end; the same three texts give
+    // the same text, so it is only made again when one of them was replaced.
+    private static string? OutputOf(ToolCallItemViewModel tool, ToolParts? parts)
+    {
+        var (stdout, stderr, text) = (tool.Stdout, tool.Stderr, tool.OutputText);
+        if (parts is { HasOutput: true }
+            && ReferenceEquals(parts.Stdout, stdout) && ReferenceEquals(parts.Stderr, stderr) && ReferenceEquals(parts.OutputText, text))
+        {
+            return parts.Output;
+        }
+        var output = JoinedTail(stdout, stderr, text, AcpLimits.ToolOutputChars);
+        if (parts is not null) (parts.Stdout, parts.Stderr, parts.OutputText, parts.Output, parts.HasOutput) = (stdout, stderr, text, output, true);
+        return output;
+    }
+
+    // Lines that have to be rendered from the raw diffs are kept until the tool's diffs are replaced; the other
+    // sources are copies of lines the tool already has. Nothing changes a list once it is in a message, so one list
+    // serves every update.
+    private static List<string>? DiffOf(ToolCallItemViewModel tool, ToolParts? parts)
+    {
+        if (parts is null || tool.RemoteDiffBuildSource is not { } source) return tool.GetRemoteDiffLines(AcpLimits.DiffLines);
+        if (!ReferenceEquals(parts.DiffSource, source))
+        {
+            parts.Diff = tool.GetRemoteDiffLines(AcpLimits.DiffLines);
+            parts.DiffSource = source;
+        }
+        return parts.Diff;
+    }
+
+    /// <summary>
+    /// <see cref="Tail"/> of the parts that are not blank joined by new lines, null when all are blank: what a tool's
+    /// outputs are sent as, without joining more of them than the end that is kept.
+    /// </summary>
+    internal static string? JoinedTail(string? first, string? second, string? third, int max)
+    {
+        var parts = new List<string>(3);
+        if (!string.IsNullOrWhiteSpace(first)) parts.Add(first);
+        if (!string.IsNullOrWhiteSpace(second)) parts.Add(second);
+        if (!string.IsNullOrWhiteSpace(third)) parts.Add(third);
+        if (parts.Count == 0) return null;
+        var length = parts.Count - 1;
+        foreach (var part in parts) length += part.Length;
+        if (length <= max) return parts.Count == 1 ? parts[0] : string.Join("\n", parts);
+        var start = length - (max - 1);
+        if (char.IsLowSurrogate(JoinedCharAt(parts, start))) start++;
+        return string.Create(1 + length - start, (parts, start), static (span, state) =>
+        {
+            span[0] = '…';
+            var written = 1;
+            // Where the part (or the new line before it) starts in the joined text.
+            var position = 0;
+            for (var i = 0; i < state.parts.Count; i++)
+            {
+                if (i > 0)
+                {
+                    if (position >= state.start) span[written++] = '\n';
+                    position++;
+                }
+                var part = state.parts[i];
+                var from = Math.Max(0, state.start - position);
+                if (from < part.Length)
+                {
+                    part.AsSpan(from).CopyTo(span[written..]);
+                    written += part.Length - from;
+                }
+                position += part.Length;
+            }
+        });
+    }
+
+    private static char JoinedCharAt(List<string> parts, int index)
+    {
+        for (var i = 0; i < parts.Count; i++)
+        {
+            if (i > 0)
+            {
+                if (index == 0) return '\n';
+                index--;
+            }
+            if (index < parts[i].Length) return parts[i][index];
+            index -= parts[i].Length;
+        }
+        throw new ArgumentOutOfRangeException(nameof(index));
+    }
+
+    /// <summary>What was made of one tool call for the last update: its output text and, when rendered, its diff lines.</summary>
+    private sealed class ToolParts
+    {
+        public bool HasOutput;
+        public string? Stdout;
+        public string? Stderr;
+        public string? OutputText;
+        public string? Output;
+        public object? DiffSource;
+        public List<string>? Diff;
+    }
+
+    /// <summary>
+    /// The <see cref="ToolParts"/> of the tool calls whose entries were made in the last two updates: the turn that is
+    /// still running is made again on every update, while finished ones fall out and leave nothing behind.
+    /// </summary>
+    private sealed class ToolPartsCache
+    {
+        private Dictionary<ToolCallItemViewModel, ToolParts> _current = new(ReferenceEqualityComparer.Instance);
+        private Dictionary<ToolCallItemViewModel, ToolParts> _previous = new(ReferenceEqualityComparer.Instance);
+
+        public ToolParts For(ToolCallItemViewModel tool)
+        {
+            if (_current.TryGetValue(tool, out var parts)) return parts;
+            if (!_previous.Remove(tool, out parts)) parts = new ToolParts();
+            _current[tool] = parts;
+            return parts;
+        }
+
+        /// <summary>After an update: what it used is kept for the next one, what it did not use goes.</summary>
+        public void Rotate()
+        {
+            (_previous, _current) = (_current, _previous);
+            _current.Clear();
+        }
+
+        public void Clear()
+        {
+            _current.Clear();
+            _previous.Clear();
+        }
     }
 
     private static readonly ConditionalWeakTable<object, string> BlockIds = new();
@@ -1175,7 +1379,7 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
     private static string BlockIdOf(object block) =>
         BlockIds.GetValue(block, static _ => $"b{Interlocked.Increment(ref s_nextBlockId)}");
 
-    private static AcpEntryMessage CreateAssistantEntry(AssistantTurnItem turn)
+    private static AcpEntryMessage CreateAssistantEntry(AssistantTurnItem turn, ToolPartsCache? tools)
     {
         var (finalText, notes) = turn.GetRemoteTextAndNotes(AcpLimits.TextChars);
         var blocks = BuildBlocks(turn);
@@ -1192,7 +1396,7 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
             Collab = CloneCollab(turn.CollabCorrelation),
             StructuredResult = CloneStructuredResult(turn.StructuredResult),
             Duration = Blank(turn.DurationText),
-            Tools = turn.ToolCalls.Count > 0 ? [.. turn.ToolCalls.Select(ToTool)] : null,
+            Tools = turn.ToolCalls.Count > 0 ? [.. turn.ToolCalls.Select(tool => ToTool(tool, tools))] : null,
             Notes = notes,
             Plan = turn.PlanEntries.Count > 0 ? [.. turn.PlanEntries.Select(p => new AcpPlanEntryMessage { Content = p.Content, Status = p.Status })] : null,
             Blocks = blocks.Count > 0 ? blocks : null,
@@ -1314,6 +1518,7 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
                                 Prompt = Blank(img.Prompt),
                                 AltText = Blank(img.AltText),
                                 FilePath = Blank(img.FilePath),
+                                Uri = Blank(img.SourceUri),
                                 ErrorMessage = Blank(img.ErrorMessage),
                             },
                         });
@@ -1522,22 +1727,24 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
             && string.Equals(a.Prompt, b.Prompt, StringComparison.Ordinal)
             && string.Equals(a.AltText, b.AltText, StringComparison.Ordinal)
             && string.Equals(a.FilePath, b.FilePath, StringComparison.Ordinal)
+            && string.Equals(a.Uri, b.Uri, StringComparison.Ordinal)
             && string.Equals(a.ErrorMessage, b.ErrorMessage, StringComparison.Ordinal);
     }
 
     /// <summary>
     /// Makes an entry that is still too large for a message smaller, least useful first: long outputs and diffs of
-    /// its tools, then what it thought, then the start of its answer.
+    /// its tools, then what it thought, then the start of its answer. Returns it with the size and hash of what it is
+    /// now written as.
     /// </summary>
-    private static AcpEntryMessage Fit(AcpEntryMessage entry)
+    internal static (AcpEntryMessage Entry, int ByteLength, ulong Hash) Fit(AcpEntryMessage entry)
     {
-        if (SerializeLength(entry) <= EntryBudget) return entry;
+        if (Fits(entry, out var size)) return (entry, size.ByteLength, size.Hash);
         foreach (var tool in entry.Tools ?? [])
         {
             tool.Output = Tail(tool.Output, 512);
             if (tool.Diff is { Count: > 40 } diff) tool.Diff = diff[..40];
         }
-        if (SerializeLength(entry) <= EntryBudget) return entry;
+        if (Fits(entry, out size)) return (entry, size.ByteLength, size.Hash);
         entry.Thought = Tail(entry.Thought, 2 * 1024);
         if (entry.StructuredResult is not null)
         {
@@ -1560,7 +1767,7 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
             tool.Diff = null;
             tool.Command = Tail(tool.Command, 256);
         }
-        if (SerializeLength(entry) <= EntryBudget) return entry;
+        if (Fits(entry, out size)) return (entry, size.ByteLength, size.Hash);
         entry.Text = Tail(entry.Text, 8 * 1024);
         entry.Thought = null;
         entry.Notes = null;
@@ -1570,7 +1777,44 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
             else if (block.Kind == AcpBlockKinds.Thought) block.Text = Tail(block.Text, 512);
         }
         if (entry.Tools is { Count: > 100 } tools) entry.Tools = tools[^100..];
-        return entry;
+        size = Fingerprint(entry);
+        return (entry, size.ByteLength, size.Hash);
+    }
+
+    // Whether the entry is within its budget, measured with its hash when it is. Every character is written as at
+    // least a byte, so an entry whose texts alone are longer than the budget is too large without writing it out.
+    private static bool Fits(AcpEntryMessage entry, out (int ByteLength, ulong Hash) size)
+    {
+        size = default;
+        if (TextLengthOf(entry) > EntryBudget) return false;
+        size = Fingerprint(entry);
+        return size.ByteLength <= EntryBudget;
+    }
+
+    // The characters of the long texts an entry carries, each written as at least one byte.
+    private static long TextLengthOf(AcpEntryMessage entry)
+    {
+        long length = (entry.Text?.Length ?? 0) + (entry.Thought?.Length ?? 0);
+        if (entry.Notes is { } notes)
+        {
+            foreach (var note in notes) length += note.Text?.Length ?? 0;
+        }
+        if (entry.Blocks is { } blocks)
+        {
+            foreach (var block in blocks) length += block.Text?.Length ?? 0;
+        }
+        if (entry.Tools is { } tools)
+        {
+            foreach (var tool in tools)
+            {
+                length += (tool.Output?.Length ?? 0) + (tool.Command?.Length ?? 0);
+                if (tool.Diff is { } diff)
+                {
+                    foreach (var line in diff) length += line?.Length ?? 0;
+                }
+            }
+        }
+        return length;
     }
 
     /// <summary>The end of a long text, marked as cut: what was said last is what a device needs to see.</summary>

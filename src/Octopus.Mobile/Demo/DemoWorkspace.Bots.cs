@@ -258,6 +258,27 @@ public sealed partial class DemoWorkspace
         return Task.CompletedTask;
     }
 
+    public Task ConfigureBotConnectorAsync(RemoteBot bot, string appId, string? variableValue, string? bearerToken, CancellationToken cancellationToken = default)
+    {
+        var existing = bot.Connectors.FirstOrDefault(c => string.Equals(c.AppId, appId, StringComparison.OrdinalIgnoreCase));
+        var app = Octopus.Core.Bots.BotCatalog.FindConnectorApp(appId);
+        if (existing is null && app is not null)
+        {
+            existing = new RemoteBotConnector(bot, Guid.NewGuid().ToString("N"), app.Id, app.DisplayName(isZh: true))
+            {
+                Url = Octopus.Core.Bots.BotCatalog.ResolveMcpUrl(app, variableValue),
+                Transport = app.Transport,
+            };
+            bot.Connectors.Add(existing);
+        }
+        if (existing is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(bearerToken)) { existing.HasSecret = true; existing.AuthMode = "bearer"; }
+            existing.Enabled = true;
+        }
+        return Task.CompletedTask;
+    }
+
     public Task ToggleBotConnectorAsync(RemoteBot bot, RemoteBotConnector connector, bool enabled, CancellationToken cancellationToken = default)
     {
         connector.Enabled = enabled;

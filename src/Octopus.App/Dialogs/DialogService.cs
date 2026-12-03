@@ -93,6 +93,19 @@ public sealed class DialogService(
                 AppLangResources.Get(AppLangResourceKind.Cancel), isDanger);
         });
 
+    public Task<string?> AskChoiceAsync(string title, string description, IReadOnlyList<(string Id, string Label)> choices) =>
+        OnUiAsync(async () =>
+        {
+            if (windows.Window is null || choices.Count == 0) return null;
+            var actions = new List<DialogAction> { new(AppLangResources.Get(AppLangResourceKind.Cancel), null) };
+            for (var i = 0; i < choices.Count; i++)
+            {
+                actions.Add(new DialogAction(choices[i].Label, choices[i].Id, i == choices.Count - 1 ? ButtonVariant.Primary : ButtonVariant.Secondary));
+            }
+            var result = await Dialog.ShowAsync(windows.Window, title, null, description, [.. actions]);
+            return result as string;
+        });
+
     public Task<CloseWindowPromptResult> AskCloseWindowActionAsync() =>
         OnUiAsync(async () =>
         {
@@ -100,7 +113,9 @@ public sealed class DialogService(
             {
                 return new CloseWindowPromptResult(CloseWindowDecision.Quit, false);
             }
-            var remember = new CheckBox
+            // Use Arc's checkbox: the plain Avalonia CheckBox does not toggle on a click in this Arc-only window,
+            // so "remember my choice" could never set IsChecked and the preference was never saved.
+            var remember = new TKCode.Arc.Checkbox
             {
                 Content = AppLangResources.Get(AppLangResourceKind.ClosePromptRemember),
                 IsChecked = false,
@@ -408,6 +423,106 @@ public sealed class DialogService(
         }
     }
 
+    public async Task<string?> AskRelocateProjectAsync(Project project, string? initialPath = null, string? initialError = null)
+    {
+        if (windows.Window is null)
+        {
+            return null;
+        }
+        var localProjects = projects ?? Composition.AppHost.Get<IProjectService>();
+        var comparer = pathComparer ?? Composition.AppHost.Get<PathComparer>();
+        var localMachineName = AppLangResources.Get(AppLangResourceKind.NewProjectLocalMachine);
+
+        IFolderBrowser CreateBrowser() => new LocalFolderBrowser(
+            localMachineName,
+            () => [.. localProjects.Projects
+                .Where(p => p.Id != project.Id && ProjectLocation.IsOnThisComputer(p))
+                .Select(p => new FolderBrowseProject(p.Name, p.Path))],
+            comparer);
+
+        var form = new RelocateProjectView(project.Path, pickers, initialPath ?? project.Path, CreateBrowser);
+        form.ShowError(initialError);
+
+        var formActions = Dialog.BuildActions(
+        [
+            new DialogAction(AppLangResources.Get(AppLangResourceKind.Cancel), false),
+            new DialogAction(AppLangResources.Get(AppLangResourceKind.RelocateProjectConfirm), true, ButtonVariant.Primary),
+        ]);
+
+        var browseCancel = new TKCode.Arc.Button
+        {
+            Content = AppLangResources.Get(AppLangResourceKind.Cancel),
+            Variant = ButtonVariant.Secondary,
+            Size = ControlSize.Small,
+        };
+        browseCancel.Click += (_, _) => form.CancelBrowse();
+
+        var browseSelect = new TKCode.Arc.Button
+        {
+            Content = AppLangResources.Get(AppLangResourceKind.FolderBrowserSelect),
+            Variant = ButtonVariant.Primary,
+            Size = ControlSize.Small,
+            IsEnabled = false,
+        };
+        browseSelect.Click += (_, _) => form.ConfirmBrowse();
+
+        var browseActions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+        };
+        browseActions.Children.Add(browseCancel);
+        browseActions.Children.Add(browseSelect);
+
+        var title = AppLangResources.Format(AppLangResourceKind.RelocateProjectTitle, project.Name);
+        var description = AppLangResources.Get(AppLangResourceKind.RelocateProjectDescription);
+
+        var dialog = new Dialog
+        {
+            Size = ControlSize.Medium,
+            Title = title,
+            Description = description,
+            Content = form,
+            Actions = formActions,
+        };
+
+        void SyncDialogChrome()
+        {
+            if (form.IsBrowsing)
+            {
+                dialog.Size = ControlSize.Large;
+                dialog.Title = form.BrowseDialogTitle;
+                dialog.Description = "";
+                dialog.Actions = browseActions;
+                dialog.CloseOnEscape = false;
+                browseSelect.IsEnabled = form.CanConfirmBrowse;
+            }
+            else
+            {
+                dialog.Size = ControlSize.Medium;
+                dialog.Title = title;
+                dialog.Description = description;
+                dialog.Actions = formActions;
+                dialog.CloseOnEscape = true;
+            }
+        }
+
+        dialog.AddHandler(InputElement.KeyDownEvent, (_, e) =>
+        {
+            if (e.Key == Key.Escape && form.IsBrowsing)
+            {
+                e.Handled = form.HandleEscape();
+            }
+        }, RoutingStrategies.Tunnel);
+
+        form.BrowseModeChanged += SyncDialogChrome;
+        form.BrowseSelectionChanged += () => browseSelect.IsEnabled = form.CanConfirmBrowse;
+
+        var result = await dialog.ShowAsync(windows.Window);
+        return result is true ? form.FolderPath : null;
+    }
+
     public async Task<ProjectAppearanceChoice?> AskProjectAppearanceAsync(Octopus.Core.Projects.Project project)
     {
         if (windows.Window is null)
@@ -609,6 +724,20 @@ public sealed class DialogService(
         string? defaultAgentName,
         Octopus.App.Services.Workspaces.CreateWorkspaceRequest? initial = null,
         string? initialError = null) =>
+        AskCreateWorkspaceAsync(project, repositoryRoot, branches, worktrees, taskProvider, computePath, homeDirectory, defaultAgentName, [], initial, initialError);
+
+    public Task<Octopus.App.Services.Workspaces.CreateWorkspaceRequest?> AskCreateWorkspaceAsync(
+        Project project,
+        string repositoryRoot,
+        IReadOnlyList<Octopus.Git.GitBranch> branches,
+        IReadOnlyList<Octopus.Git.GitWorktree> worktrees,
+        Octopus.App.Services.Workspaces.IGitHubTaskProvider taskProvider,
+        Func<string, string> computePath,
+        string homeDirectory,
+        string? defaultAgentName,
+        IReadOnlyList<Octopus.App.Services.Workspaces.WorkspaceDeviceChoice> devices,
+        Octopus.App.Services.Workspaces.CreateWorkspaceRequest? initial = null,
+        string? initialError = null) =>
         OnUiAsync(async () =>
         {
             if (windows.Window is null)
@@ -627,7 +756,8 @@ public sealed class DialogService(
                 initial,
                 initialError,
                 pickFolder: () => pickers.PickFolderAsync(),
-                sandboxStore: sandboxStore);
+                sandboxStore: sandboxStore,
+                devices: devices);
             var projectDir = Path.GetDirectoryName(computePath("branch"))
                 ?? WorkspacePaths.ProjectWorkspacesDirectory(project.Name, project.Path, homeDirectory);
             var displayProjectDir = WorkspacePaths.FormatHomePath(projectDir, homeDirectory).TrimEnd('/', '\\') + Path.DirectorySeparatorChar;
@@ -752,7 +882,7 @@ public sealed class DialogService(
                 hostOptions.Add(new SelectOption("ssh:" + ssh.Alias, $"{ssh.Alias} (SSH)"));
             }
             var initialHost = initialHostKey ?? projects?.ActiveDeviceKey ?? "local";
-            using var model = new Octopus.App.Bots.NewBotDialogViewModel(catalog, scanner, settings, initialTemplateId, hostOptions, initialHost, remoteRuntime, pickers, icons, discovery);
+            using var model = new Octopus.App.Bots.NewBotDialogViewModel(catalog, scanner, settings, initialTemplateId, hostOptions, initialHost, remoteRuntime, pickers, icons, discovery, existingGroups: ExistingBotGroups());
             var view = new Octopus.App.Bots.NewBotDialogView(model);
             var cancel = new TKCode.Arc.Button { Content = AppLangResources.Get(AppLangResourceKind.Cancel), Variant = ButtonVariant.Secondary, Size = ControlSize.Small };
             var create = new TKCode.Arc.Button { Content = AppLangResources.Get(AppLangResourceKind.BotDialogCreate), Variant = ButtonVariant.Primary, Size = ControlSize.Small, IsEnabled = model.CanCreate };
@@ -776,6 +906,17 @@ public sealed class DialogService(
             model.DiscardUnusedImages(request?.Image);
             return request;
         });
+
+    private static IReadOnlyList<string> ExistingBotGroups()
+    {
+        var bots = Composition.AppHost.Get<Octopus.App.Bots.IBotService>();
+        return [.. bots.Bots
+            .Select(b => b.Group)
+            .OfType<string>()
+            .Select(g => g.Trim())
+            .Where(g => g.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)];
+    }
 
     public Task ShowConnectorCatalogAsync(Octopus.Core.Bots.BotDefinition bot, Octopus.App.Bots.IBotService bots) =>
         OnUiAsync(async () =>
@@ -928,6 +1069,62 @@ public sealed class DialogService(
     public Task<Octopus.App.Bots.Groups.BotGroupDialogResult?> AskNewBotGroupAsync(IReadOnlyList<Octopus.Core.Bots.BotDefinition> bots) =>
         ShowBotGroupDialogAsync(existingGroup: null, bots);
 
+    public Task<Octopus.App.Bots.BotCategoryDialogResult?> AskNewBotCategoryAsync(IReadOnlyList<Octopus.Core.Bots.BotDefinition> bots) =>
+        OnUiAsync(async () =>
+        {
+            if (windows.Window is null)
+            {
+                return null;
+            }
+            var catalog = Composition.AppHost.Get<Octopus.Agents.IAgentCatalog>();
+            var model = new Octopus.App.Bots.BotCategoryDialogViewModel(bots, catalog, icons);
+            var view = new Octopus.App.Bots.BotCategoryDialogView(model);
+
+            var cancelButton = new TKCode.Arc.Button
+            {
+                Content = AppLangResources.Get(AppLangResourceKind.Cancel),
+                Variant = ButtonVariant.Secondary,
+                Size = ControlSize.Small,
+            };
+            var confirmButton = new TKCode.Arc.Button
+            {
+                Content = AppLangResources.Get(AppLangResourceKind.BotCategoryDialogCreate),
+                Variant = ButtonVariant.Primary,
+                Size = ControlSize.Small,
+                IsEnabled = model.CanConfirm,
+            };
+            var actions = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Spacing = 8,
+            };
+            actions.Children.Add(cancelButton);
+            actions.Children.Add(confirmButton);
+
+            var dialog = new Dialog
+            {
+                Size = ControlSize.Medium,
+                Title = AppLangResources.Get(AppLangResourceKind.BotCategoryDialogCreateTitle),
+                Description = AppLangResources.Get(AppLangResourceKind.BotCategoryDialogCreateDescription),
+                Content = view,
+                Actions = actions,
+            };
+            dialog.Resources[DialogSurfaceTokens.Key(DialogSurfaceTokenKind.PanelWidthMD)] = 500.0;
+
+            model.ValidationChanged += (_, _) => Dispatcher.UIThread.Post(() => confirmButton.IsEnabled = model.CanConfirm);
+            cancelButton.Click += (_, _) => dialog.Close(false);
+            confirmButton.Click += (_, _) =>
+            {
+                if (model.CanConfirm)
+                {
+                    dialog.Close(true);
+                }
+            };
+
+            var result = await dialog.ShowAsync(windows.Window);
+            return result is true ? model.BuildResult() : null;
+        });
     public Task<Octopus.App.Bots.Groups.BotGroupDialogResult?> AskNewBotGroupAsync(IReadOnlyList<Octopus.Core.Bots.BotDefinition> bots,
         Octopus.App.Bots.Groups.BotGroupSelectionOptions options) => ShowBotGroupDialogAsync(null, bots, options);
 

@@ -691,4 +691,90 @@ public class AcpDialectsTests
         Assert.Contains("GET /api/orders 500", promptText);
         Assert.Equal("image", fallback[1]!["type"]!.GetValue<string>());
     }
+
+    [Fact]
+    public void Parser_ignores_markdown_images_in_local_tool_output()
+    {
+        var generic = _registry.Resolve("generic");
+        using var doc = JsonDocument.Parse("""
+            {
+              "toolCallId": "bash_1",
+              "name": "Bash",
+              "kind": "execute",
+              "status": "completed",
+              "content": [
+                { "type": "content", "content": { "type": "text",
+                  "text": "![a](https://cdn.example/a.png) {\"pictureUrl\":\"https://cdn.example/b.png\"}" } }
+              ]
+            }
+            """);
+
+        var update = AcpProtocolParser.ParseToolCallUpdate(doc.RootElement, generic);
+
+        Assert.Empty(update.Images);
+    }
+
+    [Fact]
+    public void OpenCode_task_tool_lifecycle_frames_classify_and_expose_child_session()
+    {
+        var opencode = _registry.Resolve("opencode");
+
+        // 1. Initial pending frame: lowercase "task" title, empty rawInput (real OpenCode 1.19 traffic).
+        using var pendingDoc = JsonDocument.Parse("""
+            {
+              "toolCallId": "chatcmpl-tool-1",
+              "title": "task",
+              "kind": "think",
+              "status": "pending",
+              "rawInput": {}
+            }
+            """);
+        var pending = AcpProtocolParser.ParseToolCallUpdate(pendingDoc.RootElement, opencode);
+        Assert.True(pending.IsSubagentLaunch);
+
+        // 2. in_progress frame carries the subagent type in rawInput.
+        using var progressDoc = JsonDocument.Parse("""
+            {
+              "toolCallId": "chatcmpl-tool-1",
+              "title": "task",
+              "kind": "think",
+              "status": "in_progress",
+              "rawInput": { "subagent_type": "explore", "description": "list files probe", "prompt": "List the files" }
+            }
+            """);
+        var progress = AcpProtocolParser.ParseToolCallUpdate(progressDoc.RootElement, opencode);
+        Assert.True(progress.IsSubagentLaunch);
+        Assert.Equal("explore", progress.SubagentType);
+
+        // 3. Completion frame: title replaced by the description, no rawInput — must NOT classify as a
+        // fresh launch (the caller routes it to the existing card by toolCallId), but must still expose
+        // the child session id from rawOutput.metadata.
+        using var completedDoc = JsonDocument.Parse("""
+            {
+              "toolCallId": "chatcmpl-tool-1",
+              "title": "list files probe",
+              "status": "completed",
+              "rawOutput": {
+                "output": "done\n\nto continue: task(task_id=\"ses_child123\", load_skills=[], run_in_background=false, prompt=\"...\")",
+                "metadata": { "sessionId": "ses_child123", "taskId": "ses_child123", "agent": "explore" }
+              },
+              "content": [{ "type": "content", "content": { "type": "text", "text": "done" } }]
+            }
+            """);
+        var completed = AcpProtocolParser.ParseToolCallUpdate(completedDoc.RootElement, opencode);
+        Assert.False(completed.IsSubagentLaunch);
+        Assert.Equal("ses_child123", completed.SubagentChildSessionId);
+
+        // 4. Fallback: child session embedded only in the output text, without metadata.
+        using var textOnlyDoc = JsonDocument.Parse("""
+            {
+              "toolCallId": "chatcmpl-tool-2",
+              "title": "count files probe",
+              "status": "completed",
+              "rawOutput": { "output": "result\n\nto continue: task(task_id=\"ses_textonly42\", prompt=\"...\")" }
+            }
+            """);
+        var textOnly = AcpProtocolParser.ParseToolCallUpdate(textOnlyDoc.RootElement, opencode);
+        Assert.Equal("ses_textonly42", textOnly.SubagentChildSessionId);
+    }
 }

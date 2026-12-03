@@ -843,9 +843,27 @@ internal sealed class MeterComponent : IUiComponent
     public void Update(Control control, NodeState state, UiRenderer renderer)
     {
         var meter = (Progress)control;
-        meter.Maximum = Num(state.Props, "max") ?? 100;
+        var max = Num(state.Props, "max") ?? 100;
+        meter.Maximum = max > 0 ? max : 100;
         meter.Value = Math.Clamp(Num(state.Props, "value") ?? 0, 0, meter.Maximum);
-        meter.Label = Str(state.Props, "label") is { } label && Str(state.Props, "detail") is { } detail ? $"{label} · {detail}" : Str(state.Props, "label");
+        var label = Str(state.Props, "label");
+        var detail = Str(state.Props, "detail");
+        meter.Label = label is not null && detail is not null
+            ? $"{label} · {detail}"
+            : label ?? detail;
+        meter.IsValueVisible = Bool(state.Props, "showValue") ?? true;
+        if ((Str(state.Props, "level") ?? Str(state.Props, "tone")) is { } level)
+        {
+            var token = level switch
+            {
+                "danger" => ArcDesignTokenKind.Danger,
+                "warning" => ArcDesignTokenKind.Warning,
+                "success" => ArcDesignTokenKind.Success,
+                "accent" => ArcDesignTokenKind.Accent,
+                _ => (ArcDesignTokenKind?)null,
+            };
+            if (token is { } kind) UiRenderer.BindToken(state, meter, Progress.ForegroundProperty, kind);
+        }
         ProgressComponent.ApplyTrackHeight(meter, state.Props);
     }
 }
@@ -857,10 +875,22 @@ internal sealed class RingComponent : IUiComponent
     public void Update(Control control, NodeState state, UiRenderer renderer)
     {
         var gauge = (Gauge)control;
-        gauge.Value = Math.Clamp(Num(state.Props, "value") ?? 0, 0, 100);
+        gauge.Minimum = Num(state.Props, "min") ?? 0;
+        var max = Num(state.Props, "max") ?? 100;
+        gauge.Maximum = max > gauge.Minimum ? max : gauge.Minimum + 100;
+        gauge.Value = Math.Clamp(Num(state.Props, "value") ?? 0, gauge.Minimum, gauge.Maximum);
         gauge.Label = Str(state.Props, "label");
-        gauge.Tone = Str(state.Props, "level") switch { "warning" => GaugeTone.Warning, "danger" => GaugeTone.Danger, "success" => GaugeTone.Success, _ => GaugeTone.Accent };
-        var size = Str(state.Props, "size") switch { "sm" => 28, "lg" => 96, _ => 56 };
+        gauge.Detail = Str(state.Props, "detail");
+        gauge.Tone = Str(state.Props, "level") switch
+        {
+            "warning" => GaugeTone.Warning,
+            "danger" => GaugeTone.Danger,
+            "success" => GaugeTone.Success,
+            _ => GaugeTone.Accent,
+        };
+        var size = Num(state.Props, "size") is { } numericSize
+            ? Math.Clamp(numericSize, 24, 240)
+            : Str(state.Props, "size") switch { "sm" => 28.0, "lg" => 96.0, _ => 56.0 };
         gauge.Width = size;
         gauge.Height = size;
     }
@@ -936,7 +966,7 @@ internal enum MultiSeriesBarMode
     Grouped,
 }
 
-internal sealed record ChartSeriesEntry(string Name, IReadOnlyList<double> Values, Color Color, double Total);
+internal sealed record ChartSeriesEntry(string Name, IReadOnlyList<double> Values, Color Color, double Total, IReadOnlyList<Color?>? BarColors = null);
 
 internal sealed record RenderedBarSegment(int CategoryIndex, int SeriesIndex, Rect Rect, Color Color, double Value, bool IsTopCap = true);
 
@@ -1033,7 +1063,8 @@ internal sealed class MultiSeriesBarChartView : StackPanel
         string averageLabel,
         string valueLabel,
         string totalLabel,
-        string period)
+        string period,
+        double? yMax = null)
     {
         _categories = [.. categories];
         _compact = compact;
@@ -1049,7 +1080,9 @@ internal sealed class MultiSeriesBarChartView : StackPanel
             var obj = seriesNodes[sIdx];
             var name = UiProps.Str(obj, "name") ?? $"Series {sIdx + 1}";
             var rawVals = UiProps.Arr(obj, "values") ?? [];
+            var rawColors = UiProps.Arr(obj, "colors");
             var vals = new double[categories.Count];
+            var barColors = rawColors is { Count: > 0 } ? new Color?[categories.Count] : null;
             double total = 0;
             for (var i = 0; i < categories.Count; i++)
             {
@@ -1058,12 +1091,16 @@ internal sealed class MultiSeriesBarChartView : StackPanel
                     : 0d;
                 vals[i] = d;
                 total += d;
+                if (barColors is not null && rawColors is not null && i < rawColors.Count && rawColors[i] is JsonValue cv && cv.TryGetValue<string>(out var cs) && !string.IsNullOrWhiteSpace(cs))
+                {
+                    barColors[i] = TelemetryChartHelpers.ResolveSemanticOrHexColor(this, cs, PaletteColor(sIdx));
+                }
             }
             var colorStr = UiProps.Str(obj, "color");
-            var color = colorStr is not null && Color.TryParse(colorStr, out var parsed)
-                ? parsed
+            var color = colorStr is not null
+                ? TelemetryChartHelpers.ResolveSemanticOrHexColor(this, colorStr, PaletteColor(sIdx))
                 : PaletteColor(sIdx);
-            _series.Add(new ChartSeriesEntry(name, vals, color, total));
+            _series.Add(new ChartSeriesEntry(name, vals, color, total, barColors));
         }
 
         _hiddenSeries.RemoveWhere(idx => idx < 0 || idx >= _series.Count);
@@ -1071,9 +1108,9 @@ internal sealed class MultiSeriesBarChartView : StackPanel
         _legendPanel.IsVisible = showLegend && _series.Count > 0;
         RebuildLegend(state);
 
-        _plot.UpdateData(_categories, _series, _hiddenSeries, mode, plotHeight, showAverage, compact, unit, averageLabel, totalLabel);
+        _plot.UpdateData(_categories, _series, _hiddenSeries, mode, plotHeight, showAverage, compact, unit, averageLabel, totalLabel, yMax);
         _periodText.Text = _period;
-        UpdateHeadline(-1);
+        UpdateHeadline(_plot.HoveredCategoryIndex);
     }
 
     public void ToggleSeries(int seriesIndex)
@@ -1212,6 +1249,7 @@ internal sealed class MultiSeriesBarPlot : Control
     private string _unit = "";
     private string _averageLabel = "Avg";
     private string _totalLabel = "Total";
+    private double? _yMax;
     private int _hoveredCategory = -1;
     private readonly List<RenderedBarSegment> _renderedSegments = [];
 
@@ -1242,8 +1280,10 @@ internal sealed class MultiSeriesBarPlot : Control
         bool compact,
         string unit,
         string averageLabel,
-        string totalLabel)
+        string totalLabel,
+        double? yMax = null)
     {
+        var heightChanged = Math.Abs(_plotHeight - plotHeight) > 0.5;
         _categories = categories;
         _series = series;
         _hiddenSeries = new HashSet<int>(hiddenSeries);
@@ -1254,9 +1294,10 @@ internal sealed class MultiSeriesBarPlot : Control
         _unit = unit;
         _averageLabel = averageLabel;
         _totalLabel = totalLabel;
-        _hoveredCategory = -1;
+        _yMax = yMax;
+        if (_hoveredCategory >= _categories.Count) _hoveredCategory = -1;
         RebuildSegments(Bounds.Size);
-        InvalidateMeasure();
+        if (heightChanged) InvalidateMeasure();
         InvalidateVisual();
     }
 
@@ -1325,6 +1366,12 @@ internal sealed class MultiSeriesBarPlot : Control
             if (Mode == MultiSeriesBarMode.Stacked && catSum > max) max = catSum;
         }
         var avg = _categories.Count > 0 ? sum / _categories.Count : 0;
+        if (_yMax is { } fixedMax && fixedMax > 0)
+        {
+            var fixedTicks = new double[5];
+            for (var i = 0; i <= 4; i++) fixedTicks[i] = fixedMax * i / 4.0;
+            return (fixedMax, fixedTicks, avg);
+        }
         var (tickMax, ticks) = ComputeNiceTicks(max > 0 ? max : 1, 4);
         return (Math.Max(tickMax, max > 0 ? max : 1), ticks, avg);
     }
@@ -1388,7 +1435,8 @@ internal sealed class MultiSeriesBarPlot : Control
                     var topY = bottomY - segH;
                     var drawH = !isTop && segH > 3.5 ? segH - 1.0 : segH;
                     var drawY = !isTop && segH > 3.5 ? topY + 1.0 : topY;
-                    _renderedSegments.Add(new RenderedBarSegment(c, s, new Rect(x, drawY, barW, drawH), _series[s].Color, val, isTop));
+                    var segColor = _series[s].BarColors is { } bc && c < bc.Count && bc[c] is { } overrideColor ? overrideColor : _series[s].Color;
+                    _renderedSegments.Add(new RenderedBarSegment(c, s, new Rect(x, drawY, barW, drawH), segColor, val, isTop));
                     bottomY = topY;
                 }
             }
@@ -1407,7 +1455,8 @@ internal sealed class MultiSeriesBarPlot : Control
                     var segH = Math.Max(1.5, (val / maxVal) * plotH);
                     var x = startX + idx * (subW + gap);
                     var topY = TopPadding + plotH - segH;
-                    _renderedSegments.Add(new RenderedBarSegment(c, s, new Rect(x, topY, subW, segH), _series[s].Color, val, IsTopCap: true));
+                    var segColor = _series[s].BarColors is { } bc && c < bc.Count && bc[c] is { } overrideColor ? overrideColor : _series[s].Color;
+                    _renderedSegments.Add(new RenderedBarSegment(c, s, new Rect(x, topY, subW, segH), segColor, val, IsTopCap: true));
                 }
             }
         }
@@ -1714,6 +1763,10 @@ internal sealed class BarChartComponent : IUiComponent
             if (Math.Abs(value) < 1e-9) return "$0";
             return "$" + Compact(value);
         }
+        if (TelemetryChartHelpers.IsPercent(unit) || TelemetryChartHelpers.IsByteRate(unit) || TelemetryChartHelpers.IsBytes(unit))
+        {
+            return TelemetryChartHelpers.FormatTick(value, unit);
+        }
         return Compact(value);
     }
 
@@ -1727,6 +1780,10 @@ internal sealed class BarChartComponent : IUiComponent
             }
             return "$" + Compact(value);
         }
+        if (TelemetryChartHelpers.IsPercent(unit) || TelemetryChartHelpers.IsByteRate(unit) || TelemetryChartHelpers.IsBytes(unit))
+        {
+            return TelemetryChartHelpers.FormatMetric(value, unit, compact, exact: exactUsd);
+        }
         var formatted = compact ? Compact(value) : value.ToString("0.##", CultureInfo.CurrentCulture);
         return string.IsNullOrWhiteSpace(unit) ? formatted : $"{formatted} {unit}";
     }
@@ -1738,7 +1795,9 @@ internal sealed class BarChartComponent : IUiComponent
         var series = (Arr(state.Props, "series") ?? []).OfType<JsonObject>().ToList();
         var modeStr = Str(state.Props, "mode");
         var stackedProp = Bool(state.Props, "stacked");
-        var useMulti = series.Count > 1 || modeStr is "stacked" or "grouped" || stackedProp.HasValue;
+        var hasPerBarColors = series.Any(s => Arr(s, "colors") is { Count: > 0 });
+        var yMax = Num(state.Props, "yMax");
+        var useMulti = series.Count > 1 || modeStr is "stacked" or "grouped" || stackedProp.HasValue || hasPerBarColors;
 
         if (!useMulti)
         {
@@ -1748,10 +1807,15 @@ internal sealed class BarChartComponent : IUiComponent
             var totals = categories.Select((c, i) => new ChartRow(c, series.Sum(s => Arr(s, "values") is { } v && i < v.Count && v[i] is JsonValue n && n.TryGetValue<double>(out var d) ? d : 0))).ToList();
             if (chart.ItemsSource is not List<ChartRow> current || !current.SequenceEqual(totals)) chart.ItemsSource = totals;
             if (Num(state.Props, "plotHeight") is { } h) chart.PlotHeight = Math.Clamp(h, 60, 1200);
+            chart.YMaximum = yMax ?? double.NaN;
             chart.Label = Str(state.Props, "label") ?? "";
             chart.ShowAverage = Bool(state.Props, "showAverage") ?? false;
             var singleUnit = Str(state.Props, "unit") ?? "";
-            chart.TickFormatter = IsUsd(singleUnit) ? static v => FormatTick(v, "USD") : Compact;
+            chart.TickFormatter = IsUsd(singleUnit)
+                ? static v => FormatTick(v, "USD")
+                : TelemetryChartHelpers.IsPercent(singleUnit)
+                    ? static v => TelemetryChartHelpers.FormatTick(v, "%")
+                    : Compact;
             var formatter = Bool(state.Props, "compact") == true
                 ? (IsUsd(singleUnit) ? UsdCompactValue : CompactValue)
                 : null;
@@ -1780,7 +1844,7 @@ internal sealed class BarChartComponent : IUiComponent
         var totalLbl = Str(state.Props, "totalLabel") ?? "Total";
         var period = Str(state.Props, "period") ?? "";
 
-        host.MultiChart.Apply(state, categories, series, mode, plotHeight, showAverage, showLegend, compact, multiUnit, avgLbl, valLbl, totalLbl, period);
+        host.MultiChart.Apply(state, categories, series, mode, plotHeight, showAverage, showLegend, compact, multiUnit, avgLbl, valLbl, totalLbl, period, yMax);
     }
 }
 
@@ -1789,22 +1853,85 @@ internal sealed class LineChartComponent : IUiComponent
     private static readonly Func<ChartValueContext, string> CompactValue = context => BarChartComponent.Compact(context.Value);
     private static readonly Func<ChartValueContext, string> UsdCompactValue = context => BarChartComponent.FormatMetric(context.Value, "USD", compact: true, exactUsd: true);
 
-    public Control Create(NodeState state, UiRenderer renderer) => new LineChart
+    public Control Create(NodeState state, UiRenderer renderer)
     {
-        XSelector = c => (string)c,
-        TickFormatter = BarChartComponent.Compact,
-    }.Also(UiLayout.OwnLineHeight);
+        var arc = new LineChart
+        {
+            XSelector = c => (string)c,
+            TickFormatter = BarChartComponent.Compact,
+        }.Also(UiLayout.OwnLineHeight);
+        var live = new LiveLineChartView().Also(UiLayout.OwnLineHeight);
+        return new LineChartHost(arc, live).Also(UiLayout.OwnLineHeight);
+    }
 
     public void Update(Control control, NodeState state, UiRenderer renderer)
     {
-        var chart = (LineChart)control;
-        var categories = (Arr(state.Props, "categories") ?? []).Select(c => (object)(c?.GetValue<string>() ?? "")).ToList();
+        var host = (LineChartHost)control;
+        var categories = (Arr(state.Props, "categories") ?? []).Select(c => c?.GetValue<string>() ?? "").ToList();
         var seriesNodes = (Arr(state.Props, "series") ?? []).OfType<JsonObject>().ToList();
         var area = Bool(state.Props, "area") ?? false;
+        var unit = Str(state.Props, "unit") ?? "";
+        var yMin = Num(state.Props, "yMin");
+        var yMax = Num(state.Props, "yMax");
+        var threshold = Num(state.Props, "threshold");
+        var mode = Str(state.Props, "mode");
+        var useLive = Bool(state.Props, "telemetry") == true
+            || string.Equals(mode, "live", StringComparison.OrdinalIgnoreCase)
+            || threshold.HasValue
+            || yMin.HasValue
+            || yMax.HasValue
+            || TelemetryChartHelpers.IsPercent(unit)
+            || TelemetryChartHelpers.IsByteRate(unit)
+            || TelemetryChartHelpers.IsBytes(unit);
 
-        if (chart.ItemsSource is not List<object> current || !current.SequenceEqual(categories))
+        if (useLive)
         {
-            chart.ItemsSource = categories;
+            host.ArcChart.IsVisible = false;
+            host.LiveChart.IsVisible = true;
+            host.LiveChart.BindTokens(state);
+
+            var plotHeight = Num(state.Props, "plotHeight") is { } ph ? Math.Clamp(ph, 60, 1200) : 180;
+            var smooth = Str(state.Props, "curve") != "linear";
+            var showGrid = Bool(state.Props, "showGrid") ?? true;
+            var showLegend = Bool(state.Props, "showLegend") ?? seriesNodes.Count > 0;
+            var showXAxis = Bool(state.Props, "showXAxis") ?? true;
+            var showYAxis = Bool(state.Props, "showYAxis") ?? true;
+            var compact = Bool(state.Props, "compact") ?? true;
+            var label = Str(state.Props, "label") ?? "";
+            var period = Str(state.Props, "period") ?? "";
+            var thresholdColor = Str(state.Props, "thresholdColor");
+            var thresholdLabel = Str(state.Props, "thresholdLabel");
+
+            host.LiveChart.Apply(
+                state,
+                categories,
+                seriesNodes,
+                plotHeight,
+                area,
+                smooth,
+                showGrid,
+                showLegend,
+                showXAxis,
+                showYAxis,
+                compact,
+                unit,
+                label,
+                period,
+                yMin,
+                yMax,
+                threshold,
+                thresholdColor,
+                thresholdLabel);
+            return;
+        }
+
+        host.LiveChart.IsVisible = false;
+        host.ArcChart.IsVisible = true;
+        var chart = host.ArcChart;
+        var boxedCategories = categories.Cast<object>().ToList();
+        if (chart.ItemsSource is not List<object> current || !current.SequenceEqual(boxedCategories))
+        {
+            chart.ItemsSource = boxedCategories;
         }
 
         chart.Series.Clear();
@@ -1832,12 +1959,11 @@ internal sealed class LineChartComponent : IUiComponent
 
         if (Num(state.Props, "plotHeight") is { } h) chart.PlotHeight = Math.Clamp(h, 60, 1200);
         chart.Label = Str(state.Props, "label") ?? "";
-        var unit = Str(state.Props, "unit") ?? "";
         chart.TickFormatter = BarChartComponent.IsUsd(unit) ? static v => BarChartComponent.FormatTick(v, "USD") : BarChartComponent.Compact;
         chart.Unit = BarChartComponent.IsUsd(unit) ? "" : unit;
         chart.Curve = Str(state.Props, "curve") == "linear" ? ChartCurve.Linear : ChartCurve.Smooth;
         chart.ShowGrid = Bool(state.Props, "showGrid") ?? true;
-        if (Bool(state.Props, "showLegend") is { } showLegend) chart.ShowLegend = showLegend;
+        if (Bool(state.Props, "showLegend") is { } showLegendArc) chart.ShowLegend = showLegendArc;
         var formatter = Bool(state.Props, "compact") == true
             ? (BarChartComponent.IsUsd(unit) ? UsdCompactValue : CompactValue)
             : null;
@@ -1847,14 +1973,35 @@ internal sealed class LineChartComponent : IUiComponent
 
 internal sealed class SparklineComponent : IUiComponent
 {
-    public Control Create(NodeState state, UiRenderer renderer) => new Sparkline { YSelector = v => (double)v }.Also(UiLayout.OwnLineHeight);
+    public bool OwnsHeight => true;
+
+    public Control Create(NodeState state, UiRenderer renderer) => new TelemetrySparklinePlot().Also(UiLayout.OwnLineHeight);
 
     public void Update(Control control, NodeState state, UiRenderer renderer)
     {
-        var sparkline = (Sparkline)control;
-        var values = (Arr(state.Props, "values") ?? []).Select(v => v is JsonValue n && n.TryGetValue<double>(out var d) ? (object)d : 0d).ToList();
-        // Only a real change: a new list redraws the line.
-        if (sparkline.ItemsSource is not List<object> current || !current.SequenceEqual(values)) sparkline.ItemsSource = values;
+        var sparkline = (TelemetrySparklinePlot)control;
+        var p = state.Props;
+        var values = (Arr(p, "values") ?? [])
+            .Select(v => v is JsonValue n && n.TryGetValue<double>(out var d) && double.IsFinite(d) ? d : 0d)
+            .ToList();
+        var secondaryValues = (Arr(p, "secondaryValues") ?? [])
+            .Select(v => v is JsonValue n && n.TryGetValue<double>(out var d) && double.IsFinite(d) ? d : 0d)
+            .ToList();
+        var labels = (Arr(p, "labels") ?? [])
+            .Select(v => v?.GetValue<string>() ?? "")
+            .ToList();
+        var color = Str(p, "color") ?? Str(p, "level");
+        var secondaryColor = Str(p, "secondaryColor");
+        var min = Num(p, "min");
+        var max = Num(p, "max");
+        var threshold = Num(p, "threshold");
+        var unit = Str(p, "unit") ?? "";
+        var showArea = Bool(p, "area") ?? true;
+        var smooth = Str(p, "curve") != "linear";
+        var interactive = Bool(p, "interactive") ?? true;
+        var height = Math.Clamp(Num(p, "height") ?? 38, 16, 180);
+
+        sparkline.Apply(values, secondaryValues, labels, color, secondaryColor, min, max, threshold, unit, showArea, smooth, interactive, height);
     }
 }
 
@@ -2271,8 +2418,27 @@ internal sealed class ListComponent : IUiComponent
         };
         list.DoubleTapped += (_, _) => { if (list.SelectedItem is ListRow row) renderer.Fire(state, "onActivate", JsonValue.Create(row.Id)); };
         list.KeyDown += (_, e) => { if (e.Key == Key.Enter && list.SelectedItem is ListRow row) renderer.Fire(state, "onActivate", JsonValue.Create(row.Id)); };
-        return list;
+        var empty = new TextBlock
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 12),
+            IsVisible = false,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        var host = new Grid { Children = { list, empty } };
+        state.Extra = (list, empty);
+        return host;
     }
+
+    private static BadgeTone ToneFor(string? color) => color switch
+    {
+        "success" => BadgeTone.Success,
+        "warning" => BadgeTone.Warning,
+        "danger" => BadgeTone.Danger,
+        "accent" => BadgeTone.Info,
+        _ => BadgeTone.Neutral,
+    };
 
     private static Control Row(ListRow row, UiRenderer renderer)
     {
@@ -2296,7 +2462,14 @@ internal sealed class ListComponent : IUiComponent
         grid.Children.Add(texts);
         if (row.Badge is { } badge)
         {
-            var b = new Badge { Content = badge, Size = BadgeSize.Small, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) };
+            var b = new Badge
+            {
+                Content = badge,
+                Size = BadgeSize.Small,
+                Tone = ToneFor(Str(row.Item, "color")),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(6, 0, 0, 0),
+            };
             Grid.SetColumn(b, 2);
             grid.Children.Add(b);
         }
@@ -2308,10 +2481,12 @@ internal sealed class ListComponent : IUiComponent
                 var button = new TKCode.Arc.Button { Content = UiIcons.Create(Str(action, "icon"), 14), Variant = ButtonVariant.Ghost, Size = ControlSize.Small };
                 ToolTip.SetTip(button, Str(action, "tooltip"));
                 var command = Str(action, "command");
+                var handler = UiRenderer.Handler(action, "onClick");
                 button.Click += (_, e) =>
                 {
                     e.Handled = true;
-                    if (command is not null) renderer.Sink.ExecuteCommand(command, action["args"] is not JsonArray args ? [] : (JsonArray)args.DeepClone());
+                    if (handler is not null) renderer.Sink.Fire(handler, []);
+                    else if (command is not null) renderer.Sink.ExecuteCommand(command, action["args"] is not JsonArray args ? [] : (JsonArray)args.DeepClone());
                 };
                 actions.Children.Add(button);
             }
@@ -2323,8 +2498,17 @@ internal sealed class ListComponent : IUiComponent
 
     public void Update(Control control, NodeState state, UiRenderer renderer)
     {
-        var list = (ListBox)control;
+        var (list, empty) = ((ListBox, TextBlock))state.Extra!;
         var rows = (Arr(state.Props, "items") ?? []).OfType<JsonObject>().Take(5000).Select(i => new ListRow((JsonObject)i.DeepClone())).ToList();
+        var emptyText = Str(state.Props, "emptyText");
+        empty.Text = emptyText ?? "";
+        UiRenderer.BindToken(state, empty, TextBlock.ForegroundProperty, ArcDesignTokenKind.TextMuted);
+        UiRenderer.BindToken(state, empty, TextBlock.FontSizeProperty, ArcDesignTokenKind.TypeXS);
+        var showEmpty = rows.Count == 0 && !string.IsNullOrWhiteSpace(emptyText);
+        empty.IsVisible = showEmpty;
+        list.IsVisible = !showEmpty;
+
+        var prevExtra = state.Extra;
         state.Extra = "applying";
         try
         {
@@ -2338,7 +2522,7 @@ internal sealed class ListComponent : IUiComponent
         }
         finally
         {
-            state.Extra = null;
+            state.Extra = prevExtra;
         }
     }
 }
@@ -2384,6 +2568,34 @@ internal sealed class TableComponent : IUiComponent
         {
             if (table.SortKey is { } key) renderer.Fire(state, "onSort", JsonValue.Create(key), JsonValue.Create(table.SortDirection.ToString().ToLowerInvariant()));
         };
+        table.SelectionChanged += (_, _) =>
+        {
+            if (table.SelectedItems is { Count: > 0 } sel && sel[^1] is TableRow row)
+            {
+                if (UiRenderer.Handler(state.Props, "onSelect") is not null)
+                {
+                    renderer.Fire(state, "onSelect", row.Id);
+                }
+                else if (Bool(state.Props, "activateOnClick") == true && UiRenderer.Handler(state.Props, "onActivate") is not null)
+                {
+                    renderer.Fire(state, "onActivate", row.Id);
+                }
+            }
+        };
+        table.DoubleTapped += (_, _) =>
+        {
+            if (table.SelectedItems is { Count: > 0 } sel && sel[^1] is TableRow row && UiRenderer.Handler(state.Props, "onActivate") is not null)
+            {
+                renderer.Fire(state, "onActivate", row.Id);
+            }
+        };
+        table.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter && table.SelectedItems is { Count: > 0 } sel && sel[^1] is TableRow row && UiRenderer.Handler(state.Props, "onActivate") is not null)
+            {
+                renderer.Fire(state, "onActivate", row.Id);
+            }
+        };
         return table;
     }
 
@@ -2393,6 +2605,12 @@ internal sealed class TableComponent : IUiComponent
         var columns = (Arr(state.Props, "columns") ?? []).OfType<JsonObject>().ToList();
         var signature = string.Join("|", columns.Select(c => $"{Str(c, "id")}:{Str(c, "title")}:{Str(c, "format")}:{c["width"]?.ToJsonString()}"));
         var newColumns = !Equals(state.Extra, signature);
+
+        var hasSelection = UiRenderer.Handler(state.Props, "onSelect") is not null || UiRenderer.Handler(state.Props, "onActivate") is not null;
+        table.IsSelectable = hasSelection;
+        table.SelectsOnRowClick = hasSelection;
+        if (Str(state.Props, "emptyText") is { } emptyText) table.EmptyMessage = emptyText;
+        if (Str(state.Props, "caption") is { } caption) table.Caption = caption;
 
         var minWidthKey = TableTokens.Key(TableTokenKind.MinTableWidth);
         var compactBpKey = TableTokens.Key(TableTokenKind.CompactBreakpoint);
@@ -2481,6 +2699,8 @@ internal sealed class TableComponent : IUiComponent
         JsonValue v when format == "compact" && v.TryGetValue<double>(out var c) => BarChartComponent.Compact(c),
         // Dollars always in the invariant form ($1,234.50): the amounts are USD whatever the display language.
         JsonValue v when format == "usd" && v.TryGetValue<double>(out var usd) => "$" + usd.ToString("N2", CultureInfo.InvariantCulture),
+        JsonValue v when format == "percent" && v.TryGetValue<double>(out var pct) => $"{pct:0.0}%",
+        JsonValue v when format == "bytes" && v.TryGetValue<double>(out var bytes) => TelemetryChartHelpers.FormatBytes(bytes),
         // Whole numbers with group separators (2,008,910); fractions as they are.
         JsonValue v when v.TryGetValue<double>(out var d) => d == Math.Floor(d) && Math.Abs(d) < 1e15 ? d.ToString("N0", CultureInfo.CurrentCulture) : d.ToString("G", CultureInfo.CurrentCulture),
         _ => cell.ToJsonString(),

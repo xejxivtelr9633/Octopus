@@ -440,6 +440,12 @@ public sealed class CollabBatchAcceptanceTests
             new JsonObject { ["join_policy"] = 7 },
             new JsonObject { ["wake_policy"] = new JsonObject() },
             new JsonObject { ["idempotency_key"] = 42 },
+            new JsonObject { ["milestone_count"] = 1.5 },
+            new JsonObject { ["milestone_ratio"] = "0.5" },
+            new JsonObject { ["milestone_tasks"] = "task_1" },
+            new JsonObject { ["milestone_tasks"] = new JsonArray("task_1", "") },
+            new JsonObject { ["milestone_tasks"] = new JsonArray("task_1", 7) },
+            new JsonObject { ["milestone_stage"] = new JsonObject() },
         })
         {
             var malformedOpen = await f.Call(f.Parent.Id, "batch_open", args, ct);
@@ -455,6 +461,14 @@ public sealed class CollabBatchAcceptanceTests
         }, ct);
         AssertToolError(malformedDelegate);
         Assert.Contains("batch_id", Error(malformedDelegate), StringComparison.Ordinal);
+        var malformedStage = await f.Call(f.Parent.Id, "delegate_task", new JsonObject
+        {
+            ["target"] = f.Workers[0].Id,
+            ["goal"] = "This must not become an unbatched delegation either.",
+            ["stage"] = 99,
+        }, ct);
+        AssertToolError(malformedStage);
+        Assert.Contains("stage", Error(malformedStage), StringComparison.Ordinal);
         Assert.Empty(f.C.GetTasksForItem(f.Parent.Id));
         Assert.Empty(f.WorkerBridges[0].Prompts());
 
@@ -480,5 +494,57 @@ public sealed class CollabBatchAcceptanceTests
         Assert.Equal(CollabBatchState.Open, durable.State);
         Assert.Null(durable.SealKey);
         Assert.Single(f.WorkerBridges[0].Prompts());
+    }
+
+    [AvaloniaFact, FreshApp]
+    public async Task Explicit_null_optional_milestone_and_stage_arguments_are_omitted()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var f = new Fixture(1);
+
+        var countBatch = await f.Call(f.Parent.Id, "batch_open", new JsonObject
+        {
+            ["join_policy"] = "milestone",
+            ["milestone_count"] = 1,
+            ["milestone_ratio"] = null,
+            ["milestone_tasks"] = null,
+            ["milestone_stage"] = null,
+        }, ct);
+        AssertNoError(countBatch);
+        var namedBatch = await f.Call(f.Parent.Id, "batch_open", new JsonObject
+        {
+            ["join_policy"] = "milestone",
+            ["milestone_count"] = null,
+            ["milestone_ratio"] = null,
+            ["milestone_tasks"] = new JsonArray(f.Workers[0].Id),
+            ["milestone_stage"] = null,
+        }, ct);
+        AssertNoError(namedBatch);
+
+        var batchId = countBatch["batch_id"]!.GetValue<string>();
+        var delegated = await f.Call(f.Parent.Id, "delegate_task", new JsonObject
+        {
+            ["target"] = f.Workers[0].Id,
+            ["goal"] = "Null stage is the same as an omitted stage.",
+            ["batch_id"] = batchId,
+            ["stage"] = null,
+        }, ct);
+        AssertNoError(delegated);
+
+        var batches = f.ReadBatches();
+        Assert.Equal(2, batches.Count);
+        var byCount = Assert.Single(batches, b => b.BatchId == batchId);
+        Assert.Equal(1, byCount.MilestoneCount);
+        Assert.Null(byCount.MilestoneRatio);
+        Assert.Empty(byCount.MilestoneTasks);
+        Assert.Null(byCount.MilestoneStage);
+        var member = Assert.Single(byCount.Members);
+        Assert.Null(member.Stage);
+
+        var byName = Assert.Single(batches, b => b.BatchId == namedBatch["batch_id"]!.GetValue<string>());
+        Assert.Null(byName.MilestoneCount);
+        Assert.Null(byName.MilestoneRatio);
+        Assert.Equal(f.Workers[0].Id, Assert.Single(byName.MilestoneTasks));
+        Assert.Null(byName.MilestoneStage);
     }
 }

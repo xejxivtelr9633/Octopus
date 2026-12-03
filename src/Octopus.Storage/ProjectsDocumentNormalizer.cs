@@ -24,7 +24,22 @@ internal static class ProjectsDocumentNormalizer
             {
                 workspace.Name ??= "";
                 workspace.Branch ??= "";
+                // A device binding without its host or the host's workspace cannot be reached: the worktree is then
+                // taken for one of this computer, which it is not, so the record goes.
+                if (workspace.Device is { } device && (string.IsNullOrWhiteSpace(device.HostId) || string.IsNullOrWhiteSpace(device.RemoteWorkspaceId)))
+                {
+                    workspace.Device = null;
+                    workspace.Path = "";
+                }
             }
+            project.Workspaces.RemoveAll(w => string.IsNullOrWhiteSpace(w.Path) && workspaceIds.Remove(w.Id));
+            // One binding per host; incomplete ones are dropped.
+            project.DeviceRepos ??= [];
+            var repoHosts = new HashSet<string>(StringComparer.Ordinal);
+            project.DeviceRepos.RemoveAll(b => b is null
+                || string.IsNullOrWhiteSpace(b.HostId)
+                || string.IsNullOrWhiteSpace(b.RemoteProjectId)
+                || !repoHosts.Add(b.HostId));
             foreach (var item in project.Items)
             {
                 if (item.WorkspaceId is not null && !workspaceIds.Contains(item.WorkspaceId))
@@ -72,11 +87,18 @@ internal static class ProjectsDocumentNormalizer
         foreach (var group in document.Groups)
         {
             group.Name ??= "";
+            group.RemoteHost = string.IsNullOrWhiteSpace(group.RemoteHost) ? null : group.RemoteHost.Trim();
+            group.RemoteId = group.RemoteHost is null || string.IsNullOrWhiteSpace(group.RemoteId) ? null : group.RemoteId.Trim();
         }
+        var groupsById = document.Groups.ToDictionary(g => g.Id, StringComparer.Ordinal);
         foreach (var project in document.Projects)
         {
-            if (project.GroupId is not null && !groupIds.Contains(project.GroupId))
+            if (project.GroupId is not null
+                && (!groupsById.TryGetValue(project.GroupId, out var group)
+                    || !string.Equals(group.RemoteHost, project.RemoteHost, StringComparison.Ordinal)))
+            {
                 project.GroupId = null;
+            }
         }
         if (document.ExpandedGroupId is not null && !groupIds.Contains(document.ExpandedGroupId))
             document.ExpandedGroupId = null;

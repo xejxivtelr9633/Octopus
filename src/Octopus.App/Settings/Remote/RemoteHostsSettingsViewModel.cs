@@ -30,12 +30,21 @@ public sealed partial class RemoteHostsSettingsViewModel : ObservableObject, IDi
 {
     private readonly RemoteClientRuntime _runtime;
     private readonly IProjectService _projects;
+    private readonly RemoteProjects? _remoteProjects;
     private CancellationTokenSource? _pairing;
 
-    public RemoteHostsSettingsViewModel(RemoteClientRuntime runtime, IProjectService projects)
+    private readonly Octopus.App.Remote.DeviceWorkspaces? _deviceWorkspaces;
+
+    public RemoteHostsSettingsViewModel(
+        RemoteClientRuntime runtime,
+        IProjectService projects,
+        RemoteProjects? remoteProjects = null,
+        Octopus.App.Remote.DeviceWorkspaces? deviceWorkspaces = null)
     {
+        _deviceWorkspaces = deviceWorkspaces;
         _runtime = runtime;
         _projects = projects;
+        _remoteProjects = remoteProjects;
         runtime.StateChanged += OnChanged;
         runtime.Hosts.Changed += OnHostsChanged;
         projects.Changed += OnProjectsChanged;
@@ -94,6 +103,8 @@ public sealed partial class RemoteHostsSettingsViewModel : ObservableObject, IDi
     {
         if (row is null) return;
         await _runtime.RemoveHostAsync(row.Id);
+        _projects.RemoveRemoteHostProjects(row.Id);
+        if (_deviceWorkspaces is not null) await _deviceWorkspaces.ForgetHostAsync(row.Id);
         Refresh();
     }
 
@@ -115,12 +126,17 @@ public sealed partial class RemoteHostsSettingsViewModel : ObservableObject, IDi
         Notify();
         try
         {
-            await _runtime.PairAsync(Target, digits => Dispatcher.UIThread.Post(() =>
+            var peer = await _runtime.PairAsync(Target, digits => Dispatcher.UIThread.Post(() =>
             {
                 Sas = digits.Length == 6 ? digits[..3] + " " + digits[3..] : digits;
                 Notify();
             }), _pairing.Token);
             Target = "";
+            if (_remoteProjects is not null)
+            {
+                try { await _remoteProjects.SyncHostAsync(peer.Id); }
+                catch (Exception e) when (e is IOException or Octopus.Remote.Protocol.RemoteException or OperationCanceledException or ObjectDisposedException) { }
+            }
         }
         catch (FormatException)
         {

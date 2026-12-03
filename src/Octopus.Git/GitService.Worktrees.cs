@@ -105,6 +105,58 @@ public sealed partial class GitService
         return Failure(result) ?? GitCommandResult.Ok;
     }
 
+    public async Task<GitCommandResult> RepairWorktreesAsync(
+        string repositoryRoot,
+        IReadOnlyList<string>? worktreePaths = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(repositoryRoot) || !Directory.Exists(repositoryRoot))
+        {
+            return new GitCommandResult(false, "Repository folder does not exist.");
+        }
+
+        List<string>? errors = null;
+        void RecordError(GitCommandResult? failure)
+        {
+            if (failure is { Succeeded: false })
+            {
+                errors ??= [];
+                if (!string.IsNullOrWhiteSpace(failure.Error))
+                {
+                    errors.Add(failure.Error);
+                }
+            }
+        }
+
+        // First repair all registered linked worktrees whose paths did not move (updates each worktree's .git file).
+        var baseResult = await RunAsync(["-C", repositoryRoot, "worktree", "repair"], null, cancellationToken).ConfigureAwait(false);
+        RecordError(Failure(baseResult));
+
+        // Then repair any moved linked worktrees (e.g. worktrees nested inside the moved repository) one by one so
+        // an invalid/unrelated path cannot block repairing the others.
+        if (worktreePaths is { Count: > 0 })
+        {
+            var seen = new HashSet<string>(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
+            foreach (var rawPath in worktreePaths)
+            {
+                if (string.IsNullOrWhiteSpace(rawPath)) continue;
+                string fullPath;
+                try { fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rawPath)); }
+                catch { continue; }
+                if (!seen.Add(fullPath)) continue;
+                // Only pass existing directories that contain a linked-worktree .git file; never delete or create files.
+                if (!Directory.Exists(fullPath) || !File.Exists(Path.Combine(fullPath, ".git"))) continue;
+
+                var pathResult = await RunAsync(["-C", repositoryRoot, "worktree", "repair", "--", fullPath], null, cancellationToken).ConfigureAwait(false);
+                RecordError(Failure(pathResult));
+            }
+        }
+
+        return errors is { Count: > 0 }
+            ? new GitCommandResult(false, string.Join('\n', errors.Distinct(StringComparer.Ordinal)))
+            : GitCommandResult.Ok;
+    }
+
     public async Task<string?> GetHeadHashAsync(string repositoryRoot, CancellationToken cancellationToken = default)
     {
         if (!Directory.Exists(repositoryRoot)) return null;

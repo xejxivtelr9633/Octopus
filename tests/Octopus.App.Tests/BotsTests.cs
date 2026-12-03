@@ -1,4 +1,5 @@
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media;
 using Avalonia.VisualTree;
@@ -19,6 +20,72 @@ namespace Octopus.App.Tests;
 
 public sealed class BotsTests
 {
+    [Fact]
+    public void ConnectorTokenUrlsAreHttpsAndOnlyOnTokenConnectors()
+    {
+        var withUrl = BotCatalog.ConnectorApps.Where(a => a.TokenUrl is not null).ToList();
+        Assert.NotEmpty(withUrl);
+        foreach (var app in withUrl)
+        {
+            Assert.True(Uri.TryCreate(app.TokenUrl, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps, app.Id);
+            Assert.Contains(app.AuthMode, new[] { "bearer", "apikey" });
+        }
+
+        Assert.Equal("https://github.com/settings/personal-access-tokens/new", BotCatalog.FindConnectorApp("github")!.TokenUrl);
+        Assert.Null(BotCatalog.FindConnectorApp("context7")!.TokenUrl);
+    }
+
+    [Theory]
+    [InlineData("github", "https://api.githubcopilot.com/mcp/", "bearer", false, true)]
+    [InlineData("github", "https://api.githubcopilot.com/mcp/", "bearer", true, false)]
+    [InlineData("amap", null, "apikey", false, true)]
+    [InlineData("amap", "https://mcp.amap.com/mcp?key=k", "apikey", false, false)]
+    [InlineData("linear", "https://mcp.linear.app/mcp", "oauth", false, false)]
+    [InlineData("context7", "https://mcp.context7.com/mcp", "none", false, false)]
+    public void ConnectorItem_ShowsGetTokenShortcutOnlyWhileCredentialIsMissing(
+        string appId, string? url, string authMode, bool hasSecret, bool expectQuickBar)
+    {
+        string? opened = null;
+        var item = new BotConnectorItemViewModel(
+            "bot",
+            new BotConnectorBinding { AppId = appId, Url = url, AuthMode = authMode, HasSecret = hasSecret },
+            bots: null!,
+            setEnabled: (_, _) => { },
+            remove: _ => { },
+            openUrl: u => opened = u);
+
+        Assert.Equal(expectQuickBar, item.ShowQuickTokenBar);
+
+        if (BotCatalog.FindConnectorApp(appId)!.TokenUrl is { } tokenUrl)
+        {
+            Assert.True(item.HasTokenUrl);
+            item.OpenTokenPageCommand.Execute(null);
+            Assert.Equal(tokenUrl, opened);
+        }
+        else
+        {
+            Assert.False(item.HasTokenUrl);
+            item.OpenTokenPageCommand.Execute(null);
+            Assert.Null(opened);
+        }
+    }
+
+    [Fact]
+    public void CatalogRow_ExposesGetTokenShortcutOnlyForAppsWithTokenPage()
+    {
+        string? opened = null;
+        var github = new ConnectorAppRowViewModel(BotCatalog.FindConnectorApp("github")!, false, _ => { }, u => opened = u);
+        var context7 = new ConnectorAppRowViewModel(BotCatalog.FindConnectorApp("context7")!, false, _ => { }, u => opened = u);
+
+        Assert.True(github.HasTokenUrl);
+        Assert.False(context7.HasTokenUrl);
+
+        context7.OpenTokenPageCommand.Execute(null);
+        Assert.Null(opened);
+        github.OpenTokenPageCommand.Execute(null);
+        Assert.Equal("https://github.com/settings/personal-access-tokens/new", opened);
+    }
+
     [AvaloniaFact]
     public void CreateBot_CreatesHomeDirectoryWithOwnershipSplit()
     {
@@ -1025,4 +1092,249 @@ public sealed class BotsTests
             window.Close();
         }
     }
+
+    [AvaloniaFact, FreshApp]
+    public void BotPanel_GroupsBotsByGroupLabel_AndSupportsDuplicateNames()
+    {
+        var bots = AppHost.Get<IBotService>();
+        var panel = AppHost.Get<BotPanelViewModel>();
+
+        // Same bot name in two different groups: the group label is what tells them apart.
+        var planA = bots.CreateBot(new NewBotRequest("策划", "claude", "#2f9e63", "blank", null, Group: "项目A"));
+        var planB = bots.CreateBot(new NewBotRequest("策划", "claude", "#3b82d6", "blank", null, Group: "项目B"));
+        var loose = bots.CreateBot(new NewBotRequest("临时", "claude", "#5b5bd6", "blank", null));
+
+        Assert.Equal("项目A", planA.Group);
+        Assert.Equal("项目B", planB.Group);
+        Assert.Null(loose.Group);
+
+        // Section layout: ungrouped bots first, then one section per group label in first-encounter order
+        // (the bot list is newest-first, so 项目B — created last — is encountered before 项目A).
+        Assert.Equal(3, panel.BotCount);
+        Assert.Equal(3, panel.BotSections.Count);
+        Assert.False(panel.BotSections[0].ShowHeader);
+        Assert.Equal("临时", panel.BotSections[0].Bots.Single().Name);
+        Assert.Equal(new[] { "项目B", "项目A" }, panel.BotSections.Select(s => s.Header).Skip(1).ToArray());
+        Assert.Equal(planB.Id, panel.BotSections[1].Bots.Single().BotId);
+        Assert.Equal(planA.Id, panel.BotSections[2].Bots.Single().BotId);
+        Assert.All(panel.BotSections.Skip(1), s => Assert.True(s.ShowHeader));
+
+        // Flat accessor still exposes every node in display order.
+        Assert.Equal(3, panel.BotNodes.Count);
+
+        // Moving a bot into an existing group re-partitions the panel.
+        bots.UpdateBotSettings(loose.Id, b => b.Group = "项目A");
+        Assert.Equal(2, panel.BotSections.Count);
+        Assert.Equal(new[] { "项目A", "项目B" }, panel.BotSections.Select(s => s.Header).ToArray());
+        Assert.Equal(2, panel.BotSections[0].Bots.Count);
+        Assert.Contains(panel.BotSections[0].Bots, n => n.BotId == loose.Id);
+
+        // Clearing the group moves the bot back to the ungrouped section.
+        bots.UpdateBotSettings(loose.Id, b => b.Group = null);
+        Assert.Equal(3, panel.BotSections.Count);
+        Assert.False(panel.BotSections[0].ShowHeader);
+        Assert.Single(panel.BotSections[0].Bots);
+        Assert.Equal(2, panel.BotSections[1].Bots.Count + panel.BotSections[2].Bots.Count);
+
+        // Search still matches bots inside grouped sections.
+        panel.SearchQuery = "临时";
+        Assert.Single(panel.BotNodes);
+        panel.SearchQuery = "";
+    }
+
+    [AvaloniaFact, FreshApp]
+    public void BotRightPanel_EditsGroupAndWorkingDirectory_ThroughSettings()
+    {
+        var bots = AppHost.Get<IBotService>();
+        var right = AppHost.Get<BotRightPanelViewModel>();
+
+        var colleague = bots.CreateBot(new NewBotRequest("同事", "claude", "#3b82d6", "blank", null, Group: "项目A"));
+        var bot = bots.CreateBot(new NewBotRequest("验收员", "claude", "#2f9e63", "blank", null,
+            WorkingDirectory: "/tmp/gamecrew-verify"));
+        right.Refresh();
+
+        Assert.Equal("/tmp/gamecrew-verify", right.BotWorkingDirectory);
+        Assert.Equal("", right.SelectedBotGroup);
+
+        // The dropdown derives options from groups bots already use, plus "no group".
+        Assert.Equal("", right.BotGroupOptions[0].Value?.ToString());
+        Assert.Contains(right.BotGroupOptions, o => string.Equals(o.Value?.ToString(), "项目A", StringComparison.Ordinal));
+
+        // Picking a group in the dropdown persists it on the bot.
+        right.SelectedBotGroup = "项目A";
+        Assert.Equal("项目A", bots.Bots.Single(b => b.Id == bot.Id).Group);
+
+        // Picking "no group" clears the persisted group.
+        right.SelectedBotGroup = "";
+        Assert.Null(bots.Bots.Single(b => b.Id == bot.Id).Group);
+        Assert.Equal("项目A", bots.Bots.Single(b => b.Id == colleague.Id).Group);
+
+        // Chat items created afterwards pick up the bot's working directory instead of the home path.
+        var chat = bots.CreateChat(bot.Id);
+        var item = bots.GetGroupMemberBackingItem(bot.Id, chat!.Id);
+        Assert.NotNull(item);
+        Assert.Equal("/tmp/gamecrew-verify", item.WorkingDirectory);
+
+        // Changing the working directory propagates to already-created chat items.
+        right.BotWorkingDirectory = "/tmp/gamecrew-verify-2";
+        Assert.Equal("/tmp/gamecrew-verify-2", bots.GetGroupMemberBackingItem(bot.Id, chat.Id)?.WorkingDirectory);
+    }
+
+    [AvaloniaFact]
+    public void BotSettingsPage_GroupDropdownAndWorkingDirectoryInput_DisplayAndCommit()
+    {
+        var bots = AppHost.Get<IBotService>();
+        var right = AppHost.Get<BotRightPanelViewModel>();
+
+        var bot = bots.CreateBot(new NewBotRequest("设置验证", "claude", "#2f9e63", "blank", null,
+            WorkingDirectory: "/tmp/gamecrew-ui", Group: "已有组"));
+        right.TabKey = "home";
+        right.IsSettingsOpen = true;
+        right.Refresh();
+
+        var view = new BotRightPanelView { DataContext = right };
+        var win = new Window { Width = 310, Height = 640, Content = view };
+        win.Show();
+        try
+        {
+            win.UpdateLayout();
+
+            var groupSelect = view.FindControl<Octopus.App.Common.SearchableSelect>("BotGroupSelect");
+            Assert.NotNull(groupSelect);
+            Assert.Equal("已有组", groupSelect!.SelectedValue?.ToString());
+
+            var wdInput = view.FindControl<TKCode.Arc.Input>("BotWorkingDirectoryInput")!;
+
+            // Display path: a persisted working directory must show up in the input.
+            Assert.Equal("/tmp/gamecrew-ui", wdInput!.Text);
+
+            // Commit path: moving focus away (e.g. clicking the back chevron) persists the typed text.
+            wdInput.Text = "/tmp/gamecrew-ui-2";
+            var backButton = view.FindControl<Avalonia.Controls.Button>("SettingsBackButton");
+            Assert.NotNull(backButton);
+            wdInput.Focus();
+            backButton!.Focus();
+            win.UpdateLayout();
+            Assert.Equal("/tmp/gamecrew-ui-2", bots.Bots.Single(b => b.Id == bot.Id).WorkingDirectory);
+            Assert.Equal("/tmp/gamecrew-ui-2", wdInput.Text);
+        }
+        finally
+        {
+            win.Close();
+        }
+    }
+
+
+    [AvaloniaFact]
+    public void BotSettingsPage_EnterKeyCommitsImmediately()
+    {
+        var bots = AppHost.Get<IBotService>();
+        var right = AppHost.Get<BotRightPanelViewModel>();
+        var bot = bots.CreateBot(new NewBotRequest("回车验证", "claude", "#2f9e63", "blank", null));
+        right.TabKey = "home";
+        right.IsSettingsOpen = true;
+        right.Refresh();
+
+        var view = new BotRightPanelView { DataContext = right };
+        var win = new Window { Width = 310, Height = 640, Content = view };
+        win.Show();
+        try
+        {
+            win.UpdateLayout();
+            var wdInput = view.FindControl<TKCode.Arc.Input>("BotWorkingDirectoryInput")!;
+            wdInput.Focus();
+            wdInput.Text = "/tmp/enter-commit";
+
+            // Enter alone (no click anywhere) must persist the typed value.
+            wdInput.RaiseEvent(new KeyEventArgs
+            {
+                RoutedEvent = Avalonia.Input.InputElement.KeyDownEvent,
+                Key = Key.Enter,
+            });
+            win.UpdateLayout();
+
+            Assert.Equal("/tmp/enter-commit", bots.Bots.Single(b => b.Id == bot.Id).WorkingDirectory);
+            Assert.Equal("/tmp/enter-commit", right.BotWorkingDirectory);
+        }
+        finally
+        {
+            win.Close();
+        }
+    }
+
+    [AvaloniaFact, FreshApp]
+    public async Task BotPanel_NewCategoryCommand_AssignsGroupToSelectedBots()
+    {
+        var bots = AppHost.Get<IBotService>();
+        var panel = AppHost.Get<BotPanelViewModel>();
+        var dialogs = AppHost.Get<FakeDialogService>();
+
+        var a = bots.CreateBot(new NewBotRequest("策划甲", "claude", "#2f9e63", "blank", null));
+        var b = bots.CreateBot(new NewBotRequest("策划乙", "claude", "#3b82d6", "blank", null));
+        var c = bots.CreateBot(new NewBotRequest("程序", "claude", "#5b5bd6", "blank", null, Group: "已有组"));
+
+        dialogs.NextBotCategory = new BotCategoryDialogResult("新分组", [a.Id, b.Id]);
+        await panel.NewCategoryCommand.ExecuteAsync(null);
+
+        Assert.Equal(1, dialogs.NewBotCategoryAsked);
+        Assert.Equal("新分组", bots.Bots.Single(x => x.Id == a.Id).Group);
+        Assert.Equal("新分组", bots.Bots.Single(x => x.Id == b.Id).Group);
+        Assert.Equal("已有组", bots.Bots.Single(x => x.Id == c.Id).Group);
+
+        var section = panel.BotSections.Single(s => s.Header == "新分组");
+        Assert.Equal(2, section.Bots.Count);
+        Assert.True(section.IsExpanded);
+    }
+
+    [AvaloniaFact, FreshApp]
+    public void BotPanel_SectionsCollapseAndRememberStateAcrossRebuilds()
+    {
+        var bots = AppHost.Get<IBotService>();
+        var panel = AppHost.Get<BotPanelViewModel>();
+
+        var a = bots.CreateBot(new NewBotRequest("甲", "claude", "#2f9e63", "blank", null, Group: "组一"));
+        var b = bots.CreateBot(new NewBotRequest("乙", "claude", "#3b82d6", "blank", null, Group: "组二"));
+        var loose = bots.CreateBot(new NewBotRequest("散", "claude", "#5b5bd6", "blank", null));
+
+        var sectionOne = panel.BotSections.Single(s => s.Header == "组一");
+        Assert.True(sectionOne.IsExpanded);
+
+        // Collapse via the header command.
+        sectionOne.ToggleCommand.Execute(null);
+        Assert.False(sectionOne.IsExpanded);
+
+        // An unrelated bot change rebuilds the tree; collapse state must survive.
+        bots.SetBotPaused(loose.Id, true);
+        var rebuiltOne = panel.BotSections.Single(s => s.Header == "组一");
+        Assert.False(rebuiltOne.IsExpanded);
+        var rebuiltTwo = panel.BotSections.Single(s => s.Header == "组二");
+        Assert.True(rebuiltTwo.IsExpanded);
+        Assert.Single(panel.BotSections[0].Bots);
+
+        // Search forces collapsed sections open so matches stay visible.
+        panel.SearchQuery = "甲";
+        Assert.True(panel.BotSections.Single(s => s.Header == "组一").IsExpanded);
+        panel.SearchQuery = "";
+        Assert.False(panel.BotSections.Single(s => s.Header == "组一").IsExpanded);
+
+        // Collapsed section still contributes its bot to the flat accessor.
+        Assert.Equal(3, panel.BotNodes.Count);
+        Assert.Contains(panel.BotNodes, n => n.BotId == a.Id);
+    }
+
+    [Fact]
+    public void BotCategoryDialog_NameChangeRaisesValidationAndEnablesConfirm()
+    {
+        var bot = new BotDefinition { Name = "独立", AgentId = "claude" };
+        var model = new BotCategoryDialogViewModel([bot]);
+        var raised = 0;
+        model.ValidationChanged += (_, _) => raised++;
+
+        Assert.False(model.CanConfirm);
+        model.Name = "项目A";
+
+        Assert.Equal(1, raised);
+        Assert.True(model.CanConfirm);
+    }
+
 }

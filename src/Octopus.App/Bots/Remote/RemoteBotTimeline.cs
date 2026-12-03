@@ -96,6 +96,19 @@ internal sealed class RemoteBotTimeline
                 Entries.Insert(after >= 0 ? after + 1 : Entries.Count, entry);
             }
         }
+        foreach (var delta in update.BlockDeltas ?? [])
+        {
+            if (_removed.Contains(delta.EntryId)) continue;
+            var index = Entries.FindIndex(e => e.Id == delta.EntryId);
+            var entry = index >= 0 ? Entries[index] : _unplaced.GetValueOrDefault(delta.EntryId);
+            if (ApplyBlockDelta(entry, delta) is not { } next)
+            {
+                Reset();
+                return false;
+            }
+            if (index >= 0) Entries[index] = next;
+            else _unplaced[delta.EntryId] = next;
+        }
         if (update.State is { } state)
         {
             State = state;
@@ -107,6 +120,50 @@ internal sealed class RemoteBotTimeline
         if (update.Composer is not null) Composer = update.Composer;
         if (update.QueuedCount is { } queued) QueuedCount = queued;
         return true;
+    }
+
+    private static AcpEntryMessage? ApplyBlockDelta(AcpEntryMessage? entry, AcpBlockDeltaMessage delta)
+    {
+        if (entry?.Blocks is not { } original || string.IsNullOrEmpty(delta.BlockId)
+            || delta.Kind is not (AcpBlockKinds.Markdown or AcpBlockKinds.Thought))
+        {
+            return null;
+        }
+
+        var blocks = new List<AcpBlockMessage>(original);
+        var index = blocks.FindIndex(b => b.Id == delta.BlockId);
+        var previous = index >= 0 ? blocks[index] : null;
+        if (previous is not null && previous.Kind != delta.Kind) return null;
+        var updated = new AcpBlockMessage
+        {
+            Id = delta.BlockId,
+            Kind = delta.Kind,
+            Text = string.Concat(previous?.Text, delta.AppendText),
+            IsStreaming = delta.IsStreaming ?? previous?.IsStreaming ?? entry.IsStreaming,
+        };
+        if (index >= 0)
+        {
+            blocks[index] = updated;
+        }
+        else if (delta.AfterBlockId is { } after)
+        {
+            var anchor = blocks.FindIndex(b => b.Id == after);
+            if (anchor < 0) return null;
+            blocks.Insert(anchor + 1, updated);
+        }
+        else
+        {
+            blocks.Add(updated);
+        }
+
+        // Snapshots are shared by multiple subscribers. Replace only the changed entry and block.
+        var next = entry.WithBlocks(blocks);
+        if (delta.Kind == AcpBlockKinds.Markdown)
+        {
+            // The host projects the last nonempty Markdown block as the group conversation's reply.
+            next.Text = blocks.LastOrDefault(b => b.Kind == AcpBlockKinds.Markdown && !string.IsNullOrWhiteSpace(b.Text))?.Text;
+        }
+        return next;
     }
 
     public void Prepend(AcpHistoryMessage page)
@@ -149,6 +206,17 @@ internal sealed class RemoteBotTurnPresentation(Action<string> reuse, Action<Too
         if (message.Kind != AcpEntryKinds.Assistant)
         {
             Replace(null);
+            return;
+        }
+
+        if (message.Blocks is { Count: > 0 })
+        {
+            if (Item is not AssistantTurnItem turn || previous?.Blocks is not { Count: > 0 })
+            {
+                turn = new AssistantTurnItem("remote", "Bot", openScript: openScript, isReplay: true);
+                Replace(turn);
+            }
+            turn.SyncFromRemote(message);
             return;
         }
 

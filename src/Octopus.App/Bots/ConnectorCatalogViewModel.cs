@@ -2,8 +2,10 @@ using System.Collections.ObjectModel;
 using Avalonia.Media;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using Octopus.App.Composition;
 using Octopus.App.Localization;
 using Octopus.Core.Bots;
+using Octopus.Platform;
 using TKCode.Arc;
 using TKCode.Arc.Icons.Lucide;
 using TKCode.Arc.Localization;
@@ -36,11 +38,13 @@ public sealed partial class ConnectorCategoryItemViewModel(
 public sealed partial class ConnectorAppRowViewModel : ObservableObject
 {
     private readonly Action<ConnectorAppRowViewModel> _toggle;
+    private readonly Action<string>? _openUrl;
 
     public ConnectorAppRowViewModel(
         ConnectorAppDefinition app,
         bool isAdded,
-        Action<ConnectorAppRowViewModel> toggle)
+        Action<ConnectorAppRowViewModel> toggle,
+        Action<string>? openUrl = null)
     {
         AppId = app.Id;
         var isZh = ArcLanguage.Current.ToString().StartsWith("zh", StringComparison.OrdinalIgnoreCase);
@@ -61,7 +65,14 @@ public sealed partial class ConnectorAppRowViewModel : ObservableObject
         };
         IsAdded = isAdded;
         _toggle = toggle;
+        _openUrl = openUrl;
+        TokenUrl = app.TokenUrl;
+        HasTokenUrl = !string.IsNullOrWhiteSpace(app.TokenUrl) && openUrl is not null;
     }
+
+    /// <summary>Where the user creates the token / API key for this app; null when the catalog has no known page.</summary>
+    public string? TokenUrl { get; }
+    public bool HasTokenUrl { get; }
 
     public string AppId { get; }
     public string Name { get; }
@@ -84,6 +95,12 @@ public sealed partial class ConnectorAppRowViewModel : ObservableObject
 
     [RelayCommand]
     private void Toggle() => _toggle(this);
+
+    [RelayCommand]
+    private void OpenTokenPage()
+    {
+        if (HasTokenUrl) _openUrl?.Invoke(TokenUrl!);
+    }
 }
 
 public sealed class ConnectorCatalogGroupViewModel(string header, LucideIconKind icon, IReadOnlyList<ConnectorAppRowViewModel> apps)
@@ -107,11 +124,13 @@ public sealed partial class ConnectorCatalogViewModel : ObservableObject
 {
     private readonly string _botId;
     private readonly IBotService _bots;
+    private readonly Action<string> _openUrl;
 
-    public ConnectorCatalogViewModel(BotDefinition bot, IBotService bots)
+    public ConnectorCatalogViewModel(BotDefinition bot, IBotService bots, Action<string>? openUrl = null)
     {
         _botId = bot.Id;
         _bots = bots;
+        _openUrl = openUrl ?? (url => AppHost.Get<IFileOpener>().OpenUrl(url));
         BotName = bot.Name;
         SelectedCategoryId = "all";
 
@@ -240,7 +259,7 @@ public sealed partial class ConnectorCatalogViewModel : ObservableObject
                     || (a.NameZh?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false)
                     || a.DescriptionZh.Contains(query, StringComparison.OrdinalIgnoreCase)
                     || a.DescriptionEn.Contains(query, StringComparison.OrdinalIgnoreCase))
-                .Select(a => new ConnectorAppRowViewModel(a, addedIds.Contains(a.Id), ToggleApp))
+                .Select(a => new ConnectorAppRowViewModel(a, addedIds.Contains(a.Id), ToggleApp, _openUrl))
                 .ToList();
 
             if (matched.Count == 0) continue;

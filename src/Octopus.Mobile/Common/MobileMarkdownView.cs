@@ -1,8 +1,10 @@
 using System.Windows.Input;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Layout;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using StreamMark.Avalonia.Extensions;
 using StreamMark.Avalonia.Rendering;
 
@@ -72,6 +74,9 @@ public sealed class MobileMarkdownView : ContentControl
             HorizontalAlignment = HorizontalAlignment.Stretch,
         };
         _markdown.LinkClicked += OnMarkdownLinkClicked;
+        // Images render as thumbnails decoded at their shown width; a tap opens StreamMark's full-screen viewer, which
+        // loads the full picture and drops it again on close. That viewer mounts on the window's overlay layer.
+        AddHandler(TextSegmentView.ImageClickedEvent, OnMarkdownImageClicked);
         ApplyServicesAndBaseUri();
         Content = _markdown;
     }
@@ -360,6 +365,23 @@ public sealed class MobileMarkdownView : ContentControl
             if (a.Inlines[i] != b.Inlines[i]) return false;
         }
         return a.Table is null && b.Table is null;
+    }
+
+    private void OnMarkdownImageClicked(object? sender, ImageClickedEventArgs e) => EnsureOverlayLayer(this);
+
+    /// <summary>
+    /// Avalonia 12 only creates a window's overlay layer on demand; on the phone nothing may have asked for it yet, and the
+    /// image viewer would then not open at all. Switches it on before the viewer looks for it.
+    /// </summary>
+    internal static void EnsureOverlayLayer(Visual anchor)
+    {
+        if (OverlayLayer.GetOverlayLayer(anchor) is not null) return;
+        var manager = anchor.FindAncestorOfType<VisualLayerManager>()
+            ?? TopLevel.GetTopLevel(anchor)?.FindDescendantOfType<VisualLayerManager>();
+        if (manager is not null && !manager.EnableOverlayLayer)
+        {
+            manager.EnableOverlayLayer = true;
+        }
     }
 
     private void OnMarkdownLinkClicked(object? sender, LinkClickedEventArgs e)

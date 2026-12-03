@@ -542,7 +542,8 @@ public partial class ProjectRailView : UserControl
         {
             _pressed = (ProjectFormat, chip.Id);
         }
-        else if (source.FindAncestorOfType<ProjectGroupView>(includeSelf: true)?.DataContext is ProjectGroupViewModel group)
+        else if (source.FindAncestorOfType<ProjectGroupView>(includeSelf: true)?.DataContext is ProjectGroupViewModel group
+            && !group.IsRemoteHost)
         {
             _pressed = (GroupFormat, group.Id);
         }
@@ -617,6 +618,8 @@ public partial class ProjectRailView : UserControl
     /// <summary>Where a dragged square would go; null over itself.</summary>
     private DropPlan? PlanForSquare(DragEventArgs e, Visual? source, string projectId)
     {
+        var dragged = Model?.Chips.FirstOrDefault(c => c.Id == projectId);
+        var isRemoteHost = dragged?.IsRemoteHost == true;
         for (var visual = source; visual is not null && !ReferenceEquals(visual, this); visual = visual.GetVisualParent())
         {
             if (ReferenceEquals(visual, OverflowDockHost))
@@ -631,9 +634,14 @@ public partial class ProjectRailView : UserControl
                     {
                         return new(OverflowDockHost, DropMark.Into, m => Done(() => m.DropOnOverflowDock(projectId)));
                     }
-                    if (chip.Id == projectId)
+                    if (chip.Id == projectId || chip.IsRemoteHost != isRemoteHost)
                     {
                         return null;
+                    }
+                    // Mirrored remote projects follow host order: only grouping (DropMark.Into) is supported on the client.
+                    if (isRemoteHost)
+                    {
+                        return new(view, DropMark.Into, m => m.DropOnProjectAsync(projectId, chip.Id));
                     }
                     // In a group the halves place it; in no group the middle makes a group of the two.
                     var edge = chip.GroupId is null ? EdgeShare : 0.5;
@@ -649,8 +657,16 @@ public partial class ProjectRailView : UserControl
                     return new(view, DropMark.Into, m => m.DropOnProjectAsync(projectId, chip.Id));
                 }
                 case ProjectGroupView { DataContext: ProjectGroupViewModel group } view:
+                    if (group.IsRemoteHost != isRemoteHost)
+                    {
+                        return null;
+                    }
                     return new(view, DropMark.Into, m => Done(() => m.DropOnGroup(projectId, group.Id)));
             }
+        }
+        if (isRemoteHost && dragged is { GroupId: null, IsHidden: false })
+        {
+            return null;
         }
         return new(null, DropMark.None, m => Done(() => m.DropOnRail(projectId)));
     }
@@ -658,9 +674,13 @@ public partial class ProjectRailView : UserControl
     /// <summary>Where a dragged folder would go: among the folders only; null over itself or over a square in no group.</summary>
     private DropPlan? PlanForFolder(DragEventArgs e, Visual? source, string groupId)
     {
+        if (Model?.Entries.OfType<ProjectGroupViewModel>().FirstOrDefault(g => g.Id == groupId)?.IsRemoteHost == true)
+        {
+            return null;
+        }
         if (source?.FindAncestorOfType<ProjectGroupView>(includeSelf: true) is { DataContext: ProjectGroupViewModel target } view)
         {
-            if (target.Id == groupId)
+            if (target.Id == groupId || target.IsRemoteHost)
             {
                 return null;
             }

@@ -1,7 +1,9 @@
 using System.Reflection;
 using Avalonia.Threading;
 using Microsoft.Extensions.DependencyInjection;
+using Octopus.App.Common;
 using Octopus.App.Services;
+using Octopus.App.Sidebar;
 using Octopus.Core.Plugins;
 using Octopus.Core.Projects;
 using Octopus.Core.Usage;
@@ -61,6 +63,13 @@ internal static class PluginsAppModule
             var projects = sp.GetService<IProjectService>();
             var guard = new UsageBudgetGuard(settings.Current.UsageBudget, projectKeyResolver: projects is null ? null : projects.ProjectKeyOf);
             settings.Changed += (_, _) => guard.UpdateSettings(settings.Current.UsageBudget);
+            projects?.Changed += (_, e) =>
+            {
+                if (e.Kind == ProjectChangeKind.Projects && e.PreviousPath is not null)
+                {
+                    guard.ReevaluateProjectKeys();
+                }
+            };
             return guard;
         });
         services.AddSingleton<ModelPriceCatalog>(sp => new ModelPriceCatalog(sp.GetRequiredService<PluginPaths>()));
@@ -132,15 +141,14 @@ internal static class PluginsAppModule
 public sealed class AppProjectContext : IPluginProjectContext
 {
     private readonly IProjectService _projects;
-    private volatile Snapshot _snapshot = new(null, []);
+    private volatile Snapshot _snapshot = new(null, [], []);
 
     public AppProjectContext(IProjectService projects)
     {
         _projects = projects;
         projects.Changed += (_, e) =>
         {
-            // Workspaces are part of the snapshot now: plugins attribute spend in a branch workspace to its project.
-            if (e.Kind is ProjectChangeKind.Projects or ProjectChangeKind.CurrentProject or ProjectChangeKind.Items or ProjectChangeKind.Active or ProjectChangeKind.Workspaces)
+            if (e.Kind is ProjectChangeKind.Projects or ProjectChangeKind.Groups or ProjectChangeKind.CurrentProject or ProjectChangeKind.Items or ProjectChangeKind.Active or ProjectChangeKind.Workspaces)
             {
                 Refresh(e.Kind);
             }
@@ -148,10 +156,14 @@ public sealed class AppProjectContext : IPluginProjectContext
         Refresh(ProjectChangeKind.Projects);
     }
 
-    private sealed record Snapshot(PluginProjectInfo? Current, IReadOnlyList<PluginProjectInfo> All);
+    private sealed record Snapshot(
+        PluginProjectInfo? Current,
+        IReadOnlyList<PluginProjectInfo> All,
+        IReadOnlyList<PluginProjectGroupInfo> Groups);
 
     public PluginProjectInfo? Current => _snapshot.Current;
     public IReadOnlyList<PluginProjectInfo> All => _snapshot.All;
+    public IReadOnlyList<PluginProjectGroupInfo> Groups => _snapshot.Groups;
     public event EventHandler? CurrentChanged;
     public event EventHandler? ProjectsChanged;
 
@@ -201,15 +213,31 @@ public sealed class AppProjectContext : IPluginProjectContext
             return;
         }
 
-        var all = _projects.Projects.Select(Info).ToList();
+        var projects = _projects.Projects;
+        var all = projects.Select(Info).ToList();
+        var groups = _snapshot.Groups;
+        if (kind is ProjectChangeKind.Projects or ProjectChangeKind.Groups)
+        {
+            var members = projects.Where(p => p.GroupId is not null).ToLookup(p => p.GroupId!, p => p.Id, StringComparer.Ordinal);
+            groups = _projects.Groups.Select(group => new PluginProjectGroupInfo(
+                group.Id, group.Name, group.Color, group.MergeWorkspaces, [.. members[group.Id]])).ToList();
+        }
         var current = _projects.Current is { } p ? Info(p) : null;
-        var currentChanged = current?.Id != _snapshot.Current?.Id;
-        _snapshot = new Snapshot(current, all);
+        var currentChanged = current?.Id != _snapshot.Current?.Id
+            || !string.Equals(current?.Path, _snapshot.Current?.Path, StringComparison.Ordinal);
+        _snapshot = new Snapshot(current, all, groups);
         if (currentChanged) CurrentChanged?.Invoke(this, EventArgs.Empty);
-        if (kind is ProjectChangeKind.Projects or ProjectChangeKind.Items or ProjectChangeKind.Active or ProjectChangeKind.Workspaces || currentChanged)
+        if (kind is ProjectChangeKind.Projects or ProjectChangeKind.Groups or ProjectChangeKind.Items or ProjectChangeKind.Active or ProjectChangeKind.Workspaces || currentChanged)
         {
             ProjectsChanged?.Invoke(this, EventArgs.Empty);
         }
+    }
+
+    private static string? IconReference(string? icon)
+    {
+        if (icon is not { Length: > 0 and <= 128 }) return null;
+        if (ProjectIcons.Parse(icon) is { } lucide) return $"lucide:{lucide}";
+        return PixelIcons.Parse(icon) is { } pixel ? PixelIcons.Reference(pixel) : null;
     }
 
     private static PluginProjectInfo Info(Project project)
@@ -236,7 +264,10 @@ public sealed class AppProjectContext : IPluginProjectContext
             project.RemoteHost,
             project.IsHidden,
             items,
-            WorkspacePaths: [.. project.Workspaces.Select(w => w.Path)]);
+            WorkspacePaths: [.. project.Workspaces.Select(w => w.Path)])
+        {
+            Icon = IconReference(project.Icon),
+        };
     }
 }
 

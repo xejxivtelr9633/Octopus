@@ -5,9 +5,9 @@ namespace Octopus.App.Common.Mentions;
 /// what it points at. The prompt text stays plain; a mention is any occurrence of <see cref="Text"/> standing on word
 /// boundaries, so undo, paste, history and soft-keyboard edits never lose track of it.
 /// </summary>
-/// <param name="Kind"><c>session</c> (an existing session) or <c>agent</c> (an agent to start).</param>
-/// <param name="TargetId">Session item id for <c>session</c>, agent id for <c>agent</c>.</param>
-/// <param name="Text">The token as written in the prompt, starting with <c>@</c>.</param>
+/// <param name="Kind"><c>session</c> (an existing session), <c>agent</c> (an agent to start) or <c>image</c> (a pasted image).</param>
+/// <param name="TargetId">Session item id for <c>session</c>, agent id for <c>agent</c>, the image's label for <c>image</c>.</param>
+/// <param name="Text">The token as written in the prompt, starting with <c>@</c> (<c>#</c> for a pasted image).</param>
 /// <param name="AgentId">Agent behind the mention, for its icon.</param>
 public sealed record MentionToken(string Kind, string TargetId, string Text, string? AgentId = null);
 
@@ -32,6 +32,9 @@ public readonly record struct MentionQuery(int Start, int End, string Query);
 /// </summary>
 public static class MentionText
 {
+    /// <summary>Kind of the <c>#图1</c> tokens a pasted image leaves in the prompt; they point at an attachment, not a collab target.</summary>
+    public const string ImageKind = "image";
+
     private const int MaxQueryLength = 48;
     private const int MaxDetailLength = 12;
 
@@ -181,6 +184,24 @@ public static class MentionText
         var insert = lead + tokenText + trail;
         // The caret goes after the space that follows the token, whether it was just added or already there.
         return new MentionRepair(string.Concat(text.AsSpan(0, start), insert, text.AsSpan(end)), start + lead.Length + tokenText.Length + 1);
+    }
+
+    /// <summary>The inline token for a pasted image: <c>#</c> plus its label (<c>#图1</c>).</summary>
+    public static MentionToken BuildImageToken(string label) => new(ImageKind, label, "#" + label);
+
+    /// <summary>One past the highest number among the image tokens in <paramref name="tokens"/> (labels end in their number).</summary>
+    public static int NextImageNumber(IEnumerable<MentionToken> tokens)
+    {
+        var max = 0;
+        foreach (var token in tokens)
+        {
+            if (token.Kind != ImageKind) continue;
+            var end = token.TargetId.Length;
+            var start = end;
+            while (start > 0 && char.IsAsciiDigit(token.TargetId[start - 1])) start--;
+            if (start < end && int.TryParse(token.TargetId.AsSpan(start, end - start), out var n)) max = Math.Max(max, n);
+        }
+        return max + 1;
     }
 
     /// <summary>Distinct tokens in the order they first appear in <paramref name="spans"/>.</summary>

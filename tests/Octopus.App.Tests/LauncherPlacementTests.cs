@@ -4,6 +4,7 @@ using Avalonia.Headless.XUnit;
 using Avalonia.Layout;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using Octopus.App.Common;
 using Octopus.App.Launcher;
 using Octopus.App.Shell;
 using TKCode.Arc;
@@ -44,7 +45,8 @@ public class LauncherPlacementTests
             Dispatcher.UIThread.RunJobs();
 
             var popover = shell.GetVisualDescendants().OfType<Popover>().First(p => p.Name == "LauncherPopover");
-            var menu = (LauncherMenu)popover.Content!;
+            // The menu is built when the popover first opens, inside its DeferredContent slot.
+            var menu = Assert.IsType<LauncherMenu>(((DeferredContent)popover.Content!).Content);
             Assert.Equal(upward ? PopoverPlacement.Top : PopoverPlacement.Bottom, popover.Placement);
             Assert.Equal(upward, menu.OpensUpward);
 

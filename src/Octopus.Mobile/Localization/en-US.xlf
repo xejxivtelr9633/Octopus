@@ -207,6 +207,8 @@
     <unit id="ConversationThought"><segment><source>Thought</source></segment></unit>
     <unit id="ConversationPlan"><segment><source>Plan {0}/{1}</source></segment></unit>
     <unit id="ConversationExitCode"><segment><source>exit {0}</source></segment></unit>
+    <unit id="ConversationOpenImageInBrowser"><segment><source>Open image in browser</source></segment></unit>
+    <unit id="ConversationOpenQrInBrowser"><segment><source>Open QR code in browser</source></segment></unit>
     <unit id="ConversationResolved"><segment><source>Answered</source></segment></unit>
     <unit id="ConversationPlaceholder"><segment><source>Message, or queue the next one…</source></segment></unit>
     <unit id="ConversationMention"><segment><source>Mention a session or agent</source></segment></unit>
@@ -272,6 +274,7 @@
     <unit id="UploadDone"><segment><source>Picture uploaded: its path is in the input.</source></segment></unit>
     <unit id="UploadTooLarge"><segment><source>The picture is too large: at most {0} MB.</source></segment></unit>
     <unit id="UploadUnreadable"><segment><source>This picture cannot be read. Try a JPG or PNG.</source></segment></unit>
+    <unit id="UploadImageLabel"><segment><source>Image{0}</source></segment></unit>
     <unit id="UploadFailed"><segment><source>The picture was not sent: {0}</source></segment></unit>
     <unit id="HostSearchPlaceholder"><segment><source>Search projects, paths, or branches…</source></segment></unit>
     <unit id="HostFilterAll"><segment><source>All</source></segment></unit>
@@ -462,6 +465,11 @@
     <unit id="BotsHomeBrowseFiles"><segment><source>Browse Bot files</source></segment></unit>
     <unit id="BotsConnectorsHeader"><segment><source>Remote MCP connectors</source></segment></unit>
     <unit id="BotsConnectorsEmpty"><segment><source>No connectors configured on this Bot yet.</source></segment></unit>
+    <unit id="BotsConnectorsAdd"><segment><source>Add connector</source></segment></unit>
+    <unit id="BotsConnectorAddTitle"><segment><source>Add connector</source></segment></unit>
+    <unit id="BotsConnectorAddToken"><segment><source>Token</source></segment></unit>
+    <unit id="BotsConnectorAddTokenPlaceholder"><segment><source>Paste the token (kept only on your computer)</source></segment></unit>
+    <unit id="BotsConnectorAddSave"><segment><source>Connect</source></segment></unit>
     <unit id="BotsConnectorsHint"><segment><source>Changes sync to .mcp.json and ACP chats on the host. Bearer tokens stay in the host keychain.</source></segment></unit>
     <unit id="BotsSettingsAgent"><segment><source>Default agent</source></segment></unit>
     <unit id="BotsSettingsModel"><segment><source>Default model</source></segment></unit>
@@ -897,6 +905,8 @@
     <unit id="ConversationCopyMessage"><segment><source>Copy message</source></segment></unit>
     <unit id="ConversationSelectText"><segment><source>Select text</source></segment></unit>
     <unit id="ConversationCopyAll"><segment><source>Copy all</source></segment></unit>
+    <unit id="ConversationQuote"><segment><source>Quote</source></segment></unit>
+    <unit id="ConversationRemoveQuote"><segment><source>Remove quote</source></segment></unit>
     <unit id="ConversationPlusMenu"><segment><source>More</source></segment></unit>
     <unit id="ConversationExpandComposer"><segment><source>Expand input</source></segment></unit>
     <unit id="ConversationCollapseComposer"><segment><source>Collapse input</source></segment></unit>

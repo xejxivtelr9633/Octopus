@@ -28,7 +28,7 @@ public enum CalmActivityMode
 /// <summary>
 /// Lightweight, shared-clock calm loading indicator for Octopus sessions, projects, and badges.
 /// Uses a single shared <see cref="DispatcherTimer"/> across the entire app that runs ONLY while at least one
-/// indicator is visible in an unminimized window under Full motion — zero idle CPU/GPU cost.
+/// indicator is effectively visible (it and every ancestor) in an unminimized window under Full motion — zero idle CPU/GPU cost.
 /// </summary>
 public sealed class CalmActivityIndicator : Control
 {
@@ -49,6 +49,7 @@ public sealed class CalmActivityIndicator : Control
 
     private bool _isRegistered;
     private bool _isEffectivelyVisible;
+    private Visual? _watchedAncestor;
 
     static CalmActivityIndicator()
     {
@@ -68,6 +69,12 @@ public sealed class CalmActivityIndicator : Control
         get => GetValue(ForegroundProperty);
         set => SetValue(ForegroundProperty, value);
     }
+
+    /// <summary>For tests: whether the indicator is registered with the shared animation timer.</summary>
+    internal bool IsRegisteredForTests => _isRegistered;
+
+    /// <summary>For tests: runs one tick of the shared timer now.</summary>
+    internal static void TickForTests() => OnSharedTick(null, EventArgs.Empty);
 
     /// <summary>Synchronizes animation cadence with the host window's visibility and focus state.</summary>
     internal static void SetWindowState(bool visible, bool active)
@@ -89,6 +96,7 @@ public sealed class CalmActivityIndicator : Control
     {
         base.OnDetachedFromVisualTree(e);
         ArcTheme.Manager.StateChanged -= OnThemeChanged;
+        WatchHiddenAncestor(null);
         Unregister();
     }
 
@@ -103,10 +111,41 @@ public sealed class CalmActivityIndicator : Control
 
     private void OnThemeChanged(object? sender, ArcThemeChangedEventArgs e) => InvalidateVisual();
 
+    private void OnWatchedAncestorChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.Property == IsVisibleProperty) RefreshRegistration();
+    }
+
+    /// <summary>The nearest ancestor that is hidden, if any: the indicator is not on screen while it is.</summary>
+    private Visual? FirstHiddenAncestor()
+    {
+        for (var cur = this.GetVisualParent(); cur is not null; cur = cur.GetVisualParent())
+        {
+            if (!cur.IsVisible) return cur;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Listens to the hidden ancestor's IsVisible, so the indicator registers again when it shows. Most indicators are
+    /// shown by a parent (a status badge's Border bound to IsWorking): without this, a hidden one kept the shared
+    /// 24 Hz timer running forever.
+    /// </summary>
+    private void WatchHiddenAncestor(Visual? ancestor)
+    {
+        if (ReferenceEquals(ancestor, _watchedAncestor)) return;
+        _watchedAncestor?.PropertyChanged -= OnWatchedAncestorChanged;
+        _watchedAncestor = ancestor;
+        ancestor?.PropertyChanged += OnWatchedAncestorChanged;
+    }
+
     private void RefreshRegistration()
     {
-        var shouldAnimate = this.IsAttachedToVisualTree()
+        var attached = this.IsAttachedToVisualTree();
+        WatchHiddenAncestor(attached && IsVisible ? FirstHiddenAncestor() : null);
+        var shouldAnimate = attached
             && IsVisible
+            && _watchedAncestor is null
             && Opacity > 0.01
             && ArcMotion.GetEffectiveLevel(this) == ArcMotionLevel.Full;
 
@@ -181,17 +220,14 @@ public sealed class CalmActivityIndicator : Control
         List<CalmActivityIndicator>? toPrune = null;
         foreach (var indicator in ActiveIndicators)
         {
-            if (!indicator.IsAttachedToVisualTree() || !indicator.IsVisible)
+            // A hidden ancestor drops it too: it registers again when it becomes visible (IsEffectivelyVisibleChanged).
+            if (!indicator.IsAttachedToVisualTree() || !indicator.IsEffectivelyVisible)
             {
                 toPrune ??= [];
                 toPrune.Add(indicator);
                 continue;
             }
-            // Only repaint if all ancestors are actually visible too (avoids repainting hidden tabs/collapsed cards).
-            if (IsEffectivelyVisibleInTree(indicator))
-            {
-                indicator.InvalidateVisual();
-            }
+            indicator.InvalidateVisual();
         }
 
         if (toPrune is not null)
@@ -201,20 +237,11 @@ public sealed class CalmActivityIndicator : Control
                 dead._isRegistered = false;
                 dead._isEffectivelyVisible = false;
                 ActiveIndicators.Remove(dead);
+                // Hidden by an ancestor: wait for that ancestor to show again instead of ticking.
+                if (dead.IsAttachedToVisualTree()) dead.RefreshRegistration();
             }
             UpdateSharedTimer();
         }
-    }
-
-    private static bool IsEffectivelyVisibleInTree(Visual visual)
-    {
-        var cur = visual;
-        while (cur is not null)
-        {
-            if (!cur.IsVisible) return false;
-            cur = cur.GetVisualParent();
-        }
-        return true;
     }
 
     public override void Render(DrawingContext context)

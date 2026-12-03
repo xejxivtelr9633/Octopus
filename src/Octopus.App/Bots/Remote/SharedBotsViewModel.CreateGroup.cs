@@ -98,6 +98,7 @@ public sealed partial class SharedBotsViewModel
             created = await client.CreateBotGroupAsync(new CreateBotGroupMessage
             {
                 Name = request.Name,
+                WorkingDirectory = request.WorkingDirectory,
                 BotIds = request.BotIds.ToList(),
                 ReplyModeKind = request.ReplyMode.Kind.ToString().ToLowerInvariant(),
                 ReplyModeBotId = request.ReplyMode.BotId,

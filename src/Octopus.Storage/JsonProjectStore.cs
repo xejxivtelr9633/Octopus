@@ -108,6 +108,7 @@ public sealed class JsonProjectStore(IAppPaths paths) : IProjectStore
                 AgentBackends = p.AgentBackends,
                 Sandbox = p.Sandbox,
                 RunConfigurations = p.RunConfigurations is null ? [] : p.RunConfigurations.Select(c => c.Clone()).ToList(),
+                PreviousPaths = [.. p.PreviousPaths],
                 CreatedAt = p.CreatedAt,
             }).ToList(),
         };

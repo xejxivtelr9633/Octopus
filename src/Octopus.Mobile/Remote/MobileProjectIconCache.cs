@@ -1,5 +1,6 @@
 using Avalonia.Media.Imaging;
 using Octopus.Remote.Protocol;
+using SkiaSharp;
 
 namespace Octopus.Mobile.Remote;
 
@@ -12,6 +13,8 @@ namespace Octopus.Mobile.Remote;
 public sealed class MobileProjectIconCache
 {
     private const int ThumbnailSize = 128;
+    private const int MaxImageDimension = 1024;
+    private const long MaxImagePixels = 1024L * 1024L;
 
     private readonly string? _rootDirectory;
     private readonly Lock _gate = new();
@@ -176,6 +179,19 @@ public sealed class MobileProjectIconCache
     {
         try
         {
+            // A hostile or broken host can make a tiny compressed PNG declare enormous dimensions. Read the header
+            // before Avalonia decodes anything so the pixel allocation stays bounded on the phone too.
+            using (var codecStream = new MemoryStream(bytes, writable: false))
+            using (var codec = SKCodec.Create(codecStream))
+            {
+                if (codec is null
+                    || codec.Info.Width is <= 0 or > MaxImageDimension
+                    || codec.Info.Height is <= 0 or > MaxImageDimension
+                    || (long)codec.Info.Width * codec.Info.Height > MaxImagePixels)
+                {
+                    return null;
+                }
+            }
             using var stream = new MemoryStream(bytes, writable: false);
             return Bitmap.DecodeToWidth(stream, ThumbnailSize, BitmapInterpolationMode.HighQuality);
         }

@@ -10,7 +10,8 @@ public interface IItemOpener
     const string DefaultWorkspaceId = "";
 
     ProjectItem? OpenTerminal(string? workspaceId = null, string? workingDirectory = null);
-    ProjectItem? OpenAgent(string agentId, AgentLaunchOptions? launch = null, string? workspaceId = null, string? workingDirectory = null);
+    /// <summary>Starts an agent tab. <paramref name="parentItemId"/> nests it under that session in the sidebar and its collab ribbon.</summary>
+    ProjectItem? OpenAgent(string agentId, AgentLaunchOptions? launch = null, string? workspaceId = null, string? workingDirectory = null, string? parentItemId = null);
     ProjectItem? OpenFile(string path);
     /// <summary>A file of the project's SSH host: copied here read-only and opened (see <c>ItemOpener</c>).</summary>
     Task<ProjectItem?> OpenRemoteFileAsync(string remotePath);
@@ -20,6 +21,9 @@ public interface IItemOpener
     Task<ProjectItem?> PickAndOpenFileAsync(string? workspaceId = null);
     /// <summary>Asks for a directory and adds it as a project (or switches to it).</summary>
     Task<Project?> PickAndAddProjectAsync();
+    /// <summary>Prompts for a new local folder and relocates an existing project while keeping its id and metadata.</summary>
+    Task<ProjectRelocateResult?> PickAndRelocateProjectAsync(string projectId) =>
+        Task.FromResult<ProjectRelocateResult?>(null);
     /// <summary>Starts the default agent of the settings, if it is installed.</summary>
     ProjectItem? OpenDefaultAgent(string? workspaceId = null, AgentLaunchOptions? launch = null);
     /// <summary>Opens a new terminal item executing a configured Run/Test command in the active worktree (or project root).</summary>

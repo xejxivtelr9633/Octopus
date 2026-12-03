@@ -40,7 +40,8 @@ public sealed partial class ProjectChipViewModel(
     Action<ProjectChipViewModel>? moveUp = null,
     Action<ProjectChipViewModel>? moveDown = null,
     bool canMoveUp = false,
-    bool canMoveDown = false) : ObservableObject
+    bool canMoveDown = false,
+    Func<ProjectChipViewModel, Task>? relocate = null) : ObservableObject
 {
     public string Id { get; } = project.Id;
     public string Name { get; } = project.Name;
@@ -84,8 +85,17 @@ public sealed partial class ProjectChipViewModel(
     /// </summary>
     public bool ShowDimBackdrop => !HasImage && !IsCurrent;
 
-    /// <summary>The folder is on an SSH host, not on this computer.</summary>
+    /// <summary>The folder is on an SSH or paired remote host, not on this computer.</summary>
     public bool IsRemote { get; } = !ProjectLocation.IsOnThisComputer(project);
+
+    /// <summary>True when this project is mirrored from a paired remote Octopus host (host-authoritative metadata and lifecycle).</summary>
+    public bool IsRemoteHost { get; } = ProjectLocation.IsOnRemoteHost(project);
+
+    /// <summary>True when this client owns project name/appearance/removal/order (local and SSH projects, not mirrored remote host projects).</summary>
+    public bool CanEditMetadata => !IsRemoteHost;
+
+    /// <summary>True when this project can be removed from Octopus on this device (mirrored remote projects are removed on the host, or hidden locally).</summary>
+    public bool CanRemove => !IsRemoteHost;
 
     /// <summary>The group the square sits in; null: none.</summary>
     public string? GroupId { get; } = project.GroupId;
@@ -149,10 +159,12 @@ public sealed partial class ProjectChipViewModel(
     public double ChipOpacity => IsCurrent || HasImage ? 1 : 0.72;
 
     [RelayCommand] private void Select() => select(this);
-    [RelayCommand] private void Rename() => rename(this);
+    [RelayCommand(CanExecute = nameof(CanEditMetadata))] private void Rename() => rename(this);
+    [RelayCommand(CanExecute = nameof(CanRelocate))] private Task RelocateAsync() => relocate?.Invoke(this) ?? Task.CompletedTask;
+    public bool CanRelocate => !IsRemote && relocate is not null;
     [RelayCommand(CanExecute = nameof(CanReveal))] private void Reveal() => reveal(this);
-    [RelayCommand] private Task RemoveAsync() => remove(this);
-    [RelayCommand] private Task ChangeIconAsync() => changeIcon?.Invoke(this) ?? Task.CompletedTask;
+    [RelayCommand(CanExecute = nameof(CanRemove))] private Task RemoveAsync() => remove(this);
+    [RelayCommand(CanExecute = nameof(CanEditMetadata))] private Task ChangeIconAsync() => changeIcon?.Invoke(this) ?? Task.CompletedTask;
     [RelayCommand] private Task ConfigureSandboxAsync() => configureSandbox?.Invoke(this) ?? Task.CompletedTask;
     public bool CanConfigureSandbox => configureSandbox is not null;
     [RelayCommand] private void ToggleHidden() => setHidden?.Invoke(this, !IsHidden);

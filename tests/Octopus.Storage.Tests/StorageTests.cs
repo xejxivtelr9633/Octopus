@@ -74,6 +74,34 @@ public class ProjectStoreTests
     }
 
     [Fact]
+    public async Task Remote_project_groups_round_trip_and_cross_host_group_links_are_cleared()
+    {
+        using var paths = new TempPaths();
+        var document = new ProjectsDocument
+        {
+            Groups =
+            [
+                new ProjectGroup { Id = "g-local", Name = "Local" },
+                new ProjectGroup { Id = "g-remote-a", Name = "Core", Color = "#6366F1", MergeWorkspaces = true, RemoteHost = "host-a", RemoteId = "rg-1" },
+            ],
+            Projects =
+            [
+                new Project { Id = "p-local-bad", Name = "Local", Path = "/code/local", GroupId = "g-remote-a" },
+                new Project { Id = "p-remote-ok", Name = "Remote", Path = "/srv/api", RemoteHost = "host-a", RemoteId = "rp-1", GroupId = "g-remote-a" },
+                new Project { Id = "p-remote-bad", Name = "Other", Path = "/srv/other", RemoteHost = "host-b", RemoteId = "rp-2", GroupId = "g-remote-a" },
+            ],
+        };
+        await new JsonProjectStore(paths).SaveAsync(document, TestContext.Current.CancellationToken);
+        var loaded = await new JsonProjectStore(paths).LoadAsync(TestContext.Current.CancellationToken);
+
+        var remoteGroup = Assert.Single(loaded.Groups, g => g.Id == "g-remote-a");
+        Assert.Equal(("host-a", "rg-1", "#6366F1", true), (remoteGroup.RemoteHost, remoteGroup.RemoteId, remoteGroup.Color, remoteGroup.MergeWorkspaces));
+        Assert.Equal("g-remote-a", loaded.Projects.Single(p => p.Id == "p-remote-ok").GroupId);
+        Assert.Null(loaded.Projects.Single(p => p.Id == "p-local-bad").GroupId);
+        Assert.Null(loaded.Projects.Single(p => p.Id == "p-remote-bad").GroupId);
+    }
+
+    [Fact]
     public async Task The_tunnels_of_a_project_on_an_ssh_host_round_trip_and_are_written_by_name()
     {
         using var paths = new TempPaths();

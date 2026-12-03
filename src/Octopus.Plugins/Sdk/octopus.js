@@ -273,6 +273,7 @@ export const projects = Object.freeze({
   onDidChangeCurrent: onHost('projects.current'),
   onDidChangeProjects: onHost('projects.changed'),
   all: () => request('projects.all'),
+  groups: () => request('projects.groups'),
   items: projectId => request('projects.items', { projectId }),
   select: projectId => request('projects.select', { projectId }),
   setHidden: (projectId, hidden) => request('projects.setHidden', { projectId, hidden: !!hidden }),

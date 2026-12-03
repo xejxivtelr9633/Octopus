@@ -111,7 +111,7 @@ public static class WorkbenchThemeResources
             {
                 brush = ResolveArcBrush(app, mapping.FallbackToken);
             }
-            resources[mapping.ResourceKey] = brush;
+            Set(resources, mapping.ResourceKey, brush);
         }
 
         // The global hover fill may have poor contrast on an independently colored status bar.
@@ -122,7 +122,7 @@ public static class WorkbenchThemeResources
             statusHover = new ImmutableSolidColorBrush(Color.FromArgb(
                 (byte)Math.Round(foreground.A * 0.12), foreground.R, foreground.G, foreground.B));
         }
-        resources["OctopusThemeStatusBarHoverBackground"] = statusHover;
+        Set(resources, "OctopusThemeStatusBarHoverBackground", statusHover);
 
         ApplyChromeMetrics(app, resources, theme?.Chrome);
     }
@@ -136,42 +136,53 @@ public static class WorkbenchThemeResources
         var topInset = floatingIslands && !OperatingSystem.IsMacOS() ? margin : 0.0;
         var bottomInset = statusBarFloating ? Math.Max(2, margin * 0.5) : margin;
 
-        resources["OctopusThemeSidebarIslandMargin"] = floatingIslands
+        Set(resources, "OctopusThemeSidebarIslandMargin", floatingIslands
             ? new Thickness(margin, topInset, 0, margin)
-            : new Thickness(0);
-        resources["OctopusThemeWorkspaceIslandMargin"] = floatingIslands
+            : new Thickness(0));
+        Set(resources, "OctopusThemeWorkspaceIslandMargin", floatingIslands
             ? new Thickness(margin, topInset, margin, bottomInset)
-            : new Thickness(0);
-        resources["OctopusThemeRightIslandMargin"] = floatingIslands
+            : new Thickness(0));
+        Set(resources, "OctopusThemeRightIslandMargin", floatingIslands
             ? new Thickness(0, topInset, margin, margin)
-            : new Thickness(0);
-        resources["OctopusThemeTopRightMargin"] = floatingIslands
+            : new Thickness(0));
+        Set(resources, "OctopusThemeTopRightMargin", floatingIslands
             ? new Thickness(0, topInset, margin + 6, 0)
-            : new Thickness(0, 0, 6, 0);
-        resources["OctopusThemeCollapsedLeadMargin"] = floatingIslands
+            : new Thickness(0, 0, 6, 0));
+        Set(resources, "OctopusThemeCollapsedLeadMargin", floatingIslands
             ? new Thickness(margin, topInset, 0, 0)
-            : new Thickness(0);
+            : new Thickness(0));
 
-        resources["OctopusThemeIslandCornerRadius"] = new CornerRadius(islandRadius);
-        resources["OctopusThemeIslandRadiusValue"] = islandRadius;
-        resources["OctopusThemeIslandBorderThickness"] = floatingIslands ? new Thickness(1) : new Thickness(0);
+        Set(resources, "OctopusThemeIslandCornerRadius", new CornerRadius(islandRadius));
+        Set(resources, "OctopusThemeIslandRadiusValue", islandRadius);
+        Set(resources, "OctopusThemeIslandBorderThickness", floatingIslands ? new Thickness(1) : new Thickness(0));
 
         var composerRadius = Math.Clamp(chrome?.ComposerRadius ?? 10.0, 4.0, 28.0);
-        resources["OctopusThemeComposerCornerRadius"] = new CornerRadius(composerRadius);
-        resources["OctopusThemeComposerRadiusValue"] = composerRadius;
+        Set(resources, "OctopusThemeComposerCornerRadius", new CornerRadius(composerRadius));
+        Set(resources, "OctopusThemeComposerRadiusValue", composerRadius);
 
         var defaultRowCorner = ResolveArcCornerRadius(app, ArcDesignTokenKind.RadiusControl, new CornerRadius(6));
-        resources["OctopusThemeRowCornerRadius"] = chrome?.RowRadius is { } rowRadius
+        Set(resources, "OctopusThemeRowCornerRadius", chrome?.RowRadius is { } rowRadius
             ? new CornerRadius(Math.Clamp(rowRadius, 0.0, 16.0))
-            : defaultRowCorner;
+            : defaultRowCorner);
 
-        resources["OctopusThemeStatusBarBorderThickness"] = statusBarFloating
+        Set(resources, "OctopusThemeStatusBarBorderThickness", statusBarFloating
             ? new Thickness(0)
-            : new Thickness(0, 1, 0, 0);
+            : new Thickness(0, 1, 0, 0));
 
-        resources["OctopusThemeTabCornerRadius"] = chrome?.TabStyle == ThemeTabStyle.Pill
+        Set(resources, "OctopusThemeTabCornerRadius", chrome?.TabStyle == ThemeTabStyle.Pill
             ? new CornerRadius(999)
-            : defaultRowCorner;
+            : defaultRowCorner);
+    }
+
+    /// <summary>
+    /// Stores <paramref name="value"/> unless the dictionary already holds an equal one. Avalonia announces every write
+    /// to the whole UI, equal or not (each dynamic resource looks its key up again): rewriting all of these when nothing
+    /// changed cost ~25 ms per 1000 elements, and it happened on every window focus change.
+    /// </summary>
+    private static void Set(IResourceDictionary resources, string key, object value)
+    {
+        if (resources.ContainsKey(key) && resources.TryGetValue(key, out var current) && Equals(current, value)) return;
+        resources[key] = value;
     }
 
     private static bool IsSurfaceKey(string key) =>

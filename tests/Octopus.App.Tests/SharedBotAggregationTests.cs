@@ -191,7 +191,7 @@ public sealed class SharedBotAggregationTests
             Assert.Equal(0, studio.Workspace.CreatedGroupThreads);
             var dialogs = AppHost.Get<FakeDialogService>();
             dialogs.NewBotGroupResult = new Octopus.App.Bots.Groups.BotGroupDialogResult("Created remotely",
-                [BotComputer.BotId, "helper-bot-id"], new Octopus.Core.Bots.BotGroupReplyMode { Kind = Octopus.Core.Bots.BotGroupReplyModeKind.All }, 6);
+                [BotComputer.BotId, "helper-bot-id"], new Octopus.Core.Bots.BotGroupReplyMode { Kind = Octopus.Core.Bots.BotGroupReplyModeKind.All }, 6, WorkingDirectory: null);
             await Complete(AppHost.Get<BotPanelViewModel>().NewGroupAsync());
             Assert.Single(laptop.Workspace.GroupCreates);
             Assert.Empty(studio.Workspace.GroupCreates);
@@ -260,7 +260,7 @@ public sealed class SharedBotAggregationTests
             Assert.True(localPanel.IsEffectivelyVisible);
             Assert.True(remotePanel.IsEffectivelyVisible);
             var localRows = localPanel.GetVisualDescendants().OfType<ItemsControl>()
-                .Single(v => ReferenceEquals(v.ItemsSource, AppHost.Get<BotPanelViewModel>().BotNodes));
+                .Single(v => ReferenceEquals(v.ItemsSource, AppHost.Get<BotPanelViewModel>().BotSections.Single(section => section.Bots.Any(b => b.BotId == local.Id)).Bots));
             foreach (var host in shared.Hosts)
             {
                 var remoteRows = localPanel.GetVisualDescendants().OfType<ItemsControl>()
@@ -330,9 +330,10 @@ public sealed class SharedBotAggregationTests
             Assert.Equal("Laptop history", Assert.Single(shared.Conversation.Entries).Body);
 
             // CurrentBot is still the local Bot. Clicking it must switch back even without a CurrentBot change event.
-            var localNode = AppHost.Get<BotPanelViewModel>().BotNodes.Single();
-            var localButton = localPanel.GetVisualDescendants().OfType<Button>()
-                .Single(b => ReferenceEquals(b.Command, localNode.ToggleCommand));
+            Frames.Pump();
+            var localButton = localPanel.GetVisualDescendants().OfType<Button>().Single(b =>
+                b.DataContext is BotTreeNodeViewModel row && row.BotId == local.Id
+                && ReferenceEquals(b.Command, row.ToggleCommand) && b.IsEffectivelyVisible);
             Click(window, localButton);
             Assert.False(shell.IsSharedBotMode);
             Assert.Null(shared.SelectedBot);
@@ -451,13 +452,15 @@ public sealed class SharedBotAggregationTests
 
     private static void Click(Window window, Control control)
     {
-        Frames.Pump();
+        // Pump before looking up a row. A dispatcher pass can replace it after a device switch.
+        Assert.Same(window, TopLevel.GetTopLevel(control));
         Assert.True(control.IsEffectivelyVisible);
         Assert.True(control.IsEnabled);
         Assert.True(control.Bounds.Width > 0 && control.Bounds.Height > 0);
-        var point = control.TranslatePoint(new Point(control.Bounds.Width / 2, control.Bounds.Height / 2), window)!.Value;
-        window.MouseDown(point, MouseButton.Left);
-        window.MouseUp(point, MouseButton.Left);
+        var point = control.TranslatePoint(new Point(control.Bounds.Width / 2, control.Bounds.Height / 2), window);
+        Assert.True(point.HasValue, "The clicked control must belong to the displayed window.");
+        window.MouseDown(point.Value, MouseButton.Left);
+        window.MouseUp(point.Value, MouseButton.Left);
         Frames.Pump();
     }
 
@@ -618,9 +621,17 @@ public sealed class SharedBotAggregationTests
             Assert.Contains(options, m => m.BotId == local.Id && m.SourceHostId is null);
             var remote = Assert.Single(options, m => m.SourceHostId == member.Identity.Id);
             Assert.Equal("Member computer bot", remote.BotName);
-            var create = client.CreateBotGroupAsync(new() { Name = "Mixed", BotIds = [local.Id, remote.BotId], ReplyModeKind = "bot", ReplyModeBotId = remote.BotId });
+            var create = client.CreateBotGroupAsync(new()
+            {
+                Name = "Mixed",
+                BotIds = [local.Id, remote.BotId],
+                ReplyModeKind = "bot",
+                ReplyModeBotId = remote.BotId,
+                WorkingDirectory = "owner-project",
+            });
             await Complete(create);
             var group = await create;
+            Assert.Equal("owner-project", group.WorkingDirectory);
             var saved = Assert.Single(group.Members, m => m.BotId == remote.BotId);
             Assert.Equal(member.Identity.Id, saved.SourceHostId);
             Assert.Equal(BotComputer.BotId, saved.SourceBotId);
@@ -640,8 +651,15 @@ public sealed class SharedBotAggregationTests
             Assert.Equal("dedicated-peer-chat", Assert.Single(member.Workspace.Prompts).ItemId);
             Assert.Equal("dedicated-peer-chat", Assert.Single(room.Group.Members, m => m.BotId == remote.BotId).SourceChatId);
             await Complete(runtime.DisconnectAsync(member.Identity.Id));
-            var update = client.UpdateBotGroupAsync(new() { GroupId = group.Id, Revision = group.Revision, BotIds = [remote.BotId] });
+            var update = client.UpdateBotGroupAsync(new()
+            {
+                GroupId = group.Id,
+                Revision = group.Revision,
+                BotIds = [remote.BotId],
+                UpdateWorkingDirectory = true,
+            });
             await Complete(update);
+            Assert.Null((await update).WorkingDirectory);
             Assert.Equal(saved.ChatId, Assert.Single((await update).Members).ChatId);
             var unknown = Octopus.Core.Bots.BotGroupMemberIdentity.Create(member.Identity.Id, "missing-bot");
             var rejected = client.CreateBotGroupAsync(new() { Name = "Unreachable", BotIds = [local.Id, unknown] });

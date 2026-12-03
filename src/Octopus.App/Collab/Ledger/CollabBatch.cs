@@ -172,6 +172,8 @@ public sealed class CollabBatchMember
     /// <summary>The member finished its turn without an explicit report; kept separately so it is never called agreement.</summary>
     public bool TentativeReported { get; set; }
     public string? ReportStatus { get; set; }
+    /// <summary>The best report text preserved for the aggregate wake when the task has no final result summary.</summary>
+    public string? ReportText { get; set; }
     public DateTimeOffset? ReportedAt { get; set; }
 }
 
@@ -211,6 +213,8 @@ public sealed class CollabBatchRecord
     public string? TriggeredReason { get; set; }
     /// <summary>The one aggregate wake delivery id; recorded so a retry, reseal or restart never sends a second one.</summary>
     public string? WakeDeliveryId { get; set; }
+    /// <summary>The last recorded aggregate wake outcome: delivered, queued_for_idle, failed, skipped, ambiguous when acceptance is unconfirmed, or null while unknown.</summary>
+    public string? WakeDeliveryState { get; set; }
 
     /// <summary>The caller's idempotency keys, scoped to the opening session and the tool that used them.</summary>
     public string? OpenKey { get; init; }
@@ -232,7 +236,8 @@ public sealed record BatchEvaluation(
     int Running,
     int Queued,
     int Reported,
-    int Tentative)
+    int Tentative,
+    int Reached)
 {
     /// <summary>Every expected member reached a terminal state.</summary>
     public bool AllTerminal => Expected > 0 && Settled + Failed >= Expected;

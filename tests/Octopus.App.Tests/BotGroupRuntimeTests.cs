@@ -174,6 +174,51 @@ public sealed class BotGroupRuntimeTests : IDisposable
     }
 
     [Fact]
+    public async Task GroupWorkingDirectory_InheritsToMembersYieldsToBotOverrideAndClearsBackToHome()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = CreateHarness();
+        var botA = harness.CreateBot("Sage");
+        var botB = harness.Bots.CreateBot(new NewBotRequest(
+            "Atlas",
+            "claude",
+            "#5b5bd6",
+            "blank",
+            null,
+            WorkingDirectory: "/tmp/atlas-bot"));
+
+        var group = harness.Groups.CreateGroup(new CreateBotGroupRequest(
+            "Core Team",
+            [botA.Id, botB.Id],
+            WorkingDirectory: "/tmp/group-room"));
+
+        var itemA = harness.Bots.GetGroupMemberBackingItem(botA.Id, group.Members.Single(m => m.BotId == botA.Id).ChatId);
+        var itemB = harness.Bots.GetGroupMemberBackingItem(botB.Id, group.Members.Single(m => m.BotId == botB.Id).ChatId);
+        Assert.NotNull(itemA);
+        Assert.NotNull(itemB);
+        Assert.Equal("/tmp/group-room", itemA!.WorkingDirectory);
+        Assert.Equal("/tmp/atlas-bot", itemB!.WorkingDirectory);
+
+        // A bot-level override wins over the group directory while it is set.
+        harness.Bots.UpdateBotSettings(botA.Id, b => b.WorkingDirectory = "/tmp/sage-bot");
+        Assert.Equal("/tmp/sage-bot", itemA.WorkingDirectory);
+
+        // Clearing the bot override falls back to the group directory again.
+        harness.Bots.UpdateBotSettings(botA.Id, b => b.WorkingDirectory = null);
+        Assert.Equal("/tmp/group-room", itemA.WorkingDirectory);
+
+        // Clearing the group directory finally falls back to the bot home.
+        var cleared = await harness.Groups.UpdateGroupAsync(new UpdateBotGroupRequest(
+            group.Id,
+            group.Revision,
+            WorkingDirectory: null,
+            UpdateWorkingDirectory: true), ct);
+        Assert.Null(cleared.WorkingDirectory);
+        Assert.Equal(harness.Bots.GetHomePath(botA), itemA.WorkingDirectory);
+        Assert.Equal("/tmp/atlas-bot", itemB.WorkingDirectory);
+    }
+
+    [Fact]
     public async Task SendMessageAsync_EnforcesRevisionIdempotencyUpdatesLatestAndDeliversIncrementalPrompts()
     {
         var ct = TestContext.Current.CancellationToken;

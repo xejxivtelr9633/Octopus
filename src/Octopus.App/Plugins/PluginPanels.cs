@@ -76,6 +76,8 @@ public sealed class PluginPanels
     {
         if (!plugin.Manifest.Contributes.Panels.Any(p => p.Id == panelId)) return;
         var trimmed = string.IsNullOrWhiteSpace(text) ? null : (text.Length > 16 ? text[..15] + "…" : text);
+        // Plugins may set the same badge on a timer: an unchanged one costs no UI-thread post and no panel refresh.
+        if (_badges.TryGetValue(panelId, out var current) && current == (trimmed, color, tooltip)) return;
         _badges[panelId] = (trimmed, color, tooltip);
         Dispatcher.UIThread.Post(() =>
         {

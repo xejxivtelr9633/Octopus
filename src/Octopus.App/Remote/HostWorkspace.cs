@@ -75,6 +75,13 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
     private readonly IAutoStartService? _autoStart;
     private readonly HostConversations _conversations;
     private readonly HostAgentModels _agentModels;
+    private readonly Lock _agentsSignatureGate = new();
+    private readonly CancellationTokenSource _agentScanLoopStop = new();
+    private string _lastExposedAgentsSignature;
+
+    // An agent installed after startup (or one an installer drops onto a PATH the login shell only exports later)
+    // shows up within one interval; clients learn of it through the Changed notification pipeline.
+    private static readonly TimeSpan AgentRescanInterval = TimeSpan.FromMinutes(5);
 
     public HostWorkspace(IProjectService projects, IItemLaunchService launcher, ITerminalConnectionFactory factory, TerminalSessionRegistry sessions,
         ITabContentRegistry tabs, IItemActivityService activity, IAgentCatalog catalog, IAgentScanner scanner, ISettingsStore settings, IShellResolver shells,
@@ -125,11 +132,15 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         _shells = shells;
         _conversations = new HostConversations(tabs);
         _agentModels = new HostAgentModels(modelDiscovery, () => UiContext.Run(() => AgentCatalogChanged?.Invoke()));
-        _scanner.Changed += OnAgentScanChanged;
+        _lastExposedAgentsSignature = ComputeExposedAgentsSignature();
         projects.Changed += OnProjectsChanged;
         activity.Changed += OnActivityChanged;
         bots?.Changed += OnBotsChanged;
         botGroups?.Changed += OnBotGroupsChanged;
+        scanner.Changed += OnAgentsStateChanged;
+        catalog.Changed += OnAgentsStateChanged;
+        settings.Changed += OnAgentsStateChanged;
+        _ = AgentRescanLoopAsync();
     }
 
     public event Action? Changed;
@@ -158,13 +169,16 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         [.. _projects.Projects.Where(ProjectLocation.IsOnThisComputer).Select(ToMessage)]);
 
     public Task<IReadOnlyList<ProjectGroupMessage>> ListProjectGroupsAsync() => OnUi<IReadOnlyList<ProjectGroupMessage>>(() =>
-        [.. _projects.Groups.Select(ToGroupMessage)]);
+        [.. _projects.Groups.Where(g => g.RemoteHost is null).Select(ToGroupMessage)]);
 
     public Task<ProjectGroupMessage> CreateProjectGroupAsync(CreateProjectGroupMessage request) => OnUi(() =>
     {
         var name = request.Name.Trim();
         if (name.Length == 0) throw new RemoteException(RemoteProtocol.InvalidParams, "Group name is required.");
-        var group = _projects.AddGroup(name, request.ProjectIds);
+        var localProjectIds = request.ProjectIds?
+            .Where(id => _projects.Projects.Any(p => p.Id == id && ProjectLocation.IsOnThisComputer(p)))
+            .ToList();
+        var group = _projects.AddGroup(name, localProjectIds);
         if (!string.IsNullOrWhiteSpace(request.Color)) _projects.SetGroupColor(group.Id, request.Color.Trim());
         if (request.MergeWorkspaces) _projects.SetGroupMergeWorkspaces(group.Id, true);
         return ToGroupMessage(group);
@@ -172,7 +186,7 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
 
     public Task<ProjectGroupMessage> UpdateProjectGroupAsync(UpdateProjectGroupMessage request) => OnUi(() =>
     {
-        var group = _projects.Groups.FirstOrDefault(g => g.Id == request.GroupId)
+        var group = _projects.Groups.FirstOrDefault(g => g.Id == request.GroupId && g.RemoteHost is null)
             ?? throw new RemoteException(RemoteMethods.NotFound, "The project group does not exist on the host.");
         if (!string.IsNullOrWhiteSpace(request.Name)) _projects.RenameGroup(group.Id, request.Name.Trim());
         if (request.ClearColor) _projects.SetGroupColor(group.Id, null);
@@ -183,7 +197,7 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
 
     public Task DeleteProjectGroupAsync(string groupId) => OnUi(() =>
     {
-        if (_projects.Groups.All(g => g.Id != groupId))
+        if (_projects.Groups.All(g => g.Id != groupId || g.RemoteHost is not null))
             throw new RemoteException(RemoteMethods.NotFound, "The project group does not exist on the host.");
         _projects.RemoveGroup(groupId);
         return true;
@@ -192,7 +206,7 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
     public Task SetProjectGroupAsync(string projectId, string? groupId) => OnUi(() =>
     {
         FindProject(projectId);
-        if (!string.IsNullOrWhiteSpace(groupId) && _projects.Groups.All(g => g.Id != groupId))
+        if (!string.IsNullOrWhiteSpace(groupId) && _projects.Groups.All(g => g.Id != groupId || g.RemoteHost is not null))
             throw new RemoteException(RemoteMethods.NotFound, "The project group does not exist on the host.");
         _projects.MoveProjectToGroup(projectId, string.IsNullOrWhiteSpace(groupId) ? null : groupId);
         return true;
@@ -236,7 +250,22 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         return [.. project.Items.Where(IsSession).Select(item => ToMessage(project, item))];
     });
 
-    public Task<ItemMessage> CreateItemAsync(CreateItemMessage request) => OnUi(() =>
+    public async Task<ItemMessage> CreateItemAsync(CreateItemMessage request)
+    {
+        if (request.Kind == ItemKinds.Agent
+            && !string.IsNullOrWhiteSpace(request.AgentId)
+            && _catalog.Find(request.AgentId) is { } requestedDefinition
+            && _scanner.Find(requestedDefinition.Id) is null)
+        {
+            // Self-heal when an agent was manually installed on the host after startup scan.
+            try { await _scanner.ScanAsync().ConfigureAwait(false); }
+            catch (Exception) { }
+        }
+
+        return await OnUi(() => CreateItemOnUi(request)).ConfigureAwait(false);
+    }
+
+    private ItemMessage CreateItemOnUi(CreateItemMessage request)
     {
         var project = FindProject(request.ProjectId);
         ProjectWorkspace? workspace = null;
@@ -330,7 +359,7 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         // Behind whatever the person at this computer is looking at.
         _projects.AddItem(project, item, activate: false);
         return ToMessage(project, item);
-    });
+    }
 
     public async Task RemoveItemAsync(string itemId)
     {
@@ -352,12 +381,22 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         return true;
     });
 
-    public async Task<WorkspaceOptionsMessage> GetWorkspaceOptionsAsync(string projectId)
+    public Task<WorkspaceOptionsMessage> GetWorkspaceOptionsAsync(string projectId) =>
+        GetWorkspaceOptionsAsync(new WorkspaceOptionsRequestMessage { ProjectId = projectId });
+
+    public async Task<WorkspaceOptionsMessage> GetWorkspaceOptionsAsync(WorkspaceOptionsRequestMessage request)
     {
-        var project = await OnUi(() => FindProject(projectId)).ConfigureAwait(false);
+        var project = await OnUi(() => FindProject(request.ProjectId)).ConfigureAwait(false);
         if (!Directory.Exists(project.Path)) return new WorkspaceOptionsMessage();
         var repoRoot = await _git.FindRepositoryRootAsync(project.Path).ConfigureAwait(false);
         if (repoRoot is null) return new WorkspaceOptionsMessage();
+        if (request.Fetch)
+        {
+            // Best effort: a host without network or credentials still answers with what it has.
+            using var fetchLimit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            try { await _git.FetchAsync(repoRoot, fetchLimit.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+        }
 
         var branchesTask = _git.GetBranchesAsync(repoRoot);
         var worktreesTask = _git.GetWorktreesAsync(repoRoot);
@@ -404,6 +443,7 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
                         Name = b.Name,
                         IsRemote = b.IsRemote,
                         IsCurrent = b.IsCurrent,
+                        ShortHash = string.IsNullOrEmpty(b.ShortHash) ? null : b.ShortHash,
                         OccupiedBy = by,
                     };
                 }),
@@ -468,7 +508,7 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         var result = await _workspaces.CreateAsync(project, new CreateWorkspaceRequest(
             request.CreateBranch,
             branch,
-            Blank(request.BaseRef),
+            Blank(request.BaseCommit) ?? Blank(request.BaseRef),
             request.IsRemoteBranch,
             task,
             InjectTaskPrompt: false,
@@ -478,7 +518,205 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         {
             throw new RemoteException(RemoteMethods.StartFailed, result.Error ?? "Failed to create branch workspace.");
         }
-        return ToWorkspaceMessage(result.Workspace);
+        var created = result.Workspace;
+        if (request.IsDelegated && !created.IsDelegated)
+        {
+            // Another computer's delegated task works here: cleanup keeps it while it holds unmerged work.
+            await OnUi(() =>
+            {
+                created.IsDelegated = true;
+                _projects.UpdateWorkspace(project, created);
+                return true;
+            }).ConfigureAwait(false);
+        }
+        return ToWorkspaceMessage(created);
+    }
+
+    // Repositories for workspaces of another computer's projects (design/27-跨设备分支工作区与设备智能体.md §6.2).
+
+    /// <summary>Where clones made for another computer go: <c>~/.octopus/repos/&lt;name&gt;</c>.</summary>
+    private static string RepositoriesRoot =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".octopus", "repos");
+
+    public async Task<ProjectMessage> CloneRepositoryAsync(RepoCloneMessage request)
+    {
+        var url = request.Url.Trim();
+        if (url.Length == 0 || url.StartsWith('-') || !(url.Contains("://", StringComparison.Ordinal) || url.Contains(':')))
+        {
+            throw new RemoteException(RemoteProtocol.InvalidParams, "A repository URL is needed.");
+        }
+        if (url.StartsWith("file:", StringComparison.OrdinalIgnoreCase) || url.StartsWith("ext::", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new RemoteException(RemoteMethods.NotAllowed, "Only network repository URLs may be cloned.");
+        }
+        var name = SafeRepositoryName(request.Name, url);
+        var target = TargetFolder(request.TargetDirectory, name);
+        var result = await _git.CloneAsync(url, target).ConfigureAwait(false);
+        if (!result.Succeeded) throw new RemoteException(RemoteMethods.GitFailed, result.Error ?? "git clone failed.");
+        return await OnUi(() => ToMessage(_projects.AddProject(target, name, activate: false))).ConfigureAwait(false);
+    }
+
+    public async Task<RepoRefsMessage> GetRepositoryRefsAsync(RepoRefsRequestMessage request)
+    {
+        var path = await OnUi(() => FindProject(request.ProjectId).Path).ConfigureAwait(false);
+        var tips = await _git.GetRefTipsAsync(path).ConfigureAwait(false);
+        return new RepoRefsMessage { Refs = [.. tips.Select(t => new RepoRefMessage { Name = t.Name, Sha = t.Sha })] };
+    }
+
+    public async Task<RepoImportResultMessage> ImportBundleAsync(RepoImportBundleMessage request, string bundlePath)
+    {
+        if (!string.IsNullOrWhiteSpace(request.CloneAs))
+        {
+            // Seeding: a repository this host cannot clone from its origin starts from the bundle.
+            var name = SafeRepositoryName(request.CloneAs, request.OriginUrl ?? request.CloneAs);
+            var target = TargetFolder(null, name);
+            var clone = await _git.CloneAsync(bundlePath, target).ConfigureAwait(false);
+            if (!clone.Succeeded) throw new RemoteException(RemoteMethods.GitFailed, clone.Error ?? "git clone failed.");
+            if (!string.IsNullOrWhiteSpace(request.OriginUrl))
+            {
+                await _git.SetRemoteUrlAsync(target, "origin", Octopus.Git.RepoIdentity.StripCredentials(request.OriginUrl)).ConfigureAwait(false);
+            }
+            // The bundle's branches are the clone's remote branches; the same commits also go where a later import puts them.
+            await _git.FetchBundleAsync(target, bundlePath).ConfigureAwait(false);
+            var created = await OnUi(() => ToMessage(_projects.AddProject(target, name, activate: false))).ConfigureAwait(false);
+            return new RepoImportResultMessage { Project = created };
+        }
+        var (project, root) = await OnUi(() => (FindProject(request.ProjectId), FindProject(request.ProjectId).Path)).ConfigureAwait(false);
+        var fetched = await _git.FetchBundleAsync(root, bundlePath).ConfigureAwait(false);
+        if (!fetched.Succeeded) throw new RemoteException(RemoteMethods.GitFailed, fetched.Error ?? "git fetch from the bundle failed.");
+        return new RepoImportResultMessage { Project = await OnUi(() => ToMessage(project)).ConfigureAwait(false) };
+    }
+
+    private static string SafeRepositoryName(string? requested, string url)
+    {
+        var name = string.IsNullOrWhiteSpace(requested)
+            ? (Octopus.Git.RepoIdentity.Normalize(url) ?? "repository").Split('/').Last()
+            : requested.Trim();
+        var invalid = Path.GetInvalidFileNameChars();
+        name = new string([.. name.Select(c => invalid.Contains(c) || c is '/' or '\\' ? '-' : c)]).Trim('.', ' ', '-');
+        return name.Length == 0 ? "repository" : name;
+    }
+
+    /// <summary>A folder that does not exist yet (or is empty): the one asked for, or a free one under the repositories folder.</summary>
+    private static string TargetFolder(string? requested, string name)
+    {
+        if (!string.IsNullOrWhiteSpace(requested))
+        {
+            var path = ExpandHome(requested.Trim());
+            if (!Path.IsPathRooted(path)) throw new RemoteException(RemoteProtocol.InvalidParams, "The folder must be a full path on the host.");
+            return Path.GetFullPath(path);
+        }
+        Directory.CreateDirectory(RepositoriesRoot);
+        var candidate = Path.Combine(RepositoriesRoot, name);
+        for (var n = 2; Directory.Exists(candidate) && Directory.EnumerateFileSystemEntries(candidate).Any(); n++)
+        {
+            candidate = Path.Combine(RepositoriesRoot, $"{name}-{n}");
+        }
+        return candidate;
+    }
+
+    public async Task<WorkspaceStatusMessage> GetWorkspaceStatusAsync(WorkspaceRefMessage request)
+    {
+        var (_, workspace, sessions) = await OnUi(() => FindWorkspaceOf(request.ProjectId, request.WorkspaceId)).ConfigureAwait(false);
+        return await StatusOfAsync(workspace, sessions).ConfigureAwait(false);
+    }
+
+    public async Task<RemoveWorkspaceResultMessage> RemoveWorkspaceAsync(RemoveWorkspaceMessage request)
+    {
+        if (_workspaces is null)
+        {
+            throw new RemoteException(RemoteProtocol.MethodNotFound, "Branch workspaces are not enabled on this host.");
+        }
+        var (project, workspace, sessions) = await OnUi(() => FindWorkspaceOf(request.ProjectId, request.WorkspaceId)).ConfigureAwait(false);
+        var status = await StatusOfAsync(workspace, sessions).ConfigureAwait(false);
+        // The same protection as removing it here: uncommitted work or running sessions need an explicit force.
+        if (!request.Force && status.Exists && (status.ChangedFiles > 0 || status.RunningItems > 0))
+        {
+            return new RemoveWorkspaceResultMessage { Removed = false, Status = status };
+        }
+        var removed = await _workspaces.RemoveWorkspaceAsync(
+            project,
+            workspace,
+            force: request.Force,
+            deleteBranch: request.DeleteBranch,
+            forceDeleteBranch: false).ConfigureAwait(false);
+        if (!removed.Succeeded)
+        {
+            throw new RemoteException(RemoteMethods.StartFailed, removed.Error ?? "Failed to remove branch workspace.");
+        }
+        return new RemoveWorkspaceResultMessage { Removed = true, BranchDeleted = removed.BranchDeleted, Status = status };
+    }
+
+    public async Task<(WorkspaceExportMessage Result, string? BundlePath)> ExportWorkspaceAsync(WorkspaceExportRequestMessage request)
+    {
+        var (_, workspace, _) = await OnUi(() => FindWorkspaceOf(request.ProjectId, request.WorkspaceId)).ConfigureAwait(false);
+        if (!Directory.Exists(workspace.Path)) throw new RemoteException(RemoteMethods.NotFound, "The branch workspace's folder is gone.");
+        var status = await _git.GetStatusAsync(workspace.Path).ConfigureAwait(false);
+        var changed = status?.Changes.Select(c => c.Path).Distinct(StringComparer.Ordinal).Count() ?? 0;
+        var committed = false;
+        if (changed > 0 && request.CommitDirty)
+        {
+            var staged = await _git.StageAsync(workspace.Path, ["."]).ConfigureAwait(false);
+            if (!staged.Succeeded) throw new RemoteException(RemoteMethods.GitFailed, staged.Error ?? "git add failed.");
+            var message = string.IsNullOrWhiteSpace(request.CommitMessage) ? "WIP: work collected by Octopus" : request.CommitMessage.Trim();
+            var commit = await _git.CommitAsync(workspace.Path, message).ConfigureAwait(false);
+            if (!commit.Succeeded) throw new RemoteException(RemoteMethods.GitFailed, commit.Error ?? "git commit failed.");
+            committed = true;
+            changed = 0;
+        }
+        var branch = status?.Branch is { Length: > 0 } current ? current : workspace.Branch;
+        var head = await _git.GetHeadHashAsync(workspace.Path).ConfigureAwait(false)
+            ?? throw new RemoteException(RemoteMethods.GitFailed, "The workspace has no commit checked out.");
+        var known = new List<string>();
+        foreach (var sha in request.Known.Where(s => s.Length is >= 7 and <= 64 && s.All(char.IsAsciiHexDigit)).Distinct(StringComparer.OrdinalIgnoreCase).Take(2000))
+        {
+            if (await _git.HasCommitAsync(workspace.Path, sha).ConfigureAwait(false)) known.Add(sha);
+        }
+        var result = new WorkspaceExportMessage
+        {
+            Branch = branch,
+            HeadSha = head,
+            BaseSha = workspace.InitialHead,
+            Committed = committed,
+            ChangedFiles = changed,
+            DiffStat = workspace.InitialHead is { Length: > 0 } from ? await _git.GetDiffStatAsync(workspace.Path, from, head).ConfigureAwait(false) : null,
+        };
+        if (known.Contains(head, StringComparer.OrdinalIgnoreCase)) return (result, null);
+
+        var folder = Path.Combine(Path.GetTempPath(), "octopus-bundles");
+        Directory.CreateDirectory(folder);
+        var bundle = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".bundle");
+        var made = await _git.CreateBundleAsync(workspace.Path, bundle, ["HEAD"], known).ConfigureAwait(false);
+        if (!made.Succeeded) throw new RemoteException(RemoteMethods.GitFailed, made.Error ?? "git bundle create failed.");
+        return (result, made.Written ? bundle : null);
+    }
+
+    private (Project Project, ProjectWorkspace Workspace, int Sessions) FindWorkspaceOf(string projectId, string workspaceId)
+    {
+        var project = FindProject(projectId);
+        var workspace = project.Workspaces.FirstOrDefault(w => w.Id == workspaceId)
+            ?? throw new RemoteException(RemoteMethods.NotFound, "No such branch workspace.");
+        var sessions = project.Items.Count(i => i.WorkspaceId == workspace.Id && i.Kind is ProjectItemKind.Terminal or ProjectItemKind.Agent);
+        return (project, workspace, sessions);
+    }
+
+    private async Task<WorkspaceStatusMessage> StatusOfAsync(ProjectWorkspace workspace, int sessions)
+    {
+        if (!Directory.Exists(workspace.Path))
+        {
+            return new WorkspaceStatusMessage { Exists = false, Branch = workspace.Branch, Ahead = -1, RunningItems = sessions };
+        }
+        var status = await _git.GetStatusAsync(workspace.Path).ConfigureAwait(false);
+        var head = await _git.GetHeadHashAsync(workspace.Path).ConfigureAwait(false);
+        return new WorkspaceStatusMessage
+        {
+            Exists = true,
+            Branch = status?.Branch ?? workspace.Branch,
+            HeadSha = head,
+            ChangedFiles = status?.Changes.Select(c => c.Path).Distinct(StringComparer.Ordinal).Count() ?? 0,
+            Ahead = status is { Upstream.Length: > 0 } ? status.Ahead : -1,
+            RunningItems = sessions,
+        };
     }
 
     private static async Task<TaskProviderResult> SafeLoadTasksAsync(Func<Task<TaskProviderResult>> load)
@@ -498,34 +736,43 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         HeadBranch = item.HeadBranch,
     };
 
-    public Task<IReadOnlyList<AgentMessage>> ListAgentsAsync() => OnUi<IReadOnlyList<AgentMessage>>(() =>
+    public Task<IReadOnlyList<AgentMessage>> ListAgentsAsync() => ListAgentsAsync(rescan: false);
+
+    public async Task<IReadOnlyList<AgentMessage>> ListAgentsAsync(bool rescan, CancellationToken cancellationToken = default)
     {
-        var agents = _settings.Current.Agents;
-        var list = new List<AgentMessage>();
-        foreach (var installation in _scanner.Current.Installations)
+        if (rescan)
         {
-            if (_catalog.Find(installation.AgentId) is not { } definition || !agents.ProfileOf(definition.Id).Enabled) continue;
-            var capabilities = definition.Capabilities;
-            list.Add(new AgentMessage
-            {
-                Id = definition.Id,
-                Name = definition.Name,
-                Models = [.. _agentModels.GetModels(definition, installation.Path, agents.ProfileOf(definition.Id))
-                    .Select(option => new AgentChoiceMessage { Id = option.Id, Label = option.DisplayLabel })],
-                DefaultModel = agents.ProfileOf(definition.Id).Model,
-                AllowCustomModel = capabilities.Model?.AllowCustom ?? false,
-                EffortLabel = capabilities.Effort is null ? null : capabilities.Effort.Label ?? "Effort",
-                Efforts = [.. (capabilities.Effort?.Options ?? []).Select(option => new AgentChoiceMessage { Id = option.Id, Label = option.DisplayLabel })],
-                TakesPrompt = capabilities.Prompt is not null,
-                IsDefault = definition.Id == agents.DefaultAgentId,
-                SupportsAcp = definition.SupportsAcp,
-                DefaultSurface = definition.SupportsAcp && AgentSurfaceResolver.Resolve(definition, agents) == AgentSurface.Gui
-                    ? ItemSurfaces.Gui
-                    : ItemSurfaces.Terminal,
-            });
+            await _scanner.ScanAsync(cancellationToken).ConfigureAwait(false);
         }
-        return list;
-    });
+        return await OnUi<IReadOnlyList<AgentMessage>>(() =>
+        {
+            var agents = _settings.Current.Agents;
+            var list = new List<AgentMessage>();
+            foreach (var installation in _scanner.Current.Installations)
+            {
+                if (_catalog.Find(installation.AgentId) is not { } definition || !agents.ProfileOf(definition.Id).Enabled) continue;
+                var capabilities = definition.Capabilities;
+                list.Add(new AgentMessage
+                {
+                    Id = definition.Id,
+                    Name = definition.Name,
+                    Models = [.. _agentModels.GetModels(definition, installation.Path, agents.ProfileOf(definition.Id))
+                        .Select(option => new AgentChoiceMessage { Id = option.Id, Label = option.DisplayLabel })],
+                    DefaultModel = agents.ProfileOf(definition.Id).Model,
+                    AllowCustomModel = capabilities.Model?.AllowCustom ?? false,
+                    EffortLabel = capabilities.Effort is null ? null : capabilities.Effort.Label ?? "Effort",
+                    Efforts = [.. (capabilities.Effort?.Options ?? []).Select(option => new AgentChoiceMessage { Id = option.Id, Label = option.DisplayLabel })],
+                    TakesPrompt = capabilities.Prompt is not null,
+                    IsDefault = definition.Id == agents.DefaultAgentId,
+                    SupportsAcp = definition.SupportsAcp,
+                    DefaultSurface = definition.SupportsAcp && AgentSurfaceResolver.Resolve(definition, agents) == AgentSurface.Gui
+                        ? ItemSurfaces.Gui
+                        : ItemSurfaces.Terminal,
+                });
+            }
+            return list;
+        }).ConfigureAwait(false);
+    }
 
     public Task<ISessionAttachment> AttachAsync(string itemId, int columns, int rows, bool nativeSnapshot, bool claimSize, ISessionSink sink) =>
         AttachAsync(itemId, columns, rows, nativeSnapshot, claimSize, sink, resumeFrom: null);
@@ -909,29 +1156,106 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
 
     public void Dispose()
     {
-        _scanner.Changed -= OnAgentScanChanged;
+        _agentScanLoopStop.Cancel();
         _projects.Changed -= OnProjectsChanged;
         _activity.Changed -= OnActivityChanged;
         _bots?.Changed -= OnBotsChanged;
         _botGroups?.Changed -= OnBotGroupsChanged;
+        _scanner.Changed -= OnAgentsStateChanged;
+        _catalog.Changed -= OnAgentsStateChanged;
+        _settings.Changed -= OnAgentsStateChanged;
         _conversations.Dispose();
         _agentModels.Dispose();
     }
 
-    private void OnBotsChanged(object? sender, BotChangedEventArgs e) => Changed?.Invoke();
-
-    private void OnAgentScanChanged(object? sender, EventArgs e)
+    private async Task AgentRescanLoopAsync()
     {
-        if (!_scanner.IsScanning) UiContext.Run(() => AgentCatalogChanged?.Invoke());
+        using var timer = new PeriodicTimer(AgentRescanInterval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(_agentScanLoopStop.Token).ConfigureAwait(false))
+            {
+                if (_scanner.IsScanning) continue;
+                try { await _scanner.ScanAsync(_agentScanLoopStop.Token).ConfigureAwait(false); }
+                catch (Exception) when (!_agentScanLoopStop.IsCancellationRequested) { }
+            }
+        }
+        catch (OperationCanceledException) { }
     }
 
-    private void OnBotGroupsChanged(object? sender, BotGroupChangedEventArgs e) => Changed?.Invoke();
+    private void OnAgentsStateChanged(object? sender, EventArgs e)
+    {
+        if (_scanner.IsScanning) return;
+        var signature = ComputeExposedAgentsSignature();
+        var changed = false;
+        lock (_agentsSignatureGate)
+        {
+            if (!string.Equals(_lastExposedAgentsSignature, signature, StringComparison.Ordinal))
+            {
+                _lastExposedAgentsSignature = signature;
+                changed = true;
+            }
+        }
+        if (changed)
+        {
+            AgentCatalogChanged?.Invoke();
+            Changed?.Invoke();
+        }
+    }
+
+    private string ComputeExposedAgentsSignature()
+    {
+        var agents = _settings.Current.Agents;
+        var sb = new System.Text.StringBuilder();
+        foreach (var installation in _scanner.Current.Installations)
+        {
+            if (_catalog.Find(installation.AgentId) is not { } definition || !agents.ProfileOf(definition.Id).Enabled) continue;
+            var isDefault = definition.Id == agents.DefaultAgentId;
+            var surface = definition.SupportsAcp && AgentSurfaceResolver.Resolve(definition, agents) == AgentSurface.Gui
+                ? ItemSurfaces.Gui
+                : ItemSurfaces.Terminal;
+            sb.Append(definition.Id).Append('|')
+                .Append(definition.Name).Append('|')
+                .Append(installation.Path).Append('|')
+                .Append(agents.ProfileOf(definition.Id).Model).Append('|')
+                .Append(isDefault ? '1' : '0').Append('|')
+                .Append(definition.SupportsAcp ? '1' : '0').Append('|')
+                .Append(surface).Append('\n');
+        }
+        return sb.ToString();
+    }
+
+    private void OnBotsChanged(object? sender, BotChangedEventArgs e)
+    {
+        if (e.Kind is BotChangeKind.Bots or BotChangeKind.Chats or BotChangeKind.Items or BotChangeKind.Connectors)
+        {
+            Changed?.Invoke();
+        }
+    }
+
+    private void OnBotGroupsChanged(object? sender, BotGroupChangedEventArgs e)
+    {
+        // Ignore streaming message/selection churn so bot replies do not broadcast WorkspaceChanged at 120ms to every peer.
+        if (e.Kind is BotGroupChangeKind.Groups or BotGroupChangeKind.Approvals)
+        {
+            Changed?.Invoke();
+        }
+    }
 
     private void OnProjectsChanged(object? sender, ProjectChangedEventArgs e)
     {
+        // Only local projects and local groups are exported by HostWorkspace; mirrored remote/SSH changes must not
+        // trigger spurious notifications or bidirectional sync loops.
+        if (e.RemoteHost is not null) return;
+        if (e.Project is not null && !ProjectLocation.IsOnThisComputer(e.Project)) return;
+
         switch (e.Kind)
         {
-            case ProjectChangeKind.Projects or ProjectChangeKind.Items or ProjectChangeKind.Order or ProjectChangeKind.Workspaces:
+            case ProjectChangeKind.Projects
+                or ProjectChangeKind.Groups
+                or ProjectChangeKind.Items
+                or ProjectChangeKind.Order
+                or ProjectChangeKind.Workspaces:
                 Changed?.Invoke();
                 break;
             case ProjectChangeKind.ItemTitle when e.Item is { } item && e.Project is { } project && IsSession(item):
@@ -1168,6 +1492,16 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
 
     public async Task<BotDefaultModelsMessage> ListBotDefaultModelsAsync(BotDefaultModelsRequest request, CancellationToken cancellationToken)
     {
+        var requestedAgentId = request.AgentId.Trim();
+        if (requestedAgentId.Length > 0
+            && _catalog.Find(requestedAgentId) is { } requestedDef
+            && _settings.Current.Agents.ProfileOf(requestedDef.Id).Enabled
+            && _scanner.Find(requestedDef.Id) is null)
+        {
+            try { await _scanner.ScanAsync(cancellationToken).ConfigureAwait(false); }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested) { }
+        }
+
         var snapshot = await OnUi(() =>
         {
             var bot = FindBot(RequireBots(), request.BotId);
@@ -1553,6 +1887,26 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         return true;
     });
 
+    public async Task<BotMessage> ConfigureBotConnectorAsync(ConfigureBotConnectorMessage request)
+    {
+        var bots = RequireBots();
+        var app = BotCatalog.FindConnectorApp(request.AppId)
+            ?? throw new RemoteException(RemoteProtocol.InvalidParams, "Unknown connector.");
+        // A browser sign-in (OAuth) can only be completed on the host's own screen.
+        if (string.Equals(app.AuthMode, "oauth", StringComparison.OrdinalIgnoreCase))
+            throw new RemoteException(RemoteProtocol.InvalidParams, "This connector needs a sign-in on the computer.");
+        var token = request.BearerToken?.Trim();
+        if (token is { Length: > 4096 })
+            throw new RemoteException(RemoteProtocol.InvalidParams, "The token is too long.");
+        var variable = request.VariableValue?.Trim();
+        if (variable is { Length: > 2048 })
+            throw new RemoteException(RemoteProtocol.InvalidParams, "The value is too long.");
+        await OnUi(() => { FindBot(bots, request.BotId); return true; }).ConfigureAwait(false);
+        var binding = await bots.AddConnectorWithConfigAsync(request.BotId, app.Id, variable, string.IsNullOrEmpty(token) ? null : token).ConfigureAwait(false)
+            ?? throw new RemoteException(RemoteProtocol.InvalidParams, "The connector could not be set up.");
+        return await OnUi(() => ToBotMessage(FindBot(bots, request.BotId))).ConfigureAwait(false);
+    }
+
     private IBotService RequireBots() =>
         _bots ?? throw new RemoteException(RemoteProtocol.MethodNotFound, "Bots are not supported by this host.");
 
@@ -1571,7 +1925,7 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
             var references = await ResolveGroupMembersAsync(request.BotIds, null).ConfigureAwait(false);
             return await OnUi(() => ToBotGroupDto(groups.CreateGroup(new CreateBotGroupRequest(
                 request.Name, request.BotIds, ParseReplyMode(request.ReplyModeKind, request.ReplyModeBotId),
-                Members: references)))).ConfigureAwait(false);
+                WorkingDirectory: request.WorkingDirectory, Members: references)))).ConfigureAwait(false);
         }
         catch (InvalidOperationException e)
         {
@@ -1588,7 +1942,8 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
             var updated = await OnUiAsync(() => groups.UpdateGroupAsync(new UpdateBotGroupRequest(
                 request.GroupId, request.Revision, request.Name, request.BotIds,
                 ParseReplyMode(request.ReplyModeKind, request.ReplyModeBotId),
-                request.MaxHops, Members: references))).ConfigureAwait(false);
+                request.MaxHops, WorkingDirectory: request.WorkingDirectory,
+                UpdateWorkingDirectory: request.UpdateWorkingDirectory, Members: references))).ConfigureAwait(false);
             return await OnUi(() => ToBotGroupDto(updated)).ConfigureAwait(false);
         }
         catch (InvalidOperationException e)
@@ -1742,6 +2097,7 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
             },
             ReplyModeBotId = group.ReplyMode.BotId,
             MaxHops = group.MaxHops,
+            WorkingDirectory = group.WorkingDirectory,
             IsUnread = group.IsUnread,
             LatestAuthorName = group.Latest?.AuthorName,
             LatestText = group.Latest?.Text,
@@ -1977,7 +2333,9 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
             GroupId = project.GroupId,
             IsGitRepository = isGit,
             DefaultBranch = defaultBranch,
-            Workspaces = project.Workspaces.Count > 0 ? [.. project.Workspaces.Select(ToWorkspaceMessage)] : null,
+            Workspaces = project.Workspaces.Count > 0 ? [.. project.Workspaces.Where(w => !w.IsOnOtherDevice()).Select(ToWorkspaceMessage)] : null,
+            OriginUrl = isGit ? Octopus.Git.RepoIdentity.ReadOriginUrl(project.Path) : null,
+            RepoKey = isGit ? Octopus.Git.RepoIdentity.KeyOf(project.Path) : null,
         };
     }
 
@@ -1987,6 +2345,9 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         Name = workspace.Name,
         Branch = workspace.Branch,
         Path = workspace.Path,
+        BaseRef = workspace.BaseRef,
+        IsDelegated = workspace.IsDelegated,
+        CreatedAt = workspace.CreatedAt,
         TaskKind = workspace.Task?.Kind switch
         {
             WorkspaceTaskKind.GitHubIssue => "issue",

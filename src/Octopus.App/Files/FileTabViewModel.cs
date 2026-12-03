@@ -16,12 +16,14 @@ namespace Octopus.App.Files;
 public sealed class FileTabViewModel : ObservableObject, IDisposable
 {
     private readonly UiContext _ui = new();
-    private readonly IDisposable? _watch;
+    private readonly IFileTreeService _files;
+    private IDisposable? _watch;
     private bool _disposed;
 
     public FileTabViewModel(ProjectItem item, IFileTreeService files, ISettingsStore settings, string? projectRoot = null,
         IDialogService? dialogs = null, FileViewerContext? viewerContext = null, bool watchFile = true)
     {
+        _files = files;
         Path = item.FilePath ?? "";
         FileName = System.IO.Path.GetFileName(Path);
         var project = (AppHost.Services.GetService(typeof(IProjectService)) as IProjectService)?.FindProjectOf(item.Id);
@@ -37,8 +39,8 @@ public sealed class FileTabViewModel : ObservableObject, IDisposable
             string.IsNullOrWhiteSpace(terminal.FontFamily) ? null : terminal.FontFamily,
             terminal.FontSize is > 6 and < 60 ? terminal.FontSize : 13,
             dialogs ?? AppHost.Get<IDialogService>(),
-            Remote: item.RemotePath is { } remotePath && AppHost.Get<Remote.RemoteProjectAccess>().TreeOf(project) is { } tree
-                ? new RemoteCopy(tree, remotePath, File.Exists(Path) ? File.ReadAllBytes(Path) : [], dialogs ?? AppHost.Get<IDialogService>(), Remote.RemoteProjectAccess.MachineOf(project))
+            Remote: item.RemotePath is { } remotePath && AppHost.Get<Remote.RemoteProjectAccess>().TreeOf(project, remotePath) is { } tree
+                ? new RemoteCopy(tree, remotePath, File.Exists(Path) ? File.ReadAllBytes(Path) : [], dialogs ?? AppHost.Get<IDialogService>(), Remote.RemoteProjectAccess.MachineOf(project, remotePath))
                 : null,
             ProjectRoot: root,
             Settings: settings);
@@ -49,16 +51,42 @@ public sealed class FileTabViewModel : ObservableObject, IDisposable
         };
         if (watchFile && Path.Length > 0)
         {
-            _watch = files.WatchFile(Path, () => _ui.Post(() => _ = Viewer.OnFileChangedAsync()), TimeSpan.FromMilliseconds(300));
+            _watch = _files.WatchFile(Path, () => _ui.Post(() => _ = Viewer.OnFileChangedAsync()), TimeSpan.FromMilliseconds(300));
         }
         _ = Viewer.LoadAsync();
     }
 
-    public string Path { get; }
-    public string FileName { get; }
-    public FileLocation Location { get; }
+    public string Path { get; private set; }
+    public string FileName { get; private set; }
+    public FileLocation Location { get; private set; }
     public FileKind Kind { get; }
     public FileViewerModel Viewer { get; }
+
+    /// <summary>
+    /// Rebinds an open (including dirty) local file tab to its remapped path after project relocation so subsequent
+    /// saves write to the relocated file rather than a stale pre-relocation path.
+    /// </summary>
+    public void Relocate(string newPath, string? projectRoot = null)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(newPath) || string.Equals(Path, newPath, StringComparison.Ordinal))
+        {
+            return;
+        }
+        Path = newPath;
+        FileName = System.IO.Path.GetFileName(newPath);
+        Location = FileLocation.Of(newPath, projectRoot);
+        Viewer.Relocate(Location, projectRoot);
+        _watch?.Dispose();
+        _watch = _files.WatchFile(Path, () => _ui.Post(() => _ = Viewer.OnFileChangedAsync()), TimeSpan.FromMilliseconds(300));
+        // The target may be a different existing file rather than the moved bytes: refresh immediately so a dirty
+        // editor sees the disk-changed prompt before a save can overwrite that target.
+        _ = Viewer.OnFileChangedAsync();
+        OnPropertyChanged(nameof(Path));
+        OnPropertyChanged(nameof(FileName));
+        OnPropertyChanged(nameof(Location));
+        OnPropertyChanged(nameof(FolderText));
+        OnPropertyChanged(nameof(FileLabel));
+    }
 
     /// <summary>The folder part of the path shown in the bar, relative to the project when the file is inside it ("src/App/"); empty for a file at the root.</summary>
     public string FolderText => Location.Folder;

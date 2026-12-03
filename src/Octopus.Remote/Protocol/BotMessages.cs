@@ -164,6 +164,22 @@ public sealed class ResolveBotItemMessage
     public string? ChosenOption { get; set; }
 }
 
+/// <summary>
+/// Adds a catalog connector to a Bot, or re-configures it when the Bot already has it (the new token replaces the old
+/// one). Only connectors that need no browser sign-in can be set up this way. The token is sent once, kept by the host
+/// in its secret store, and never returned in a <see cref="BotConnectorMessage"/> (only <c>HasSecret</c> is).
+/// </summary>
+public sealed class ConfigureBotConnectorMessage
+{
+    public string BotId { get; set; } = "";
+    /// <summary>The catalog id (for example <c>luckin</c>).</summary>
+    public string AppId { get; set; } = "";
+    /// <summary>The value of the connector's URL variable, when the catalog entry has one.</summary>
+    public string? VariableValue { get; set; }
+    /// <summary>The bearer token or API key; null or empty keeps the stored one.</summary>
+    public string? BearerToken { get; set; }
+}
+
 public sealed class ToggleBotConnectorMessage
 {
     public string BotId { get; set; } = "";

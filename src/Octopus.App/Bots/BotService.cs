@@ -194,6 +194,8 @@ public sealed class BotService : IBotService
             AgentId = agentId,
             Model = string.IsNullOrWhiteSpace(request.Model) ? null : request.Model.Trim(),
             HostDeviceKey = string.IsNullOrWhiteSpace(request.HostDeviceKey) ? "local" : request.HostDeviceKey.Trim(),
+            WorkingDirectory = NormalizeWorkingDirectory(request.WorkingDirectory),
+            Group = NormalizeGroup(request.Group),
             Color = color,
             Image = string.IsNullOrWhiteSpace(request.Image) ? null : request.Image.Trim(),
             TemplateId = request.TemplateId,
@@ -386,6 +388,8 @@ public sealed class BotService : IBotService
             var previousAgent = target.AgentId;
             var previousModel = target.Model;
             mutate(target);
+            target.WorkingDirectory = NormalizeWorkingDirectory(target.WorkingDirectory);
+            target.Group = NormalizeGroup(target.Group);
             var agentChanged = !string.Equals(previousAgent, target.AgentId, StringComparison.OrdinalIgnoreCase);
             if (agentChanged && !modelExplicit && string.Equals(previousModel, target.Model, StringComparison.Ordinal))
                 target.Model = null;
@@ -406,6 +410,7 @@ public sealed class BotService : IBotService
             if (backing.ActiveItemId == replacedHomeId) backing.ActiveItemId = updated.HomeChatId;
         }
         SyncBackingItemModels(updated);
+        SyncBackingItemWorkingDirectories(updated);
         Home.SyncManagedFiles(updated);
         Changed?.Invoke(this, new BotChangedEventArgs(BotChangeKind.Bots, updated));
     }
@@ -1801,7 +1806,7 @@ public sealed class BotService : IBotService
             AgentId = agentId,
             Title = chat.Title,
             CustomTitle = chat.CustomTitle,
-            WorkingDirectory = homePath,
+            WorkingDirectory = EffectiveWorkingDirectory(bot),
             Surface = chat.Surface ?? ResolveSurface(agentId),
             AcpSessionId = chat.AcpSessionId,
             Launch = effectiveModel is not null || sessionId is not null
@@ -1813,6 +1818,34 @@ public sealed class BotService : IBotService
                 : null,
             CreatedAt = chat.CreatedAt,
         };
+    }
+
+    private string EffectiveWorkingDirectory(BotDefinition bot) =>
+        string.IsNullOrWhiteSpace(bot.WorkingDirectory) ? Home.GetHomePath(bot) : bot.WorkingDirectory.Trim();
+
+    private static string? NormalizeWorkingDirectory(string? path) =>
+        string.IsNullOrWhiteSpace(path) ? null : path.Trim();
+
+    private static string? NormalizeGroup(string? group) =>
+        string.IsNullOrWhiteSpace(group) ? null : group.Trim();
+
+    private void SyncBackingItemWorkingDirectories(BotDefinition bot)
+    {
+        var workingDirectory = EffectiveWorkingDirectory(bot);
+        if (_backingProjects.TryGetValue(bot.Id, out var backing))
+        {
+            foreach (var item in backing.Items.Where(i => i.Kind == ProjectItemKind.Agent))
+            {
+                item.WorkingDirectory = workingDirectory;
+            }
+        }
+        foreach (var chat in bot.Chats)
+        {
+            if (_groupMemberItems.TryGetValue(chat.Id, out var groupItem))
+            {
+                groupItem.WorkingDirectory = workingDirectory;
+            }
+        }
     }
 
     private static string? ResolveEffectiveModel(BotDefinition bot, BotChat chat, string resolvedAgentId)

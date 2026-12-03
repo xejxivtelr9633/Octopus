@@ -7,7 +7,7 @@ Every capability must be declared in `plugin.json` under `"permissions"` and gra
 | Manifest Declaration | Internal Key | Risk | Description |
 |---|---|---|---|
 | Pure declarative (`themes`, `prompts`, `skills`, `layoutPresets`, `agents`) | *(none)* | **Low** | No JS runtime started; fastest approval path. |
-| `"projects": "read"` | `projects` | **Low** | Read projects/tabs and drive project selection/hide/activation. |
+| `"projects": "read"` | `projects` | **Low** | Read projects, groups and tabs; drive project selection/hide/activation. |
 | `"devices": "read"` | `devices` | **Low** | List local, remote, and SSH devices. |
 | `"settings": "read"` | `settings` | **Low** | Read appearance & language settings. |
 | `"notifications": true` | `notifications` | **Low** | Show desktop toast notifications. |

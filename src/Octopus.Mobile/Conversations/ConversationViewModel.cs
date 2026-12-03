@@ -40,6 +40,13 @@ public sealed record ConversationAttachmentItem(string Name, string RemotePath, 
     public Geometry Icon => IsImage ? ArcIcons.Image : ArcIcons.FileText;
 }
 
+/// <summary>Text quoted from a message, staged as a card above the composer until the prompt goes out.</summary>
+public sealed record ConversationQuoteItem(string Text)
+{
+    /// <summary>One collapsed line of the quote for the card; the card clips it to two lines.</summary>
+    public string Preview { get; } = QuoteText.Preview(Text, 240);
+}
+
 /// <summary>
 /// One GUI conversation on a host (design/ui/移动端功能扩展方案.html, G-A): attaches to the host's timeline, renders its
 /// entries, sends prompts and answers back, and shares the session's "⋯" actions with the other session pages.
@@ -85,6 +92,7 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
         Voice = new VoiceComposerViewModel(MobileHost.Voice, InsertDictation, SendDictationAsync, navigator.ShowVoiceSettings, Actions.ShowNotice, CollectHotwords);
         Voice.PropertyChanged += OnVoicePropertyChanged;
         PendingAttachments.CollectionChanged += OnPendingAttachmentsChanged;
+        Quotes.CollectionChanged += OnQuotesChanged;
         session.PropertyChanged += OnSessionChanged;
         _workspace.ResumingChanged += OnWorkspaceResumingChanged;
         IsResuming = _workspace.IsResuming;
@@ -160,17 +168,11 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
     [NotifyPropertyChangedFor(nameof(ShowComposerSend))]
     [NotifyPropertyChangedFor(nameof(CanSendNow))]
     [NotifyPropertyChangedFor(nameof(IsPromptMultiline))]
-    [NotifyPropertyChangedFor(nameof(IsComposerExpanded))]
-    [NotifyPropertyChangedFor(nameof(ShowSingleRowModelTrigger))]
-    [NotifyPropertyChangedFor(nameof(ShowExpandedToolbarRow))]
     public partial string PromptText { get; set; } = "";
 
     /// <summary>True when the inline prompt field has soft-wrapped onto more than one visual line.</summary>
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsPromptMultiline))]
-    [NotifyPropertyChangedFor(nameof(IsComposerExpanded))]
-    [NotifyPropertyChangedFor(nameof(ShowSingleRowModelTrigger))]
-    [NotifyPropertyChangedFor(nameof(ShowExpandedToolbarRow))]
     public partial bool IsPromptWrappedMultiline { get; set; }
 
     /// <summary>True while the WeChat-style expanded multiline editor sheet is open.</summary>
@@ -196,7 +198,15 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
     /// <summary>Raised when <see cref="Composer"/> effort/model choices change so the view refreshes slider marks.</summary>
     public event Action? ComposerOptionsSynced;
 
-    partial void OnModelSearchQueryChanged(string value) => RebuildFilteredModels();
+    partial void OnIsComposerSettingsOpenChanged(bool value)
+    {
+        if (value) RebuildFilteredModels();
+    }
+
+    partial void OnModelSearchQueryChanged(string value)
+    {
+        if (IsComposerSettingsOpen) RebuildFilteredModels();
+    }
 
     partial void OnEffortSliderIndexChanged(double value)
     {
@@ -226,6 +236,9 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
 
     /// <summary>Images and files already uploaded to the host, staged to go out with the next prompt.</summary>
     public ObservableCollection<ConversationAttachmentItem> PendingAttachments { get; } = [];
+
+    /// <summary>Quoted message text staged above the composer; goes out as quote blocks ahead of the typed prompt.</summary>
+    public ObservableCollection<ConversationQuoteItem> Quotes { get; } = [];
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanSend))]
@@ -311,9 +324,6 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
     public bool ShowInlineModelTrigger => Composer.HasChoices && !Voice.IsVoiceMode;
     /// <summary>True when the prompt spans more than one line (explicit newline or soft wrap), showing the WeChat-style expand button.</summary>
     public bool IsPromptMultiline => !Voice.IsVoiceMode && (PromptText.Contains('\n') || IsPromptWrappedMultiline);
-    public bool IsComposerExpanded => !Voice.IsVoiceMode && (HasPendingAttachments || HasActiveModeBadge || IsPromptMultiline || PromptText.Length > 20);
-    public bool ShowSingleRowModelTrigger => ShowInlineModelTrigger && !IsComposerExpanded;
-    public bool ShowExpandedToolbarRow => ShowInlineModelTrigger && IsComposerExpanded;
     public bool ShowModelSearch => Composer.Models.Count > 5;
     public double EffortSliderMaximum => Math.Max(1d, Composer.Efforts.Count - 1);
     public IReadOnlyList<string> ModeOptionLabels => [.. Composer.Modes.Select(m => m.Label)];
@@ -331,7 +341,8 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
         }
     }
     public bool HasPendingAttachments => PendingAttachments.Count > 0;
-    public bool HasComposerInput => !string.IsNullOrWhiteSpace(PromptText) || HasPendingAttachments;
+    public bool HasQuotes => Quotes.Count > 0;
+    public bool HasComposerInput => !string.IsNullOrWhiteSpace(PromptText) || HasPendingAttachments || HasQuotes;
     public bool CanAttach => IsLoaded && _workspace.SupportsUpload(Session.Project.Host);
     /// <summary>True when the '+' composer menu has at least one action (attachments and/or voice input).</summary>
     public bool CanOpenPlusMenu => CanAttach || Voice.IsSupported;
@@ -462,18 +473,23 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
         if (_conversation is null || IsSending || IsUploading) return;
         var text = PromptText.Trim();
         var staged = PendingAttachments.ToList();
-        if (text.Length == 0 && staged.Count == 0) return;
+        var quoted = Quotes.ToList();
+        if (text.Length == 0 && staged.Count == 0 && quoted.Count == 0) return;
+        var prompt = QuoteText.Compose(quoted.Select(static q => q.Text), text);
         var attachments = staged.Count > 0 ? staged.Select(a => a.RemotePath).ToList() : null;
-        var mentions = MentionText.DistinctInOrder(MentionText.Scan(text, _draftMentions));
+        // "#图1" tokens point at attachments, which go out as attachments; only sessions and agents are mentions.
+        var mentions = MentionText.DistinctInOrder(MentionText.Scan(text, _draftMentions))
+            .Where(static m => m.Kind != MentionText.ImageKind).ToList();
         IsSending = true;
         IsExpandedComposerOpen = false;
         IsPromptWrappedMultiline = false;
         PromptText = "";
         PendingAttachments.Clear();
+        Quotes.Clear();
         try
         {
-            if (immediate || mentions.Count > 0) await _conversation.SendAsync(text, attachments, mentions, immediate, _lifetime.Token);
-            else await _conversation.SendAsync(text, attachments, _lifetime.Token);
+            if (immediate || mentions.Count > 0) await _conversation.SendAsync(prompt, attachments, mentions, immediate, _lifetime.Token);
+            else await _conversation.SendAsync(prompt, attachments, _lifetime.Token);
             // Kept until the prompt is out, so a failed send gives the text back with its tokens.
             if (PromptText.Length == 0) ClearMentions();
             ScrollToBottomRequested?.Invoke();
@@ -485,6 +501,10 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
             if (PendingAttachments.Count == 0 && staged.Count > 0)
             {
                 foreach (var item in staged) PendingAttachments.Add(item);
+            }
+            if (Quotes.Count == 0)
+            {
+                foreach (var item in quoted) Quotes.Add(item);
             }
             Actions.ShowNotice(e.Message);
         }
@@ -521,10 +541,66 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
     [RelayCommand]
     private Task AttachFileAsync() => PickAndUploadAttachmentAsync(_pickFile, forceImagePrepare: false);
 
+    /// <summary>Quote reply: stages <paramref name="text"/> as a card above the composer (the same text is not staged twice).</summary>
+    public void AddQuote(string? text)
+    {
+        text = text?.Replace("\r\n", "\n").Trim('\r', '\n');
+        if (string.IsNullOrWhiteSpace(text)) return;
+        if (Quotes.Any(q => q.Text == text)) return;
+        Quotes.Add(new ConversationQuoteItem(text));
+    }
+
+    [RelayCommand]
+    private void RemoveQuote(ConversationQuoteItem? item)
+    {
+        if (item is not null) Quotes.Remove(item);
+    }
+
     [RelayCommand]
     private void RemoveAttachment(ConversationAttachmentItem? item)
     {
-        if (item is not null) PendingAttachments.Remove(item);
+        if (item is null) return;
+        PendingAttachments.Remove(item);
+        RemoveImageToken(item);
+    }
+
+    /// <summary>
+    /// A picked photo is named "图1", "图2"… and that name goes into the prompt at the caret as an inline <c>#图1</c> token,
+    /// so the sentence can say which picture it means.
+    /// </summary>
+    private void AddImageAttachment(string remotePath)
+    {
+        var label = string.Format(Text(MobileLangResourceKind.UploadImageLabel), MentionText.NextImageNumber(_draftMentions));
+        PendingAttachments.Add(new ConversationAttachmentItem(label, remotePath, IsImage: true));
+        var token = MentionText.BuildImageToken(label);
+        _draftMentions.Add(token);
+        PublishMentions();
+        var text = PromptText;
+        var caret = Math.Clamp(PromptCaretIndex, 0, text.Length);
+        var inserted = MentionText.InsertToken(text, caret, caret, token.Text);
+        PromptText = inserted.Text;
+        PromptCaretIndex = inserted.Caret;
+    }
+
+    /// <summary>Drops a removed image's <c>#图1</c> token from the draft, and from the prompt text with the space after it.</summary>
+    private void RemoveImageToken(ConversationAttachmentItem item)
+    {
+        if (!item.IsImage) return;
+        var token = _draftMentions.FirstOrDefault(t => t.Kind == MentionText.ImageKind && t.TargetId == item.Name);
+        if (token is null) return;
+
+        MentionSpan? found = null;
+        foreach (var candidate in _mentionSpans)
+        {
+            if (candidate.Token == token) { found = candidate; break; }
+        }
+        _draftMentions.Remove(token);
+        PublishMentions();
+        if (found is not { } span) return;
+        var text = PromptText;
+        var end = span.End < text.Length && text[span.End] == ' ' ? span.End + 1 : span.End;
+        PromptText = string.Concat(text.AsSpan(0, span.Start), text.AsSpan(end));
+        PromptCaretIndex = span.Start;
     }
 
     private async Task PickAndUploadAttachmentAsync(Func<Task<PickedImage?>> pick, bool forceImagePrepare)
@@ -549,6 +625,11 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
             }
             var remotePath = await _workspace.UploadImageAsync(Session, toUpload.Name, toUpload.Data, new Progress<double>(ShowUploadProgress), _lifetime.Token);
             if (_disposed) return;
+            if (isImage)
+            {
+                AddImageAttachment(remotePath);
+                return;
+            }
             var displayName = Path.GetFileName(picked.Name);
             if (string.IsNullOrWhiteSpace(displayName)) displayName = Path.GetFileName(remotePath);
             PendingAttachments.Add(new ConversationAttachmentItem(displayName, remotePath, isImage));
@@ -577,6 +658,16 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
     private void ShowUploadProgress(double share) =>
         UploadText = string.Format(Text(MobileLangResourceKind.UploadProgress), (int)Math.Round(share * 100));
 
+    private void OnQuotesChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        OnPropertyChanged(nameof(HasQuotes));
+        OnPropertyChanged(nameof(HasComposerInput));
+        OnPropertyChanged(nameof(CanSend));
+        OnPropertyChanged(nameof(ShowComposerStop));
+        OnPropertyChanged(nameof(ShowComposerSend));
+        OnPropertyChanged(nameof(CanSendNow));
+    }
+
     private void OnPendingAttachmentsChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
         OnPropertyChanged(nameof(HasPendingAttachments));
@@ -585,9 +676,6 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
         OnPropertyChanged(nameof(ShowComposerStop));
         OnPropertyChanged(nameof(ShowComposerSend));
         OnPropertyChanged(nameof(CanSendNow));
-        OnPropertyChanged(nameof(IsComposerExpanded));
-        OnPropertyChanged(nameof(ShowSingleRowModelTrigger));
-        OnPropertyChanged(nameof(ShowExpandedToolbarRow));
     }
 
     /// <summary>
@@ -1011,7 +1099,8 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
     {
         ModelSearchQuery = "";
         SyncComposerSheetState();
-        IsComposerSettingsOpen = true;
+        if (!IsComposerSettingsOpen) IsComposerSettingsOpen = true;
+        else RebuildFilteredModels();
     }
 
     [RelayCommand]
@@ -1068,6 +1157,7 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
         _lifetime.Cancel();
         _lifetime.Dispose();
         PendingAttachments.CollectionChanged -= OnPendingAttachmentsChanged;
+        Quotes.CollectionChanged -= OnQuotesChanged;
         Session.PropertyChanged -= OnSessionChanged;
         WorkspaceMenu.Dispose();
         DetachConversation();
@@ -1126,6 +1216,7 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
         WatchTasks();
         OnPropertyChanged(nameof(Conversation));
         NotifyState();
+        SyncComposerSheetState();
         NotifyTaskState();
         NotifyQueueState();
         ScrollToBottomRequested?.Invoke();
@@ -1263,9 +1354,6 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
             if (Voice.IsVoiceMode) IsExpandedComposerOpen = false;
             OnPropertyChanged(nameof(ShowInlineModelTrigger));
             OnPropertyChanged(nameof(IsPromptMultiline));
-            OnPropertyChanged(nameof(IsComposerExpanded));
-            OnPropertyChanged(nameof(ShowSingleRowModelTrigger));
-            OnPropertyChanged(nameof(ShowExpandedToolbarRow));
         }
         else if (e.PropertyName == nameof(VoiceComposerViewModel.IsSupported))
         {
@@ -1320,7 +1408,7 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
             _syncingComposerSheet = false;
         }
 
-        RebuildFilteredModels();
+        if (IsComposerSettingsOpen) RebuildFilteredModels();
         OnPropertyChanged(nameof(ShowComposerTopRow));
         OnPropertyChanged(nameof(SelectedModelIconKey));
         OnPropertyChanged(nameof(CompactModelLabel));
@@ -1328,9 +1416,6 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
         OnPropertyChanged(nameof(HasCompactEffortLabel));
         OnPropertyChanged(nameof(HasActiveModeBadge));
         OnPropertyChanged(nameof(ShowInlineModelTrigger));
-        OnPropertyChanged(nameof(IsComposerExpanded));
-        OnPropertyChanged(nameof(ShowSingleRowModelTrigger));
-        OnPropertyChanged(nameof(ShowExpandedToolbarRow));
         OnPropertyChanged(nameof(ShowModelSearch));
         OnPropertyChanged(nameof(EffortSliderMaximum));
         OnPropertyChanged(nameof(ModeOptionLabels));
@@ -1422,7 +1507,6 @@ public sealed partial class ConversationViewModel : ObservableObject, IDisposabl
         OnPropertyChanged(nameof(ShowCollapsedQueuePreview));
         OnPropertyChanged(nameof(QueuedText));
         if (!HasQueued && IsQueueExpanded) IsQueueExpanded = false;
-        SyncComposerSheetState();
         OnPropertyChanged(nameof(CanAttach));
         OnPropertyChanged(nameof(CanOpenPlusMenu));
         OnPropertyChanged(nameof(IsPlusButtonEnabled));

@@ -5,6 +5,7 @@ using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
+using Octopus.App.Common;
 using Octopus.App.Services;
 using Octopus.App.Workspace;
 using Octopus.Core.Common;
@@ -17,12 +18,15 @@ namespace Octopus.App.AgentGui;
 public partial class RemoteAgentGuiTabView : UserControl, ITabContent
 {
     private RemoteAgentGuiTabViewModel? _model;
+    private readonly ComposerRichPaste _richPaste;
     private bool _isAttached;
+    private bool _isHostVisible = true;
 
     public RemoteAgentGuiTabView()
     {
         InitializeComponent();
         DataTemplates.AddRange(TimelineView.DataTemplates);
+        _richPaste = new ComposerRichPaste(ComposerInput);
         ComposerInput.AddHandler(KeyDownEvent, OnComposerKeyDown, RoutingStrategies.Tunnel);
         AddHandler(KeyDownEvent, OnTabKeyDown, RoutingStrategies.Tunnel);
         ModelPickerPopover.PropertyChanged += OnModelPopoverPropertyChanged;
@@ -155,7 +159,7 @@ public partial class RemoteAgentGuiTabView : UserControl, ITabContent
 
     private void TryStartIfVisible()
     {
-        if (_isAttached) _model?.EnsureStarted();
+        if (_isAttached && _isHostVisible && IsVisible) _model?.EnsureStarted();
     }
 
     private void OnFocusComposerRequested(object? sender, EventArgs e)
@@ -167,11 +171,22 @@ public partial class RemoteAgentGuiTabView : UserControl, ITabContent
         }, DispatcherPriority.Input);
     }
 
-    private void OnScrollToBottom(object? sender, bool force) => TimelineView.QueueScrollToBottom(force);
+    private void OnScrollToBottom(object? sender, bool force)
+    {
+        if (_isHostVisible && _isAttached) TimelineView.QueueScrollToBottom(force);
+    }
 
     private void OnComposerKeyDown(object? sender, KeyEventArgs e)
     {
         if (_model is null) return;
+
+        // Cmd/Ctrl+Shift+V pastes the clipboard's plain text only: no rich-text links, no image.
+        if (ComposerRichPaste.IsPlainPasteGesture(e.Key, e.KeyModifiers))
+        {
+            e.Handled = true;
+            _richPaste.PastePlain();
+            return;
+        }
 
         var pasteModifier = OperatingSystem.IsMacOS() ? KeyModifiers.Meta : KeyModifiers.Control;
         if (e.Key == Key.V && e.KeyModifiers.HasFlag(pasteModifier) && _model.SupportsUpload)
@@ -319,4 +334,28 @@ public partial class RemoteAgentGuiTabView : UserControl, ITabContent
     public Task RestartAsync() => _model?.RestartAsync() ?? Task.CompletedTask;
 
     public void FocusContent() => ComposerInput.Focus();
+
+    public void SetHostVisible(bool visible)
+    {
+        if (_isHostVisible == visible) return;
+        _isHostVisible = visible;
+        if (!visible)
+        {
+            if (_model is not null)
+            {
+                _model.IsMentionPopupOpen = false;
+                if (_model.PlanPreview.IsOpen) _model.PlanPreview.Close();
+                if (_model.ScriptPreview.IsOpen) _model.ScriptPreview.Close();
+            }
+            return;
+        }
+        if (_isAttached && IsVisible)
+        {
+            _model?.EnsureStarted();
+            if (_model?.IsPinnedToBottom == true)
+            {
+                TimelineView.QueueScrollToBottom(force: false);
+            }
+        }
+    }
 }

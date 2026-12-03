@@ -10,6 +10,7 @@ using Avalonia.Data;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Octopus.App.Localization;
 using Octopus.App.Plugins;
 using Octopus.App.Services;
@@ -128,6 +129,10 @@ public partial class AgentTimelineView : UserControl
     private readonly HashSet<object> _manuallyExpandedAnchors = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<INotifyPropertyChanged> _watchedActiveItems = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<object, int> _turnVisibleIndices = new(ReferenceEqualityComparer.Instance);
+    // The rows standing in for historical turns, by the turn's first item, kept while they still say the same so the
+    // visible list keeps the same objects from one rebuild to the next.
+    private Dictionary<object, CollapsedTurnItem> _collapsedRows = new(ReferenceEqualityComparer.Instance);
+    private Dictionary<object, ExpandedTurnBannerItem> _bannerRows = new(ReferenceEqualityComparer.Instance);
     private readonly List<int> _searchMatchTurnIndices = [];
     private INotifyCollectionChanged? _subscribedSource;
     private int _visibleTurnLimit = DefaultVisibleItems;
@@ -161,7 +166,11 @@ public partial class AgentTimelineView : UserControl
         InitializeComponent();
         TimelineList.TemplateApplied += OnTimelineTemplateApplied;
         MarkdownServices.SetServices(this, MarkdownImageCacheService.TryCurrent?.AgentServices ?? AgentMarkdownLinks.Services);
+        // Markdown images in replies show as thumbnails in the same box as tool images, decoded at that size; clicking one
+        // opens StreamMark's viewer with the full picture.
+        MarkdownServices.SetImageMaxSize(this, ImageGenerationItemViewModel.ThumbnailMaxSize);
         AddHandler(TKCode.Arc.Markdown.LinkClickedEvent, OnMarkdownLinkClicked);
+        InitializeSelectionBar();
     }
 
     /// <summary>Bounded realized slice of <see cref="ItemsSource"/> currently rendered in the visual tree.</summary>
@@ -333,6 +342,8 @@ public partial class AgentTimelineView : UserControl
         if (source is null)
         {
             ClearWatchedActiveItems();
+            _collapsedRows.Clear();
+            _bannerRows.Clear();
             _visibleItems.Clear();
             _visibleStartTurnIndex = 0;
             UpdateHiddenEarlier(0);
@@ -403,6 +414,8 @@ public partial class AgentTimelineView : UserControl
         var desired = new List<object>(Math.Max(16, (_turns.Count - startTurn) * 2));
         var collapsedCount = 0;
         var expandedCount = 0;
+        var collapsedRows = new Dictionary<object, CollapsedTurnItem>(ReferenceEqualityComparer.Instance);
+        var bannerRows = new Dictionary<object, ExpandedTurnBannerItem>(ReferenceEqualityComparer.Instance);
 
         for (var i = 0; i < _turns.Count; i++)
         {
@@ -432,12 +445,25 @@ public partial class AgentTimelineView : UserControl
             if (shouldCollapse)
             {
                 _turnVisibleIndices[turn.AnchorItem] = desired.Count;
-                desired.Add(new CollapsedTurnItem(
-                    turn.TurnIndex,
-                    turn.Items,
-                    turn.UserTurn,
-                    turn.AssistantTurn,
-                    OnCollapsedTurnExpandRequested));
+                // Reuse existing CollapsedTurnItem for already-frozen historical turns without allocating a throwaway VM.
+                if (!_collapsedRows.TryGetValue(turn.AnchorItem, out var row)
+                    || row.TurnIndex != turn.TurnIndex
+                    || !ReferenceEquals(row.UserTurn, turn.UserTurn)
+                    || !ReferenceEquals(row.AssistantTurn, turn.AssistantTurn)
+                    || (turn.AssistantTurn is { IsFrozen: false }))
+                {
+                    CollapsedTurnItem candidate = new(
+                        turn.TurnIndex,
+                        turn.Items,
+                        turn.UserTurn,
+                        turn.AssistantTurn,
+                        OnCollapsedTurnExpandRequested);
+                    row = _collapsedRows.TryGetValue(turn.AnchorItem, out var shown) && AreVisibleItemsEquivalent(shown, candidate)
+                        ? shown
+                        : candidate;
+                }
+                collapsedRows[turn.AnchorItem] = row;
+                desired.Add(row);
             }
             else
             {
@@ -449,7 +475,11 @@ public partial class AgentTimelineView : UserControl
                         : ToolCallItemViewModel.ToSingleLine(turn.AssistantTurn?.MarkdownText) ?? "";
                     if (snippet.Length > 64) snippet = string.Concat(snippet.AsSpan(0, 63), "…");
                     var anchor = turn.AnchorItem;
-                    desired.Add(new ExpandedTurnBannerItem(turn.TurnIndex, snippet, () => CollapseTurnByAnchor(anchor)));
+                    var banner = _bannerRows.TryGetValue(anchor, out var shownBanner) && shownBanner.TurnIndex == turn.TurnIndex && shownBanner.Snippet == snippet
+                        ? shownBanner
+                        : new ExpandedTurnBannerItem(turn.TurnIndex, snippet, () => CollapseTurnByAnchor(anchor));
+                    bannerRows[anchor] = banner;
+                    desired.Add(banner);
                 }
                 for (var j = 0; j < turn.Items.Count; j++)
                 {
@@ -458,6 +488,8 @@ public partial class AgentTimelineView : UserControl
             }
         }
 
+        _collapsedRows = collapsedRows;
+        _bannerRows = bannerRows;
         ReconcileVisibleItems(desired);
         UpdateHiddenEarlier(hiddenItemsCount);
         UpdateTurnStats(_turns.Count, collapsedCount, expandedCount, rawList.Count);
@@ -551,53 +583,50 @@ public partial class AgentTimelineView : UserControl
 
     private void ReconcileVisibleItems(List<object> desired)
     {
-        // Match unchanged prefix and suffix first so collapsing an older turn (2 items -> 1 item) or expanding one
-        // removes/inserts only the affected turn without shifting and tearing down all recent expanded turns' visuals
-        // and re-parsing their Markdown blocks.
-        var oldCount = _visibleItems.Count;
-        var newCount = desired.Count;
-
-        var prefix = 0;
-        var minCount = Math.Min(oldCount, newCount);
-        while (prefix < minCount && AreVisibleItemsEquivalent(_visibleItems[prefix], desired[prefix]))
+        // Rows are matched by identity (rows for historical turns are reused while unchanged), and each one is kept,
+        // removed or inserted: when a new turn pushes the oldest one out of the window, only that turn's rows leave
+        // and the new turn's rows arrive, instead of every row in between being replaced by its neighbour and its
+        // visuals (and Markdown) built again. Rows that stay keep their visuals, whatever moved around them.
+        var wanted = new HashSet<object>(desired, ReferenceEqualityComparer.Instance);
+        var shown = new HashSet<object>(_visibleItems, ReferenceEqualityComparer.Instance);
+        var at = 0;
+        foreach (var next in desired)
         {
-            prefix++;
-        }
-
-        var oldEnd = oldCount;
-        var newEnd = newCount;
-        while (oldEnd > prefix && newEnd > prefix && AreVisibleItemsEquivalent(_visibleItems[oldEnd - 1], desired[newEnd - 1]))
-        {
-            oldEnd--;
-            newEnd--;
-        }
-
-        // Reconcile only the changed middle slice [prefix..oldEnd) -> [prefix..newEnd).
-        var oldMid = oldEnd - prefix;
-        var newMid = newEnd - prefix;
-        var overlap = Math.Min(oldMid, newMid);
-        for (var i = 0; i < overlap; i++)
-        {
-            var idx = prefix + i;
-            if (!AreVisibleItemsEquivalent(_visibleItems[idx], desired[idx]))
+            while (at < _visibleItems.Count && !wanted.Contains(_visibleItems[at]))
             {
-                _visibleItems[idx] = desired[idx];
+                shown.Remove(_visibleItems[at]);
+                _visibleItems.RemoveAt(at);
             }
-        }
-        if (oldMid > newMid)
-        {
-            for (var i = oldMid - 1; i >= newMid; i--)
+            if (at >= _visibleItems.Count || !ReferenceEquals(_visibleItems[at], next))
             {
-                _visibleItems.RemoveAt(prefix + i);
+                // A row that is shown further down moves up; any other is new.
+                var from = shown.Contains(next) ? IndexOfReference(_visibleItems, next, at + 1) : -1;
+                if (from >= 0)
+                {
+                    _visibleItems.Move(from, at);
+                }
+                else
+                {
+                    _visibleItems.Insert(at, next);
+                    shown.Add(next);
+                }
             }
+            wanted.Remove(next);
+            at++;
         }
-        else if (newMid > oldMid)
+        while (_visibleItems.Count > at)
         {
-            for (var i = oldMid; i < newMid; i++)
-            {
-                _visibleItems.Insert(prefix + i, desired[prefix + i]);
-            }
+            _visibleItems.RemoveAt(_visibleItems.Count - 1);
         }
+    }
+
+    private static int IndexOfReference(IList<object> items, object item, int start)
+    {
+        for (var i = start; i < items.Count; i++)
+        {
+            if (ReferenceEquals(items[i], item)) return i;
+        }
+        return -1;
     }
 
     private static bool AreVisibleItemsEquivalent(object cur, object next)
@@ -749,17 +778,16 @@ public partial class AgentTimelineView : UserControl
         SearchMatchSummary = $"1 / {_searchMatchTurnIndices.Count}";
         if (expandMatches)
         {
-            var minTurn = _searchMatchTurnIndices[0];
-            foreach (var idx in _searchMatchTurnIndices)
+            // Only expand the active match (not every matching turn) so typing a common character
+            // in a 100+ turn conversation never synchronously mounts hundreds of Markdown subtrees.
+            var firstMatch = _searchMatchTurnIndices[0];
+            _manuallyExpandedAnchors.Add(_turns[firstMatch].AnchorItem);
+            if (firstMatch < _visibleStartTurnIndex)
             {
-                _manuallyExpandedAnchors.Add(_turns[idx].AnchorItem);
-            }
-            if (minTurn < _visibleStartTurnIndex)
-            {
-                _visibleTurnLimit = Math.Max(_visibleTurnLimit, _turns.Count - minTurn);
+                _visibleTurnLimit = Math.Max(_visibleTurnLimit, _turns.Count - firstMatch);
             }
             RebuildVisibleWindow(ItemsSource);
-            JumpToTurn(_searchMatchTurnIndices[0]);
+            JumpToTurn(firstMatch);
         }
         return _searchMatchTurnIndices.ToArray();
     }
@@ -790,9 +818,27 @@ public partial class AgentTimelineView : UserControl
         return false;
     }
 
+    private DispatcherTimer? _searchDebounceTimer;
+
     private void OnSearchQueryChanged(string? query)
     {
-        SearchTurns(query, expandMatches: !string.IsNullOrWhiteSpace(query));
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            _searchDebounceTimer?.Stop();
+            SearchTurns(query, expandMatches: false);
+            return;
+        }
+        if (_searchDebounceTimer is null)
+        {
+            _searchDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(160) };
+            _searchDebounceTimer.Tick += (_, _) =>
+            {
+                _searchDebounceTimer.Stop();
+                SearchTurns(SearchQuery, expandMatches: !string.IsNullOrWhiteSpace(SearchQuery));
+            };
+        }
+        _searchDebounceTimer.Stop();
+        _searchDebounceTimer.Start();
     }
 
     private void OnExpandAllTurnsClick(object? sender, RoutedEventArgs e) => ExpandAllTurns();
@@ -988,6 +1034,40 @@ public partial class AgentTimelineView : UserControl
         }
     }
 
+    private ImageGenerationItemViewModel? _openingOriginal;
+
+    /// <summary>
+    /// Clicking an inline image thumbnail decodes the full picture and shows it in StreamMark's full-screen viewer; the
+    /// full-size decode is released as soon as the viewer closes, so only thumbnails stay resident in the timeline.
+    /// </summary>
+    private async void OnImageThumbnailTapped(object? sender, TappedEventArgs e)
+    {
+        if (sender is not Control { DataContext: ImageGenerationItemViewModel { CanViewOriginal: true } image } anchor) return;
+        e.Handled = true;
+        if (_openingOriginal is not null) return;
+
+        _openingOriginal = image;
+        ConversationOriginalImage? original = null;
+        try
+        {
+            original = await image.LoadOriginalAsync();
+        }
+        finally
+        {
+            _openingOriginal = null;
+        }
+
+        if (original is null || !anchor.IsAttachedToVisualTree())
+        {
+            original?.Dispose();
+            if (original is null && image.OpenImageCommand.CanExecute(null)) image.OpenImageCommand.Execute(null);
+            return;
+        }
+
+        var caption = string.IsNullOrWhiteSpace(image.Prompt) ? image.AltText : image.Prompt;
+        ConversationImageViewer.Show(anchor, original, caption);
+    }
+
     private void RaisePlanPreview(string title, string markdown)
     {
         if (string.IsNullOrWhiteSpace(markdown)) return;
@@ -1053,6 +1133,7 @@ public partial class AgentTimelineView : UserControl
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnDetachedFromVisualTree(e);
+        HideSelectionBar();
         _isAttached = false;
         _pointerPressedInTimeline = false;
         UnsubscribeSource();
@@ -1063,6 +1144,8 @@ public partial class AgentTimelineView : UserControl
 
     private void OnTimelineScrollChanged(object? sender, ScrollChangedEventArgs e)
     {
+        // The selection moves with the text; the bar does not, so it would be left hanging in the air.
+        if (e.OffsetDelta.Y != 0) HideSelectionBar();
         if (_timelineScroller is null || _adjustingScroll) return;
         var extentY = _timelineScroller.Extent.Height;
         var viewportY = _timelineScroller.Viewport.Height;

@@ -82,6 +82,26 @@
             <Setter Property="MinWidth" Value="18" />
             <Setter Property="VerticalAlignment" Value="Center" />
         </Style>
+
+        <!-- The branch graph in the narrow side panel: drop the card chrome (the section header already names it, and the
+             branch shows as a pill on its tip), the heading row and the summary line, so the commits get the whole width
+             and height instead of sitting in a card inside a card. -->
+        <Style Selector="arc|BranchGraph.git-branch-graph">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="CornerRadius" Value="0" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="MaxWidth" Value="{x:Static x:Double.PositiveInfinity}" />
+        </Style>
+        <Style Selector="arc|BranchGraph.git-branch-graph /template/ Grid#PART_Header">
+            <Setter Property="IsVisible" Value="False" />
+        </Style>
+        <Style Selector="arc|BranchGraph.git-branch-graph /template/ Grid > Border">
+            <Setter Property="IsVisible" Value="False" />
+        </Style>
+        <Style Selector="arc|BranchGraph.git-branch-graph /template/ arc|BranchGraphStage">
+            <Setter Property="Margin" Value="0" />
+        </Style>
     </UserControl.Styles>
 
     <Grid RowDefinitions="Auto,Auto,*">
@@ -263,20 +283,21 @@
                             <Button Classes="git-section"
                                     Click="OnToggleChangesSectionClick"
                                     AutomationProperties.Name="{l:AppLangResource ExplorerWorkingChanges}">
-                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="5" Margin="6,4,6,4">
-                                    <lucide:LucideIcon Kind="{Binding ChevronIcon}" Size="12" VerticalAlignment="Center"
-                                                       Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
-                                    <TextBlock Grid.Column="1" Classes="ex-caption" VerticalAlignment="Center"
+                                <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="5" Margin="6,4,6,4">
+                                    <TextBlock Grid.Column="0" Classes="ex-caption" VerticalAlignment="Center"
                                                Text="{l:AppLangResource ExplorerWorkingChanges}" />
-                                    <Border Grid.Column="2" Classes="git-count-pill" IsVisible="{Binding HasCount}">
+                                    <Border Grid.Column="1" Classes="git-count-pill" IsVisible="{Binding HasCount}">
                                         <TextBlock Classes="ex-hint" HorizontalAlignment="Center" Text="{Binding CountText}" />
                                     </Border>
+                                    <lucide:LucideIcon Grid.Column="2" Classes="disclosure-chevron" Classes.expanded="{Binding IsExpanded}"
+                                                       Kind="ChevronDown" Size="12" VerticalAlignment="Center"
+                                                       Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
                                 </Grid>
                             </Button>
                         </Border>
                     </DataTemplate>
                     <DataTemplate DataType="git:GitCleanStateRowViewModel">
-                        <TextBlock Classes="ex-hint" Margin="22,4,8,6" Text="{l:AppLangResource ExplorerClean}" />
+                        <TextBlock Classes="ex-hint" Margin="10,4,8,6" Text="{l:AppLangResource ExplorerClean}" />
                     </DataTemplate>
                     <DataTemplate DataType="git:GitChangeGroupViewModel">
                         <Grid Classes="git-heading" ColumnDefinitions="*,Auto,Auto,Auto" Height="{DynamicResource OctopusGitGroupHeight}" Margin="12,0,6,0">
@@ -356,46 +377,48 @@
                                 <Button Classes="git-section"
                                         Click="OnToggleCommitsSectionClick"
                                         AutomationProperties.Name="{l:AppLangResource ExplorerRecentCommits}">
-                                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="5" Margin="6,4,6,4">
-                                        <lucide:LucideIcon Kind="{Binding ChevronIcon}" Size="12" VerticalAlignment="Center"
-                                                           Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
-                                        <TextBlock Grid.Column="1" Classes="ex-caption" VerticalAlignment="Center"
+                                    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="5" Margin="6,4,6,4">
+                                        <TextBlock Grid.Column="0" Classes="ex-caption" VerticalAlignment="Center"
                                                    Text="{l:AppLangResource ExplorerRecentCommits}" />
-                                        <Border Grid.Column="2" Classes="git-count-pill" IsVisible="{Binding HasCount}">
+                                        <Border Grid.Column="1" Classes="git-count-pill" IsVisible="{Binding HasCount}">
                                             <TextBlock Classes="ex-hint" HorizontalAlignment="Center" Text="{Binding CountText}" />
                                         </Border>
+                                        <lucide:LucideIcon Grid.Column="2" Classes="disclosure-chevron" Classes.expanded="{Binding IsExpanded}"
+                                                           Kind="ChevronDown" Size="12" VerticalAlignment="Center"
+                                                           Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
                                     </Grid>
                                 </Button>
                             </Border>
-                            <TextBlock Classes="ex-hint" Margin="22,4,8,4" IsVisible="{Binding ShowNoCommits}"
+                            <TextBlock Classes="ex-hint" Margin="10,4,8,4" IsVisible="{Binding ShowNoCommits}"
                                        Text="{l:AppLangResource ExplorerNoCommits}" />
                         </StackPanel>
                     </DataTemplate>
                     <DataTemplate DataType="git:GitCommitRowViewModel">
                         <Border Classes="ex-row" Classes.selected="{Binding IsSelected}" PointerPressed="OnCommitPressed"
                                 arc:Tooltip.Tip="{Binding Subject}">
-                            <Grid ColumnDefinitions="Auto,Auto,*,Auto" Margin="{DynamicResource OctopusGitCommitInnerMargin}">
-                                <lucide:LucideIcon Kind="{Binding ChevronIcon}" Size="12" Margin="0,3,4,0" VerticalAlignment="Top"
-                                                   Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
-                                <TextBlock Grid.Column="1" Classes="ex-hint" Margin="0,2,8,0" VerticalAlignment="Top"
+                            <Grid ColumnDefinitions="Auto,*,Auto,Auto" Margin="{DynamicResource OctopusGitCommitInnerMargin}">
+                                <TextBlock Grid.Column="0" Classes="ex-hint" Margin="0,2,8,0" VerticalAlignment="Top"
                                            FontFamily="{arc:ArcDesignTokenResource MonoFontFamily}" Text="{Binding ShortHash}" />
-                                <StackPanel Grid.Column="2" Spacing="1">
+                                <StackPanel Grid.Column="1" Spacing="1">
                                     <TextBlock Classes="ex-body" Text="{Binding Subject}" TextTrimming="CharacterEllipsis" />
                                     <TextBlock Classes="ex-hint" Text="{Binding Meta}" TextTrimming="CharacterEllipsis" />
                                 </StackPanel>
-                                <Button Grid.Column="3" Classes="git-action" VerticalAlignment="Center"
+                                <Button Grid.Column="2" Classes="git-action" VerticalAlignment="Center"
                                         Click="OnCherryPickCommitClick"
                                         AutomationProperties.Name="{x:Static git:GitPanelViewModel.CherryPickTooltipText}"
                                         arc:Tooltip.Tip="{x:Static git:GitPanelViewModel.CherryPickTooltipText}">
                                     <lucide:LucideIcon Kind="GitCommitHorizontal" Size="12" />
                                 </Button>
+                                <lucide:LucideIcon Grid.Column="3" Classes="disclosure-chevron" Classes.expanded="{Binding IsExpanded}"
+                                                   Kind="ChevronDown" Size="12" Margin="4,0,0,0" VerticalAlignment="Center"
+                                                   Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
                             </Grid>
                         </Border>
                     </DataTemplate>
                     <DataTemplate DataType="git:GitCommitFileRowViewModel">
                         <Border Classes="ex-row" Classes.selected="{Binding IsSelected}" Height="{DynamicResource OctopusGitCommitFileHeight}"
                                 PointerPressed="OnCommitFilePressed" arc:Tooltip.Tip="{Binding Tip}">
-                            <Grid ColumnDefinitions="Auto,*,Auto,18" Margin="26,0,6,0">
+                            <Grid ColumnDefinitions="Auto,*,Auto,18" Margin="18,0,6,0">
                                 <common:FileIconView IconKey="{Binding IconKey}" Size="{DynamicResource OctopusFileTreeIconSize}" Margin="{DynamicResource OctopusFileTreeIconMargin}" VerticalAlignment="Center" />
                                 <TextBlock Grid.Column="1" Classes="ex-body" VerticalAlignment="Center" Text="{Binding Name}"
                                            TextTrimming="CharacterEllipsis" MinWidth="40" />
@@ -428,13 +451,14 @@
                     <Grid ColumnDefinitions="*,Auto">
                         <Button x:Name="BranchGraphHeaderButton" Classes="git-section" Command="{Binding ToggleBranchGraphCommand}"
                                 AutomationProperties.Name="{l:AppLangResource ExplorerBranchGraph}">
-                            <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="5" Margin="6,4,6,4">
-                                <lucide:LucideIcon Kind="{Binding BranchGraphChevronIcon}" Size="12" VerticalAlignment="Center"
+                            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="5" Margin="6,4,6,4">
+                                <lucide:LucideIcon Grid.Column="0" Kind="GitBranch" Size="12" VerticalAlignment="Center"
                                                    Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
-                                <lucide:LucideIcon Grid.Column="1" Kind="GitBranch" Size="12" VerticalAlignment="Center"
-                                                   Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
-                                <TextBlock Grid.Column="2" Classes="ex-caption" VerticalAlignment="Center"
+                                <TextBlock Grid.Column="1" Classes="ex-caption" VerticalAlignment="Center"
                                            Text="{l:AppLangResource ExplorerBranchGraph}" />
+                                <lucide:LucideIcon Grid.Column="2" Classes="disclosure-chevron" Classes.expanded="{Binding IsBranchGraphExpanded}"
+                                                   Kind="ChevronDown" Size="12" VerticalAlignment="Center"
+                                                   Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
                             </Grid>
                         </Button>
                         <arc:Button Grid.Column="1" Classes="ex-icon" Variant="Ghost"
@@ -446,8 +470,8 @@
                         </arc:Button>
                     </Grid>
 
-                    <Border x:Name="BranchGraphHost" Grid.Row="1" MaxHeight="340" IsVisible="{Binding IsBranchGraphExpanded}">
-                        <Panel Margin="2,4,2,2">
+                    <Border x:Name="BranchGraphHost" Grid.Row="1" MaxHeight="420" IsVisible="{Binding IsBranchGraphExpanded}">
+                        <Panel Margin="0,4,0,2">
                             <StackPanel Orientation="Horizontal" Spacing="6" Margin="16,10"
                                         IsVisible="{Binding IsLoadingBranchGraph}">
                                 <arc:ArcSpinner Width="12" Height="12" VerticalAlignment="Center" />
@@ -457,7 +481,7 @@
                                        Text="{l:AppLangResource ExplorerNoCommits}" />
                             <arc:ScrollArea FadeLength="0" HorizontalScrollBarVisibility="Disabled"
                                             IsVisible="{Binding ShowBranchGraphControl}">
-                                <Border x:Name="BranchGraphSlot" Margin="2,0,2,4" />
+                                <Border x:Name="BranchGraphSlot" Margin="0,0,0,4" />
                             </arc:ScrollArea>
                         </Panel>
                     </Border>

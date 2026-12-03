@@ -252,6 +252,31 @@ public class RemoteProjectTests
         await Until(() => other.Service.Connections.Count == 1, "the host sees the device come back");
         Assert.Equal(RemoteHostState.Connected, runtime.StateOf(hostId));
         Assert.True(Assert.Single(page.Hosts).IsConnected);
+
+        // The same paired host can also be disconnected and reconnected inline from the top-left device switcher.
+        var switcher = AppHost.Get<Octopus.App.Sidebar.DeviceSwitcherViewModel>();
+        var projects = AppHost.Get<IProjectService>();
+        projects.AddRemoteProject(hostId, "r-demo", "/code/demo", "Demo");
+        switcher.Rebuild();
+        var connectedEntry = Assert.Single(switcher.RemoteDevices, d => d.TargetId == hostId);
+        Assert.True(connectedEntry.CanDisconnectInline);
+        Assert.False(connectedEntry.CanConnectInline);
+
+        await Wait(connectedEntry.DisconnectCommand.ExecuteAsync(null));
+        await Until(() => runtime.StateOf(hostId) == RemoteHostState.Disconnected, "switcher disconnected host");
+        var disconnectedEntry = Assert.Single(switcher.RemoteDevices, d => d.TargetId == hostId);
+        Assert.True(disconnectedEntry.CanConnectInline);
+        Assert.False(disconnectedEntry.CanDisconnectInline);
+
+        await Wait(disconnectedEntry.ConnectCommand.ExecuteAsync(null));
+        await Until(() => runtime.StateOf(hostId) == RemoteHostState.Connected, "switcher reconnected host");
+        Assert.True(Assert.Single(switcher.RemoteDevices, d => d.TargetId == hostId).CanDisconnectInline);
+
+        // Removing the host from settings also removes its remote project references so no ghost host remains.
+        await Wait(page.RemoveCommand.ExecuteAsync(page.Hosts[0]));
+        Assert.Empty(page.Hosts);
+        Assert.DoesNotContain(projects.Projects, p => p.RemoteHost == hostId);
+        Assert.DoesNotContain(switcher.RemoteDevices, d => d.TargetId == hostId);
     }
 
     [AvaloniaFact]
@@ -411,5 +436,35 @@ public class RemoteProjectTests
         // With no host of either kind the place is not asked.
         var plain = new NewProjectView(null, null);
         Assert.Null(plain.RemoteHost);
+    }
+
+    [AvaloniaFact, FreshApp]
+    public async Task Relocating_a_project_on_the_host_updates_the_mirrored_project_path()
+    {
+        var root = Directory.CreateTempSubdirectory("octopus-remote-relocate-").FullName;
+        var oldDir = Path.Combine(root, "OldHostRepo");
+        var newDir = Path.Combine(root, "NewHostRepo");
+        Directory.CreateDirectory(oldDir);
+        Directory.CreateDirectory(newDir);
+        try
+        {
+            await using var other = new OtherComputer();
+            var (_, hostId) = await Pair(other);
+
+            var remoteProjects = AppHost.Get<RemoteProjects>();
+            var mirrored = await Wait(remoteProjects.AddAsync(hostId, oldDir, "HostApp"));
+            Assert.Equal(oldDir, mirrored.Path);
+
+            var onHost = Assert.Single(other.Projects.Projects);
+            var relocated = other.Projects.RelocateProject(onHost.Id, newDir);
+            Assert.True(relocated.Succeeded);
+
+            await Until(() => string.Equals(mirrored.Path, newDir, StringComparison.Ordinal), "the mirrored project updates its path after host relocation");
+            Assert.Equal(newDir, mirrored.Path);
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch (IOException) { }
+        }
     }
 }

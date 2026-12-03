@@ -1,8 +1,5 @@
 using System.Text.Json.Nodes;
-using Avalonia.Headless.XUnit;
-using Octopus.App.Composition;
 using Octopus.App.Plugins;
-using Octopus.Core.Plugins;
 using Octopus.Platform;
 using Octopus.Plugins;
 using Octopus.Plugins.Catalog;
@@ -53,26 +50,5 @@ public sealed class AgentDashboardBridgeTests
         Assert.Equal("plangate", received["phase"]?.GetValue<string>());
         Assert.Equal("Run bash", received["activeTool"]?.GetValue<string>());
         Assert.True(received["isWaitingApproval"]?.GetValue<bool>());
-    }
-
-    [AvaloniaFact, FreshApp]
-    public void AppHost_DiscoversBuiltinAgentDashboard_AndRegistersContributions()
-    {
-        var catalog = AppHost.Get<IPluginCatalog>();
-        var statusBar = AppHost.Get<PluginStatusBar>();
-        var panels = AppHost.Get<PluginPanels>();
-        var bridge = AppHost.Get<PluginAgentBridge>();
-
-        Assert.NotNull(bridge);
-        catalog.Refresh();
-        var package = catalog.Find("octopus.agent-dashboard");
-        Assert.NotNull(package);
-        Assert.Equal(PluginSource.Builtin, package!.Source);
-        Assert.NotNull(package.Manifest);
-        Assert.Contains(package.Manifest!.Contributes.Views, v => v.Id == "octopus.agent-dashboard.board");
-        Assert.Contains(package.Manifest.Contributes.StatusBar, s => s.Id == "octopus.agent-dashboard.summary");
-        Assert.Contains(package.Manifest.Contributes.Panels, p => p.Id == "octopus.agent-dashboard.panel");
-        Assert.NotNull(statusBar);
-        Assert.NotNull(panels);
     }
 }

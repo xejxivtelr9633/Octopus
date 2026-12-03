@@ -2,6 +2,32 @@ using Octopus.Core.Projects;
 
 namespace Octopus.App.Services;
 
+/// <summary>Authoritative snapshot of a project on a paired remote Octopus host.</summary>
+public sealed record RemoteProjectSnapshot(
+    string RemoteId,
+    string Path,
+    string Name,
+    string? Color,
+    string? Icon,
+    string? RemoteImage,
+    string? CachedImage,
+    string? RemoteGroupId,
+    IReadOnlyList<ProjectWorkspace>? Workspaces = null);
+
+/// <summary>Authoritative snapshot of a project group on a paired remote Octopus host.</summary>
+public sealed record RemoteProjectGroupSnapshot(
+    string RemoteId,
+    string Name,
+    string? Color,
+    bool MergeWorkspaces);
+
+/// <summary>Result of reconciling a remote host's projects and groups into the local project store.</summary>
+public sealed record RemoteHostSyncResult(
+    int AddedProjects,
+    int UpdatedProjects,
+    int RemovedProjects,
+    IReadOnlyDictionary<string, Project> ProjectsByRemoteId);
+
 /// <summary>The in-memory projects of the app: every change goes through here and is saved after a short pause.</summary>
 public interface IProjectService
 {
@@ -33,8 +59,32 @@ public interface IProjectService
     /// its folder there, <paramref name="remoteId"/> its id there. Returns the existing project when it is already one.
     /// </summary>
     Project AddRemoteProject(string hostId, string remoteId, string path, string name);
+    /// <summary>
+    /// Reconciles the mirrored projects and (when <paramref name="groups"/> is non-null) project groups for
+    /// <paramref name="hostId"/> against the authoritative host snapshot without touching local, SSH, or other hosts'
+    /// projects or groups, and without stealing focus from another active device.
+    /// </summary>
+    RemoteHostSyncResult SyncRemoteHost(
+        string hostId,
+        IReadOnlyList<RemoteProjectSnapshot> projects,
+        IReadOnlyList<RemoteProjectGroupSnapshot>? groups = null);
+    /// <summary>Updates the cached local thumbnail file name for a mirrored remote project.</summary>
+    void SetRemoteProjectImage(string projectId, string? image);
     void RemoveProject(string projectId);
+    /// <summary>
+    /// Removes all projects, remembered last-project pointers, and custom device appearance associated with a remote
+    /// host (for example when a paired host is removed or a Cloud machine is reset/deleted). Returns how many projects
+    /// were removed.
+    /// </summary>
+    int RemoveRemoteHostProjects(string hostId, string? fallbackDeviceKey = null);
     void RenameProject(string projectId, string name);
+    /// <summary>
+    /// Points an existing local project at a new directory on disk while preserving its id, name, group, appearance,
+    /// items, workspaces, agent bindings, run configurations and sandbox configuration.
+    /// </summary>
+    ProjectRelocateResult RelocateProject(string projectId, string newPath);
+    /// <summary>Updates the recorded path of a mirrored remote-host project after the host relocated it.</summary>
+    void UpdateRemoteProjectPath(string projectId, string path) { }
     void SetProjectColor(string projectId, string? color);
     /// <summary>Sets what the project's square shows: a color, a Lucide icon (null: the initial) and a thumbnail file (null: none).</summary>
     void SetProjectAppearance(string projectId, string? color, string? icon, string? image);
@@ -70,6 +120,13 @@ public interface IProjectService
     /// <summary>Removes a workspace record from the project (does not touch disk).</summary>
     void RemoveWorkspace(Project project, string workspaceId);
     /// <summary>Persists whether a workspace group is collapsed in the sidebar tree.</summary>
+    /// <summary>Marks a workspace of another computer as gone there (or back).</summary>
+    void SetWorkspaceDeviceMissing(Project project, string workspaceId, bool missing);
+    /// <summary>The project of that host that holds this project's repository (design/27), or null.</summary>
+    DeviceRepoBinding? FindDeviceRepo(Project project, string hostId);
+    /// <summary>Records (or replaces) the repository of this project on a host.</summary>
+    void SetDeviceRepo(Project project, DeviceRepoBinding binding);
+    void RemoveDeviceRepo(Project project, string hostId);
     void SetWorkspaceCollapsed(Project project, string workspaceId, bool collapsed);
     /// <summary>Pins or unpins a workspace (pinned workspaces are always protected from automatic cleanup).</summary>
     void SetWorkspacePinned(Project project, string workspaceId, bool pinned);

@@ -42,7 +42,8 @@ public sealed record ConnectorAppDefinition(
     string AuthMode = "oauth",
     ConnectorUrlVariable? UrlVariable = null,
     string? NameZh = null,
-    string? AgentInstructions = null)
+    string? AgentInstructions = null,
+    string? TokenUrl = null)
 {
     public string DisplayName(bool isZh) => isZh && !string.IsNullOrWhiteSpace(NameZh) ? NameZh! : Name;
 }
@@ -130,11 +131,11 @@ public static class BotCatalog
     [
         // Coding (11) — official Remote MCP endpoints
         new("github", "GitHub", "coding", "议题和 PR 中的提及与事件", "Mentions and events in issues and PRs", "#24292e", "GH", "GitBranch",
-            McpUrl: "https://api.githubcopilot.com/mcp/", Transport: "http", AuthMode: "bearer"),
+            McpUrl: "https://api.githubcopilot.com/mcp/", Transport: "http", AuthMode: "bearer", TokenUrl: "https://github.com/settings/personal-access-tokens/new"),
         new("gitee", "Gitee", "coding", "管理码云代码仓库、Issue 与 Pull Request", "Manage Gitee repositories, issues and pull requests", "#c71d23", "GT", "GitBranch",
-            McpUrl: "https://api.gitee.com/mcp", Transport: "http", AuthMode: "bearer", NameZh: "Gitee 码云"),
+            McpUrl: "https://api.gitee.com/mcp", Transport: "http", AuthMode: "bearer", NameZh: "Gitee 码云", TokenUrl: "https://gitee.com/profile/personal_access_tokens"),
         new("yunxiao", "Aliyun Yunxiao", "coding", "访问云效 Codeup 代码库、Projex 协作与 Flow 流水线", "Access Yunxiao Codeup repos, Projex and Flow pipelines", "#ff6a00", "YX", "Cloud",
-            McpUrl: "https://openapi-rdc.aliyuncs.com/ai/mcp", Transport: "http", AuthMode: "bearer", NameZh: "阿里云云效"),
+            McpUrl: "https://openapi-rdc.aliyuncs.com/ai/mcp", Transport: "http", AuthMode: "bearer", NameZh: "阿里云云效", TokenUrl: "https://account-devops.aliyun.com/settings/personalAccessToken"),
         new("jihulab", "JihuLab", "coding", "连接极狐 GitLab，处理议题、合并请求与流水线", "Connect JihuLab for issues, merge requests and pipelines", "#fc6d26", "JH", "GitMerge",
             McpUrl: "https://jihulab.com/api/v4/mcp", Transport: "http", AuthMode: "oauth", NameZh: "极狐 GitLab"),
         new("vercel", "Vercel", "coding", "查看部署状态并读取构建日志", "Check deployments and read their logs", "#111111", "▲", "Triangle",
@@ -157,9 +158,9 @@ public static class BotCatalog
         new("feishu", "Feishu", "chat", "读写飞书云文档、检索群聊消息与通讯录", "Read & edit Feishu docs, search chats and directory", "#3370ff", "FS", "MessageSquare",
             McpUrl: "https://mcp.feishu.cn/mcp", Transport: "http", AuthMode: "oauth", NameZh: "飞书"),
         new("dingtalk", "DingTalk", "chat", "接入钉钉 MCP 广场，操作钉钉文档、日程与待办", "Connect DingTalk MCP Plaza for docs, calendar and tasks", "#0089ff", "DT", "MessageSquare",
-            McpUrl: null, Transport: "http", AuthMode: "bearer", NameZh: "钉钉"),
+            McpUrl: null, Transport: "http", AuthMode: "bearer", NameZh: "钉钉", TokenUrl: "https://mcp.dingtalk.com"),
         new("slack", "Slack", "chat", "在频道和私信中接收提及并回复", "Receive mentions and reply in channels and DMs", "#4a154b", "SL", "Hash",
-            McpUrl: null, Transport: "http", AuthMode: "bearer"),
+            McpUrl: null, Transport: "http", AuthMode: "bearer", TokenUrl: "https://api.slack.com/apps"),
 
         // Monitoring (3)
         new("sentry", "Sentry", "monitoring", "跟踪异常告警并分析堆栈", "Track error alerts and inspect stack traces", "#362d59", "SE", "Bug",
@@ -169,7 +170,8 @@ public static class BotCatalog
             UrlVariable: new("site", "Datadog 站点", "Datadog Site", "datadoghq.com", "datadoghq.com",
                 ["datadoghq.com", "us3.datadoghq.com", "us5.datadoghq.com", "datadoghq.eu", "ap1.datadoghq.com", "ap2.datadoghq.com", "ddog-gov.com"])),
         new("pagerduty", "PagerDuty", "monitoring", "处理值班告警与事件升级", "Handle on-call incidents and escalations", "#06ac38", "PD", "Bell",
-            McpUrl: "https://mcp.pagerduty.com/mcp", Transport: "http", AuthMode: "bearer"),
+            McpUrl: "https://mcp.pagerduty.com/mcp", Transport: "http", AuthMode: "bearer",
+            TokenUrl: "https://docs.pagerduty.com/account-admin/api-access-keys"),
 
         // Docs & Projects (4)
         new("tencentdocs", "Tencent Docs", "docs", "读取、创建并协作管理腾讯文档", "Read, create and manage Tencent Docs", "#1e6fff", "TD", "FileText",
@@ -192,17 +194,21 @@ public static class BotCatalog
         // Maps & Location (3) — domestic official Remote MCP endpoints
         new("amap", "AMap", "maps", "高德地理编码、POI 搜索、天气与路径规划", "AMap geocoding, POI search, weather and route planning", "#2e7cf6", "AM", "MapPin",
             McpUrl: "https://mcp.amap.com/mcp?key={key}", Transport: "http", AuthMode: "apikey",
-            UrlVariable: new("key", "高德 API Key", "AMap API Key", "", "高德开放平台 Web 服务 Key"), NameZh: "高德地图"),
+            UrlVariable: new("key", "高德 API Key", "AMap API Key", "", "高德开放平台 Web 服务 Key"), NameZh: "高德地图",
+            TokenUrl: "https://console.amap.com/dev/key/app"),
         new("baidumap", "Baidu Maps", "maps", "百度地点检索、地理编码、天气与路线规划", "Baidu place search, geocoding, weather and route planning", "#3385ff", "BM", "MapPin",
             McpUrl: "https://mcp.map.baidu.com/mcp?ak={ak}", Transport: "http", AuthMode: "apikey",
-            UrlVariable: new("ak", "百度地图 AK", "Baidu Maps AK", "", "百度地图开放平台服务端 AK"), NameZh: "百度地图"),
+            UrlVariable: new("ak", "百度地图 AK", "Baidu Maps AK", "", "百度地图开放平台服务端 AK"), NameZh: "百度地图",
+            TokenUrl: "https://lbsyun.baidu.com/apiconsole/key"),
         new("tencentmap", "Tencent Maps", "maps", "腾讯位置服务地址解析、周边搜索与路径规划", "Tencent address parsing, nearby search and route planning", "#1e80ff", "TM", "MapPin",
             McpUrl: "https://mcp.map.qq.com/mcp?key={key}&format=0", Transport: "http", AuthMode: "apikey",
-            UrlVariable: new("key", "腾讯位置服务 Key", "Tencent Maps Key", "", "腾讯位置服务控制台 Key"), NameZh: "腾讯地图"),
+            UrlVariable: new("key", "腾讯位置服务 Key", "Tencent Maps Key", "", "腾讯位置服务控制台 Key"), NameZh: "腾讯地图",
+            TokenUrl: "https://lbs.qq.com/dev/console/application/mine"),
 
         // Life (1)
         new("luckin", "Luckin Coffee", "life", "查询附近门店、浏览菜单、预览并创建瑞幸订单；在瑞幸 AI 开放平台复制 Token", "Find nearby stores, browse drinks, preview and create Luckin Coffee orders; copy a token from the Luckin AI platform", "#0022ab", "LK", "Coffee",
             McpUrl: "https://gwmcp.lkcoffee.com/order/user/mcp", Transport: "http", AuthMode: "bearer", NameZh: "瑞幸咖啡",
+            TokenUrl: "https://open.lkcoffee.com/mcp",
             AgentInstructions: """
                 - Luckin MCP supports in-store self-pickup only. If the owner asks for delivery, explain that delivery is not supported and continue only after they accept self-pickup.
                 - Use `queryShopList` before ordering; it requires latitude and longitude, so ask the owner for a location or store name when neither is known. Confirm stores by name and address rather than exposing coordinates.

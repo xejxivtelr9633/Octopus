@@ -10,37 +10,17 @@
            IsScrollable="True">
     <arcm:Page.Styles>
         <shell:MobileCardStyles />
-        <Style Selector="ComboBox#DefaultModelOptions">
+        <Style Selector="ListBox#DefaultModelOptions">
             <Setter Property="Template">
                 <ControlTemplate>
-                    <Border Background="{arc:ArcDesignTokenResource Surface}"
-                            BorderBrush="{arc:ArcDesignTokenResource Border}" BorderThickness="1"
-                            CornerRadius="10" Padding="12,0">
-                        <Grid ColumnDefinitions="*,Auto">
-                            <TextBlock VerticalAlignment="Center" Text="{TemplateBinding SelectedItem}"
-                                       TextTrimming="CharacterEllipsis" />
-                            <Path Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Center"
-                                  Data="M0,0 L5,5 L10,0" StrokeThickness="1.5"
-                                  Stroke="{arc:ArcDesignTokenResource Foreground}" />
-                            <Popup Name="PART_Popup" PlacementTarget="{TemplateBinding}" Placement="Bottom"
-                                   Width="{Binding Bounds.Width, RelativeSource={RelativeSource TemplatedParent}}"
-                                   MaxHeight="{TemplateBinding MaxDropDownHeight}" IsLightDismissEnabled="True"
-                                   IsOpen="{TemplateBinding IsDropDownOpen, Mode=TwoWay}">
-                                <Border Background="{arc:ArcDesignTokenResource Surface}"
-                                        BorderBrush="{arc:ArcDesignTokenResource Border}" BorderThickness="1"
-                                        CornerRadius="10" ClipToBounds="True">
-                                    <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto"
-                                                  ScrollViewer.IsScrollChainingEnabled="False">
-                                        <ItemsPresenter Name="PART_ItemsPresenter" ItemsPanel="{TemplateBinding ItemsPanel}" />
-                                    </ScrollViewer>
-                                </Border>
-                            </Popup>
-                        </Grid>
-                    </Border>
+                    <ScrollViewer Name="PART_ScrollViewer" HorizontalScrollBarVisibility="Disabled"
+                                  VerticalScrollBarVisibility="Auto" ScrollViewer.IsScrollChainingEnabled="False">
+                        <ItemsPresenter Name="PART_ItemsPresenter" ItemsPanel="{TemplateBinding ItemsPanel}" />
+                    </ScrollViewer>
                 </ControlTemplate>
             </Setter>
         </Style>
-        <Style Selector="ComboBox#DefaultModelOptions > ComboBoxItem">
+        <Style Selector="ListBox#DefaultModelOptions > ListBoxItem">
             <Setter Property="MinHeight" Value="44" />
             <Setter Property="Background" Value="Transparent" />
             <Setter Property="Template">
@@ -52,7 +32,7 @@
                 </ControlTemplate>
             </Setter>
         </Style>
-        <Style Selector="ComboBox#DefaultModelOptions > ComboBoxItem:selected">
+        <Style Selector="ListBox#DefaultModelOptions > ListBoxItem:selected">
             <Setter Property="Background" Value="{arc:ArcDesignTokenResource SurfaceMuted}" />
             <Setter Property="FontWeight" Value="SemiBold" />
         </Style>
@@ -293,7 +273,7 @@
                                 IsVisible="{Binding HasConnectors}">
                     <arcm:ListGroup.ItemTemplate>
                         <DataTemplate x:DataType="vm:BotConnectorRowViewModel">
-                            <arcm:ListItem>
+                            <arcm:ListItem Command="{Binding EditCommand}">
                                 <arcm:ListItem.Trailing>
                                     <arcm:Switch IsChecked="{Binding IsEnabled, Mode=TwoWay}" />
                                 </arcm:ListItem.Trailing>
@@ -319,6 +299,13 @@
                 <Border Classes="emptyCard" Margin="16,0" IsVisible="{Binding HasNoConnectors}">
                     <TextBlock Classes="muted" Text="{l:MobileLangResource BotsConnectorsEmpty}" TextWrapping="Wrap" />
                 </Border>
+
+                <arcm:Button Variant="Filled"
+                             Margin="16,0"
+                             HorizontalAlignment="Stretch"
+                             HorizontalContentAlignment="Center"
+                             Content="{l:MobileLangResource BotsConnectorsAdd}"
+                             Command="{Binding OpenAddConnectorCommand}" />
             </StackPanel>
 
             <!-- ==================== Tab 3: 设置 ==================== -->
@@ -396,11 +383,18 @@
                                    Text="{l:MobileLangResource BotsModelLoading}" />
                         <TextBlock Classes="secondary" IsVisible="{Binding HasDefaultModelError}"
                                    Text="{Binding DefaultModelError}" TextWrapping="Wrap" />
-                        <ComboBox Name="DefaultModelOptions" MinHeight="44" MaxDropDownHeight="240"
-                                  HorizontalAlignment="Stretch"
-                                  AutomationProperties.Name="{l:MobileLangResource BotsSettingsModel}"
-                                  ItemsSource="{Binding DefaultModelNames}"
-                                  SelectedIndex="{Binding SelectedDefaultModelIndex, Mode=TwoWay}" />
+                        <arcm:Button Name="DefaultModelButton" MinHeight="44" Padding="12,0" Variant="Tinted"
+                                HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                                AutomationProperties.Name="{l:MobileLangResource BotsSettingsModel}"
+                                Click="OpenDefaultModelMenu">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <TextBlock VerticalAlignment="Center" Text="{Binding SelectedItem, ElementName=DefaultModelOptions}"
+                                           TextTrimming="CharacterEllipsis" />
+                                <Path Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Center"
+                                      Data="M0,0 L5,5 L10,0" StrokeThickness="1.5"
+                                      Stroke="{arc:ArcDesignTokenResource Foreground}" />
+                            </Grid>
+                        </arcm:Button>
                     </StackPanel>
                     <arcm:Button Name="SaveDefaultAgentButton" IsEnabled="{Binding CanSaveDefaultSettings}" Variant="Filled"
                                  HorizontalAlignment="Stretch"
@@ -409,6 +403,20 @@
                                  Command="{Binding ConfirmDefaultAgentCommand}" />
                 </StackPanel>
             </arcm:Sheet>
+
+            <!-- Keep list gestures outside the sheet's touch-drag route, including on Android's overlay popup. -->
+            <Popup Name="DefaultModelMenu" Placement="Bottom" MaxHeight="240" IsLightDismissEnabled="True">
+                <Border Background="{arc:ArcDesignTokenResource Surface}"
+                        BorderBrush="{arc:ArcDesignTokenResource Border}" BorderThickness="1"
+                        CornerRadius="10" ClipToBounds="True">
+                    <ListBox Name="DefaultModelOptions" ItemsSource="{Binding DefaultModelNames}"
+                             SelectedIndex="{Binding SelectedDefaultModelIndex, Mode=TwoWay}"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             ScrollViewer.VerticalScrollBarVisibility="Auto"
+                             ScrollViewer.IsScrollChainingEnabled="False"
+                             Tapped="OnDefaultModelTapped" KeyDown="OnDefaultModelKeyDown" />
+                </Border>
+            </Popup>
 
             <!-- New sub-chat Sheet -->
             <arcm:Sheet Name="NewBotChatSheet"
@@ -452,6 +460,37 @@
                                       Command="{Binding DeleteMenuChatCommand}"
                                       IsVisible="{Binding MenuChatCanDelete}" />
             </arcm:ActionSheet>
+
+            <!-- Add / re-configure connector Sheet: token-based catalog connectors (for example Luckin Coffee) -->
+            <arcm:Sheet Name="AddBotConnectorSheet"
+                        IsOpen="{Binding IsAddConnectorOpen, Mode=TwoWay}"
+                        Title="{l:MobileLangResource BotsConnectorAddTitle}">
+                <StackPanel Margin="16,4,16,20" Spacing="12">
+                    <ListBox Classes="chipPicker"
+                             ItemsSource="{Binding ConnectorAppNames}"
+                             SelectedIndex="{Binding SelectedConnectorAppIndex, Mode=TwoWay}" />
+                    <TextBlock Classes="muted" Text="{Binding ConnectorDescription}" TextWrapping="Wrap" />
+
+                    <StackPanel Spacing="12" IsVisible="{Binding ShowConnectorVariable}">
+                        <TextBlock Classes="fieldLabel" Text="{Binding ConnectorVariableLabel}" />
+                        <arcm:TextField Text="{Binding ConnectorVariable, Mode=TwoWay}"
+                                        PlaceholderText="{Binding ConnectorVariablePlaceholder}" />
+                    </StackPanel>
+
+                    <StackPanel Spacing="12" IsVisible="{Binding ShowConnectorToken}">
+                        <TextBlock Classes="fieldLabel" Text="{l:MobileLangResource BotsConnectorAddToken}" />
+                        <arcm:TextField Text="{Binding ConnectorToken, Mode=TwoWay}"
+                                        PasswordChar="•"
+                                        PlaceholderText="{l:MobileLangResource BotsConnectorAddTokenPlaceholder}" />
+                    </StackPanel>
+
+                    <arcm:Button Variant="Filled"
+                                 HorizontalAlignment="Stretch"
+                                 HorizontalContentAlignment="Center"
+                                 Content="{l:MobileLangResource BotsConnectorAddSave}"
+                                 Command="{Binding SaveConnectorCommand}" />
+                </StackPanel>
+            </arcm:Sheet>
 
             <!-- Rename chat Sheet -->
             <arcm:Sheet Name="RenameBotChatSheet"

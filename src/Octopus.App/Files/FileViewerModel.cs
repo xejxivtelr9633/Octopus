@@ -28,10 +28,18 @@ public sealed record FileViewerContext(
 /// </summary>
 public abstract partial class FileViewerModel(FileViewerContext context) : ObservableObject, IDisposable
 {
-    protected FileViewerContext Context { get; } = context;
+    protected FileViewerContext Context { get; private set; } = context;
 
     public FileLocation Location => Context.Location;
     public string Path => Context.Path;
+
+    /// <summary>Updates the target file location after a project folder relocation while keeping in-memory edits intact.</summary>
+    public void Relocate(FileLocation location, string? projectRoot = null)
+    {
+        Context = Context with { Location = location, ProjectRoot = projectRoot ?? Context.ProjectRoot };
+        OnPropertyChanged(nameof(Location));
+        OnPropertyChanged(nameof(Path));
+    }
 
     /// <summary>Set when there is nothing to show (missing, too large, unreadable, damaged): the view puts an empty state with this text in place of its content.</summary>
     [ObservableProperty] public partial string? Notice { get; protected set; }

@@ -204,10 +204,14 @@ public partial class ProjectChipView : UserControl
         bool Allowed(string id) => layout?.IsProjectMenuItemVisible(id) ?? true;
 
         var entries = new List<MenuFactory.Entry>();
-        if (Allowed(WorkbenchLayoutService.ProjectMenuEdit))
+        if (chip.CanEditMetadata && Allowed(WorkbenchLayoutService.ProjectMenuEdit))
         {
             entries.Add(new(AppLangResources.Get(AppLangResourceKind.RenameProject), chip.RenameCommand, Glyph: ArcIcons.Pencil));
             entries.Add(new(AppLangResources.Get(AppLangResourceKind.ChangeProjectIcon), chip.ChangeIconCommand, Glyph: ArcIcons.Image));
+            if (chip.CanRelocate)
+            {
+                entries.Add(new(AppLangResources.Get(AppLangResourceKind.RelocateProject), chip.RelocateCommand, Glyph: Lucide.Geometry(LucideIconKind.FolderSync)));
+            }
         }
         if (Allowed(WorkbenchLayoutService.ProjectMenuGroup))
         {
@@ -260,7 +264,7 @@ public partial class ProjectChipView : UserControl
             }
         }
 
-        if (Allowed(WorkbenchLayoutService.ProjectMenuRemove))
+        if (chip.CanRemove && Allowed(WorkbenchLayoutService.ProjectMenuRemove))
         {
             entries.Add(new(AppLangResources.Get(AppLangResourceKind.RemoveProject), chip.RemoveCommand, IsDestructive: true, SeparatorBefore: entries.Count > 0, Glyph: ArcIcons.Trash2));
         }

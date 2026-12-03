@@ -93,6 +93,7 @@ public sealed class AgentCatalog : IAgentCatalog
                     def.Accounts ??= existing.Accounts;
                     def.ProviderSupport ??= existing.ProviderSupport;
                     def.Probes ??= existing.Probes;
+                    MergePermissionModeMappings(def, existing);
                 }
                 list[index] = def;
             }
@@ -113,6 +114,33 @@ public sealed class AgentCatalog : IAgentCatalog
             _loadErrors = errors;
         }
         Changed?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>
+    /// The unified-permission-mode → agent-mode map is user-interface metadata, not launch behavior: an editor
+    /// snapshot written before a built-in update would otherwise freeze with a partial map and bring back the
+    /// duplicate Mode picker it exists to prevent. Missing entries are filled from the current built-in while the
+    /// user's own values always win; an explicitly empty map stays empty as an opt-out.
+    /// </summary>
+    private static void MergePermissionModeMappings(AgentDefinition def, AgentDefinition builtIn)
+    {
+        if (def.Acp is null || builtIn.Acp?.PermissionModes is not { Count: > 0 } builtInModes)
+        {
+            return;
+        }
+        if (def.Acp.PermissionModes is null)
+        {
+            def.Acp.PermissionModes = new Dictionary<string, string>(builtInModes, StringComparer.Ordinal);
+            return;
+        }
+        if (def.Acp.PermissionModes.Count == 0)
+        {
+            return;
+        }
+        foreach (var (key, value) in builtInModes)
+        {
+            def.Acp.PermissionModes.TryAdd(key, value);
+        }
     }
 
     private static int OrderOf(string id)

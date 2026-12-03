@@ -184,8 +184,9 @@ public class ProjectRailOverflowAndMarketplaceTests
 
             var railView = view.FindDescendantOfType<ProjectRailView>();
             Assert.NotNull(railView);
-            Assert.NotNull(view.FindDescendantOfType<PluginMarketplaceSidebarView>());
-            Assert.NotNull(view.FindDescendantOfType<PluginMarketplaceWorkspaceView>());
+            // The marketplace is built the first time it opens (further down), not with the shell.
+            Assert.Null(view.FindDescendantOfType<PluginMarketplaceSidebarView>());
+            Assert.Null(view.FindDescendantOfType<PluginMarketplaceWorkspaceView>());
 
             // Expanded overflow capsule must expand upward and never overlap the Settings button below it.
             var dock = railView.FindControl<Border>("OverflowDockHost");
@@ -203,6 +204,8 @@ public class ProjectRailOverflowAndMarketplaceTests
             shell.Rail.TogglePluginMarketplaceCommand.Execute(null);
             window.UpdateLayout();
             Assert.True(shell.IsPluginMarketplaceMode);
+            Assert.NotNull(view.FindDescendantOfType<PluginMarketplaceSidebarView>());
+            Assert.NotNull(view.FindDescendantOfType<PluginMarketplaceWorkspaceView>());
 
             shell.Rail.TogglePluginMarketplacePinCommand.Execute(null);
             window.UpdateLayout();

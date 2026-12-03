@@ -316,15 +316,37 @@ Native Skottie renders vectors without loading external images or fonts. Image-b
 
 ## 6. Core Platform APIs
 
-- **`projects`**: `projects.current`, `projects.onDidChangeCurrent(cb)`, `projects.onDidChangeProjects(cb)`, `await projects.all()`, `await projects.items(projectId?)`, `await projects.select(projectId)`, `await projects.setHidden(projectId, hidden)`, `await projects.activateItem(itemId)` (list/mutations require `projects`).
+- **`projects`**: `projects.current`, `projects.onDidChangeCurrent(cb)`, `projects.onDidChangeProjects(cb)`, `await projects.all()`, `await projects.groups()`, `await projects.items(projectId?)`, `await projects.select(projectId)`, `await projects.setHidden(projectId, hidden)`, `await projects.activateItem(itemId)` (list/mutations require `projects`).
 - **`workspace`**: `workspace.activeItem`, `workspace.items(projectId?)`, `openFile`, `openView`, `activate`, `close`.
 - **`fs`**: `fs.data`, `fs.tmp`, `fs.project`, `fs.external`, `fs.agentData`, `fs.picked` (`readText`, `writeText`, `readDir`, `stat`, `exists`, `delete`).
 - **`net.fetch(url, init)`**, **`process.run(program, args, options)`**, **`git`**, **`secrets`**, **`config`**, **`devices`**, **`system`**, **`terminals`**, **`clipboard`**, **`notifications`**, **`shell.open`**, **`l10n`**, **`scheduler`**, **`permissions`**.
-- **`env`**: `env.appVersion` (Octopus desktop version), `env.apiVersion` (`0`), `env.engineVersion` (independent Plugin Engine semver, currently `"2.0.0"`), `env.platform`, `env.language`, `env.isDev`, `env.onDidChangeLanguage(cb)`.
+- **`env`**: `env.appVersion` (Octopus desktop version), `env.apiVersion` (`0`), `env.engineVersion` (independent Plugin Engine semver, currently `"2.1.0"`), `env.platform`, `env.language`, `env.isDev`, `env.onDidChangeLanguage(cb)`.
+
+### Project groups and appearance (2.1.0+)
+
+`await projects.groups()` requires the existing `"projects": "read"` permission and resolves to a `ProjectGroup[]`:
+
+```ts
+type ProjectGroup = {
+  id: string;
+  name: string;
+  color: string | null;
+  mergeWorkspaces: boolean;
+  projectIds: string[];
+};
+```
+
+Groups and their members follow the order in the desktop project store. Empty groups are included. Join `projectIds` to `projects.all()` by `id`; ungrouped projects do not appear in any group. This includes SSH and remote projects tracked by the desktop using their IDs and group assignments on that desktop. It does not fetch groups from another host.
+
+`projects.onDidChangeProjects(cb)` also fires for group creation, edits, deletion, membership and order changes. Its callback still receives the project array; read `projects.groups()` again for the latest groups. Opening or closing a native rail group does not change this metadata.
+
+`projects.all()` and the event array include the existing `color` (`string | null`) and an optional `icon` (`string`) for a configured built-in icon. `lucide:` references work with `ui.icon`; `pixel:` references identify the native pixel icons. Thumbnail files, paths and bytes are not exposed. `projects.current` and its change event keep their existing fields.
+
+Declare `"engine": ">=2.1.0"` if the plugin requires group or icon metadata.
 
 ### Plugin Engine Version Gating (`engines.engine`)
 
-Octopus versions its plugin runtime independently from the desktop app release via `PluginApi.CurrentEngineVersion` (currently `2.0.0`):
+Octopus versions its plugin runtime independently from the desktop app release via `PluginApi.CurrentEngineVersion` (currently `2.1.0`):
 
 ```json
 "engines": {
@@ -335,6 +357,6 @@ Octopus versions its plugin runtime independently from the desktop app release v
 ```
 
 - `engines.api` (required, currently `0`): coarse manifest/protocol major.
-- `engines.engine` (recommended): semver range (`>=2.0.0`, `>=2.0.0 <3.0.0`, `^2.0.0`, etc.) checked against the host's dedicated Plugin Engine version (`1.0.0` = initial Jaunt runtime; `2.0.0` = MCP tools/servers, agent hooks, session control/telemetry, workbench layouts/status bar, bundled skills, terminal selection/independent themes).
+- `engines.engine` (recommended): semver range (`>=2.0.0`, `>=2.0.0 <3.0.0`, `^2.0.0`, etc.) checked against the host's dedicated Plugin Engine version (`1.0.0` = initial Jaunt runtime; `2.0.0` = MCP tools/servers, agent hooks, session control/telemetry, workbench layouts/status bar, bundled skills, terminal selection/independent themes; `2.1.0` = project groups and project icon metadata).
 - `engines.octopus` (optional): semver range checked against the desktop app version when a plugin depends on a specific app build.
 - Malformed `engines.engine` ranges are manifest errors. Packages whose `engines.engine` range does not include the host's engine version are rejected at **install time** (`.octoplugin` / marketplace / deep link) before files are copied, and marked `Incompatible` if present on disk or in dev directories.

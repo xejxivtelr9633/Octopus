@@ -951,6 +951,37 @@ public sealed class AgentUsagePluginTests
         Assert.True(JsonNode.DeepEquals(restored, await ScanProjectHistoryAsync(manager)));
     }
 
+    [Theory]
+    [InlineData("corrupt")]
+    [InlineData("missing")]
+    public async Task History_Store_RecoversFromItsSegmentsWhenTheManifestIsLostOrBroken(string damage)
+    {
+        await using var harness = new Harness();
+        var (manager, _, log) = await StartProjectHistoryAsync(harness);
+        var now = DateTimeOffset.Now;
+        File.WriteAllLines(log, [
+            ClaudeLine(now, "/projects/core-mobile", "fixture-model", 100_000, "r1"),
+            ClaudeLine(now.AddDays(-1), "/projects/core-mobile", "fixture-model", 200_000, "r2"),
+        ]);
+        var first = await ScanProjectHistoryAsync(manager);
+        var usageDir = Path.Combine(harness.Paths.FilesDirectoryOf(Id), "usage");
+        var manifestPath = Path.Combine(usageDir, "manifest.json");
+        Assert.Equal(2, Directory.GetFiles(usageDir, "????-??-??.*.json").Length);
+
+        if (damage == "corrupt") File.WriteAllText(manifestPath, "{\"segs\":[[\"20");
+        else File.Delete(manifestPath);
+        // No transcript left to read again: only the segments can bring the history back.
+        File.Delete(log);
+        await manager.ReloadAsync(Id);
+        var recovered = await ScanProjectHistoryAsync(manager);
+        Assert.Equal(BillColumns(first), BillColumns(recovered));
+        Assert.True(JsonNode.DeepEquals(first["projects"], recovered["projects"]));
+        // The manifest is written again, and the next start reads it as usual.
+        Assert.NotNull(JsonNode.Parse(File.ReadAllText(manifestPath))!["segs"]);
+        await manager.ReloadAsync(Id);
+        Assert.Equal(BillColumns(first), BillColumns(await ScanProjectHistoryAsync(manager)));
+    }
+
     // Only the fixture's columns from agent through cost; the later CSV disclaimer is a quoted field containing a comma.
     private static string[] BillColumns(JsonNode result) => result["csv"]!.GetValue<string>().Split("\r\n", StringSplitOptions.RemoveEmptyEntries)
         .Skip(1).Select(line => string.Join(',', line.Split(',')[1..9])).ToArray();

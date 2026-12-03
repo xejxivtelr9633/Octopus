@@ -26,6 +26,64 @@ public class RemoteBotTimelineTests
         Assert.Equal(2, timeline.Entries.Count);
     }
 
+    [AvaloniaFact]
+    public void V2_bot_replays_interleaved_blocks_and_applies_a_streaming_delta_once()
+    {
+        var snapshot = new AcpEntryMessage
+        {
+            Id = "reply",
+            Text = "answer",
+            IsStreaming = true,
+            Tools = [new() { Id = "tool", Title = "Inspect" }],
+            Blocks =
+            [
+                new() { Id = "intro", Text = "checking" },
+                new() { Id = "action", Kind = AcpBlockKinds.Tool, ToolId = "tool" },
+                new() { Id = "answer", Text = "answer", IsStreaming = true },
+            ],
+        };
+        var timeline = new RemoteBotTimeline();
+        timeline.ApplySnapshot(new AcpSnapshotMessage { Sequence = 4, Entries = [snapshot] });
+        using var presentation = new RemoteBotTurnPresentation(_ => { }, _ => { });
+        presentation.Update(timeline.Entries.Single());
+        var turn = Assert.IsType<AssistantTurnItem>(presentation.Item);
+        var opening = Assert.IsType<MarkdownSegment>(turn.Segments[0]);
+        var delta = new AcpUpdateMessage
+        {
+            Sequence = 5,
+            BlockDeltas =
+            [
+                new() { EntryId = "reply", BlockId = "reason", AfterBlockId = "action", Kind = AcpBlockKinds.Thought, AppendText = "working" },
+                new() { EntryId = "reply", BlockId = "answer", AppendText = " ready", IsStreaming = false },
+            ],
+        };
+        Assert.True(timeline.Apply(delta));
+        Assert.True(timeline.Apply(delta));
+        var updated = Assert.Single(timeline.Entries);
+        Assert.Equal("answer ready", updated.Text);
+        Assert.Equal("answer", snapshot.Blocks![2].Text);
+        Assert.Equal(3, snapshot.Blocks.Count);
+        presentation.Update(updated);
+        Assert.Same(turn, presentation.Item);
+        Assert.Same(opening, turn.Segments[0]);
+        Assert.IsType<WorkClusterSegment>(turn.Segments[1]);
+        Assert.Equal([WorkStepKind.Tool, WorkStepKind.Thought], turn.WorkSteps.Select(s => s.StepKind));
+        Assert.Equal("answer ready", Assert.IsType<MarkdownSegment>(turn.Segments[2]).Block.Text);
+    }
+
+    [Fact]
+    public void A_delta_without_its_base_entry_requests_a_new_snapshot()
+    {
+        var timeline = new RemoteBotTimeline();
+        timeline.ApplySnapshot(new AcpSnapshotMessage { Sequence = 1 });
+        Assert.False(timeline.Apply(new AcpUpdateMessage
+        {
+            Sequence = 2,
+            BlockDeltas = [new() { EntryId = "missing", BlockId = "answer", AppendText = "suffix" }],
+        }));
+        Assert.False(timeline.HasSnapshot);
+    }
+
     [Fact]
     public void A_gap_requires_a_fresh_snapshot_and_does_not_apply_partial_data()
     {

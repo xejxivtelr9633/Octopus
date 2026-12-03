@@ -19,7 +19,7 @@ namespace Octopus.App.Explorer.Git;
 public partial class GitTabView : UserControl
 {
     private const double ScrollLoadThresholdPx = 120;
-    private const double DefaultBranchGraphMaxHeight = 340;
+    private const double DefaultBranchGraphMaxHeight = 420;
 
     private GitPanelViewModel? _model;
     private ScrollViewer? _scrollViewer;
@@ -175,6 +175,7 @@ public partial class GitTabView : UserControl
         {
             _branchGraph = new BranchGraph
             {
+                Classes = { "git-branch-graph" },
                 AutoPlay = false,
                 StartsFinished = true,
                 AreControlsVisible = false,

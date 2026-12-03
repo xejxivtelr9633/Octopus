@@ -117,9 +117,11 @@ public sealed partial class BotChatItemViewModel : ObservableObject
 public sealed partial class BotConnectorRowViewModel : ObservableObject
 {
     private readonly Func<RemoteBotConnector, bool, Task>? _toggle;
+    private readonly Action<RemoteBotConnector>? _edit;
 
-    public BotConnectorRowViewModel(RemoteBotConnector connector, Func<RemoteBotConnector, bool, Task> toggle)
+    public BotConnectorRowViewModel(RemoteBotConnector connector, Func<RemoteBotConnector, bool, Task> toggle, Action<RemoteBotConnector>? edit = null)
     {
+        _edit = edit;
         Connector = connector;
         Name = connector.DisplayName;
         Url = string.IsNullOrWhiteSpace(connector.Url) ? connector.AppId : connector.Url!;
@@ -138,6 +140,12 @@ public sealed partial class BotConnectorRowViewModel : ObservableObject
     public IBrush BadgeBrush { get; }
 
     [ObservableProperty] public partial bool IsEnabled { get; set; }
+
+    /// <summary>Tapping the row re-opens the token sheet for it; false for connectors the phone can't set up (OAuth, custom URLs).</summary>
+    public bool CanEdit => _edit is not null;
+
+    [RelayCommand]
+    private void Edit() => _edit?.Invoke(Connector);
 
     partial void OnIsEnabledChanged(bool value)
     {
@@ -264,6 +272,96 @@ public sealed partial class BotDetailViewModel : ObservableObject, IDisposable
 
     [ObservableProperty] public partial bool IsRenameOpen { get; set; }
     [ObservableProperty] public partial string RenameTitle { get; set; } = "";
+
+    // Add connector: only catalog apps that need no browser sign-in (token / API key / none) can be set up from the phone.
+    private static readonly Octopus.Core.Bots.ConnectorAppDefinition[] PhoneConnectorApps =
+        [.. Octopus.Core.Bots.BotCatalog.ConnectorApps.Where(a =>
+            !string.IsNullOrWhiteSpace(a.McpUrl) && !string.Equals(a.AuthMode, "oauth", StringComparison.OrdinalIgnoreCase))];
+
+    [ObservableProperty] public partial bool IsAddConnectorOpen { get; set; }
+    [ObservableProperty] public partial int SelectedConnectorAppIndex { get; set; }
+    [ObservableProperty] public partial string ConnectorToken { get; set; } = "";
+    [ObservableProperty] public partial string ConnectorVariable { get; set; } = "";
+
+    public IReadOnlyList<string> ConnectorAppNames { get; } =
+        [.. PhoneConnectorApps.Select(a => a.DisplayName(IsChineseUi))];
+
+    private static bool IsChineseUi => System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh";
+
+    private Octopus.Core.Bots.ConnectorAppDefinition? SelectedConnectorApp =>
+        SelectedConnectorAppIndex >= 0 && SelectedConnectorAppIndex < PhoneConnectorApps.Length
+            ? PhoneConnectorApps[SelectedConnectorAppIndex]
+            : null;
+
+    public bool ShowConnectorVariable => SelectedConnectorApp?.UrlVariable is not null;
+    public string ConnectorVariableLabel => SelectedConnectorApp?.UrlVariable is { } v ? (IsChineseUi ? v.LabelZh : v.LabelEn) : "";
+    public string ConnectorVariablePlaceholder => SelectedConnectorApp?.UrlVariable?.Placeholder ?? "";
+    public bool ShowConnectorToken => SelectedConnectorApp is { } a && !string.Equals(a.AuthMode, "none", StringComparison.OrdinalIgnoreCase);
+    public string ConnectorDescription => SelectedConnectorApp is { } a ? (IsChineseUi ? a.DescriptionZh : a.DescriptionEn) : "";
+    public bool CanSaveConnector => SelectedConnectorApp is { } a
+        && (!ShowConnectorToken || !string.IsNullOrWhiteSpace(ConnectorToken))
+        && (a.UrlVariable is null || !string.IsNullOrWhiteSpace(ConnectorVariable) || !string.IsNullOrWhiteSpace(a.UrlVariable.DefaultValue));
+
+    partial void OnSelectedConnectorAppIndexChanged(int value)
+    {
+        ConnectorVariable = SelectedConnectorApp?.UrlVariable?.DefaultValue ?? "";
+        OnPropertyChanged(nameof(ShowConnectorVariable));
+        OnPropertyChanged(nameof(ConnectorVariableLabel));
+        OnPropertyChanged(nameof(ConnectorVariablePlaceholder));
+        OnPropertyChanged(nameof(ShowConnectorToken));
+        OnPropertyChanged(nameof(ConnectorDescription));
+        OnPropertyChanged(nameof(CanSaveConnector));
+        SaveConnectorCommand.NotifyCanExecuteChanged();
+    }
+
+    partial void OnConnectorTokenChanged(string value)
+    {
+        OnPropertyChanged(nameof(CanSaveConnector));
+        SaveConnectorCommand.NotifyCanExecuteChanged();
+    }
+
+    partial void OnConnectorVariableChanged(string value)
+    {
+        OnPropertyChanged(nameof(CanSaveConnector));
+        SaveConnectorCommand.NotifyCanExecuteChanged();
+    }
+
+    partial void OnIsAddConnectorOpenChanged(bool value)
+    {
+        // The token is a secret: never keep it on the phone after the sheet closes.
+        if (!value) ConnectorToken = "";
+    }
+
+    [RelayCommand]
+    private void OpenAddConnector()
+    {
+        ConnectorToken = "";
+        SelectedConnectorAppIndex = -1;
+        SelectedConnectorAppIndex = PhoneConnectorApps.Length > 0 ? 0 : -1;
+        IsAddConnectorOpen = true;
+    }
+
+    private void OpenEditConnector(RemoteBotConnector connector)
+    {
+        var index = Array.FindIndex(PhoneConnectorApps, a => string.Equals(a.Id, connector.AppId, StringComparison.OrdinalIgnoreCase));
+        if (index < 0) return;
+        ConnectorToken = "";
+        SelectedConnectorAppIndex = -1;
+        SelectedConnectorAppIndex = index;
+        IsAddConnectorOpen = true;
+    }
+
+    [RelayCommand(CanExecute = nameof(CanSaveConnector))]
+    private async Task SaveConnectorAsync()
+    {
+        var app = SelectedConnectorApp;
+        if (app is null) return;
+        var token = ConnectorToken.Trim();
+        var variable = ConnectorVariable.Trim();
+        IsAddConnectorOpen = false;
+        await RunAsync(() => _workspace.ConfigureBotConnectorAsync(
+            _bot, app.Id, variable.Length == 0 ? null : variable, token.Length == 0 ? null : token));
+    }
 
     [ObservableProperty] public partial bool IsDeleteConfirmOpen { get; set; }
     public string DeleteConfirmTitle => MobileLangResources.Format(MobileLangResourceKind.BotsSettingsDeleteConfirm, BotName, HostName);
@@ -690,7 +788,8 @@ public sealed partial class BotDetailViewModel : ObservableObject, IDisposable
         Connectors.Clear();
         foreach (var conn in _bot.Connectors)
         {
-            Connectors.Add(new BotConnectorRowViewModel(conn, ToggleConnectorAsync));
+            Connectors.Add(new BotConnectorRowViewModel(conn, ToggleConnectorAsync,
+                Array.FindIndex(PhoneConnectorApps, a => string.Equals(a.Id, conn.AppId, StringComparison.OrdinalIgnoreCase)) >= 0 ? OpenEditConnector : null));
         }
         HasConnectors = Connectors.Count > 0;
     }
@@ -768,6 +867,9 @@ internal static class BotUiHelpers
         "cloudflare" => "#F38020",
         "supabase" => "#3ECF8E",
         "gitlab" => "#FC6D26",
+        "luckin" => "#0022AB",
+        "feishu" => "#3370FF",
+        "amap" => "#2E7CF6",
         _ => "#5B5BD6",
     };
 

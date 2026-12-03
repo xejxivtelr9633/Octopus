@@ -37,6 +37,12 @@ public sealed class DelegateTaskTool : ICollabTool
             },
             ["model"] = new JsonObject { ["type"] = "string", ["description"] = "Optional model id override for the target agent." },
             ["effort"] = new JsonObject { ["type"] = "string", ["description"] = "Optional reasoning effort override." },
+            ["device"] = new JsonObject
+            {
+                ["type"] = "string",
+                ["description"] = "Optional device_id from list_peers.devices: runs the agent on that other computer, in a new git worktree "
+                    + "of your project there made from your current HEAD (always worktree isolation; nothing is merged back automatically).",
+            },
             ["project_id"] = new JsonObject { ["type"] = "string", ["description"] = "Optional remote project id from list_peers.remote_projects: starts the agent on that other computer (isolation 'shared' only)." },
             ["account"] = new JsonObject
             {
@@ -60,6 +66,11 @@ public sealed class DelegateTaskTool : ICollabTool
             {
                 ["type"] = "string",
                 ["description"] = "Optional: join an open batch you own (from batch_open). Its wake policy then decides when you hear about reports.",
+            },
+            ["stage"] = new JsonObject
+            {
+                ["type"] = "string",
+                ["description"] = "Optional stage label stored on batch membership (for example 'build' or 'review'); milestone batches can match it.",
             },
         },
     };
@@ -85,6 +96,10 @@ public sealed class DelegateTaskTool : ICollabTool
         {
             return Task.FromResult(CollabToolResult.Error(accountError!));
         }
+        if (!BatchToolArgs.TryOptionalString(args, "stage", out var stage, out var stageError))
+        {
+            return Task.FromResult(CollabToolResult.Error(stageError!));
+        }
         return ops.DelegateTaskAsync(callerItemId, new CollabDelegateRequest(args.Str("target") ?? "", args.Str("goal") ?? "")
         {
             Title = args.Str("title"),
@@ -95,9 +110,11 @@ public sealed class DelegateTaskTool : ICollabTool
             Effort = args.Str("effort"),
             ContextFiles = args.StringList("context_files"),
             ProjectId = args.Str("project_id"),
+            Device = args.Str("device"),
             RemoteGuarantees = guarantees,
             Account = account,
             BatchId = batchId,
+            Stage = stage,
         }, ct);
     }
 }

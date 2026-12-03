@@ -111,6 +111,60 @@ public static class ImageDecoders
     }
 
     /// <summary>
+    /// A thumbnail of an encoded picture no bigger than <paramref name="maxSide"/> on its longest side, decoded straight to
+    /// that size (never at full size first) and never enlarged. Null when the bytes are not a picture the decoder can read.
+    /// </summary>
+    public static Bitmap? DecodeThumbnail(byte[] bytes, int maxSide)
+    {
+        if (bytes.Length == 0) return null;
+        try
+        {
+            using var stream = new MemoryStream(bytes, writable: false);
+            if (ImageProbe.TryRead(bytes) is { Width: > 0, Height: > 0 } info && info.Format != ImageFormat.Svg)
+            {
+                var target = Fit(info.Width, info.Height, maxSide);
+                if (target.Width == info.Width && target.Height == info.Height) return new Bitmap(stream);
+                return info.Width >= info.Height
+                    ? Bitmap.DecodeToWidth(stream, target.Width, BitmapInterpolationMode.HighQuality)
+                    : Bitmap.DecodeToHeight(stream, target.Height, BitmapInterpolationMode.HighQuality);
+            }
+
+            // A header the probe doesn't know: decode it as it is and shrink afterwards.
+            var full = new Bitmap(stream);
+            var fit = Fit(full.PixelSize.Width, full.PixelSize.Height, maxSide);
+            if (fit == full.PixelSize) return full;
+            using (full)
+            {
+                return full.CreateScaledBitmap(fit, BitmapInterpolationMode.HighQuality);
+            }
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The full picture behind a thumbnail, for a viewer: as it is, or shrunk to <see cref="MaxStillSide"/> when bigger.
+    /// Null when the bytes are not a picture the decoder can read.
+    /// </summary>
+    public static Bitmap? DecodeOriginal(byte[] bytes)
+    {
+        if (bytes.Length == 0) return null;
+        try
+        {
+            using var stream = new MemoryStream(bytes, writable: false);
+            return ImageProbe.TryRead(bytes) is { Width: > 0, Height: > 0 } info && info.Format != ImageFormat.Svg
+                ? DecodeStill(stream, info)
+                : DecodeThumbnail(bytes, MaxStillSide);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
     /// Every frame of an animated GIF or WebP, each one composed over the frames it builds on; null for a still picture,
     /// one whose frames would not fit in <see cref="MaxAnimationBytes"/>, or one the decoder cannot read.
     /// </summary>

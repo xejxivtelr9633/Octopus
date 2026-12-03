@@ -324,7 +324,8 @@ public sealed partial class CodexSidebarViewModel : ObservableObject, IDisposabl
         PopoverProject = node;
         ActiveProjectMenuActions.Clear();
 
-        if (_layout.IsProjectMenuItemVisible(WorkbenchLayoutService.ProjectMenuEdit))
+        var isRemoteHost = ProjectLocation.IsOnRemoteHost(node.Project);
+        if (!isRemoteHost && _layout.IsProjectMenuItemVisible(WorkbenchLayoutService.ProjectMenuEdit))
         {
             ActiveProjectMenuActions.Add(new CodexProjectActionViewModel
             {
@@ -333,6 +334,16 @@ public sealed partial class CodexSidebarViewModel : ObservableObject, IDisposabl
                 Icon = LucideIconKind.Settings,
                 Command = new AsyncRelayCommand(() => RenameProjectAsync(node.Project)),
             });
+            if (ProjectLocation.IsOnThisComputer(node.Project))
+            {
+                ActiveProjectMenuActions.Add(new CodexProjectActionViewModel
+                {
+                    Id = WorkbenchLayoutService.ProjectMenuEdit,
+                    Title = AppLangResources.Get(AppLangResourceKind.RelocateProject),
+                    Icon = LucideIconKind.FolderSync,
+                    Command = new AsyncRelayCommand(() => RelocateProjectAsync(node.Project)),
+                });
+            }
         }
 
         if (_layout.IsProjectMenuItemVisible(WorkbenchLayoutService.ProjectMenuOpenFolder))
@@ -391,7 +402,7 @@ public sealed partial class CodexSidebarViewModel : ObservableObject, IDisposabl
             }
         }
 
-        if (_layout.IsProjectMenuItemVisible(WorkbenchLayoutService.ProjectMenuRemove))
+        if (!isRemoteHost && _layout.IsProjectMenuItemVisible(WorkbenchLayoutService.ProjectMenuRemove))
         {
             ActiveProjectMenuActions.Add(new CodexProjectActionViewModel
             {
@@ -408,6 +419,10 @@ public sealed partial class CodexSidebarViewModel : ObservableObject, IDisposabl
     private async Task RenameProjectAsync(Project project)
     {
         CloseProjectPopoverRequested?.Invoke(this, EventArgs.Empty);
+        if (ProjectLocation.IsOnRemoteHost(project))
+        {
+            return;
+        }
         var next = await _dialogs.AskNameAsync(
             AppLangResources.Get(AppLangResourceKind.RenameProject),
             PluginText.Get("项目名称", "Project Name"),
@@ -419,9 +434,19 @@ public sealed partial class CodexSidebarViewModel : ObservableObject, IDisposabl
         }
     }
 
+    private Task RelocateProjectAsync(Project project)
+    {
+        CloseProjectPopoverRequested?.Invoke(this, EventArgs.Empty);
+        return _opener.PickAndRelocateProjectAsync(project.Id);
+    }
+
     private async Task RemoveProjectAsync(Project project)
     {
         CloseProjectPopoverRequested?.Invoke(this, EventArgs.Empty);
+        if (ProjectLocation.IsOnRemoteHost(project))
+        {
+            return;
+        }
         var confirmed = await _dialogs.ConfirmAsync(
             AppLangResources.Format(AppLangResourceKind.RemoveProjectTitle, project.Name),
             AppLangResources.Get(AppLangResourceKind.RemoveProjectBody),

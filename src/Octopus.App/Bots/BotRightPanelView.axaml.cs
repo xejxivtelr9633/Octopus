@@ -37,6 +37,19 @@ public partial class BotRightPanelView : UserControl
         ArcLanguage.Changed += (_, _) => BuildTabs();
     }
 
+    /// <summary>Enter commits the pending LostFocus binding immediately by moving focus onward (standard form behavior).</summary>
+    private void OnSettingsInputKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter || sender is not InputElement element)
+        {
+            return;
+        }
+        if (TopLevel.GetTopLevel(element)?.FocusManager?.TryMoveFocus(NavigationDirection.Next) == true)
+        {
+            e.Handled = true;
+        }
+    }
+
     public double TrailingInset
     {
         get => GetValue(TrailingInsetProperty);

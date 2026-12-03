@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using Avalonia.Media.Imaging;
 using Octopus.Platform;
 using SkiaSharp;
@@ -17,8 +19,17 @@ public interface IProjectIconStore
     /// <summary>The thumbnail as a bitmap (cached); null when the file is missing or unreadable.</summary>
     Bitmap? Load(string? fileName);
 
-    /// <summary>Reads the raw PNG bytes of a stored thumbnail (for syncing to paired mobile devices); null when missing or unreadable.</summary>
+    /// <summary>Reads the raw PNG bytes of a stored thumbnail (for syncing to paired devices); null when missing or unreadable.</summary>
     byte[]? ReadBytes(string? fileName) => null;
+
+    /// <summary>Returns true when a stored thumbnail file exists and is non-empty on disk.</summary>
+    bool Exists(string? fileName) => false;
+
+    /// <summary>Validates and atomically stores raw thumbnail image bytes under <paramref name="fileName"/>.</summary>
+    bool SaveBytes(string fileName, byte[] bytes) => false;
+
+    /// <summary>Deletes cached remote thumbnails matching <paramref name="fileNamePrefix"/> that are not in <paramref name="keepFileNames"/>.</summary>
+    void PruneByPrefix(string fileNamePrefix, IReadOnlySet<string> keepFileNames) { }
 
     /// <summary>Deletes a thumbnail Octopus made. Names that are not plain file names are ignored.</summary>
     void Delete(string? fileName);
@@ -32,9 +43,36 @@ public sealed class ProjectIconStore(IAppPaths paths) : IProjectIconStore
     /// <summary>Larger source files are not decoded.</summary>
     public const long MaxSourceBytes = 50L * 1024 * 1024;
 
+    /// <summary>Maximum byte size of a stored or remotely synced thumbnail file (matches <c>RemoteMethods.ProjectIconMaxBytes</c>).</summary>
+    public const int MaxStoredBytes = 512 * 1024;
+
+    /// <summary>Maximum width or height (in pixels) accepted for a remotely synced or stored thumbnail before full pixel decode.</summary>
+    public const int MaxRemoteImageDimension = 1024;
+
+    /// <summary>Maximum pixel count (width × height) accepted for a remotely synced or stored thumbnail before full decode (~4 MiB RGBA).</summary>
+    public const long MaxRemoteImagePixels = 1024L * 1024L;
+
+    /// <summary>Maximum decoded pixel count allowed when importing a local source image (~64M pixels).</summary>
+    public const long MaxSourceDecodedPixels = 64L * 1024L * 1024L;
+
+    private readonly Lock _gate = new();
     private readonly Dictionary<string, Bitmap?> _cache = new(StringComparer.Ordinal);
 
     public string Directory => Path.Combine(paths.DataDirectory, "project-icons");
+
+    /// <summary>Deterministic, collision-free plain file name for caching a remote host's project thumbnail locally.</summary>
+    public static string RemoteFileName(string hostId, string remoteImageKey)
+    {
+        var hostHash = HashPrefix(hostId, 12);
+        var imageHash = HashPrefix(remoteImageKey, 16);
+        return $"remote-{hostHash}-{imageHash}.png";
+    }
+
+    /// <summary>File name prefix shared by all locally cached thumbnails belonging to <paramref name="hostId"/>.</summary>
+    public static string RemoteHostPrefix(string hostId) => $"remote-{HashPrefix(hostId, 12)}-";
+
+    private static string HashPrefix(string value, int hexChars) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)))[..hexChars];
 
     public Task<string?> ImportAsync(string projectId, string sourcePath) => Task.Run(() =>
     {
@@ -73,15 +111,18 @@ public sealed class ProjectIconStore(IAppPaths paths) : IProjectIconStore
         {
             return null;
         }
-        if (_cache.TryGetValue(fileName!, out var cached))
+        lock (_gate)
         {
-            return cached;
+            if (_cache.TryGetValue(fileName!, out var cached))
+            {
+                return cached;
+            }
         }
         Bitmap? bitmap = null;
         try
         {
             var path = Path.Combine(Directory, fileName!);
-            if (File.Exists(path))
+            if (File.Exists(path) && HasSafeStoredDimensions(path))
             {
                 using var stream = File.OpenRead(path);
                 // The file is already small; decoding to the thumbnail size also bounds an edited or foreign file.
@@ -92,8 +133,16 @@ public sealed class ProjectIconStore(IAppPaths paths) : IProjectIconStore
         {
             bitmap = null;
         }
-        _cache[fileName!] = bitmap;
-        return bitmap;
+        lock (_gate)
+        {
+            if (_cache.TryGetValue(fileName!, out var existing))
+            {
+                if (!ReferenceEquals(existing, bitmap)) bitmap?.Dispose();
+                return existing;
+            }
+            _cache[fileName!] = bitmap;
+            return bitmap;
+        }
     }
 
     public byte[]? ReadBytes(string? fileName)
@@ -106,7 +155,7 @@ public sealed class ProjectIconStore(IAppPaths paths) : IProjectIconStore
         {
             var path = Path.Combine(Directory, fileName!);
             var info = new FileInfo(path);
-            if (!info.Exists || info.Length == 0 || info.Length > 512 * 1024)
+            if (!info.Exists || info.Length == 0 || info.Length > MaxStoredBytes)
             {
                 return null;
             }
@@ -118,15 +167,130 @@ public sealed class ProjectIconStore(IAppPaths paths) : IProjectIconStore
         }
     }
 
+    public bool Exists(string? fileName)
+    {
+        if (!IsOwnName(fileName))
+        {
+            return false;
+        }
+        try
+        {
+            var path = Path.Combine(Directory, fileName!);
+            var info = new FileInfo(path);
+            // A file left by an older vulnerable build is not a valid cache hit: otherwise Load rejects it forever
+            // and sync never refetches a replacement.
+            return info.Exists && info.Length is > 0 and <= MaxStoredBytes && HasSafeStoredDimensions(path);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    public bool SaveBytes(string fileName, byte[] bytes)
+    {
+        if (!IsOwnName(fileName) || bytes is not { Length: > 0 and <= MaxStoredBytes })
+        {
+            return false;
+        }
+        string? tmp = null;
+        try
+        {
+            byte[] sanitizedPng;
+            using (var stream = new MemoryStream(bytes, writable: false))
+            using (var codec = SKCodec.Create(stream))
+            {
+                if (codec is null || !HasSafeRemoteDimensions(codec.Info))
+                {
+                    return false;
+                }
+                using var thumbnail = MakeThumbnail(
+                    codec,
+                    ThumbnailSize,
+                    maxSourceDimension: MaxRemoteImageDimension,
+                    maxDecodedPixels: MaxRemoteImagePixels,
+                    allowIncompleteInput: false);
+                if (thumbnail is null)
+                {
+                    return false;
+                }
+                using var encoded = thumbnail.Encode(SKEncodedImageFormat.Png, 100);
+                if (encoded is null || encoded.Size is <= 0 or > MaxStoredBytes)
+                {
+                    return false;
+                }
+                sanitizedPng = encoded.ToArray();
+            }
+            System.IO.Directory.CreateDirectory(Directory);
+            var path = Path.Combine(Directory, fileName);
+            tmp = $"{path}.{Guid.NewGuid():N}.tmp";
+            File.WriteAllBytes(tmp, sanitizedPng);
+            File.Move(tmp, path, overwrite: true);
+            tmp = null;
+            lock (_gate)
+            {
+                if (_cache.Remove(fileName, out var old))
+                {
+                    old?.Dispose();
+                }
+            }
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+        finally
+        {
+            if (tmp is not null)
+            {
+                try { File.Delete(tmp); } catch { }
+            }
+        }
+    }
+
+    public void PruneByPrefix(string fileNamePrefix, IReadOnlySet<string> keepFileNames)
+    {
+        if (string.IsNullOrWhiteSpace(fileNamePrefix)
+            || !fileNamePrefix.StartsWith("remote-", StringComparison.Ordinal)
+            || fileNamePrefix.Contains("..", StringComparison.Ordinal)
+            || fileNamePrefix.Contains('/', StringComparison.Ordinal)
+            || fileNamePrefix.Contains('\\', StringComparison.Ordinal))
+        {
+            return;
+        }
+        try
+        {
+            if (!System.IO.Directory.Exists(Directory))
+            {
+                return;
+            }
+            foreach (var file in System.IO.Directory.GetFiles(Directory, fileNamePrefix + "*"))
+            {
+                var name = Path.GetFileName(file);
+                if (IsOwnName(name) && !keepFileNames.Contains(name))
+                {
+                    Delete(name);
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
     public void Delete(string? fileName)
     {
         if (!IsOwnName(fileName))
         {
             return;
         }
-        if (_cache.Remove(fileName!, out var bitmap))
+        lock (_gate)
         {
-            bitmap?.Dispose();
+            if (_cache.Remove(fileName!, out var bitmap))
+            {
+                bitmap?.Dispose();
+            }
         }
         try
         {
@@ -144,7 +308,44 @@ public sealed class ProjectIconStore(IAppPaths paths) : IProjectIconStore
     public static SKImage? MakeThumbnail(string sourcePath, int size)
     {
         using var codec = SKCodec.Create(sourcePath);
-        if (codec is null || codec.Info.Width <= 0 || codec.Info.Height <= 0)
+        if (codec is null)
+        {
+            return null;
+        }
+        return MakeThumbnail(
+            codec,
+            size,
+            maxSourceDimension: null,
+            maxDecodedPixels: MaxSourceDecodedPixels,
+            allowIncompleteInput: true);
+    }
+
+    private static bool HasSafeRemoteDimensions(SKImageInfo info) =>
+        info.Width is > 0 and <= MaxRemoteImageDimension
+        && info.Height is > 0 and <= MaxRemoteImageDimension
+        && (long)info.Width * info.Height <= MaxRemoteImagePixels;
+
+    private static bool HasSafeStoredDimensions(string path)
+    {
+        using var codec = SKCodec.Create(path);
+        return codec is not null && HasSafeRemoteDimensions(codec.Info);
+    }
+
+    private static SKImage? MakeThumbnail(
+        SKCodec codec,
+        int size,
+        int? maxSourceDimension,
+        long maxDecodedPixels,
+        bool allowIncompleteInput)
+    {
+        if (size <= 0 || codec.Info.Width <= 0 || codec.Info.Height <= 0)
+        {
+            return null;
+        }
+        if (maxSourceDimension is { } maxDim
+            && (codec.Info.Width > maxDim
+                || codec.Info.Height > maxDim
+                || (long)codec.Info.Width * codec.Info.Height > maxDecodedPixels))
         {
             return null;
         }
@@ -157,10 +358,16 @@ public sealed class ProjectIconStore(IAppPaths paths) : IProjectIconStore
         {
             dimensions = codec.Info.Size;
         }
+        if (dimensions.Width <= 0
+            || dimensions.Height <= 0
+            || (long)dimensions.Width * dimensions.Height > maxDecodedPixels)
+        {
+            return null;
+        }
         var info = new SKImageInfo(dimensions.Width, dimensions.Height, SKColorType.Rgba8888, SKAlphaType.Premul);
         using var decoded = new SKBitmap(info);
         var result = codec.GetPixels(info, decoded.GetPixels());
-        if (result is not (SKCodecResult.Success or SKCodecResult.IncompleteInput))
+        if (result != SKCodecResult.Success && (!allowIncompleteInput || result != SKCodecResult.IncompleteInput))
         {
             return null;
         }

@@ -236,6 +236,13 @@ public sealed class AcpEntryMessage
     /// downgraded for v1 clients.
     /// </summary>
     public List<AcpBlockMessage>? Blocks { get; set; }
+    /// <summary>Returns a shallow copy with a different block list, preserving the remaining entry metadata.</summary>
+    public AcpEntryMessage WithBlocks(List<AcpBlockMessage>? blocks)
+    {
+        var copy = (AcpEntryMessage)MemberwiseClone();
+        copy.Blocks = blocks;
+        return copy;
+    }
     public AcpPermissionMessage? Permission { get; set; }
     public AcpQuestionMessage? Question { get; set; }
     /// <summary>Optional structured collaboration attribution preserved across display text or snapshot truncation; null for ordinary turns or older hosts.</summary>
@@ -307,6 +314,13 @@ public sealed class AcpImageMessage
     public string? Prompt { get; set; }
     public string? AltText { get; set; }
     public string? FilePath { get; set; }
+    /// <summary>
+    /// An http(s) URL of an image a tool returned (a product photo, a payment QR code). The phone can load it itself
+    /// and open it in the system browser, which a QR code needs because a phone cannot scan its own screen. Null on
+    /// older hosts and for images that only exist as host files or bytes.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Uri { get; set; }
     public string? ErrorMessage { get; set; }
 }
 

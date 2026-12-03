@@ -15,6 +15,10 @@ public sealed class BotDefinition
     public string? Model { get; set; }
     /// <summary>Device/host key where this bot runs (e.g. <c>local</c>, <c>remote:&lt;id&gt;</c>, <c>ssh:&lt;alias&gt;</c>). Independent of projects.</summary>
     public string HostDeviceKey { get; set; } = "local";
+    /// <summary>Optional working directory for this bot's agent sessions. Null uses the bot home directory, or a group's directory when the chat belongs to a group.</summary>
+    public string? WorkingDirectory { get; set; }
+    /// <summary>Optional category label rendered as a section header in the Bot panel. Lets bots with the same name live in different groups, e.g. one per project.</summary>
+    public string? Group { get; set; }
     /// <summary>Avatar background hex color.</summary>
     public string Color { get; set; } = "#5b5bd6";
     /// <summary>Optional Lucide icon name shown on the avatar; null shows the bot's initial.</summary>

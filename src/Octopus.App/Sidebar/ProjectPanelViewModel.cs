@@ -52,14 +52,19 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
     private readonly Dictionary<string, SubagentListViewModel> _subagentLists = [];
     private readonly Dictionary<string, bool> _childrenCollapsed = [];
     private readonly Dictionary<string, bool> _defaultCollapsed = [];
-    private readonly ConcurrentDictionary<string, (bool IsGit, string? Branch)> _gitProbeCache =
+    private readonly ConcurrentDictionary<string, (bool PathExists, bool IsGit, string? Branch)> _gitProbeCache =
         new(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _pendingRelocatePreviousPaths = new(StringComparer.Ordinal);
+    private Dictionary<string, WorkspacePathIssue> _workspacePathIssues = new(StringComparer.Ordinal);
     private bool _updatingName;
     private bool _moving;
     private bool _isActive = true;
     private bool _dirty;
+    private bool _collabRefreshQueued;
+    private bool _disposed;
     private int _gitCheckVersion;
     private string? _gitCheckedProjectId;
+    private string? _gitCheckedProjectPath;
 
     /// <summary>Debounce window before running background worktree sync after a project switch settles.</summary>
     internal TimeSpan WorkspaceSyncDelay { get; set; } = TimeSpan.FromMilliseconds(150);
@@ -142,10 +147,20 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
 
     private string _agentProfileSignature = "";
 
+    // One delegation raises a burst of these (the caller, the target, everyone in the threads they share), and each
+    // badge refresh walks every row: the burst becomes one walk, after input and rendering.
     private void OnCollabChanged(string? itemId) => UiContext.Run(() =>
     {
         if (!_isActive) { _dirty = true; return; }
-        RefreshCollabBadges();
+        if (_collabRefreshQueued) return;
+        _collabRefreshQueued = true;
+        UiContext.PostToUi(() =>
+        {
+            _collabRefreshQueued = false;
+            if (_disposed) return;
+            if (!_isActive) { _dirty = true; return; }
+            RefreshCollabBadges();
+        }, Avalonia.Threading.DispatcherPriority.Background);
     });
     private void OnDevicesChanged(object? sender, EventArgs e) => UiContext.Run(() =>
     {
@@ -196,6 +211,7 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
 
     public void Dispose()
     {
+        _disposed = true;
         ArcLanguage.Changed -= OnLanguageChanged;
         _sandboxes?.BindingChanged -= OnSandboxBindingChanged;
         _collab?.Changed -= OnCollabChanged;
@@ -214,10 +230,14 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
     }
 
     private readonly BatchObservableCollection<ItemRowViewModel> _items = [];
+    private readonly BatchObservableCollection<ItemRowViewModel> _flatItems = [];
     private readonly BatchObservableCollection<WorkspaceGroupViewModel> _workspaceGroups = [];
 
     /// <summary>The project's terminals and agents in one list, in the order the user arranged them.</summary>
     public ObservableCollection<ItemRowViewModel> Items => _items;
+
+    /// <summary>Flat list bound by the non-workspace ItemsControl; stays empty when <see cref="HasWorkspaces"/> is true so hidden containers aren't materialized twice.</summary>
+    public ObservableCollection<ItemRowViewModel> FlatItems => _flatItems;
 
     /// <summary>Workspace groups (default folder + git worktrees) shown when the project has branch workspaces.</summary>
     public ObservableCollection<WorkspaceGroupViewModel> WorkspaceGroups => _workspaceGroups;
@@ -227,7 +247,15 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
     /// <summary>Visual rail direction of the most recent project switch (<c>+1</c> down, <c>-1</c> up, <c>0</c> neutral).</summary>
     public int LastProjectSwitchDirection { get; private set; }
     [ObservableProperty] public partial string ProjectName { get; set; } = "";
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ProjectNameTooltip))]
+    public partial bool CanRenameProject { get; private set; }
+    public string ProjectNameTooltip => CanRenameProject
+        ? AppLangResources.Get(AppLangResourceKind.RenameProject)
+        : Plugins.PluginText.Get("由远程主机管理（请在主机端重命名）", "Managed on the remote host (rename on the host computer)");
     [ObservableProperty] public partial string ProjectPath { get; private set; } = "";
+    /// <summary>True when the current local project's root folder no longer exists on disk.</summary>
+    [ObservableProperty] public partial bool IsProjectPathMissing { get; private set; }
     [ObservableProperty] public partial bool HasProjectSandbox { get; private set; }
     [ObservableProperty] public partial string ProjectSandboxBadge { get; private set; } = "";
     public string ProjectSandboxTip => SandboxText.Get("点击修改项目沙盒配置", "Click to configure project sandbox");
@@ -324,7 +352,7 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
             return false;
         }
         var target = _projects.Projects.FirstOrDefault(p => p.Id == projectId);
-        if (target is null || string.Equals(target.Name, normalized, StringComparison.Ordinal))
+        if (target is null || ProjectLocation.IsOnRemoteHost(target) || string.Equals(target.Name, normalized, StringComparison.Ordinal))
         {
             return false;
         }
@@ -338,7 +366,14 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
             ? ""
             : string.Join(' ', value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
-    public void Receive(RenameProjectRequested message) => RenameRequested?.Invoke(this, EventArgs.Empty);
+    public void Receive(RenameProjectRequested message)
+    {
+        if (!CanRenameProject)
+        {
+            return;
+        }
+        RenameRequested?.Invoke(this, EventArgs.Empty);
+    }
 
     /// <summary>Closing the right-panel subagent view folds every expanded sidebar subagent list back to its pill.</summary>
     public void Receive(SubagentPanelClosed message)
@@ -351,6 +386,22 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
 
     private void OnProjectsChanged(object? sender, ProjectChangedEventArgs e)
     {
+        if (e.Kind == ProjectChangeKind.Projects && e.PreviousPath is not null)
+        {
+            _gitProbeCache.TryRemove(e.PreviousPath, out _);
+            if (e.Project?.Id is { Length: > 0 } relocatedId)
+            {
+                _pendingRelocatePreviousPaths[relocatedId] = e.PreviousPath;
+            }
+            if (e.Project?.Path is { Length: > 0 } nextPath)
+            {
+                _gitProbeCache.TryRemove(nextPath, out _);
+            }
+            if (e.Project?.Id == _gitCheckedProjectId)
+            {
+                _gitCheckedProjectPath = null;
+            }
+        }
         if (!_isActive)
         {
             if (e.Kind is not (ProjectChangeKind.Layout or ProjectChangeKind.GroupExpanded or ProjectChangeKind.Tunnels) && !_moving)
@@ -403,6 +454,12 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
     private Task NewProjectAsync() => _opener.PickAndAddProjectAsync();
 
     [RelayCommand]
+    private Task RelocateProjectAsync() =>
+        _projects.Current is { } project && ProjectLocation.IsOnThisComputer(project)
+            ? _opener.PickAndRelocateProjectAsync(project.Id)
+            : Task.CompletedTask;
+
+    [RelayCommand]
     private async Task NewBranchWorkspaceAsync()
     {
         if (_workspaces is not null && _projects.Current is { } project)
@@ -444,9 +501,14 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
     /// </summary>
     public void CommitMove(int oldIndex, int newIndex)
     {
-        if (oldIndex == newIndex || newIndex < 0 || newIndex >= Items.Count || Items.Count < 2)
+        if (oldIndex == newIndex || oldIndex < 0 || newIndex < 0 || oldIndex >= _items.Count || newIndex >= _items.Count || _items.Count < 2)
         {
             return;
+        }
+        // ReorderableList mutates its bound FlatItems collection in-place; mirror that move into Items before saving.
+        if (_flatItems.Count == _items.Count && !ReferenceEquals(_items[newIndex], _flatItems[newIndex]))
+        {
+            _items.Move(oldIndex, newIndex);
         }
         var down = newIndex > oldIndex;
         var anchor = Items[down ? newIndex - 1 : newIndex + 1];
@@ -469,15 +531,22 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
         if (!string.Equals(previousProjectId, project?.Id, StringComparison.Ordinal))
         {
             LastProjectSwitchDirection = ProjectSwitchMotion.ResolveDirection(_projects, previousProjectId, project?.Id);
+            _workspacePathIssues.Clear();
             if (project is not null && ProjectLocation.IsOnThisComputer(project)
                 && _gitProbeCache.TryGetValue(project.Path, out var cachedGit))
             {
+                IsProjectPathMissing = !cachedGit.PathExists;
                 IsGitProject = cachedGit.IsGit;
                 DefaultBranchName = cachedGit.Branch;
+            }
+            else
+            {
+                IsProjectPathMissing = false;
             }
         }
         HasProject = project is not null;
         ProjectId = project?.Id;
+        CanRenameProject = project is not null && !ProjectLocation.IsOnRemoteHost(project);
         _updatingName = true;
         ProjectName = project?.Name ?? "";
         _updatingName = false;
@@ -590,6 +659,12 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
                 }
             }
 
+            // Running delegates first; the rest keep the order they were started in.
+            foreach (var top in nextItems)
+            {
+                top.SortChildrenRunningFirst();
+            }
+
             if (_collab is not null)
             {
                 foreach (var top in nextItems)
@@ -607,6 +682,11 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
         {
             _items.ReplaceAll(nextItems);
         }
+        var nextFlatItems = HasWorkspaces ? [] : nextItems;
+        if (_flatItems.Count > 0 || nextFlatItems.Count > 0)
+        {
+            _flatItems.ReplaceAll(nextFlatItems);
+        }
         if (_workspaceGroups.Count > 0 || nextWorkspaceGroups.Count > 0)
         {
             _workspaceGroups.ReplaceAll(nextWorkspaceGroups);
@@ -621,9 +701,11 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
             _subagentLists.Remove(id);
         }
 
-        if (project?.Id != _gitCheckedProjectId)
+        if (project?.Id != _gitCheckedProjectId
+            || !string.Equals(project?.Path, _gitCheckedProjectPath, StringComparison.Ordinal))
         {
             _gitCheckedProjectId = project?.Id;
+            _gitCheckedProjectPath = project?.Path;
             _ = RefreshGitStateAsync(project);
         }
     }
@@ -653,7 +735,8 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
             viewSandboxLogs: _sandboxes is not null ? _ => ShowSandboxLogsAsync(project, null) : null,
             sandboxStateOverride: project.Sandbox?.SharedState,
             sandboxPortsOverride: project.Sandbox?.SharedPortMappings,
-            pushBranch: _git is not null ? _ => PushSandboxBranchAsync(project, null) : null));
+            pushBranch: _git is not null ? _ => PushSandboxBranchAsync(project, null) : null,
+            isPathMissing: IsProjectPathMissing));
 
         foreach (var ws in project.Workspaces)
         {
@@ -665,11 +748,13 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
             {
                 continue;
             }
+            var onDevice = ws.IsOnOtherDevice();
+            var sandboxes = onDevice ? null : _sandboxes;
             target.Add(new WorkspaceGroupViewModel(
                 workspace: ws,
                 displayName: ws.DisplayName,
                 fullPath: ws.Path,
-                shortPath: WorkspacePaths.FormatHomePath(ws.Path, home),
+                shortPath: onDevice ? $"{ws.Device!.HostName}: {ws.Path}" : WorkspacePaths.FormatHomePath(ws.Path, home),
                 isExpanded: !ws.IsCollapsed,
                 items: groupItems,
                 onCollapsedChanged: (g, collapsed) =>
@@ -688,23 +773,27 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
                 {
                     if (g.Workspace is not null) _projects.SetWorkspacePinned(project, g.Workspace.Id, pinned);
                 },
-                hasSandbox: _sandboxes?.IsSandboxed(project, ws) == true || ws.Sandbox is not null,
-                startSandbox: _sandboxes is not null
-                    ? g => g.Workspace is not null ? _sandboxes.EnsureRunningAsync(project, g.Workspace) : Task.CompletedTask
+                hasSandbox: sandboxes?.IsSandboxed(project, ws) == true || ws.Sandbox is not null,
+                startSandbox: sandboxes is not null
+                    ? g => g.Workspace is not null ? sandboxes.EnsureRunningAsync(project, g.Workspace) : Task.CompletedTask
                     : null,
-                stopSandbox: _sandboxes is not null
-                    ? g => g.Workspace is not null ? _sandboxes.StopAsync(project, g.Workspace) : Task.CompletedTask
+                stopSandbox: sandboxes is not null
+                    ? g => g.Workspace is not null ? sandboxes.StopAsync(project, g.Workspace) : Task.CompletedTask
                     : null,
-                resetSandbox: _sandboxes is not null
-                    ? g => g.Workspace is not null ? _sandboxes.ResetAsync(project, g.Workspace) : Task.CompletedTask
+                resetSandbox: sandboxes is not null
+                    ? g => g.Workspace is not null ? sandboxes.ResetAsync(project, g.Workspace) : Task.CompletedTask
                     : null,
                 openUrl: url => _fileOpener?.OpenUrl(url),
-                viewSandboxLogs: _sandboxes is not null
+                viewSandboxLogs: sandboxes is not null
                     ? g => ShowSandboxLogsAsync(project, g.Workspace)
                     : null,
-                pushBranch: _git is not null
+                pushBranch: _git is not null && !onDevice
                     ? g => PushSandboxBranchAsync(project, g.Workspace)
-                    : null));
+                    : null,
+                fetchBack: onDevice && _workspaces is not null
+                    ? g => g.Workspace is not null ? _workspaces.FetchBackFromDeviceAsync(project, g.Workspace) : Task.CompletedTask
+                    : null,
+                pathIssue: onDevice ? WorkspacePathIssue.None : _workspacePathIssues.GetValueOrDefault(ws.Id, WorkspacePathIssue.None)));
         }
     }
 
@@ -762,25 +851,67 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
     private async Task RefreshGitStateAsync(Project? project)
     {
         var version = ++_gitCheckVersion;
-        if (project is null || !ProjectLocation.IsOnThisComputer(project) || _git is null || string.IsNullOrWhiteSpace(project.Path))
+        if (project is null || !ProjectLocation.IsOnThisComputer(project) || string.IsNullOrWhiteSpace(project.Path))
         {
+            IsProjectPathMissing = false;
+            _workspacePathIssues.Clear();
             IsGitProject = false;
             DefaultBranchName = null;
             return;
         }
         var projectPath = project.Path;
-        // Fast, zero-subprocess .git/HEAD probe off the UI thread (avoids spawning `git status` on every project switch).
-        var (isGit, branch) = await Task.Run(() => ProbeGitHeadFast(projectPath)).ConfigureAwait(false);
+        var workspaceSnapshots = project.Workspaces.Where(w => !w.IsOnOtherDevice()).Select(w => (w.Id, w.Path)).ToList();
+        var checkGit = _git is not null;
+        var pendingPreviousPath = _pendingRelocatePreviousPaths.TryRemove(project.Id, out var prevPath) ? prevPath : null;
+
+        static Dictionary<string, WorkspacePathIssue> ProbeWorkspaces(
+            IReadOnlyList<(string Id, string Path)> snapshots,
+            string? repoProjectPath)
+        {
+            var issues = new Dictionary<string, WorkspacePathIssue>(StringComparer.Ordinal);
+            foreach (var (id, wsPath) in snapshots)
+            {
+                var issue = WorktreeHealth.Check(wsPath, repoProjectPath);
+                if (issue != WorkspacePathIssue.None)
+                {
+                    issues[id] = issue;
+                }
+            }
+            return issues;
+        }
+
+        // Fast, zero-subprocess folder + .git/HEAD + linked-worktree probe off the UI thread.
+        var (pathExists, isGit, branch, wsIssues) = await Task.Run(() =>
+        {
+            var (exists, gitFound, gitBranch) = checkGit
+                ? ProbeGitHeadFast(projectPath)
+                : (Directory.Exists(projectPath), false, null);
+            var issues = ProbeWorkspaces(workspaceSnapshots, gitFound ? projectPath : null);
+            return (exists, gitFound, gitBranch, issues);
+        }).ConfigureAwait(false);
         if (version != _gitCheckVersion) return;
-        _gitProbeCache[projectPath] = (isGit, branch);
+
+        // After relocating a git project, repair linked worktrees non-destructively before finalizing UI badges.
+        if (isGit && _git is not null && pendingPreviousPath is not null)
+        {
+            await WorktreeHealth.RepairAfterRelocateAsync(_git, project, pendingPreviousPath).ConfigureAwait(false);
+            if (version != _gitCheckVersion) return;
+            wsIssues = await Task.Run(() => ProbeWorkspaces(workspaceSnapshots, projectPath)).ConfigureAwait(false);
+            if (version != _gitCheckVersion) return;
+        }
+
+        _gitProbeCache[projectPath] = (pathExists, isGit, branch);
 
         UiContext.PostToUi(() =>
         {
             if (version != _gitCheckVersion) return;
             var branchChanged = DefaultBranchName != branch;
+            var missingChanged = IsProjectPathMissing != !pathExists || !WorkspaceIssuesEqual(_workspacePathIssues, wsIssues);
+            IsProjectPathMissing = !pathExists;
+            _workspacePathIssues = wsIssues;
             IsGitProject = isGit;
             DefaultBranchName = branch;
-            if (branchChanged && HasWorkspaces && _isActive) Rebuild();
+            if ((branchChanged || missingChanged) && HasWorkspaces && _isActive) Rebuild();
         });
         if (isGit && _workspaces is not null)
         {
@@ -790,16 +921,43 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
                 if (version != _gitCheckVersion) return;
             }
             await _workspaces.SyncAsync(project).ConfigureAwait(false);
+            if (version != _gitCheckVersion) return;
+
+            // Re-probe after sync in case SyncAsync repaired a broken worktree link.
+            var postSyncSnapshots = project.Workspaces.Where(w => !w.IsOnOtherDevice()).Select(w => (w.Id, w.Path)).ToList();
+            var postSyncIssues = await Task.Run(() => ProbeWorkspaces(postSyncSnapshots, projectPath)).ConfigureAwait(false);
+            if (version != _gitCheckVersion) return;
+            UiContext.PostToUi(() =>
+            {
+                if (version != _gitCheckVersion) return;
+                if (!WorkspaceIssuesEqual(_workspacePathIssues, postSyncIssues))
+                {
+                    _workspacePathIssues = postSyncIssues;
+                    if (HasWorkspaces && _isActive) Rebuild();
+                }
+            });
         }
     }
 
-    private static (bool IsGit, string? Branch) ProbeGitHeadFast(string projectPath)
+    private static bool WorkspaceIssuesEqual(
+        Dictionary<string, WorkspacePathIssue> a,
+        Dictionary<string, WorkspacePathIssue> b)
+    {
+        if (a.Count != b.Count) return false;
+        foreach (var (key, value) in a)
+        {
+            if (!b.TryGetValue(key, out var other) || other != value) return false;
+        }
+        return true;
+    }
+
+    private static (bool PathExists, bool IsGit, string? Branch) ProbeGitHeadFast(string projectPath)
     {
         try
         {
             if (!Directory.Exists(projectPath))
             {
-                return (false, null);
+                return (false, false, null);
             }
             var dir = new DirectoryInfo(projectPath);
             while (dir is not null)
@@ -843,16 +1001,17 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
                             branch = head[..7];
                         }
                     }
-                    return (true, string.IsNullOrWhiteSpace(branch) ? null : branch);
+                    return (true, true, string.IsNullOrWhiteSpace(branch) ? null : branch);
                 }
                 dir = dir.Parent;
             }
+            return (true, false, null);
         }
         catch
         {
             // Fall through as non-git if directory cannot be read.
         }
-        return (false, null);
+        return (Directory.Exists(projectPath), false, null);
     }
 
     /// <summary>Creates, updates or drops the subagent list of an item, and hands it to the item's row.</summary>
@@ -888,13 +1047,17 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
 
     private void UpdateActivityRecursive(string itemId)
     {
-        if (FindRowRecursive(itemId) is { } row)
-        {
-            row.Show(_activity.Of(itemId));
-        }
         foreach (var top in Items)
         {
-            if (top.HasSpawnedChildren) top.NotifyChildrenChanged();
+            if (top.FindRecursive(itemId) is { } row)
+            {
+                row.Show(_activity.Of(itemId));
+                if (!ReferenceEquals(row, top) && top.HasSpawnedChildren)
+                {
+                    top.NotifyChildrenChanged();
+                }
+                return;
+            }
         }
     }
 
@@ -918,7 +1081,7 @@ public sealed partial class ProjectPanelViewModel : ObservableObject, IRecipient
                 && pid != row.Item.ParentItemId
                 && row.SpawnedChildren.All(c => c.Id != pid)));
         row.ActivePeerThreadCount = peerCount;
-        row.NotifyChildrenChanged();
+        row.RefreshWaitingChild();
         foreach (var child in row.SpawnedChildren)
         {
             ApplyCollabBadgeRecursive(child);

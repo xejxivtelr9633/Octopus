@@ -1,6 +1,15 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
+using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Octopus.App.Composition;
+using Octopus.App.Dialogs;
+using Octopus.App.Localization;
 using Octopus.App.Services;
 using Octopus.App.Shell;
 using Octopus.App.Workspace;
@@ -135,6 +144,78 @@ public class ShellExitTests
         finally
         {
             tray.ForceIconAvailableForTesting = false;
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task Custom_caption_close_button_asks_then_remembers_minimize()
+    {
+        var (window, terminals) = OpenWithTerminal(foreground: null);
+        await PumpUntil(() => terminals.Connections.Count > 0);
+        var tray = AppHost.Get<TrayService>();
+        var dialogs = AppHost.Get<FakeDialogService>();
+        var settings = AppHost.Get<Octopus.Storage.ISettingsStore>();
+        tray.ForceIconAvailableForTesting = true;
+        try
+        {
+            Assert.True(tray.AsksOnClose);
+            dialogs.CloseWindowPrompt = new CloseWindowPromptResult(CloseWindowDecision.MinimizeToTray, RememberChoice: true);
+
+            window.RequestUserClose();
+            await PumpUntil(() => !window.IsVisible);
+
+            Assert.Equal(1, dialogs.CloseWindowPromptAsked);
+            Assert.All(terminals.Connections, c => Assert.False(c.IsEnded));
+            Assert.Equal(Octopus.Core.Settings.TrayCloseActions.MinimizeToTray, settings.Current.Tray.CloseAction);
+            Assert.True(settings.Current.Tray.CloseToTray);
+
+            window.Show();
+            window.RequestUserClose();
+            await PumpUntil(() => !window.IsVisible);
+
+            Assert.Equal(1, dialogs.CloseWindowPromptAsked);
+            Assert.All(terminals.Connections, c => Assert.False(c.IsEnded));
+        }
+        finally
+        {
+            tray.ForceIconAvailableForTesting = false;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task Close_prompt_remembers_when_the_checkbox_is_clicked()
+    {
+        var window = new Window { Width = 600, Height = 400 };
+        window.Show();
+        window.UpdateLayout();
+        try
+        {
+            var windows = new WindowAccessor { Window = window };
+            var dialogs = new DialogService(windows, AppHost.Get<IPickerService>(), AppHost.Get<Octopus.Ssh.ISshHostCatalog>());
+
+            var answer = dialogs.AskCloseWindowActionAsync();
+            await PumpUntil(() => window.GetVisualDescendants().OfType<ToggleButton>().Any());
+            window.UpdateLayout();
+
+            var remember = window.GetVisualDescendants().OfType<ToggleButton>().Single();
+            var point = remember.TranslatePoint(new Avalonia.Point(remember.Bounds.Width / 2, remember.Bounds.Height / 2), window)!.Value;
+            window.MouseDown(point, MouseButton.Left);
+            window.MouseUp(point, MouseButton.Left);
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(remember.IsChecked == true);
+
+            var minimize = window.GetVisualDescendants().OfType<Avalonia.Controls.Button>()
+                .First(b => b.Content as string == AppLangResources.Get(AppLangResourceKind.ClosePromptMinimize));
+            minimize.RaiseEvent(new RoutedEventArgs(Avalonia.Controls.Button.ClickEvent));
+
+            var result = await answer;
+            Assert.Equal(CloseWindowDecision.MinimizeToTray, result.Decision);
+            Assert.True(result.RememberChoice);
+        }
+        finally
+        {
+            window.Close();
         }
     }
 

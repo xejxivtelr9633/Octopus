@@ -46,6 +46,7 @@ public sealed partial class BotConnectorItemViewModel : ObservableObject, IDispo
     private readonly IBotService? _bots;
     private readonly Action<string, bool>? _setEnabled;
     private readonly Action<string> _remove;
+    private readonly Action<string>? _openUrl;
     private CancellationTokenSource? _oauthCts;
 
     public BotConnectorItemViewModel(
@@ -53,9 +54,11 @@ public sealed partial class BotConnectorItemViewModel : ObservableObject, IDispo
         BotConnectorBinding binding,
         IBotService? bots,
         Action<string, bool> setEnabled,
-        Action<string> remove)
+        Action<string> remove,
+        Action<string>? openUrl = null)
     {
         _botId = botId;
+        _openUrl = openUrl;
         _bots = bots;
         Id = binding.Id;
         AppId = binding.AppId;
@@ -93,6 +96,9 @@ public sealed partial class BotConnectorItemViewModel : ObservableObject, IDispo
                         _ => AppLangResources.Get(AppLangResourceKind.BotConnectorAuthOAuthNeeded),
                     };
 
+        TokenUrl = app?.TokenUrl;
+        HasTokenUrl = !string.IsNullOrWhiteSpace(TokenUrl) && _openUrl is not null;
+
         HasUrlVariable = app?.UrlVariable is not null;
         UrlVariableLabel = app?.UrlVariable is { } v ? (isZh ? v.LabelZh : v.LabelEn) : "";
         UrlVariablePlaceholder = app?.UrlVariable?.Placeholder ?? "";
@@ -124,6 +130,9 @@ public sealed partial class BotConnectorItemViewModel : ObservableObject, IDispo
     public bool NeedsAttention { get; }
     public bool ShowBearerTokenInput => !IsApiKeyMode;
     public string AuthBadge { get; }
+    /// <summary>Where the user creates the token / API key for this connector; null when the catalog has no known page.</summary>
+    public string? TokenUrl { get; }
+    public bool HasTokenUrl { get; }
     public bool HasUrlVariable { get; }
     public string UrlVariableLabel { get; }
     public string UrlVariablePlaceholder { get; }
@@ -137,7 +146,7 @@ public sealed partial class BotConnectorItemViewModel : ObservableObject, IDispo
     [ObservableProperty] public partial bool IsEnabled { get; set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ShowQuickOAuthBar), nameof(ShowCollapsedFeedback))]
+    [NotifyPropertyChangedFor(nameof(ShowQuickOAuthBar), nameof(ShowQuickTokenBar), nameof(ShowCollapsedFeedback))]
     public partial bool IsEditing { get; set; }
 
     [ObservableProperty]
@@ -189,6 +198,8 @@ public sealed partial class BotConnectorItemViewModel : ObservableObject, IDispo
     public bool CanUseOAuth =>
         !IsApiKeyMode && HasEffectiveUrl && (IsOAuthPreferred || DetectedOAuth || string.Equals(AppId, "custom-url", StringComparison.OrdinalIgnoreCase));
 
+    /// <summary>One-click "get token" shortcut for connectors that still need a token or API key.</summary>
+    public bool ShowQuickTokenBar => !IsEditing && HasTokenUrl && !IsAuthenticated && !IsNoAuth && !IsOAuthPreferred;
     public bool ShowQuickOAuthBar => !IsEditing && HasEndpoint && IsOAuthPreferred && !HasSecret;
     public bool ShowCollapsedFeedback => !IsEditing && HasProbeStatus;
     public bool ShowOAuthSignOut => IsOAuthSignedIn && !IsSigningInOAuth;
@@ -260,6 +271,12 @@ public sealed partial class BotConnectorItemViewModel : ObservableObject, IDispo
 
     [RelayCommand]
     private void CancelOAuth() => _oauthCts?.Cancel();
+
+    [RelayCommand]
+    private void OpenTokenPage()
+    {
+        if (HasTokenUrl) _openUrl?.Invoke(TokenUrl!);
+    }
 
     [RelayCommand]
     private async Task TestAsync()
@@ -420,6 +437,7 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
     private readonly IAgentCatalog _catalog;
     private readonly IFileOpener _fileOpener;
     private readonly IProjectIconStore? _icons;
+    private readonly IPickerService? _pickers;
     private readonly IItemActivityService? _activity;
     private readonly IAgentScanner? _scanner;
     private readonly ISettingsStore? _settings;
@@ -535,6 +553,7 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
         FileTreeViewModel files,
         FileSearchViewModel search,
         IProjectIconStore? icons = null,
+        IPickerService? pickers = null,
         IItemActivityService? activity = null,
         IAgentScanner? scanner = null,
         ISettingsStore? settings = null,
@@ -548,6 +567,7 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
         _catalog = catalog;
         _fileOpener = fileOpener;
         _icons = icons;
+        _pickers = pickers;
         Files = files;
         Search = search;
         _activity = activity;
@@ -669,6 +689,7 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
     public ObservableCollection<SelectOption> StaleDayOptions { get; } = [];
     public ObservableCollection<SelectOption> AgentOptions { get; } = [];
     public ObservableCollection<SelectOption> ModelOptions { get; } = [];
+    public ObservableCollection<SelectOption> BotGroupOptions { get; } = [];
     public ObservableCollection<SelectOption> PermissionOptions { get; } = [];
     public ObservableCollection<SelectOption> WhoCanAskOptions { get; } = [];
 
@@ -688,6 +709,9 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
     [ObservableProperty] public partial string BotName { get; private set; } = "";
     [ObservableProperty] public partial string BotSlug { get; private set; } = "bot";
     [ObservableProperty] public partial string BotHomePath { get; private set; } = "";
+    [ObservableProperty] public partial string BotWorkingDirectory { get; set; } = "";
+    /// <summary>Selected group label; empty string means no group. Options come from existing bots' groups.</summary>
+    [ObservableProperty] public partial string SelectedBotGroup { get; set; } = "";
     [ObservableProperty] public partial string BotInitial { get; private set; } = "B";
     [ObservableProperty] public partial IBrush BotAvatarBrush { get; private set; } = SolidColorBrush.Parse("#5b5bd6");
     [ObservableProperty] public partial Bitmap? BotAvatarImage { get; private set; }
@@ -798,6 +822,24 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
         SetPaused(bot, !value);
     }
 
+    partial void OnBotWorkingDirectoryChanged(string value)
+    {
+        if (!IsLocal) return;
+        if (_hydrating || _bots.CurrentBot is not { } bot) return;
+        var normalized = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+        if (string.Equals(bot.WorkingDirectory, normalized, StringComparison.Ordinal)) return;
+        _bots.UpdateBotSettings(bot.Id, b => b.WorkingDirectory = normalized);
+    }
+
+    partial void OnSelectedBotGroupChanged(string value)
+    {
+        if (!IsLocal) return;
+        if (_hydrating || _bots.CurrentBot is not { } bot) return;
+        var normalized = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+        if (string.Equals(bot.Group, normalized, StringComparison.Ordinal)) return;
+        _bots.UpdateBotSettings(bot.Id, b => b.Group = normalized);
+    }
+
     partial void OnLookAroundEnabledChanged(bool value)
     {
         if (_hydrating || CurrentBot is not { } bot) return;
@@ -890,6 +932,28 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
         foreach (var scope in WhoCanAskModes)
         {
             WhoCanAskOptions.Add(new SelectOption(scope, FormatWhoCanAsk(scope)));
+        }
+    }
+
+    /// <summary>Group options derive from the labels bots already use; groups are created via the "New bot group" dialog, never typed here.</summary>
+    private void BuildBotGroupOptions(string? currentGroup)
+    {
+        BotGroupOptions.Clear();
+        BotGroupOptions.Add(new SelectOption("", AppLangResources.Get(AppLangResourceKind.BotSettingsGroupNoGroup)));
+        foreach (var group in _bots.Bots
+            .Select(b => b.Group)
+            .OfType<string>()
+            .Select(g => g.Trim())
+            .Where(g => g.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(g => g, StringComparer.OrdinalIgnoreCase))
+        {
+            BotGroupOptions.Add(new SelectOption(group, group));
+        }
+        if (!string.IsNullOrWhiteSpace(currentGroup)
+            && BotGroupOptions.All(o => !string.Equals(o.Value?.ToString(), currentGroup.Trim(), StringComparison.OrdinalIgnoreCase)))
+        {
+            BotGroupOptions.Add(new SelectOption(currentGroup.Trim(), currentGroup.Trim()));
         }
     }
 
@@ -1074,6 +1138,8 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
             BotName = "";
             BotSlug = "bot";
             BotHomePath = "";
+            BotWorkingDirectory = "";
+            SelectedBotGroup = "";
             HasModelOptions = false;
             ModelOptions.Clear();
             SelectedModelId = "";
@@ -1107,7 +1173,10 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
             BotId = bot.Id;
             BotName = bot.Name;
             BotSlug = bot.Slug;
-            BotHomePath = _remoteRow?.Message.HomePath ?? _bots.Home.EnsureHome(bot);
+            BotHomePath = _remoteRow is null ? _bots.Home.EnsureHome(bot) : _remoteRow.Message.HomePath;
+            BotWorkingDirectory = bot.WorkingDirectory ?? "";
+            BuildBotGroupOptions(bot.Group);
+            SelectedBotGroup = bot.Group ?? "";
             BotInitial = bot.Name.Length > 0 ? bot.Name[..1].ToUpperInvariant() : "B";
             BotAvatarBrush = _remoteRow?.AvatarBrush ?? SolidColorBrush.Parse(bot.Color);
             BotAvatarImage = _remoteRow is null ? _icons?.Load(bot.Image) : _remoteRow.AvatarImage;
@@ -1206,7 +1275,8 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
                     if (remote is null) _bots.SetConnectorEnabled(bot.Id, id, enabled);
                     else _ = _shared!.RunPanelActionAsync(remote, (client, ct) => client.ToggleBotConnectorAsync(bot.Id, id, enabled, ct));
                 },
-                remove: id => { if (remote is null) _bots.RemoveConnector(bot.Id, id); });
+                remove: id => { if (remote is null) _bots.RemoveConnector(bot.Id, id); },
+                openUrl: url => _fileOpener.OpenUrl(url));
             if (editingIds.Contains(conn.Id))
             {
                 item.IsEditing = true;
@@ -1611,6 +1681,20 @@ public sealed partial class BotRightPanelViewModel : ObservableObject, IDisposab
         var path = _bots.Home.EnsureHome(bot);
         _fileOpener.Reveal(path);
     }
+
+    [RelayCommand]
+    private async Task ChooseBotWorkingDirectoryAsync()
+    {
+        if (_pickers is null || _bots.CurrentBot is not { } bot) return;
+        var picked = await _pickers.PickFolderAsync();
+        if (!string.IsNullOrWhiteSpace(picked))
+        {
+            BotWorkingDirectory = picked;
+        }
+    }
+
+    [RelayCommand]
+    private void ClearBotWorkingDirectory() => BotWorkingDirectory = "";
 
     [RelayCommand]
     private void NewChat()

@@ -222,7 +222,10 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
         }
         if (e.Kind is ProjectChangeKind.Projects or ProjectChangeKind.CurrentProject or ProjectChangeKind.Active or ProjectChangeKind.Items or ProjectChangeKind.ItemTitle or ProjectChangeKind.Workspaces or ProjectChangeKind.Device)
         {
-            ReadProject();
+            var relocatedCurrent = e.Kind == ProjectChangeKind.Projects
+                && e.PreviousPath is not null
+                && ReferenceEquals(e.Project, _projects.Current);
+            ReadProject(forceContextNotify: relocatedCurrent);
         }
     }
 
@@ -359,7 +362,7 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
         OnPropertyChanged(nameof(ShowBrandInCapsule));
         OnPropertyChanged(nameof(IsAccountCapsuleInteractive));
     }
-    public bool ShowStatusBar => _layout?.ShowStatusBar ?? true;
+    public bool ShowStatusBar => _layout?.ShowStatusBar ?? false;
     public bool ShowStatusProjectContext => _layout?.IsStatusBarItemVisible(WorkbenchLayoutService.StatusItemProject) ?? true;
     public bool ShowStatusModeText => _layout?.IsStatusBarItemVisible(WorkbenchLayoutService.StatusItemReady) ?? true;
     public bool ShowStatusSettingsButton => _layout?.IsStatusBarItemVisible(WorkbenchLayoutService.StatusItemSettings) ?? true;
@@ -705,12 +708,26 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
         SubagentOpenRequested?.Invoke(this, request);
     }
 
-    private void ReadProject()
+    private void ReadProject(bool forceContextNotify = false)
     {
         var project = _projects.Current;
         var effectivePath = project?.Path;
+        var effectiveRoot = project?.Path;
+        var effectiveRemoteHost = project?.RemoteHost;
         string? activeBranch = null;
         if (project is not null
+            && Octopus.Core.Projects.ProjectLocation.IsOnThisComputer(project)
+            && project.ActiveItemId is { } deviceActiveId
+            && project.Items.FirstOrDefault(i => i.Id == deviceActiveId) is { WorkspaceId: { Length: > 0 } deviceWsId }
+            && _projects.FindWorkspace(project, deviceWsId) is { Device: { HostId.Length: > 0 } device } deviceWorkspace)
+        {
+            // A branch workspace on another computer (design/27): files and git are read there.
+            effectivePath = deviceWorkspace.Path;
+            effectiveRoot = deviceWorkspace.Path;
+            effectiveRemoteHost = device.HostId;
+            activeBranch = deviceWorkspace.DisplayName;
+        }
+        else if (project is not null
             && Octopus.Core.Projects.ProjectLocation.IsOnThisComputer(project)
             && project.ActiveItemId is { } activeId
             && project.Items.FirstOrDefault(i => i.Id == activeId) is { WorkspaceId: { Length: > 0 } wsId }
@@ -734,16 +751,17 @@ public sealed partial class ShellViewModel : ObservableObject, IRecipient<OpenSu
             _lastProjectId = nextProjectId;
         }
 
-        CurrentProjectRootPath = project?.Path;
+        CurrentProjectRootPath = effectiveRoot;
         CurrentWorkspaceBranch = activeBranch;
         CurrentProjectPath = effectivePath;
-        CurrentProjectRemoteHost = project?.RemoteHost;
+        CurrentProjectRemoteHost = effectiveRemoteHost;
         CurrentProjectName = project?.Name;
         CurrentProjectSshHost = project?.SshHost;
         OnPropertyChanged(nameof(ShowRunConfigsButton));
         RefreshCollapsedLead();
 
-        if (!string.Equals(prevRootPath, CurrentProjectRootPath, StringComparison.Ordinal)
+        if (forceContextNotify
+            || !string.Equals(prevRootPath, CurrentProjectRootPath, StringComparison.Ordinal)
             || !string.Equals(prevBranch, CurrentWorkspaceBranch, StringComparison.Ordinal)
             || !string.Equals(prevPath, CurrentProjectPath, StringComparison.Ordinal)
             || !string.Equals(prevRemoteHost, CurrentProjectRemoteHost, StringComparison.Ordinal)

@@ -237,6 +237,11 @@
                 </ItemsControl>
             </StackPanel>
         </Grid>
+        <!-- Row 1b: Optional group dropdown (groups are created via the Bot panel's new-group dialog) -->
+        <common:SearchableSelect x:Name="GroupSelect" IsVisible="{Binding CanSelectLocalGroup}" EnableSearch="True"
+                                 Label="{l:AppLangResource BotDialogGroupLabel}"
+                                 ItemsSource="{Binding GroupOptions}"
+                                 SelectedValue="{Binding SelectedGroupId, Mode=TwoWay}" />
 
         <!-- Row 2: SOUL.md responsibilities multiline textarea -->
         <StackPanel Spacing="6">

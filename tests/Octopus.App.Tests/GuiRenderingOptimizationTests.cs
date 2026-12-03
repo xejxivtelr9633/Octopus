@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media.Imaging;
@@ -319,7 +320,7 @@ public sealed class GuiRenderingOptimizationTests
         userTurn.IsExpanded = true;
         Assert.Equal(hugePrompt, userTurn.VisibleText);
 
-        // 4. ImageGenerationItemViewModel: caps decoded width <= MaxDecodeWidthPx and replaces/disposes old preview cleanly.
+        // 4. ImageGenerationItemViewModel: decodes only a thumbnail (longest side <= ThumbnailMaxSidePx) and replaces/disposes old preview cleanly.
         var largePngBytes = CreateSolidPngBytes(1200, 600);
         using var imgVm = new ImageGenerationItemViewModel("img-mem");
         imgVm.ApplyDirectImage(new AcpImageContent
@@ -328,7 +329,7 @@ public sealed class GuiRenderingOptimizationTests
             MimeType = "image/png",
         });
         var firstBmp = Assert.IsType<Bitmap>(imgVm.Source);
-        Assert.True(firstBmp.PixelSize.Width <= ImageGenerationItemViewModel.MaxDecodeWidthPx);
+        Assert.Equal(new PixelSize(ImageGenerationItemViewModel.ThumbnailMaxSidePx, ImageGenerationItemViewModel.ThumbnailMaxSidePx / 2), firstBmp.PixelSize);
 
         // Replacing with a second preview updates Source without accumulating bitmaps.
         imgVm.ApplyDirectImage(new AcpImageContent

@@ -312,7 +312,8 @@
                                    WorkingDirectory="{Binding WorkingDirectory}"
                                    IsPinnedToBottom="{Binding IsPinnedToBottom, Mode=TwoWay}"
                                    ShowJumpToBottom="{Binding ShowJumpToBottom}"
-                                   JumpToBottomCommand="{Binding JumpToBottomCommand}" />
+                                   JumpToBottomCommand="{Binding JumpToBottomCommand}"
+                                   QuoteSelectionCommand="{Binding QuoteSelectionCommand}" />
 
             <!-- Empty State -->
             <StackPanel IsVisible="{Binding IsEmptyTimeline}"
@@ -416,6 +417,37 @@
                             Classes="composerCard"
                             Padding="{DynamicResource OctopusAgentGuiComposerPadding}">
                         <StackPanel Spacing="6">
+                            <!-- Quoted text staged for the next prompt: one card per quote, above the input -->
+                            <ItemsControl ItemsSource="{Binding Quotes}" IsVisible="{Binding HasQuotes}">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <StackPanel Orientation="Vertical" Spacing="4" />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="gui:ComposerQuoteViewModel">
+                                        <Border Padding="8,5,4,5" CornerRadius="6"
+                                                Background="{arc:ArcDesignTokenResource SurfaceMuted}"
+                                                BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1"
+                                                arc:Tooltip.Tip="{Binding Tooltip}">
+                                            <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="6">
+                                                <Border Grid.Column="0" Width="2" CornerRadius="1" Margin="0,1"
+                                                        Background="{arc:ArcDesignTokenResource Accent}" />
+                                                <lucide:LucideIcon Grid.Column="1" Kind="TextQuote" Size="12" VerticalAlignment="Top" Margin="0,2,0,0"
+                                                                   Foreground="{arc:ArcDesignTokenResource TextMuted}" />
+                                                <TextBlock Grid.Column="2" Classes="hint" Text="{Binding Preview}"
+                                                           MaxLines="2" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
+                                                           VerticalAlignment="Center" />
+                                                <Button Grid.Column="3" Classes="row" Width="18" Height="18" VerticalAlignment="Top"
+                                                        Command="{Binding RemoveCommand}">
+                                                    <lucide:LucideIcon Kind="X" Size="10" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                </Button>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+
                             <!-- Pending uploaded attachments -->
                             <ItemsControl ItemsSource="{Binding Attachments}" IsVisible="{Binding HasAttachments}">
                                 <ItemsControl.ItemsPanel>
@@ -425,18 +457,21 @@
                                 </ItemsControl.ItemsPanel>
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate x:DataType="gui:AttachmentChipViewModel">
-                                        <Border Margin="0,0,4,2" Padding="5,2" CornerRadius="5"
-                                                Background="{arc:ArcDesignTokenResource SurfaceMuted}"
-                                                BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1"
-                                                arc:Tooltip.Tip="{Binding Tooltip}">
-                                            <StackPanel Orientation="Horizontal" Spacing="4">
-                                                <lucide:LucideIcon Kind="{Binding Icon}" Size="11" VerticalAlignment="Center" />
-                                                <TextBlock Classes="hint" Text="{Binding Label}" VerticalAlignment="Center" />
-                                                <Button Classes="row" Width="14" Height="14" Command="{Binding RemoveChipCommand}">
-                                                    <lucide:LucideIcon Kind="X" Size="10" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                                </Button>
-                                            </StackPanel>
-                                        </Border>
+                                        <Panel>
+                                            <gui:AttachmentThumbnailCard />
+                                            <Border IsVisible="{Binding ShowPlainChip}" Margin="0,0,4,2" Padding="5,2" CornerRadius="5"
+                                                    Background="{arc:ArcDesignTokenResource SurfaceMuted}"
+                                                    BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1"
+                                                    arc:Tooltip.Tip="{Binding Tooltip}">
+                                                <StackPanel Orientation="Horizontal" Spacing="4">
+                                                    <lucide:LucideIcon Kind="{Binding Icon}" Size="11" VerticalAlignment="Center" />
+                                                    <TextBlock Classes="hint" Text="{Binding Label}" VerticalAlignment="Center" />
+                                                    <Button Classes="row" Width="14" Height="14" Command="{Binding RemoveChipCommand}">
+                                                        <lucide:LucideIcon Kind="X" Size="10" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                    </Button>
+                                                </StackPanel>
+                                            </Border>
+                                        </Panel>
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>

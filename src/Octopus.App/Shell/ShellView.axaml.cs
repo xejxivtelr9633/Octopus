@@ -6,10 +6,13 @@ using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Octopus.App.Appearance;
+using Octopus.App.Bots;
+using Octopus.App.Bots.Groups;
 using Octopus.App.Composition;
 using Octopus.App.Explorer.Subagent;
 using Octopus.App.Launcher;
 using Octopus.App.Plugins;
+using Octopus.App.Plugins.Marketplace;
 using Octopus.App.RunConfigs;
 using Octopus.App.Settings;
 using Octopus.App.Sidebar;
@@ -83,10 +86,24 @@ public partial class ShellView : UserControl
         RightPanel.FileOpenRequested += (_, path) => _model?.OpenFileFromPanel(path);
         RightPanel.DiffRequested += (_, request) => _model?.OpenDiffFromPanel(request);
         QuickJumpModal.CloseRequested += (_, _) => _model?.Workspace.FocusActive();
+        // Built on first use (DeferredContent): they take the current insets when they appear.
+        PluginMarketplaceHostSlot.Realized += (_, _) => UpdateInsets();
+        BotRightPanelSlot.Realized += (_, _) => UpdateInsets();
+        BotGroupRightPanelSlot.Realized += (_, _) => UpdateInsets();
         UpdateInsets();
     }
 
     private bool IsLeftPeekPopoverOpen => DevicePopover.IsOpen || LauncherPopover.IsOpen;
+
+    // The parts below are built the first time they are needed; null until then.
+    private PluginMarketplaceWorkspaceView? PluginMarketplaceHost => PluginMarketplaceHostSlot.Content as PluginMarketplaceWorkspaceView;
+
+    private BotRightPanelView? BotRightPanel => BotRightPanelSlot.Content as BotRightPanelView;
+
+    private BotGroupRightPanelView? BotGroupRightPanel => BotGroupRightPanelSlot.Content as BotGroupRightPanelView;
+
+    /// <summary>The launcher menu, built when it first opens.</summary>
+    private LauncherMenu LauncherMenuView => (LauncherMenu)LauncherMenuSlot.Realize()!;
 
     internal bool IsLeftPeekOpen => _isPeeking;
 
@@ -576,8 +593,11 @@ public partial class ShellView : UserControl
             ? Math.Max(0, lead - Main.ColumnDefinitions[0].Width.Value)
             : _leftCollapsed ? lead : 0;
         WorkspaceHost.LeftInset = leftInset;
-        PluginMarketplaceHost.LeftInset = leftInset;
-        PluginMarketplaceHost.IsSidebarCollapsed = _leftCollapsed;
+        if (PluginMarketplaceHost is { } market)
+        {
+            market.LeftInset = leftInset;
+            market.IsSidebarCollapsed = _leftCollapsed;
+        }
     }
 
     /// <summary>The first tab strip leaves room for the collapsed lead, the last one for the toolbar.</summary>
@@ -593,12 +613,12 @@ public partial class ShellView : UserControl
             var top = TopRight.Margin.Top;
             Toolbar.Margin = new Thickness(0, top, open ? 6 : trailing, 0);
             WorkspaceHost.RightInset = Toolbar.IsVisible ? Toolbar.Bounds.Width + Toolbar.Margin.Right : 0;
-            PluginMarketplaceHost.RightInset = open ? 0 : trailing;
+            PluginMarketplaceHost?.RightInset = open ? 0 : trailing;
         }
         // The panel's top row stops where the corner switch (with the caption buttons, where there are any) begins.
         RightPanel.TrailingInset = trailing;
-        BotRightPanel.TrailingInset = trailing;
-        BotGroupRightPanel.TrailingInset = trailing;
+        BotRightPanel?.TrailingInset = trailing;
+        BotGroupRightPanel?.TrailingInset = trailing;
     }
 
     /// <summary>
@@ -690,6 +710,7 @@ public partial class ShellView : UserControl
         var top = e.Anchor.TranslatePoint(default, this)?.Y ?? 0;
         var below = Bounds.Height - top - e.Anchor.Bounds.Height;
         RunConfigsPopover.Placement = below < 360 && top > below ? PopoverPlacement.Top : PopoverPlacement.Bottom;
+        RunConfigsSlot.Realize();
         RunConfigsPopover.ShowAt(e.Anchor);
         e.Handled = true;
     }
@@ -702,9 +723,10 @@ public partial class ShellView : UserControl
         {
             return;
         }
-        _model.DeviceSwitcher.Rebuild();
+        _model.DeviceSwitcher.RefreshOnOpen();
         DevicePopover.Placement = e.Anchor.Name == "DeviceEchoButton" ? PopoverPlacement.Bottom : PopoverPlacement.Right;
         DevicePopover.Alignment = PopoverAlignment.Start;
+        DeviceMenuSlot.Realize();
         DevicePopover.ShowAt(e.Anchor);
         e.Handled = true;
     }
@@ -717,9 +739,10 @@ public partial class ShellView : UserControl
         {
             return;
         }
-        _model.DeviceSwitcher.Rebuild();
+        _model.DeviceSwitcher.RefreshOnOpen();
         DevicePopover.Placement = PopoverPlacement.Bottom;
         DevicePopover.Alignment = PopoverAlignment.Start;
+        DeviceMenuSlot.Realize();
         DevicePopover.ShowAt(AccountCapsuleButton);
     }
 

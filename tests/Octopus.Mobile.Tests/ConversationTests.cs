@@ -729,6 +729,9 @@ public class ConversationTests
         // Opening the GUI session opens ConversationPage and attaches over acp/attach.
         phone.Shell.ShowSession(gui);
         Assert.True(Phone.Until(() => phone.Shell.Top is ConversationPage));
+        // Markdown images in the conversation show as thumbnails.
+        Assert.Equal(new Size(ConversationImageSegment.ThumbnailMaxWidth, ConversationImageSegment.ThumbnailMaxHeight),
+            StreamMark.Avalonia.Extensions.MarkdownServices.GetImageMaxSize((ConversationPage)phone.Shell.Top!));
         var vm = phone.Model<ConversationViewModel>();
         Assert.True(Phone.Until(() => vm.IsLoaded && vm.Entries.Count == 3), "initial snapshot loaded: " + vm.ErrorText);
         Assert.Equal(ConversationState.Waiting, vm.State);
@@ -1331,15 +1334,19 @@ public class ConversationTests
             vm.AttachImageCommand.Execute(null);
             Assert.True(Phone.Until(() => vm.PendingAttachments.Count == 1 && !vm.IsUploading));
             Assert.True(vm.PendingAttachments[0].IsImage);
-            Assert.Equal("screen.png", vm.PendingAttachments[0].Name);
+
+            // A photo is named "图N" and leaves a #图N token at the caret; it is an attachment, not a collab mention.
+            var imageToken = Assert.Single(vm.MentionTokens);
+            Assert.Equal(Octopus.App.Common.Mentions.MentionText.ImageKind, imageToken.Kind);
+            Assert.Equal("#" + vm.PendingAttachments[0].Name, imageToken.Text);
+            Assert.Equal(imageToken.Text + " ", vm.PromptText);
 
             vm.AttachFileCommand.Execute(null);
             Assert.True(Phone.Until(() => vm.PendingAttachments.Count == 2 && !vm.IsUploading));
             Assert.False(vm.PendingAttachments[1].IsImage);
             Assert.Equal("notes.md", vm.PendingAttachments[1].Name);
 
-            // Even with empty PromptText, attachments enable sending and switch Stop -> Send.
-            Assert.Equal("", vm.PromptText);
+            // Attachments enable sending and switch Stop -> Send.
             Assert.True(vm.HasPendingAttachments);
             Assert.True(vm.CanSend);
             Assert.False(vm.ShowComposerStop);
@@ -1348,6 +1355,8 @@ public class ConversationTests
             // Remove one attachment and send the remaining one.
             vm.RemoveAttachmentCommand.Execute(vm.PendingAttachments[0]);
             Assert.Single(vm.PendingAttachments);
+            Assert.Empty(vm.MentionTokens);
+            Assert.Equal("", vm.PromptText);
 
             vm.SendCommand.Execute(null);
             var demo = phone.Workspace.Conversations[session.Id];
@@ -1371,7 +1380,7 @@ public class ConversationTests
         var promptField = page.FindControl<TextArea>("PromptField");
         var expandedPromptField = page.FindControl<TextArea>("ExpandedPromptField");
         var inlineTrigger = page.FindControl<Control>("ModelEffortTrigger");
-        var expandedRow = page.FindControl<Control>("ComposerExpandedRow");
+        var toolbarRow = page.FindControl<Control>("ComposerToolbarRow");
         var expandButton = page.FindControl<Control>("ExpandComposerButton");
         var effortSlider = page.FindControl<TKCode.Arc.ElasticSlider>("EffortSlider");
         var bottomDock = page.FindControl<Control>("BottomDockContent");
@@ -1380,17 +1389,18 @@ public class ConversationTests
         Assert.NotNull(promptField);
         Assert.NotNull(expandedPromptField);
         Assert.NotNull(inlineTrigger);
-        Assert.NotNull(expandedRow);
+        Assert.NotNull(toolbarRow);
         Assert.NotNull(expandButton);
         Assert.NotNull(effortSlider);
         Assert.NotNull(bottomDock);
 
-        // Default empty state: compact single-row capsule with inline Model + Effort trigger and no expand button.
-        Assert.False(vm.IsComposerExpanded);
+        // Default empty state: two-row card (prompt on top, toolbar with the Model + Effort trigger below) and no expand button.
         Assert.False(vm.IsPromptMultiline);
         Assert.False(expandButton!.IsVisible);
         Assert.True(inlineTrigger!.IsVisible);
-        Assert.False(expandedRow!.IsVisible);
+        Assert.True(toolbarRow!.IsVisible);
+        Assert.True(promptField!.Bounds.Height >= 56, $"Expected an empty prompt field to be at least two lines tall, actual={promptField.Bounds.Height:0.0}px.");
+        Assert.True(promptField.Bounds.Bottom <= toolbarRow.Bounds.Top + 1, "Expected the prompt field to sit above the toolbar row.");
         Assert.True(page.TimelineBottomClearance >= bottomDock!.Bounds.Height + 36);
 
         // Inline TextArea actually wraps text (unlike TextField's hardcoded NoWrap) and displays at least 4 lines comfortably.
@@ -1402,18 +1412,16 @@ public class ConversationTests
         vm.PromptText = "请帮我把手机端聊天输入框改成支持至少四行文本自动换行显示，这样输入一段完整需求时可以直接核对全部内容，不用左右来回拖光标。";
         Phone.Pump();
         Assert.True(vm.IsPromptMultiline);
-        Assert.True(vm.IsComposerExpanded);
         Assert.True(expandButton.IsVisible);
-        Assert.True(promptField.Bounds.Height >= 80, $"Expected wrapped inline composer to grow to multi-line height, actual={promptField.Bounds.Height:0.0}px.");
+        Assert.True(promptField.Bounds.Height >= 72, $"Expected wrapped inline composer to grow to multi-line height, actual={promptField.Bounds.Height:0.0}px.");
 
         // 4 explicit lines stay fully visible inside the inline composer without hitting the cap prematurely.
         vm.PromptText = "第一行需求背景\n第二行具体改动\n第三行边界条件\n第四行验收标准";
         Phone.Pump();
         Assert.True(vm.IsPromptMultiline);
-        Assert.True(vm.IsComposerExpanded);
         Assert.True(expandButton.IsVisible);
-        Assert.False(inlineTrigger.IsVisible);
-        Assert.True(expandedRow.IsVisible);
+        Assert.True(inlineTrigger.IsVisible);
+        Assert.True(toolbarRow.IsVisible);
         Assert.True(promptField.Bounds.Height >= 92, $"Expected 4-line inline composer height >= 92px, actual={promptField.Bounds.Height:0.0}px.");
         Assert.True(page.TimelineBottomClearance >= bottomDock.Bounds.Height + 36);
 
@@ -1565,10 +1573,10 @@ public class ConversationTests
         Phone.Pump();
 
         Assert.True(page.IsOptionSheetOpen);
-        Assert.Equal(2, page.OptionSheetLabels.Count);
+        Assert.Equal(3, page.OptionSheetLabels.Count);
 
         var sheet = page.FindControl<ActionSheet>("OptionSheet")!;
-        sheet.Actions[1].Command!.Execute(null);
+        sheet.Actions[2].Command!.Execute(null);
         Phone.Pump();
 
         Assert.True(page.IsSelectTextSheetOpen);
@@ -1579,5 +1587,36 @@ public class ConversationTests
         var selectPresenter = selectField.GetVisualDescendants().OfType<Avalonia.Controls.Presenters.TextPresenter>().FirstOrDefault();
         Assert.NotNull(selectPresenter);
         Assert.Equal("第一行\n需要局部复制的文本", selectPresenter!.Text);
+    }
+
+    [AvaloniaFact]
+    public void Quoting_a_message_stages_a_card_above_the_composer_and_sends_it_ahead_of_the_prompt()
+    {
+        using var phone = new Phone();
+        var (page, vm, session) = OpenDemoConversation(phone);
+        Assert.True(Phone.Until(() => vm.State == ConversationState.Ready || vm.CanStop));
+        if (vm.CanStop)
+        {
+            vm.CancelCommand.Execute(null);
+            Assert.True(Phone.Until(() => vm.State == ConversationState.Ready));
+        }
+
+        page.ShowMessageActionsPopup("第一行\n第二行");
+        Phone.Pump();
+        page.FindControl<ActionSheet>("OptionSheet")!.Actions[1].Command!.Execute(null);
+        Phone.Pump();
+
+        var card = Assert.Single(vm.Quotes);
+        Assert.Equal("第一行 第二行", card.Preview);
+        Assert.True(vm.HasQuotes);
+        Assert.True(vm.CanSend); // a quote alone is enough to send
+        var strip = page.FindControl<ItemsControl>("QuoteStrip")!;
+        Assert.True(strip.IsVisible);
+        Assert.Equal("", vm.PromptText); // the quote is not typed into the field
+
+        vm.PromptText = "这里需要改";
+        vm.SendCommand.Execute(null);
+        Assert.True(Phone.Until(() => vm.Quotes.Count == 0 && !vm.HasQuotes));
+        Assert.True(Phone.Until(() => phone.Workspace.Conversations[session.Id].Sent.Contains("> 第一行\n> 第二行\n\n这里需要改")));
     }
 }

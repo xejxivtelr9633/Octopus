@@ -97,7 +97,7 @@ public partial class ProjectPanelView : UserControl
                 && !string.Equals(previousId, nextId, StringComparison.Ordinal)
                 && _model.HasProject
                 && this.IsAttachedToVisualTree()
-                && this.IsEffectivelyVisible)
+                && IsEffectivelyVisible)
             {
                 _switchMotion.Play(_model.LastProjectSwitchDirection, ProjectSwitchMotion.SidePanelEnterOffset);
             }
@@ -111,7 +111,7 @@ public partial class ProjectPanelView : UserControl
     /// <summary>Opens the project name inline editor and selects all text for immediate replacement.</summary>
     public void BeginNameEdit()
     {
-        if (_model is not { HasProject: true, ProjectId: { } projectId })
+        if (_model is not { HasProject: true, CanRenameProject: true, ProjectId: { } projectId })
         {
             return;
         }

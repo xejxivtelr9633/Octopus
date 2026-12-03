@@ -496,7 +496,8 @@ public partial class ExplorerPanelView : UserControl
                 || !string.Equals(ProjectSshHost, sshHost, StringComparison.Ordinal)
                 || !string.Equals(ProjectRemoteHost, remoteHost, StringComparison.Ordinal));
         var changed = path != ProjectPath || sshHost != ProjectSshHost || remoteHost != ProjectRemoteHost
-            || rootPath != _projectRootPath || workspaceBranch != _workspaceBranch;
+            || rootPath != _projectRootPath || workspaceBranch != _workspaceBranch
+            || (path is not null && sshHost is null && remoteHost is null && Model.ProjectPath is null);
         _settingProject = true;
         try
         {

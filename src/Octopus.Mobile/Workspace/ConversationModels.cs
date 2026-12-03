@@ -228,20 +228,71 @@ public sealed partial class ConversationImageSegment(string imageId) : Conversat
     public string ImageId { get; } = imageId;
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(DisplayLabel))]
+    [NotifyPropertyChangedFor(nameof(DisplayLabel), nameof(ThumbnailMarkdown))]
     public partial string? Prompt { get; set; }
 
+    /// <summary>Widest an inline image is shown in the conversation (dp): a thumbnail, decoded at that size; tapping opens the full picture.</summary>
+    public const double ThumbnailMaxWidth = 240;
+
+    /// <summary>Tallest an inline image is shown in the conversation (dp), so long screenshots stay thumbnails too.</summary>
+    public const double ThumbnailMaxHeight = 240;
+
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasFilePath), nameof(DisplayLabel))]
+    [NotifyPropertyChangedFor(nameof(HasFilePath), nameof(DisplayLabel), nameof(HasThumbnail), nameof(ThumbnailMarkdown))]
     public partial string? FilePath { get; set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(IsWorking), nameof(HasError), nameof(DisplayLabel))]
+    [NotifyPropertyChangedFor(nameof(IsWorking), nameof(HasError), nameof(DisplayLabel), nameof(HasThumbnail), nameof(ThumbnailMarkdown))]
     public partial string Status { get; set; } = "done";
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasError))]
+    [NotifyPropertyChangedFor(nameof(HasError), nameof(HasThumbnail), nameof(ThumbnailMarkdown))]
     public partial string? ErrorMessage { get; set; }
+
+    /// <summary>An http(s) URL the host got from a tool (product photo, payment QR code); loaded on the phone and openable in the browser.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasUri), nameof(HasNoUri), nameof(UriMarkdown), nameof(IsQrCode), nameof(OpenInBrowserLabel), nameof(HasThumbnail), nameof(ThumbnailMarkdown))]
+    public partial string? Uri { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(UriMarkdown), nameof(IsQrCode), nameof(OpenInBrowserLabel), nameof(ThumbnailMarkdown))]
+    public partial string? AltText { get; set; }
+
+    public bool HasUri => !string.IsNullOrEmpty(Uri);
+    public bool HasNoUri => !HasUri;
+
+    /// <summary>The image as Markdown, so the phone's Markdown image pipeline loads, caches and sizes it.</summary>
+    public string UriMarkdown => HasUri
+        ? $"![{EscapeAlt(AltText)}]({Uri!.Replace(" ", "%20").Replace(")", "%29")})"
+        : "";
+
+    /// <summary>
+    /// Whether the image shows inline as a thumbnail: from its URL, or from the file the host saved once generation is done
+    /// (fetched from the host through the shared Markdown image cache, so only the thumbnail-sized decode stays in memory).
+    /// </summary>
+    public bool HasThumbnail => HasUri || (HasFilePath && !IsWorking && !HasError && IsPictureFile(FilePath!));
+
+    /// <summary>The thumbnail as Markdown: the phone's Markdown view loads, caches and decodes it at the thumbnail width, and opens the full picture on tap.</summary>
+    public string ThumbnailMarkdown => HasUri
+        ? UriMarkdown
+        : HasThumbnail
+            ? $"![{EscapeAlt(AltText ?? Prompt)}](<{FilePath!.Trim().Replace("<", "%3C").Replace(">", "%3E")}>)"
+            : "";
+
+    private static string EscapeAlt(string? alt) => (alt ?? "").Replace("[", "(").Replace("]", ")").ReplaceLineEndings(" ");
+
+    private static bool IsPictureFile(string path) => Path.GetExtension(path.Trim()).ToLowerInvariant() is
+        ".png" or ".jpg" or ".jpeg" or ".webp" or ".gif" or ".bmp";
+
+    /// <summary>A QR code can't be scanned from the phone that shows it, so it gets an "open in browser" action worded for that.</summary>
+    public bool IsQrCode => HasUri
+        && ((AltText?.Contains("二维码", StringComparison.Ordinal) ?? false)
+            || (AltText?.Contains("QR", StringComparison.OrdinalIgnoreCase) ?? false)
+            || Uri!.Contains("qr", StringComparison.OrdinalIgnoreCase));
+
+    public string OpenInBrowserLabel => MobileLangResources.Get(IsQrCode
+        ? MobileLangResourceKind.ConversationOpenQrInBrowser
+        : MobileLangResourceKind.ConversationOpenImageInBrowser);
 
     public bool HasFilePath => !string.IsNullOrEmpty(FilePath);
     public bool IsWorking => Status is "queued" or "generating";
@@ -581,6 +632,8 @@ public sealed partial class ConversationAssistantEntry(string id) : Conversation
                     }
                     seg.Prompt = string.IsNullOrWhiteSpace(img.Prompt) ? img.AltText : img.Prompt;
                     seg.FilePath = string.IsNullOrWhiteSpace(img.FilePath) ? null : img.FilePath;
+                    seg.AltText = img.AltText;
+                    seg.Uri = Octopus.Mobile.Common.MobileFileLinks.IsWebUrl(img.Uri) ? img.Uri!.Trim() : null;
                     seg.Status = string.IsNullOrWhiteSpace(img.Status) ? "done" : img.Status;
                     seg.ErrorMessage = string.IsNullOrWhiteSpace(img.ErrorMessage) ? null : img.ErrorMessage;
                     nextSegments.Add(seg);

@@ -46,6 +46,10 @@ public partial interface IRemoteWorkspace
     Task ResolveBotWorkItemAsync(RemoteBot bot, RemoteBotWorkItem item, string? chosenOption = null, CancellationToken cancellationToken = default) =>
         throw new IOException("Bots are not supported on this host.");
 
+    /// <summary>Adds a catalog connector to the Bot, or re-configures it, with the token entered on the phone. The token goes to the host once and is never kept on the phone.</summary>
+    Task ConfigureBotConnectorAsync(RemoteBot bot, string appId, string? variableValue, string? bearerToken, CancellationToken cancellationToken = default) =>
+        throw new IOException("Bots are not supported on this host.");
+
     Task ToggleBotConnectorAsync(RemoteBot bot, RemoteBotConnector connector, bool enabled, CancellationToken cancellationToken = default) =>
         throw new IOException("Bots are not supported on this host.");
 }

@@ -95,7 +95,10 @@ public sealed class ItemLaunchService(
         // The host plans and runs it (with its own agents, settings and hooks); this side only shows its terminal.
         if (ProjectLocation.IsOnRemoteHost(project)) return new TerminalLaunch(RemoteSession);
         var current = settings.Current;
-        var cwd = EffectiveWorkingDirectory(project, item);
+        if (!AgentLaunchPaths.TryValidateWorkingDirectory(project, item, out var cwd, out var cwdError))
+        {
+            throw new InvalidOperationException(cwdError ?? "Workspace directory is unavailable.");
+        }
         var workspace = !string.IsNullOrEmpty(item.WorkspaceId)
             ? project.Workspaces.FirstOrDefault(w => w.Id == item.WorkspaceId)
             : null;
@@ -218,7 +221,8 @@ public sealed class ItemLaunchService(
         }
         else if (backends is not null)
         {
-            var resolved = backends.ResolveAsync(definition, profile, project, launch, defaultModel: current.Agents.DefaultModel).GetAwaiter().GetResult();
+            // Run on the thread pool so any inner await without ConfigureAwait(false) cannot deadlock on Avalonia's UI SynchronizationContext.
+            var resolved = Task.Run(() => backends.ResolveAsync(definition, profile, project, launch, defaultModel: current.Agents.DefaultModel)).GetAwaiter().GetResult();
             backendEnv = resolved.Environment;
             unsetEnv = resolved.UnsetEnvironment;
             modelPrefix = resolved.ModelPrefix;

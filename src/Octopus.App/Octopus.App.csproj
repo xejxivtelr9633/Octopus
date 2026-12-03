@@ -23,7 +23,10 @@
          On macOS, .NET 10 NativeAOT links with minos 12.0 on modern Xcode (CI macos-latest), running on macOS 13+. -->
     <PropertyGroup Condition="'$(RuntimeIdentifier)' != '' And '$(Configuration)' == 'Release'">
         <PublishAot>true</PublishAot>
-        <OptimizationPreference>Size</OptimizationPreference>
+        <OptimizationPreference>Speed</OptimizationPreference>
+        <!-- Disable NativeAOT type-metadata dehydration on all desktop platforms so the OS demand-pages read-only
+             segments instead of unpacking ~45 MB into private dirty RAM on every launch. -->
+        <IlcDehydrate>false</IlcDehydrate>
         <IlcFoldIdenticalMethodBodies>true</IlcFoldIdenticalMethodBodies>
         <!-- Symbols go into a separate file next to the executable (.dSYM, .dbg, .pdb); the packaging leaves them out. -->
         <StripSymbols>true</StripSymbols>
@@ -37,7 +40,7 @@
         <UseSystemResourceKeys>true</UseSystemResourceKeys>
     </PropertyGroup>
     <ItemGroup>
-        <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
+        <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="2" />
     </ItemGroup>
     <ItemGroup Condition="'$(PublishAot)' == 'true'">
         <!-- The SVG library looks up unit converters by reflection (TypeDescriptor); kept whole, so trimming never drops one. -->

@@ -152,7 +152,8 @@ public sealed record CollabEnvelope(string RawHeader, string Header, string Body
         int expected,
         int settled,
         int failed,
-        IReadOnlyList<BatchSettlementMember> members)
+        IReadOnlyList<BatchSettlementMember> members,
+        string? note = null)
     {
         var sb = new StringBuilder();
         sb.Append("[Octopus Collab Batch · ").Append(title)
@@ -161,6 +162,7 @@ public sealed record CollabEnvelope(string RawHeader, string Header, string Body
         sb.Append(settled).Append('/').Append(expected).Append(" tasks settled");
         if (failed > 0) sb.Append(" (").Append(failed).Append(" failed or stopped)");
         sb.AppendLine(".");
+        if (!string.IsNullOrWhiteSpace(note)) sb.Append("Note: ").AppendLine(note.Trim());
         sb.AppendLine();
         foreach (var member in members)
         {

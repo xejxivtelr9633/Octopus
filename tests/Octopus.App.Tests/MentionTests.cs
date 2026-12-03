@@ -23,6 +23,21 @@ public sealed class MentionTests
     private const string Sentence = "请 @Codex（重构登录） 和 @Claude Code 帮我处理";
 
     [Fact]
+    public void Image_tokens_are_numbered_and_stay_atomic_on_word_boundaries()
+    {
+        var one = MentionText.BuildImageToken("图1");
+        var ten = MentionText.BuildImageToken("图10");
+        Assert.Equal("#图1", one.Text);
+        Assert.Equal(1, MentionText.NextImageNumber([]));
+        Assert.Equal(1, MentionText.NextImageNumber([Codex]));
+        Assert.Equal(11, MentionText.NextImageNumber([one, ten, Codex]));
+
+        // "#图1" must not match inside "#图10"
+        var spans = MentionText.Scan("把 #图10 换成 #图1。", [one, ten]);
+        Assert.Equal([ten, one], spans.Select(s => s.Token).ToArray());
+    }
+
+    [Fact]
     public void Scan_finds_every_token_in_order_on_word_boundaries()
     {
         var spans = MentionText.Scan(Sentence, Tokens);

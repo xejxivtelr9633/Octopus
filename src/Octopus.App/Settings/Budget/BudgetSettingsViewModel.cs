@@ -132,6 +132,7 @@ public sealed partial class BudgetSettingsViewModel : ObservableObject, IDisposa
         BuildProjectRows();
         RefreshStatus(_guard.CurrentStatus);
         _guard.Changed += OnGuardChanged;
+        _projects?.Changed += OnProjectsChanged;
         ArcLanguage.Changed += OnLanguageChanged;
     }
 
@@ -309,6 +310,16 @@ public sealed partial class BudgetSettingsViewModel : ObservableObject, IDisposa
     private void OnGuardChanged(object? sender, UsageBudgetStatus status) =>
         _ui.Post(() => RefreshStatus(status));
 
+    private void OnProjectsChanged(object? sender, ProjectChangedEventArgs e)
+    {
+        if (e.Kind != ProjectChangeKind.Projects) return;
+        _ui.Post(() =>
+        {
+            BuildProjectRows();
+            RefreshStatus(_guard.CurrentStatus);
+        });
+    }
+
     private void RefreshStatus(UsageBudgetStatus status)
     {
         IsTripped = status.IsTripped;
@@ -379,6 +390,7 @@ public sealed partial class BudgetSettingsViewModel : ObservableObject, IDisposa
     public void Dispose()
     {
         _guard.Changed -= OnGuardChanged;
+        _projects?.Changed -= OnProjectsChanged;
         ArcLanguage.Changed -= OnLanguageChanged;
     }
 }

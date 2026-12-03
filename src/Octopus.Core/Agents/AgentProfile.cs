@@ -44,6 +44,20 @@ public sealed class AgentLaunchOptions
     [JsonIgnore]
     public string? Prompt { get; set; }
 
+    /// <summary>
+    /// Text put in the composer (not sent) the first time the tab shows, for the user to finish and send. Never saved.
+    /// Unlike <see cref="Prompt"/> it waits for the user.
+    /// </summary>
+    [JsonIgnore]
+    public string? DraftText { get; set; }
+
+    /// <summary>
+    /// Item id of the session the draft was taken from. The draft starts with an @mention of it, so the new session can
+    /// read what that one is doing right now. Never saved.
+    /// </summary>
+    [JsonIgnore]
+    public string? DraftSourceItemId { get; set; }
+
     /// <summary>Collaboration thread id for the initial delegated prompt. Never saved.</summary>
     [JsonIgnore]
     public string? CollabThreadId { get; set; }

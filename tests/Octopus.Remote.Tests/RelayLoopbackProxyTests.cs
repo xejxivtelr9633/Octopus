@@ -72,10 +72,12 @@ public sealed class RelayLoopbackProxyTests
         finally { RelayHttp.HandlerFactory = previous; }
     }
 
+    // No [::1] case here: the managed HttpListener on non-Windows platforms rejects IPv6 literal
+    // prefixes ("Invalid port in prefix"), independently of the code under test. The IPv6 loopback
+    // bypass decision itself is covered by Loopback_addresses_never_consult_the_system_proxy.
     [Theory]
     [InlineData("127.0.0.1")]
     [InlineData("localhost")]
-    [InlineData("[::1]")]
     public async Task Relay_http_and_websocket_reach_loopback_when_default_proxy_would_reject_it(string host)
     {
         var original = HttpClient.DefaultProxy;

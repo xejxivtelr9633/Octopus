@@ -152,6 +152,9 @@ public sealed class MobileShell : ContentControl, INavigator
         {
             switch (visual)
             {
+                case Avalonia.Controls.Primitives.Popup { IsOpen: true, IsLightDismissEnabled: true } popup:
+                    popup.IsOpen = false;
+                    return true;
                 case TKCode.Arc.Mobile.Dialog { IsOpen: true } dialog:
                     if (dialog.IsDismissible) dialog.IsOpen = false;
                     return true;

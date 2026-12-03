@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using Octopus.Acp.Protocol;
 using Octopus.Core.Usage;
@@ -30,6 +31,13 @@ public sealed partial class AgentGuiTabViewModel
     private long _statsReportedTotalTokens;
 
     private readonly Dictionary<string, (string Category, bool Failed)> _statsTrackedTools = new(StringComparer.Ordinal);
+    /// <summary>How many of <see cref="_statsTrackedTools"/> failed, kept as they change instead of recounted per tool call.</summary>
+    private int _statsTrackedFailedTools;
+    /// <summary>A coalesced stats notification is queued on the dispatcher (see <see cref="ScheduleStatsUiNotify"/>).</summary>
+    private bool _statsNotifyPending;
+    /// <summary>When a usage update last persisted the running session's stats (they persist at turn boundaries anyway).</summary>
+    private DateTimeOffset _statsLastUsagePersist;
+    private static readonly TimeSpan StatsUsagePersistInterval = TimeSpan.FromSeconds(15);
     private readonly Dictionary<string, int> _statsPreResumeToolCategories = new(StringComparer.OrdinalIgnoreCase);
     private int _statsPreResumeTotalTools;
     private int _statsPreResumeFailedTools;
@@ -235,7 +243,7 @@ public sealed partial class AgentGuiTabViewModel
 
         if (isSameSession)
         {
-            PersistSessionStatsSnapshotIfActive(SessionExitReasons.Active, endedAt: null);
+            PersistSessionStatsSnapshotIfActive(SessionExitReasons.Active, endedAt: null, background: true);
             return;
         }
 
@@ -243,7 +251,7 @@ public sealed partial class AgentGuiTabViewModel
         if (isResumed && _sessionStats?.GetBySessionId(sessionId) is { } saved)
         {
             HydrateStatsFromRecord(saved);
-            PersistSessionStatsSnapshot(SessionExitReasons.Active, endedAt: null);
+            PersistSessionStatsSnapshot(SessionExitReasons.Active, endedAt: null, background: true);
         }
         NotifyStatsUiProperties();
     }
@@ -253,7 +261,7 @@ public sealed partial class AgentGuiTabViewModel
         SessionRetryCount++;
         _statsFinalized = false;
         NotifyStatsUiProperties();
-        PersistSessionStatsSnapshotIfActive(SessionExitReasons.Active, endedAt: null);
+        PersistSessionStatsSnapshotIfActive(SessionExitReasons.Active, endedAt: null, background: true);
     }
 
     private void OnStatsTurnStarted()
@@ -271,7 +279,7 @@ public sealed partial class AgentGuiTabViewModel
 
         _statsHasStartedTurn = true;
         OnDashboardTurnStarted();
-        PersistSessionStatsSnapshotIfActive(SessionExitReasons.Active, endedAt: null);
+        PersistSessionStatsSnapshotIfActive(SessionExitReasons.Active, endedAt: null, background: true);
         NotifyStatsUiProperties();
     }
 
@@ -285,10 +293,14 @@ public sealed partial class AgentGuiTabViewModel
         {
             SessionCostCurrency = usage.CostCurrency;
         }
-        NotifyStatsUiProperties();
-        if (usage.CostAmount is > 0 && SessionTurnCount > 0)
+        ScheduleStatsUiNotify();
+        // Usage updates arrive many times a turn; the stats are written at every turn boundary, so mid-turn a write
+        // (a synchronous SQLite upsert on the UI thread) is needed only now and then, for a crash mid-turn.
+        var now = DateTimeOffset.UtcNow;
+        if (usage.CostAmount is > 0 && SessionTurnCount > 0 && now - _statsLastUsagePersist >= StatsUsagePersistInterval)
         {
-            PersistSessionStatsSnapshotIfActive(SessionExitReasons.Active, endedAt: null);
+            _statsLastUsagePersist = now;
+            PersistSessionStatsSnapshotIfActive(SessionExitReasons.Active, endedAt: null, background: true);
         }
     }
 
@@ -308,7 +320,7 @@ public sealed partial class AgentGuiTabViewModel
         SessionCachedTokens = Math.Max(_statsPreResumeCachedTokens, _statsReportedCachedTokens);
         SessionThoughtTokens = Math.Max(_statsPreResumeThoughtTokens, _statsReportedThoughtTokens);
         SessionTotalTokens = Math.Max(_statsPreResumeTotalTokens, _statsReportedTotalTokens);
-        NotifyStatsUiProperties();
+        ScheduleStatsUiNotify();
     }
 
     private void OnStatsToolCallUpdate(AcpToolCallUpdate update)
@@ -328,15 +340,17 @@ public sealed partial class AgentGuiTabViewModel
             var updatedFailed = existing.Failed || isFailed;
             if (updatedCategory == existing.Category && updatedFailed == existing.Failed) return;
             _statsTrackedTools[key] = (updatedCategory, updatedFailed);
+            if (updatedFailed && !existing.Failed) _statsTrackedFailedTools++;
         }
         else
         {
             _statsTrackedTools[key] = (category, isFailed);
+            if (isFailed) _statsTrackedFailedTools++;
         }
 
         SessionToolCalls = _statsPreResumeTotalTools + _statsTrackedTools.Count;
-        SessionFailedToolCalls = _statsPreResumeFailedTools + _statsTrackedTools.Values.Count(static t => t.Failed);
-        NotifyStatsUiProperties();
+        SessionFailedToolCalls = _statsPreResumeFailedTools + _statsTrackedFailedTools;
+        ScheduleStatsUiNotify();
     }
 
     private void OnStatsTurnCompleted(AcpUsage? usage, string? stopReason, double elapsedSeconds)
@@ -373,7 +387,7 @@ public sealed partial class AgentGuiTabViewModel
 
         NotifyStatsUiProperties();
         OnDashboardTurnStopped();
-        PersistSessionStatsSnapshot(SessionExitReasons.Active, endedAt: null);
+        PersistSessionStatsSnapshot(SessionExitReasons.Active, endedAt: null, background: true);
     }
 
     private void OnStatsTurnCancelled(double elapsedSeconds)
@@ -387,7 +401,7 @@ public sealed partial class AgentGuiTabViewModel
 
         NotifyStatsUiProperties();
         OnDashboardTurnStopped();
-        PersistSessionStatsSnapshot(SessionExitReasons.Active, endedAt: null);
+        PersistSessionStatsSnapshot(SessionExitReasons.Active, endedAt: null, background: true);
     }
 
     private void OnStatsTurnFailed(double elapsedSeconds)
@@ -401,7 +415,7 @@ public sealed partial class AgentGuiTabViewModel
 
         NotifyStatsUiProperties();
         OnDashboardTurnStopped();
-        PersistSessionStatsSnapshot(SessionExitReasons.Active, endedAt: null);
+        PersistSessionStatsSnapshot(SessionExitReasons.Active, endedAt: null, background: true);
     }
 
     private void FinalizeSessionStats(string? explicitExitReason = null)
@@ -443,6 +457,7 @@ public sealed partial class AgentGuiTabViewModel
         _statsReportedTotalTokens = 0;
 
         _statsTrackedTools.Clear();
+        _statsTrackedFailedTools = 0;
         _statsPreResumeToolCategories.Clear();
         _statsPreResumeTotalTools = 0;
         _statsPreResumeFailedTools = 0;
@@ -490,6 +505,7 @@ public sealed partial class AgentGuiTabViewModel
         _statsPreResumeTotalTools = saved.TotalToolCalls;
         _statsPreResumeFailedTools = saved.FailedToolCalls;
         _statsTrackedTools.Clear();
+        _statsTrackedFailedTools = 0;
 
         SessionToolCalls = saved.TotalToolCalls;
         SessionFailedToolCalls = saved.FailedToolCalls;
@@ -504,15 +520,15 @@ public sealed partial class AgentGuiTabViewModel
         return SessionExitReasons.IsValid(_statsLastTurnOutcome) ? _statsLastTurnOutcome : SessionExitReasons.Completed;
     }
 
-    private void PersistSessionStatsSnapshotIfActive(string exitReason, DateTimeOffset? endedAt)
+    private void PersistSessionStatsSnapshotIfActive(string exitReason, DateTimeOffset? endedAt, bool background = false)
     {
         if (_statsHasStartedTurn || HasSessionStats)
         {
-            PersistSessionStatsSnapshot(exitReason, endedAt);
+            PersistSessionStatsSnapshot(exitReason, endedAt, background);
         }
     }
 
-    private void PersistSessionStatsSnapshot(string exitReason, DateTimeOffset? endedAt)
+    private void PersistSessionStatsSnapshot(string exitReason, DateTimeOffset? endedAt, bool background = false)
     {
         if (_sessionStats is null) return;
         var sessionId = _statsSessionId ?? _session?.SessionId ?? _item.AcpSessionId;
@@ -543,7 +559,19 @@ public sealed partial class AgentGuiTabViewModel
             RetryCount = SessionRetryCount,
             ExitReason = exitReason,
         };
-        _sessionStats.Upsert(record);
+        if (background)
+        {
+            var store = _sessionStats;
+            _ = Task.Run(() =>
+            {
+                try { store.Upsert(record); }
+                catch { }
+            });
+        }
+        else
+        {
+            _sessionStats.Upsert(record);
+        }
     }
 
     private Dictionary<string, int> BuildMergedToolCategories()
@@ -564,8 +592,27 @@ public sealed partial class AgentGuiTabViewModel
         return "other";
     }
 
+    /// <summary>
+    /// Raises the stats properties once for a burst of high-frequency updates (usage, cumulative usage, tool calls): a
+    /// flush is queued at background priority, after input and rendering, and a later immediate notify supersedes it.
+    /// </summary>
+    private void ScheduleStatsUiNotify()
+    {
+        if (_statsNotifyPending) return;
+        _statsNotifyPending = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!_statsNotifyPending) return;
+            NotifyStatsUiProperties();
+        }, DispatcherPriority.Background);
+    }
+
     private void NotifyStatsUiProperties()
     {
+        _statsNotifyPending = false;
+        OnPropertyChanged(nameof(HasContextUsage));
+        OnPropertyChanged(nameof(ContextUsageText));
+        OnPropertyChanged(nameof(ContextUsagePercent));
         OnPropertyChanged(nameof(HasSessionStats));
         OnPropertyChanged(nameof(SessionStatsText));
         OnPropertyChanged(nameof(SessionStatsTooltip));

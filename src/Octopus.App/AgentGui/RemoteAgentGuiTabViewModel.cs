@@ -69,14 +69,17 @@ public sealed partial class RemoteAgentGuiTabViewModel : ObservableObject, IDisp
         RemoteClientRuntime runtime,
         IItemOpener? opener = null,
         IPickerService? pickers = null,
-        bool isCloudHost = false)
+        bool isCloudHost = false,
+        string? hostId = null)
     {
         _project = project;
         _item = item;
         _runtime = runtime;
         _opener = opener;
         _pickers = pickers;
-        _hostId = project.RemoteHost ?? "";
+        // The host the conversation runs on: the project's, or (a workspace of a local project on another computer,
+        // design/27) the workspace's.
+        _hostId = hostId ?? project.RemoteHost ?? "";
         _isCloudHost = isCloudHost;
 
         AgentId = item.AgentId ?? "";
@@ -112,9 +115,12 @@ public sealed partial class RemoteAgentGuiTabViewModel : ObservableObject, IDisp
     public string WorkingDirectory { get; }
     public string WorkingDirectoryName { get; }
 
-    public ObservableCollection<AgentTimelineItem> Timeline { get; } = [];
+    public AgentTimelineCollection Timeline { get; } = [];
     public ObservableCollection<WorkflowTaskViewModel> WorkflowTasks { get; } = [];
     public ObservableCollection<AttachmentChipViewModel> Attachments { get; } = [];
+    /// <summary>Quoted text staged above the composer; goes out as quote blocks ahead of the typed prompt.</summary>
+    public ObservableCollection<ComposerQuoteViewModel> Quotes { get; } = [];
+    public bool HasQuotes => Quotes.Count > 0;
     public ObservableCollection<FileMentionSuggestion> MentionSuggestions { get; } = [];
 
     // Composer choices mirrored from the host.
@@ -267,7 +273,7 @@ public sealed partial class RemoteAgentGuiTabViewModel : ObservableObject, IDisp
 
     public string ComposerPlaceholder => AppLangResources.Format(AppLangResourceKind.AgentGuiComposerPlaceholder, AgentName);
 
-    public bool HasDraftContent => !string.IsNullOrWhiteSpace(InputText) || Attachments.Count > 0;
+    public bool HasDraftContent => !string.IsNullOrWhiteSpace(InputText) || Attachments.Count > 0 || Quotes.Count > 0;
     public bool CanSend => !_disposed && !IsUploading && State is AgentGuiState.Ready or AgentGuiState.Working or AgentGuiState.Waiting && HasDraftContent;
     public bool ShowComposerLoading => IsTurnActive && !HasDraftContent;
     public bool CanStopFromComposerButton => ShowComposerLoading;
@@ -354,6 +360,28 @@ public sealed partial class RemoteAgentGuiTabViewModel : ObservableObject, IDisp
     [RelayCommand]
     public Task ReloadAsync() => AttachOrConnectAsync(forceReset: true);
 
+    /// <summary>Quote reply: stages the selected text as a card above the composer and focuses it for the follow-up.</summary>
+    [RelayCommand]
+    public void QuoteSelection(string? selection)
+    {
+        var text = selection?.Replace("\r\n", "\n").Trim('\r', '\n');
+        if (string.IsNullOrWhiteSpace(text)) return;
+        if (!Quotes.Any(q => q.Text == text))
+        {
+            Quotes.Add(new ComposerQuoteViewModel(text, RemoveQuote));
+            OnPropertyChanged(nameof(HasQuotes));
+            NotifyComposerActionChanged();
+        }
+        FocusComposerRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void RemoveQuote(ComposerQuoteViewModel quote)
+    {
+        if (!Quotes.Remove(quote)) return;
+        OnPropertyChanged(nameof(HasQuotes));
+        NotifyComposerActionChanged();
+    }
+
     [RelayCommand]
     private void ToggleTasksExpanded() => IsTasksExpanded = !IsTasksExpanded;
 
@@ -381,9 +409,10 @@ public sealed partial class RemoteAgentGuiTabViewModel : ObservableObject, IDisp
     {
         if (!CanSend) return;
         var text = InputText.Trim();
-        var mentions = MentionText.DistinctInOrder(_mentionSpans);
+        var mentions = MentionText.DistinctInOrder(_mentionSpans).Where(static m => m.Kind != MentionText.ImageKind).ToList();
         var remoteAttachments = _pendingAttachments.Select(a => a.RemotePath).ToList();
-        if (text.Length == 0 && remoteAttachments.Count == 0) return;
+        if (text.Length == 0 && remoteAttachments.Count == 0 && Quotes.Count == 0) return;
+        var prompt = QuoteText.Compose(Quotes.Select(static q => q.Text), text);
 
         var client = await EnsureClientAsync();
         if (client is null)
@@ -420,12 +449,14 @@ public sealed partial class RemoteAgentGuiTabViewModel : ObservableObject, IDisp
         _applyingHistory = false;
         _pendingAttachments.Clear();
         Attachments.Clear();
+        Quotes.Clear();
         OnPropertyChanged(nameof(HasAttachments));
+        OnPropertyChanged(nameof(HasQuotes));
         NotifyComposerActionChanged();
 
         try
         {
-            await client.SendPromptAsync(_item.Id, text, remoteAttachments.Count > 0 ? remoteAttachments : null, mentionMessages, immediate).ConfigureAwait(false);
+            await client.SendPromptAsync(_item.Id, prompt, remoteAttachments.Count > 0 ? remoteAttachments : null, mentionMessages, immediate).ConfigureAwait(false);
             Ui(() =>
             {
                 IsPinnedToBottom = true;
@@ -480,7 +511,7 @@ public sealed partial class RemoteAgentGuiTabViewModel : ObservableObject, IDisp
                 var bytes = await File.ReadAllBytesAsync(localPath).ConfigureAwait(false);
                 var fileName = Path.GetFileName(localPath);
                 var remotePath = await client.UploadAsync(_item.Id, fileName, bytes).ConfigureAwait(false);
-                Ui(() => AddPendingAttachment(remotePath, fileName));
+                Ui(() => AddPendingAttachment(remotePath, fileName, imageBytes: bytes));
             }
         }
         catch (Exception e) when (e is IOException or RemoteException or InvalidDataException or UnauthorizedAccessException)
@@ -503,7 +534,7 @@ public sealed partial class RemoteAgentGuiTabViewModel : ObservableObject, IDisp
         try
         {
             var remotePath = await client.UploadAsync(_item.Id, fileName, pngBytes).ConfigureAwait(false);
-            Ui(() => AddPendingAttachment(remotePath, fileName));
+            Ui(() => AddPastedImage(remotePath, pngBytes));
         }
         catch (Exception e) when (e is IOException or RemoteException or InvalidDataException)
         {
@@ -515,24 +546,68 @@ public sealed partial class RemoteAgentGuiTabViewModel : ObservableObject, IDisp
         }
     }
 
-    private void AddPendingAttachment(string remotePath, string displayName)
+    /// <summary>
+    /// A pasted image is named "图1", "图2"… and that name goes into the prompt at the caret as an inline <c>#图1</c> token,
+    /// so the sentence can say which picture it means.
+    /// </summary>
+    private void AddPastedImage(string remotePath, byte[] imageBytes)
+    {
+        var label = AppLangResources.Format(AppLangResourceKind.AgentGuiPastedImageLabel, MentionText.NextImageNumber(_draftMentions));
+        AddPendingAttachment(remotePath, label, "image", imageBytes);
+        var token = MentionText.BuildImageToken(label);
+        _draftMentions.Add(token);
+        var text = InputText;
+        var caret = Math.Clamp(ComposerCaretIndex, 0, text.Length);
+        var inserted = MentionText.InsertToken(text, caret, caret, token.Text);
+        // Make the token known before the text changes, so the edit is not mistaken for a half-deleted token.
+        RefreshMentions(text);
+        InputText = inserted.Text;
+        ComposerCaretIndex = inserted.Caret;
+    }
+
+    private void RemoveImageToken(AcpPromptAttachment attachment)
+    {
+        if (attachment.Kind != "image") return;
+        var token = _draftMentions.FirstOrDefault(t => t.Kind == MentionText.ImageKind && t.TargetId == attachment.DisplayName);
+        if (token is null) return;
+
+        MentionSpan? found = null;
+        foreach (var candidate in _mentionSpans)
+        {
+            if (candidate.Token == token) { found = candidate; break; }
+        }
+        _draftMentions.Remove(token);
+        RefreshMentions(InputText);
+        if (found is not { } span) return;
+        var text = InputText;
+        var end = span.End < text.Length && text[span.End] == ' ' ? span.End + 1 : span.End;
+        InputText = string.Concat(text.AsSpan(0, span.Start), text.AsSpan(end));
+        ComposerCaretIndex = span.Start;
+    }
+
+    private void AddPendingAttachment(string remotePath, string displayName, string? kindOverride = null, byte[]? imageBytes = null)
     {
         var ext = Path.GetExtension(displayName).ToLowerInvariant();
-        var kind = ext is ".png" or ".jpg" or ".jpeg" or ".gif" or ".webp" or ".bmp" ? "image" : "file";
-        AttachmentChipViewModel? chip = null;
-        chip = AttachmentChipViewModel.Removable(new AcpPromptAttachment
+        var kind = kindOverride ?? (ext is ".png" or ".jpg" or ".jpeg" or ".gif" or ".webp" or ".bmp" ? "image" : "file");
+        var attachment = new AcpPromptAttachment
         {
             Kind = kind,
             Path = remotePath,
             DisplayName = displayName,
-        }, removed =>
+        };
+        void OnRemoved(AttachmentChipViewModel removed)
         {
             var idx = _pendingAttachments.FindIndex(p => ReferenceEquals(p.Chip, removed));
             if (idx >= 0) _pendingAttachments.RemoveAt(idx);
             Attachments.Remove(removed);
+            RemoveImageToken(removed.Attachment);
             OnPropertyChanged(nameof(HasAttachments));
             NotifyComposerActionChanged();
-        });
+        }
+        // The remote path means nothing on this machine, so a picture's thumbnail comes from the bytes that were just uploaded.
+        var chip = kind == "image" && imageBytes is { Length: > 0 }
+            ? AttachmentChipViewModel.RemovableImage(attachment, imageBytes, OnRemoved)
+            : AttachmentChipViewModel.Removable(attachment, OnRemoved);
         _pendingAttachments.Add((remotePath, chip));
         Attachments.Add(chip);
         OnPropertyChanged(nameof(HasAttachments));
@@ -1474,7 +1549,26 @@ public sealed partial class RemoteAgentGuiTabViewModel : ObservableObject, IDisp
 
     private void ReconcileTimeline(List<AgentTimelineItem> next)
     {
-        ReconcileObservable(Timeline, next);
+        if (Timeline.Count == 0)
+        {
+            if (next.Count > 0) Timeline.AddRange(next);
+            return;
+        }
+        var common = Math.Min(Timeline.Count, next.Count);
+        for (var i = 0; i < common; i++)
+        {
+            if (!ReferenceEquals(Timeline[i], next[i])) Timeline[i] = next[i];
+        }
+        while (Timeline.Count > next.Count) Timeline.RemoveAt(Timeline.Count - 1);
+        var added = next.Count - common;
+        if (added == 1)
+        {
+            Timeline.Add(next[common]);
+        }
+        else if (added > 1)
+        {
+            Timeline.AddRange(next.GetRange(common, added));
+        }
     }
 
     private static void ReconcileObservable<T>(ObservableCollection<T> target, List<T> next)

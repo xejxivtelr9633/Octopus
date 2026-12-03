@@ -31,6 +31,8 @@ public interface ICollabOperations
     IReadOnlyList<CollabAvailableAgentInfo> ListAvailableAgents();
     /// <summary>Projects on paired computers that agents may delegate into (empty when remote hosts are off).</summary>
     IReadOnlyList<CollabRemoteProjectInfo> ListRemoteProjects();
+    /// <summary>Paired computers whose agents may be delegated to (their switch is on); empty when none.</summary>
+    IReadOnlyList<CollabDeviceInfo> ListDevices() => [];
     CollabIsolationMode DefaultIsolation { get; }
 
     Task<JsonObject> ReadSessionAsync(string callerItemId, string targetSessionId, int maxTurns, CancellationToken ct);
@@ -43,6 +45,8 @@ public interface ICollabOperations
     Task<JsonObject> BatchOpenAsync(string callerItemId, CollabBatchOpenRequest request, CancellationToken ct);
     /// <summary>Freezes an open batch's membership, persists the seal, and sends its one settlement wake if already met.</summary>
     Task<JsonObject> BatchSealAsync(string callerItemId, string batchId, int? expectedCount, string? idempotencyKey, CancellationToken ct);
+    /// <summary>Collects a sealed manual batch, or resumes one paused for human action, with one settle wake.</summary>
+    Task<JsonObject> BatchResumeAsync(string callerItemId, string batchId, string? note, CancellationToken ct);
     /// <summary>Read-only report of the orchestration guarantees this bus provides (one boolean, pinned by tests).</summary>
     JsonObject DescribeCapabilities();
 }
@@ -51,10 +55,14 @@ public interface ICollabOperations
 public sealed record CollabBatchOpenRequest
 {
     public string? Title { get; init; }
-    /// <summary>Only <c>all</c> is accepted by this build.</summary>
+    /// <summary><c>all</c>, <c>any</c>, <c>milestone</c> or <c>manual</c>.</summary>
     public string JoinPolicy { get; init; } = "all";
     /// <summary>Only <c>idle_only</c> is accepted by this build; other policies are rejected.</summary>
     public string WakePolicy { get; init; } = "idle_only";
+    public int? MilestoneCount { get; init; }
+    public double? MilestoneRatio { get; init; }
+    public IReadOnlyList<string> MilestoneTasks { get; init; } = [];
+    public string? MilestoneStage { get; init; }
     public string? IdempotencyKey { get; init; }
 }
 
@@ -77,6 +85,11 @@ public sealed record CollabDelegateRequest(string Target, string Goal)
     /// <summary>A remote project to start the agent in (another computer); null for the caller's own project.</summary>
     public string? ProjectId { get; init; }
     /// <summary>
+    /// A device id from <c>list_peers.devices</c>: the agent runs on that computer, in a new branch workspace of the
+    /// caller's project there (always worktree isolation). Null runs it here.
+    /// </summary>
+    public string? Device { get; init; }
+    /// <summary>
     /// Guarantees a remote delegate must have, checked against the host's hello before any work starts there
     /// (<c>reply_correlation</c>). Empty means best effort: an older host still runs the task with the text fallback.
     /// </summary>
@@ -85,6 +98,8 @@ public sealed record CollabDelegateRequest(string Target, string Goal)
     public string? Account { get; init; }
     /// <summary>An opt-in local batch opened by this caller; the task becomes one of its members.</summary>
     public string? BatchId { get; init; }
+    /// <summary>Optional batch-member stage label, used only by milestone batches.</summary>
+    public string? Stage { get; init; }
 }
 
 /// <summary>What <c>send_message</c> asks for.</summary>
@@ -118,6 +133,14 @@ public sealed record CollabReplyRequest(string ThreadId, string Message)
 
 /// <summary>A project of a paired computer, as <c>list_peers</c> reports it.</summary>
 public sealed record CollabRemoteProjectInfo(string ProjectId, string Name, string Host, string Path);
+
+/// <summary>
+/// A paired computer whose agents may be mentioned and delegated to (its switch is on; design/27 §7): a delegate there
+/// works in a new branch workspace of the caller's project on that computer.
+/// </summary>
+public sealed record CollabDeviceInfo(string DeviceId, string Name, bool Online, IReadOnlyList<CollabDeviceAgentInfo> Agents);
+
+public sealed record CollabDeviceAgentInfo(string AgentId, string Name, bool IsDefault);
 
 /// <summary>Typed access to a tool call's JSON arguments.</summary>
 public readonly struct CollabToolArgs(JsonObject? args)
@@ -234,6 +257,9 @@ public readonly struct CollabToolArgs(JsonObject? args)
         return false;
     }
 
+    public double? Number(string key) =>
+        args is not null && args.TryGetPropertyValue(key, out var node) && node is JsonValue v && v.TryGetValue<double>(out var n) ? n : null;
+
     public bool? Bool(string key) =>
         args is not null && args.TryGetPropertyValue(key, out var node) && node is JsonValue v && v.TryGetValue<bool>(out var b) ? b : null;
 
@@ -337,6 +363,7 @@ public sealed class CollabToolRegistry
         new CancelTaskTool(),
         new BatchOpenTool(),
         new BatchSealTool(),
+        new BatchResumeTool(),
         new OrchestratorCapabilitiesTool(),
     ];
 

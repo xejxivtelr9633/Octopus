@@ -82,6 +82,7 @@ public static class PluginStartup
                 switch (e.Kind)
                 {
                     case ProjectChangeKind.CurrentProject:
+                    case ProjectChangeKind.Projects when e.PreviousPath is not null && ReferenceEquals(e.Project, projects.Current):
                         var switchVersion = Interlocked.Increment(ref projectSwitchVersion);
                         var targetPath = projects.Current?.Path;
                         var targetInfo = context.Current;

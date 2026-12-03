@@ -81,7 +81,7 @@
                         Click="OnNameDisplayClick"
                         AutomationProperties.Name="{l:AppLangResource ProjectName}"
                         AutomationProperties.HeadingLevel="2"
-                        arc:Tooltip.Tip="{l:AppLangResource RenameProject}">
+                        arc:Tooltip.Tip="{Binding ProjectNameTooltip}">
                     <Grid ColumnDefinitions="*,Auto" ColumnSpacing="4">
                         <TextBlock x:Name="NameDisplayText"
                                    VerticalAlignment="Center"
@@ -92,6 +92,7 @@
                                    TextTrimming="CharacterEllipsis" />
                         <lucide:LucideIcon x:Name="NameEditIcon" Grid.Column="1"
                                            Classes="project-name-pencil"
+                                           IsVisible="{Binding CanRenameProject}"
                                            Kind="Pencil" Size="12"
                                            Margin="0,0,2,0"
                                            VerticalAlignment="Center"
@@ -128,6 +129,29 @@
                            FontSize="{arc:ArcDesignTokenResource TypeXS}" Foreground="{arc:ArcDesignTokenResource TextMuted}"
                            Text="{Binding ProjectPath}" TextTrimming="PathSegmentEllipsis"
                            arc:Tooltip.Tip="{Binding ProjectPath}" />
+                <Border x:Name="MissingPathBanner" IsVisible="{Binding IsProjectPathMissing}"
+                        Margin="0,2,0,0" Padding="8,7"
+                        CornerRadius="{arc:ArcDesignTokenResource RadiusControl}"
+                        Background="{arc:ArcDesignTokenResource Surface}"
+                        BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1">
+                    <StackPanel Spacing="6">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <lucide:LucideIcon Kind="TriangleAlert" Size="13"
+                                               Foreground="{arc:ArcDesignTokenResource Warning}" VerticalAlignment="Center" />
+                            <TextBlock Classes="caption" FontWeight="SemiBold"
+                                       Foreground="{arc:ArcDesignTokenResource Foreground}"
+                                       Text="{l:AppLangResource ProjectFolderMissingTitle}" VerticalAlignment="Center" />
+                        </StackPanel>
+                        <TextBlock Classes="hint" TextWrapping="Wrap" Text="{l:AppLangResource ProjectFolderMissingHint}" />
+                        <arc:Button x:Name="RelocateProjectButton" Size="Small" Variant="Secondary" HorizontalAlignment="Left"
+                                    Command="{Binding RelocateProjectCommand}">
+                            <StackPanel Orientation="Horizontal" Spacing="5">
+                                <lucide:LucideIcon Kind="FolderSync" Size="12" />
+                                <TextBlock Text="{l:AppLangResource ProjectFolderMissingAction}" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </arc:Button>
+                    </StackPanel>
+                </Border>
                 <WrapPanel Orientation="Horizontal" ItemSpacing="6" LineSpacing="4" IsVisible="{Binding ShowProjectPills}">
                     <Button x:Name="RunConfigsButton" Classes="row" HorizontalAlignment="Left" Padding="6,2"
                             IsVisible="{Binding CanManageRunConfigs}"
@@ -200,8 +224,8 @@
                             <lucide:LucideIcon Kind="BrushCleaning" Size="13" />
                         </arc:Button>
                     </Grid>
-                    <!-- No branch workspaces yet: flat reorderable list -->
-                    <arc:ReorderableList x:Name="ItemList" ItemsSource="{Binding Items}"
+                    <!-- No branch workspaces yet: flat reorderable list (bound to FlatItems so worktree projects realize 0 duplicate rows) -->
+                    <arc:ReorderableList x:Name="ItemList" ItemsSource="{Binding FlatItems}"
                                          IsVisible="{Binding ShowFlatList}"
                                          Label="{l:AppLangResource ItemList}" Reordered="OnItemsReordered">
                         <arc:ReorderableList.ItemsPanel>

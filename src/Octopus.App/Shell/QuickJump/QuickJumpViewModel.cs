@@ -1020,6 +1020,11 @@ public sealed partial class QuickJumpViewModel : ObservableObject, IDisposable
         Close();
         _marketplace?.SetActive(false);
         _bots?.SetBotMode(false);
+        var group = _projects.Groups.FirstOrDefault(g => g.Id == groupId);
+        if (group?.RemoteHost is { Length: > 0 } remoteHost)
+        {
+            _projects.SetActiveDevice(DeviceKeys.Remote(remoteHost));
+        }
         _projects.SetExpandedGroup(groupId);
         if (_projects.Current?.GroupId != groupId)
         {
