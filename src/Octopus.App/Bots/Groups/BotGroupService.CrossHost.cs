@@ -5,6 +5,24 @@ namespace Octopus.App.Bots.Groups;
 
 public sealed partial class BotGroupService
 {
+    private void RestoreRemoteDeviceReceipts(BotGroupRoomDocument room)
+    {
+        if (_remote is null) return;
+        foreach (var message in room.Messages)
+        {
+            foreach (var turn in message.Turns)
+            {
+                if (turn.Status != BotGroupTurnStatus.Completed || turn.OperationId.StartsWith("device-result:", StringComparison.Ordinal)
+                    || turn.Source is not { HostId: { Length: > 0 } hostId } source)
+                {
+                    continue;
+                }
+                var operation = new BotGroupRemoteOperation(hostId, source.BotId, turn.ChatId, room.GroupId, message.ThreadId, turn.OperationId);
+                _remote.ResumeDeviceReports(operation, receipt => ApplyDeviceReceipt(room.GroupId, message.ThreadId, turn.BotId, turn.ChatId, receipt));
+            }
+        }
+    }
+
     private static Dictionary<string, BotGroupMemberReference> BuildReferences(
         IReadOnlyList<BotGroupMemberReference>? references, IReadOnlyList<BotGroupMember>? existing = null)
     {
@@ -89,7 +107,8 @@ public sealed partial class BotGroupService
                 approval.Title, approval.Detail, approval.WarningMessage, approval.Options, approval.Respond);
             Changed?.Invoke(this, new BotGroupChangedEventArgs(BotGroupChangeKind.Approvals, groupId, threadId));
             Changed?.Invoke(this, new BotGroupChangedEventArgs(BotGroupChangeKind.Groups, groupId, threadId));
-        });
+        },
+        receipt => ApplyDeviceReceipt(groupId, threadId, bot.Id, chatId, receipt));
 
     private async Task<bool> DeliverRemoteTurnAsync(BotGroupDefinition group, BotGroupMessage message, BotGroupTurn turn,
         BotDefinition bot, BotGroupMemberReference source, string prompt, CancellationToken cancellationToken)

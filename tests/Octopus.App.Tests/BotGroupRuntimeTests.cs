@@ -2,6 +2,7 @@ using System.Text.Json;
 using Octopus.Agents;
 using Octopus.App.Bots;
 using Octopus.App.Bots.Groups;
+using Octopus.App.Collab;
 using Octopus.App.Common;
 using Octopus.Core.Bots;
 using Octopus.Platform;
@@ -750,6 +751,51 @@ public sealed class BotGroupRuntimeTests : IDisposable
         Assert.Equal(2, localTabLookups);
         Assert.Empty(groups.GetImpactedFiles(group.Id));
         Assert.Equal(3, localTabLookups);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task A_device_failure_belongs_only_to_its_exact_thread_turn_and_cannot_revive_a_stopped_turn(bool stop, bool memberFinishedBeforeStop)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = CreateHarness();
+        var bot = harness.CreateBot("Sage");
+        var group = harness.Groups.CreateGroup(new CreateBotGroupRequest("Room", [bot.Id]));
+        var thread = await harness.Groups.CreateThreadAsync(group.Id, ct);
+        var revision = harness.Groups.FindGroup(group.Id)!.Revision;
+        var message = await harness.Groups.SendMessageAsync(group.Id, revision, "@Sage check", threadId: thread.Id, cancellationToken: ct);
+        var original = Assert.Single(message.Turns);
+        var receipt = new CollabGroupDeviceReceipt(original.ChatId, $"bot-group:{group.Id}:{thread.Id}", original.OperationId,
+            "child", "codex", "failed", "The device could not finish.");
+        harness.Groups.ApplyDeviceReceipt(group.Id, null, null, original.ChatId, receipt);
+        harness.Groups.ApplyDeviceReceipt(group.Id, thread.Id, null, "different-chat", receipt);
+        harness.Groups.ApplyDeviceReceipt(group.Id, thread.Id, null, original.ChatId, receipt with { OperationId = "different-op" });
+        Assert.Null(original.DeviceTasks);
+        if (!stop || memberFinishedBeforeStop)
+        {
+            await harness.Groups.HandleTurnSettledAsync(original.ChatId, original.OperationId, "Task dispatched.", false, null);
+        }
+        if (stop)
+        {
+            await harness.Groups.StopAsync(group.Id, threadId: thread.Id, cancellationToken: ct);
+        }
+        harness.Groups.ApplyDeviceReceipt(group.Id, thread.Id, null, original.ChatId, receipt);
+        harness.Groups.ApplyDeviceReceipt(group.Id, thread.Id, null, original.ChatId, receipt);
+        var turns = harness.Groups.ReadRoom(group.Id, thread.Id).Messages.Single(m => m.Id == message.Id).Turns;
+        if (stop)
+        {
+            Assert.Equal(memberFinishedBeforeStop ? BotGroupTurnStatus.Completed : BotGroupTurnStatus.Stopped, Assert.Single(turns).Status);
+        }
+        else
+        {
+            Assert.Equal(2, turns.Count);
+            Assert.Equal(BotGroupTurnStatus.Failed, turns[1].Status);
+            Assert.Equal(receipt.Summary, turns[1].Error);
+            Assert.Equal(original.ChatId, turns[1].ChatId);
+            Assert.Equal(receipt.Summary, harness.Groups.FindGroup(group.Id)!.Latest?.Text);
+        }
     }
 
     [Fact]

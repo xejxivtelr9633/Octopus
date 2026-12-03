@@ -176,3 +176,32 @@ public sealed class BotGroupApprovalRespondMessage
     public string ApprovalId { get; set; } = "";
     public string? OptionId { get; set; }
 }
+
+/// <summary>The group owner's operation on one actual Bot chat of the paired member host.</summary>
+public class BotGroupMemberOperationMessage
+{
+    public string BotId { get; set; } = "";
+    public string ChatId { get; set; } = "";
+    public string GroupId { get; set; } = "";
+    public string? ThreadId { get; set; }
+    public string OperationId { get; set; } = "";
+    public string ReceiptKey { get; set; } = "";
+}
+
+public sealed class BotGroupMemberPromptMessage : BotGroupMemberOperationMessage
+{
+    public string Text { get; set; } = "";
+}
+
+public sealed class BotGroupMemberReportsMessage
+{
+    public List<BotGroupDeviceTaskMessage> Tasks { get; set; } = [];
+}
+
+public sealed class BotGroupDeviceTaskMessage
+{
+    public string TaskId { get; set; } = "";
+    public string AgentId { get; set; } = "";
+    public string Status { get; set; } = "";
+    public string? Summary { get; set; }
+}

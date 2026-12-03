@@ -136,6 +136,13 @@ public interface IBotGroupStore
 
     /// <summary>Writes any pending debounced index or room changes to disk immediately (e.g. on shutdown).</summary>
     void Flush() { }
+
+    /// <summary>Confirms this room's changes were saved before acknowledging a remote operation.</summary>
+    bool TryFlushRoom(string groupId)
+    {
+        Flush();
+        return true;
+    }
 }
 
 /// <summary>

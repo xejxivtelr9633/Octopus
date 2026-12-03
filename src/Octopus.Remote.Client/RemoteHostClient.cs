@@ -241,6 +241,14 @@ public sealed class RemoteHostClient : IAsyncDisposable
     public bool SupportsBotGroups =>
         _sharedCapabilities.Contains(RemoteMethods.CapabilityBotGroups);
 
+    public bool SupportsBotGroupDeviceTasks => SupportsBots && SupportsAcpGui && _sharedCapabilities.Contains(RemoteMethods.CapabilityBotGroupDeviceTasks);
+
+    public Task PromptBotGroupMemberAsync(BotGroupMemberPromptMessage request, CancellationToken ct) =>
+        CallAsync(RemoteMethods.BotGroupMemberPrompt, request, RemoteJsonContext.Default.BotGroupMemberPromptMessage, RemoteJsonContext.Default.Nothing, ct);
+
+    public Task<BotGroupMemberReportsMessage> ReadBotGroupMemberReportsAsync(BotGroupMemberOperationMessage request, CancellationToken ct) =>
+        CallAsync(RemoteMethods.BotGroupMemberReports, request, RemoteJsonContext.Default.BotGroupMemberOperationMessage, RemoteJsonContext.Default.BotGroupMemberReportsMessage, ct);
+
     public bool SupportsCrossHostBotGroups =>
         SupportsBotGroups && _sharedCapabilities.Contains(RemoteMethods.CapabilityCrossHostBotGroups);
 

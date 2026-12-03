@@ -115,6 +115,8 @@ public static class RemoteMethods
     public const string BotConnectorConfigure = "bot/connector/configure";
 
     // Bot Groups (multi-bot collaborative rooms).
+    public const string BotGroupMemberPrompt = "botGroup/memberPrompt";
+    public const string BotGroupMemberReports = "botGroup/memberReports";
     public const string BotGroupCandidates = "botGroup/candidates";
     public const string BotGroupList = "botGroup/list";
     public const string BotGroupCreate = "botGroup/create";
@@ -240,6 +242,7 @@ public static class RemoteMethods
     public const string CapabilityBotAvatars = "bot.avatars";
     public const string CapabilityConditionalBotFileWrite = "bot.file.write-conditional";
     /// <summary>The host exposes multi-bot Group Rooms (<c>botGroup/*</c>).</summary>
+    public const string CapabilityBotGroupDeviceTasks = "bot.groups.deviceTasks";
     public const string CapabilityCrossHostBotGroups = "bot.groups.crossHost";
     public const string CapabilityBotGroups = "bot.groups";
     /// <summary>Both sides support encrypted reverse LLM API proxy tunneling (<c>llm/proxy/*</c>).</summary>

@@ -153,6 +153,8 @@ public static class BotGroupContextBuilder
         sb.AppendLine("]");
         sb.AppendLine("Rules: Answer concisely as your role in this group. To hand off a follow-up to another member, address them with @MemberName outside code blocks. Do not address yourself or @everyone.");
 
+        sb.AppendLine("If you use delegate_task on another device for this request, collect the result in this turn with await_events using the returned task_id. Continue waiting while it is running, then include the result or failure in your reply to this room.");
+
         if (!string.IsNullOrWhiteSpace(incrementalContextJson) && incrementalContextJson != "[]")
         {
             sb.AppendLine();

@@ -3,7 +3,9 @@ using Avalonia.Headless.XUnit;
 using Octopus.App.Bots;
 using Octopus.App.Bots.Groups;
 using Octopus.App.Bots.Remote;
+using Octopus.App.Collab;
 using Octopus.App.Composition;
+using Octopus.App.Remote;
 using Octopus.Core.Bots;
 using Octopus.Remote.Protocol;
 using Octopus.Storage;
@@ -429,6 +431,156 @@ public sealed class RemoteBotGroupRuntimeTests : IDisposable
         Assert.Empty(peer.Prompts);
     }
 
+    [Fact]
+    public async Task Reconnected_member_replays_only_persisted_worker_results_after_its_group_turn_ends()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var peer = new Peer { SupportsDeviceReports = true };
+        var observed = new Observer();
+        var running = new TaskCompletionSource<CollabGroupDeviceReceipt>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var op = new BotGroupRemoteOperation("host-1", "bot", "logical-chat", "group", null, "op-1");
+        var store = new RemoteBotGroupSessionStore(_folder);
+        peer.Reports = _ => new BotGroupMemberReportsMessage
+        {
+            Tasks = [new() { TaskId = "child", AgentId = "worker", Status = "running" }],
+        };
+        using (var first = Runtime(peer))
+        {
+            await first.DeliverAsync(Turn(), observed.Callbacks with { DeviceReceipt = r => running.TrySetResult(r) }, ct);
+            Assert.Empty(peer.Prompts);
+            peer.Finish("worker started; ending my turn");
+            Assert.Null((await observed.Finished.Task.WaitAsync(TimeSpan.FromSeconds(3), ct)).Error);
+            Assert.Equal("running", (await running.Task.WaitAsync(TimeSpan.FromSeconds(3), ct)).Status);
+        }
+
+        var prompt = Assert.Single(peer.GroupPrompts);
+        var reconnected = new Peer { SupportsDeviceReports = true };
+        var terminal = new TaskCompletionSource<CollabGroupDeviceReceipt>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        reconnected.Reports = request =>
+        {
+            Assert.Equal(prompt.ReceiptKey, request.ReceiptKey);
+            Assert.Equal(("actual-chat", op.OperationId), (request.ChatId, request.OperationId));
+            return Interlocked.Increment(ref calls) switch
+            {
+                1 => throw new IOException("Temporarily disconnected"),
+                2 => new BotGroupMemberReportsMessage(),
+                _ => new BotGroupMemberReportsMessage
+                {
+                    Tasks = [new() { TaskId = "child", AgentId = "worker", Status = "completed", Summary = "worker result" }],
+                },
+            };
+        };
+        using var restored = Runtime(reconnected);
+        var applications = 0;
+        restored.ResumeDeviceReports(op, receipt =>
+        {
+            if (Interlocked.Increment(ref applications) == 1) throw new IOException("The group store is temporarily busy");
+            terminal.TrySetResult(receipt);
+        });
+        var final = await terminal.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+        Assert.Equal(new CollabGroupDeviceReceipt(op.ChatId, "bot-group:group:main", op.OperationId, "child", "worker", "completed", "worker result"), final);
+        await UntilAsync(() => !store.Read(op.HostId, op.BotId, op.ChatId)!.PendingDeviceReports.ContainsKey(op.OperationId));
+        Assert.Equal(4, Volatile.Read(ref calls));
+        Assert.Equal(0, reconnected.Creates);
+        Assert.Empty(reconnected.Prompts);
+        Assert.Empty(reconnected.GroupPrompts);
+    }
+
+    [Fact]
+    public async Task Reconnecting_before_member_settles_ignores_an_identical_private_prompt_and_does_not_acknowledge_an_empty_report()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var original = new Peer { SupportsDeviceReports = true };
+        var reconnected = new Peer { SupportsDeviceReports = true };
+        var current = original;
+        using var runtime = new RemoteBotGroupRuntime((_, _) => Task.FromResult<IRemoteBotGroupPeer>(Volatile.Read(ref current)),
+            _folder, TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(30));
+        var observed = new Observer();
+        var terminal = new TaskCompletionSource<CollabGroupDeviceReceipt>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var op = new BotGroupRemoteOperation("host-1", "bot", "logical-chat", "group", null, "op-1");
+        var queries = 0;
+        reconnected.Reports = _ =>
+        {
+            Interlocked.Increment(ref queries);
+            return new BotGroupMemberReportsMessage
+            {
+                Tasks = [new() { TaskId = "child", AgentId = "worker", Status = "completed", Summary = "typed worker report" }],
+            };
+        };
+        var apply = (CollabGroupDeviceReceipt r) => { terminal.TrySetResult(r); };
+        await runtime.DeliverAsync(Turn(), observed.Callbacks with { DeviceReceipt = apply }, ct);
+        var prompt = Assert.Single(original.GroupPrompts);
+        reconnected.Finish("private reply to the same words");
+        Volatile.Write(ref current, reconnected);
+        original.Disconnect.TrySetResult();
+        await UntilAsync(() => Volatile.Read(ref reconnected.Attaches) > 0);
+        runtime.ResumeDeviceReports(op, apply);
+        var store = new RemoteBotGroupSessionStore(_folder);
+        Assert.Contains(op.OperationId, store.Read(op.HostId, op.BotId, op.ChatId)!.PendingDeviceReports.Keys);
+        Assert.False(observed.Finished.Task.IsCompleted);
+        Assert.Equal(0, Volatile.Read(ref queries));
+
+        var (room, operation) = HostWorkspace.GroupDeviceIdentity("issuer", prompt);
+        var tag = new AcpCollabCorrelationMessage { ThreadId = room, TaskId = operation };
+        List<AcpEntryMessage> entries =
+        [
+            new() { Id = "group-user", Kind = AcpEntryKinds.User, Text = prompt.Text, Collab = tag },
+            new() { Id = "group-assistant", AfterId = "group-user", Kind = AcpEntryKinds.Assistant, Text = "original member reply", Collab = tag },
+            new() { Id = "private-user", AfterId = "group-assistant", Kind = AcpEntryKinds.User, Text = prompt.Text },
+            new() { Id = "private-assistant", AfterId = "private-user", Kind = AcpEntryKinds.Assistant, Text = "later private reply" },
+        ];
+        reconnected.Snapshot = new AcpSnapshotMessage { ItemId = "actual-chat", Sequence = 2, State = AcpStates.Ready, Entries = entries };
+        reconnected.Emit(new AcpUpdateMessage { ItemId = "actual-chat", Sequence = 2, State = AcpStates.Ready, Upserts = entries });
+        Assert.Equal("original member reply", (await observed.Finished.Task.WaitAsync(TimeSpan.FromSeconds(3), ct)).Text);
+        Assert.Equal("typed worker report", (await terminal.Task.WaitAsync(TimeSpan.FromSeconds(3), ct)).Summary);
+        await UntilAsync(() => !store.Read(op.HostId, op.BotId, op.ChatId)!.PendingDeviceReports.ContainsKey(op.OperationId));
+        Assert.Empty(reconnected.Prompts);
+        Assert.Empty(reconnected.GroupPrompts);
+    }
+
+    [Fact]
+    public async Task Legacy_member_uses_the_original_turn_without_a_device_report_reader()
+    {
+        var peer = new Peer();
+        var observed = new Observer();
+        using var runtime = Runtime(peer);
+        await runtime.DeliverAsync(Turn(), observed.Callbacks with { DeviceReceipt = _ => Assert.Fail("Unexpected device receipt.") }, TestContext.Current.CancellationToken);
+        peer.Finish("synchronous report");
+        Assert.Equal("synchronous report", (await observed.Finished.Task.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken)).Text);
+        Assert.Single(peer.Prompts);
+        Assert.Empty(peer.GroupPrompts);
+        Assert.Empty(new RemoteBotGroupSessionStore(_folder).Read("host-1", "bot", "logical-chat")!.PendingDeviceReports);
+    }
+
+    [Fact]
+    public void Receipts_are_bound_to_the_authenticated_peer_actual_member_chat_thread_and_secret_operation_key()
+    {
+        var request = new BotGroupMemberOperationMessage
+        {
+            BotId = "bot",
+            ChatId = "chat",
+            GroupId = "group",
+            ThreadId = "thread",
+            OperationId = "op",
+            ReceiptKey = new string('A', 64),
+        };
+        var expected = HostWorkspace.GroupDeviceIdentity("issuer", request);
+        Assert.Equal(expected, HostWorkspace.GroupDeviceIdentity("issuer", request));
+        Assert.NotEqual(expected, HostWorkspace.GroupDeviceIdentity("another-issuer", request));
+        request.ReceiptKey = new string('B', 64);
+        Assert.NotEqual(expected, HostWorkspace.GroupDeviceIdentity("issuer", request));
+        request.ReceiptKey = new string('A', 64);
+        request.OperationId = "other-op";
+        Assert.NotEqual(expected, HostWorkspace.GroupDeviceIdentity("issuer", request));
+        request.OperationId = "op";
+        request.ThreadId = null;
+        Assert.NotEqual(expected, HostWorkspace.GroupDeviceIdentity("issuer", request));
+        request.ThreadId = "thread";
+        request.ChatId = "another-chat";
+        Assert.NotEqual(expected, HostWorkspace.GroupDeviceIdentity("issuer", request));
+    }
+
     private sealed class Observer
     {
         public readonly TaskCompletionSource<(string? Text, bool Cancelled, string? Error)> Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -452,6 +604,16 @@ public sealed class RemoteBotGroupRuntimeTests : IDisposable
     private sealed class Peer : IRemoteBotGroupPeer
     {
         public bool SupportsExecution => true;
+        public bool SupportsDeviceReports { get; init; }
+        public ConcurrentQueue<BotGroupMemberPromptMessage> GroupPrompts { get; } = new();
+        public Func<BotGroupMemberOperationMessage, BotGroupMemberReportsMessage>? Reports { get; set; }
+        public Task PromptGroupAsync(BotGroupMemberPromptMessage request, CancellationToken ct)
+        {
+            GroupPrompts.Enqueue(request);
+            return Task.CompletedTask;
+        }
+        public Task<BotGroupMemberReportsMessage> ReadDeviceReportsAsync(BotGroupMemberOperationMessage request, CancellationToken ct) =>
+            Task.FromResult((Reports ?? throw new NotSupportedException())(request));
         public readonly TaskCompletionSource Disconnect = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task Completion => Disconnect.Task;
         public event Action<AcpUpdateMessage>? Updated;
@@ -513,6 +675,11 @@ public sealed class RemoteBotGroupRuntimeTests : IDisposable
                 new() { Id = user, Kind = AcpEntryKinds.User, Text = prompt ?? Turn().Prompt },
                 new() { Id = assistant, Kind = AcpEntryKinds.Assistant, AfterId = user, Text = text, ErrorText = error },
             ];
+            if (GroupPrompts.TryPeek(out var request) && entries[0].Text == request.Text)
+            {
+                var (room, operation) = HostWorkspace.GroupDeviceIdentity("issuer", request);
+                foreach (var entry in entries) entry.Collab = new AcpCollabCorrelationMessage { ThreadId = room, TaskId = operation };
+            }
             Snapshot = new AcpSnapshotMessage { ItemId = "actual-chat", Sequence = sequence, State = AcpStates.Ready, Entries = entries };
             Emit(new AcpUpdateMessage { ItemId = "actual-chat", Sequence = sequence, State = AcpStates.Ready, Upserts = entries, Removed = ["permission"] });
         }

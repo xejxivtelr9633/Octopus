@@ -6460,6 +6460,8 @@ public sealed partial class CollabCoordinator : ICollabCoordinator, ICollabToolH
             }
         }).ConfigureAwait(false);
 
+        var groupTurn = device is not null && callerActiveTurn is { TaskId.Length: > 0, ThreadId: { } roomKey }
+            && roomKey.StartsWith("bot-group:", StringComparison.Ordinal) ? callerActiveTurn : null;
         var maxHops = _policy.DefaultMaxHops;
         lock (_ledger.Gate)
         {
@@ -6495,6 +6497,8 @@ public sealed partial class CollabCoordinator : ICollabCoordinator, ICollabToolH
                 TargetAgentId = definition.Id,
                 Title = title,
                 Goal = goal,
+                GroupRoomKey = groupTurn?.ThreadId,
+                GroupOperationId = groupTurn?.TaskId,
                 Isolation = device is null ? CollabIsolationMode.Shared : CollabIsolationMode.Worktree,
                 // The worktree is on that computer: its branch is recorded, its path is not one to audit here.
                 WorktreeBranch = device?.Workspace.Branch,
@@ -6522,6 +6526,7 @@ public sealed partial class CollabCoordinator : ICollabCoordinator, ICollabToolH
             _ledger.SetTaskOwnerDelivery(taskId, initialDeliveryId);
         }
 
+        if (groupTurn is not null) TrackGroupDeviceTask(callerItemId, created.Id, taskId);
         var followed = await _remoteProvider.FollowAsync(
             host,
             hostName,

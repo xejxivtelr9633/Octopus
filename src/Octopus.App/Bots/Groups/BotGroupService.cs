@@ -21,6 +21,7 @@ public sealed partial class BotGroupService : IBotGroupService, IDisposable
     private readonly IBotService _bots;
     private readonly Func<ITabContentRegistry?> _tabs;
     private readonly IBotGroupRemoteRuntime? _remote;
+    private readonly CollabCoordinator? _collab;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _groupLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _inFlightDeliveries = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _streamingPreviews = new(StringComparer.Ordinal);
@@ -57,12 +58,15 @@ public sealed partial class BotGroupService : IBotGroupService, IDisposable
         IBotGroupStore store,
         IBotService bots,
         Func<ITabContentRegistry?> tabs,
-        IBotGroupRemoteRuntime? remote = null)
+        IBotGroupRemoteRuntime? remote = null,
+        CollabCoordinator? collab = null)
     {
         _store = store;
         _bots = bots;
         _tabs = tabs;
         _remote = remote;
+        _collab = collab;
+        _collab?.GroupDeviceReceipt += OnLocalDeviceReceipt;
         _bots.Changed += OnBotsChanged;
     }
 
@@ -837,6 +841,7 @@ public sealed partial class BotGroupService : IBotGroupService, IDisposable
     public async Task ResumePendingDeliveriesAsync(CancellationToken cancellationToken = default)
     {
         EnsureLoaded();
+        var receipts = (_collab?.GetSavedGroupDeviceReceipts() ?? []).ToLookup(r => r.RoomKey.Split(':', 3).ElementAtOrDefault(1));
         foreach (var group in Groups.ToList())
         {
             var room = _store.ReadRoom(group.Id);
@@ -887,6 +892,7 @@ public sealed partial class BotGroupService : IBotGroupService, IDisposable
                 _roomDigests[group.Id] = RoomDigest.Of(room);
             }
 
+            RestoreDeviceReceipts(room, receipts[group.Id]);
             foreach (var pending in room.PendingDeliveries.ToList())
             {
                 await DeliverTurnAsync(group.Id, pending.MessageId, pending.OperationId, cancellationToken).ConfigureAwait(false);
@@ -1483,6 +1489,7 @@ public sealed partial class BotGroupService : IBotGroupService, IDisposable
             && finalMarkdown.Contains('@');
         BotGroupMessage? updatedMessage = null;
         BotGroupTurn? updatedTurn = null;
+        BotGroupTurn? deviceReply = null;
 
         var gate = GateFor(meta.GroupId);
         await gate.WaitAsync().ConfigureAwait(false);
@@ -1519,25 +1526,18 @@ public sealed partial class BotGroupService : IBotGroupService, IDisposable
                     turn.ImpactedFiles = resolvedFileChanges;
                 }
                 turn.CompletedAt = DateTimeOffset.UtcNow;
+                deviceReply = ProjectDeviceReceipts(msg, turn);
                 updatedMessage = msg;
                 updatedTurn = turn;
             });
 
-            if (updatedTurn is { Status: BotGroupTurnStatus.Completed, Reply.Length: > 0 })
+            if (deviceReply is not null)
             {
-                var isVisible = string.Equals(_bots.ActiveGroupId, meta.GroupId, StringComparison.Ordinal)
-                    && string.Equals(_bots.ActiveGroupThreadId, meta.ThreadId, StringComparison.Ordinal);
-                _store.Update(d =>
-                {
-                    if (d.Groups.FirstOrDefault(g => g.Id == meta.GroupId) is not { } g) return;
-                    g.Latest = new BotGroupLatestPreview
-                    {
-                        AuthorName = updatedTurn.BotName,
-                        Text = SummarizePreview(updatedTurn.Reply!),
-                        At = updatedTurn.CompletedAt ?? DateTimeOffset.UtcNow,
-                    };
-                    if (!isVisible) g.IsUnread = true;
-                });
+                UpdateLatestReply(meta.GroupId, meta.ThreadId, deviceReply);
+            }
+            else if (updatedTurn is { Status: BotGroupTurnStatus.Completed, Reply.Length: > 0 })
+            {
+                UpdateLatestReply(meta.GroupId, meta.ThreadId, updatedTurn);
             }
         }
         finally
@@ -1554,6 +1554,24 @@ public sealed partial class BotGroupService : IBotGroupService, IDisposable
         {
             await HandOffMentionsAsync(meta.GroupId, updatedMessage.Id, updatedTurn.OperationId, finalMarkdown!).ConfigureAwait(false);
         }
+    }
+
+    private void UpdateLatestReply(string groupId, string? threadId, BotGroupTurn turn)
+    {
+        var isVisible = _bots.ActiveGroupId == groupId && _bots.ActiveGroupThreadId == threadId;
+        _store.Update(d =>
+        {
+            if (d.Groups.FirstOrDefault(g => g.Id == groupId) is not { } group) return;
+            var at = turn.CompletedAt ?? DateTimeOffset.UtcNow;
+            if (group.Latest?.At > at) return;
+            group.Latest = new BotGroupLatestPreview
+            {
+                AuthorName = turn.BotName,
+                Text = SummarizePreview(turn.Reply ?? turn.Error ?? ""),
+                At = at,
+            };
+            if (!isVisible) group.IsUnread = true;
+        });
     }
 
     private async Task DeliverTurnAsync(string groupId, string messageId, string operationId, CancellationToken cancellationToken)
@@ -1774,14 +1792,13 @@ public sealed partial class BotGroupService : IBotGroupService, IDisposable
             };
             Action<string, string?, string> onTurnStreaming = (itemId, opId, markdown) =>
             {
-                var targetOp = !string.IsNullOrWhiteSpace(opId)
-                    ? opId
-                    : _activeOperations.FirstOrDefault(kv => kv.Value.ChatId == itemId).Key;
-                if (string.IsNullOrWhiteSpace(targetOp) || !_activeOperations.TryGetValue(targetOp, out var meta)) return;
-                PublishStreamingPreview(meta.GroupId, meta.ThreadId, targetOp, markdown);
+                if (string.IsNullOrWhiteSpace(opId) || !_activeOperations.TryGetValue(opId, out var meta) || meta.ChatId != itemId) return;
+                PublishStreamingPreview(meta.GroupId, meta.ThreadId, opId, markdown);
             };
             Action<string, string?, string?, bool, string?> onTurnFinished = (itemId, opId, finalMarkdown, cancelled, error) =>
             {
+                // A private prompt or a collaboration wakeup can finish in this tab while another group turn is queued.
+                if (string.IsNullOrWhiteSpace(opId)) return;
                 _ = HandleTurnSettledAsync(itemId, opId, finalMarkdown, cancelled, error);
             };
             Action<AgentGuiPendingApproval> onApprovalAdded = approval =>
@@ -2942,6 +2959,7 @@ public sealed partial class BotGroupService : IBotGroupService, IDisposable
         if (_disposed) return;
         _disposed = true;
         _bots.Changed -= OnBotsChanged;
+        _collab?.GroupDeviceReceipt -= OnLocalDeviceReceipt;
         _activeOperations.Clear();
         _approvals.Clear();
         // A remote cancellation may still be releasing one of these gates. No native wait handle is requested.

@@ -149,6 +149,8 @@ public sealed class CollabTaskRecord
     public required string Title { get; init; }
     public required string Goal { get; init; }
     public required CollabIsolationMode Isolation { get; init; }
+    public string? GroupRoomKey { get; init; }
+    public string? GroupOperationId { get; init; }
     public string? WorktreeBranch { get; init; }
     public string? WorktreePath { get; init; }
     public string? ThreadId { get; init; }

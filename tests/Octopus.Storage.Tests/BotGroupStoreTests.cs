@@ -23,6 +23,19 @@ public sealed class BotGroupStoreTests : IDisposable
     private FixedAppPaths Paths() => new(_dir);
 
     [Fact]
+    public void A_device_receipt_is_acknowledged_only_after_its_room_can_be_written()
+    {
+        using var store = new JsonBotGroupStore(Paths());
+        var target = Directory.CreateDirectory(Path.Combine(_dir, "bot-groups", "receipt.json"));
+        store.UpdateRoom("receipt", room => room.Messages.Add(new BotGroupMessage { Id = "result", Text = "saved" }));
+        Assert.False(store.TryFlushRoom("receipt"));
+        target.Delete();
+        Assert.True(store.TryFlushRoom("receipt"));
+        using var reloaded = new JsonBotGroupStore(Paths());
+        Assert.Equal("saved", Assert.Single(reloaded.ReadRoom("receipt").Messages).Text);
+    }
+
+    [Fact]
     public void CrossHostIdentitiesAndSnapshotsSurviveReloadWithoutRewritingLegacyLocalIds()
     {
         var east = new BotGroupMemberReference { HostId = "east:电脑", BotId = "same:bot/id", BotName = "East", BotColor = "#123456", BotIcon = "Bot", AgentId = "codex" };

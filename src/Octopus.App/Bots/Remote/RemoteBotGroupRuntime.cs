@@ -13,7 +13,7 @@ namespace Octopus.App.Bots.Remote;
 /// persisted host chat. The legacy protocol has no operation id or queued-prompt withdrawal: ambiguous sends are
 /// never retried, group turns wait in a per-member client queue, and an unexpected user turn fails instead of borrowing its response.
 /// </summary>
-public sealed class RemoteBotGroupRuntime : IBotGroupRemoteRuntime, IDisposable
+public sealed partial class RemoteBotGroupRuntime : IBotGroupRemoteRuntime, IDisposable
 {
     private readonly Func<string, CancellationToken, Task<IRemoteBotGroupPeer>> _connect;
     private readonly RemoteBotGroupSessionStore _store;
@@ -204,6 +204,8 @@ public sealed class RemoteBotGroupRuntime : IBotGroupRemoteRuntime, IDisposable
         private IRemoteBotGroupPeer? _peer;
         private string? _chatId;
         private string? _userId;
+        private string? _receiptKey;
+        private string? _groupTaskId;
         private string? _assistantId;
         private string? _preview;
         private string _approvalSignature = "";
@@ -270,11 +272,27 @@ public sealed class RemoteBotGroupRuntime : IBotGroupRemoteRuntime, IDisposable
             }
             _baseline.UnionWith(_timeline.Entries.Select(e => e.Id));
             ct.ThrowIfCancellationRequested();
-            state.AttemptedOperations.Add(_turn.OperationId);
-            _owner._store.Save(state);
+            _receiptKey = _owner._store.MarkAttempted(_turn, _peer.SupportsDeviceReports && _callbacks.DeviceReceipt is not null);
             ct.ThrowIfCancellationRequested();
             _sent = true;
-            await _peer.PromptAsync(_chatId, _turn.Prompt, ct).ConfigureAwait(false);
+            if (_receiptKey is not null)
+            {
+                _groupTaskId = HostWorkspace.GroupDeviceTaskId(OperationId, _receiptKey);
+                await _peer.PromptGroupAsync(new BotGroupMemberPromptMessage
+                {
+                    BotId = _turn.BotId,
+                    ChatId = _chatId,
+                    GroupId = _turn.GroupId,
+                    ThreadId = _turn.ThreadId,
+                    OperationId = OperationId,
+                    ReceiptKey = _receiptKey,
+                    Text = _turn.Prompt,
+                }, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await _peer.PromptAsync(_chatId, _turn.Prompt, ct).ConfigureAwait(false);
+            }
         }
 
         private async Task ValidateBotAsync(string? chatAgentId, CancellationToken ct)
@@ -330,6 +348,11 @@ public sealed class RemoteBotGroupRuntime : IBotGroupRemoteRuntime, IDisposable
             var finished = await Task.WhenAny(available, _peer!.Completion).ConfigureAwait(false);
             if (finished == _peer.Completion)
             {
+                if (_groupTaskId is not null)
+                {
+                    await ReattachGroupTurnAsync(ct).ConfigureAwait(false);
+                    return;
+                }
                 throw new IOException("The member host disconnected. Its turn may still be running; the prompt will not be resent.");
             }
             try { await available.ConfigureAwait(false); }
@@ -345,6 +368,30 @@ public sealed class RemoteBotGroupRuntime : IBotGroupRemoteRuntime, IDisposable
                     await RefreshAsync(ct).ConfigureAwait(false);
                     break;
                 }
+            }
+        }
+
+        private async Task ReattachGroupTurnAsync(CancellationToken ct)
+        {
+            _peer!.Updated -= OnUpdated;
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    _peer = await _owner._connect(_turn.HostId, ct).ConfigureAwait(false);
+                    if (_peer.SupportsDeviceReports && !_peer.Completion.IsCompleted)
+                    {
+                        _peer.Updated += OnUpdated;
+                        await RefreshAsync(ct).ConfigureAwait(false);
+                        return;
+                    }
+                }
+                catch (Exception e) when (!ct.IsCancellationRequested && e is not OutOfMemoryException)
+                {
+                    _peer.Updated -= OnUpdated;
+                }
+                await Task.Delay(_owner._pollInterval, ct).ConfigureAwait(false);
             }
         }
 
@@ -380,7 +427,16 @@ public sealed class RemoteBotGroupRuntime : IBotGroupRemoteRuntime, IDisposable
             {
                 _callbacks.ApprovalChanged(null);
             }
+            if (_receiptKey is not null && !cancelled && error is null)
+            {
+                _owner._store.ConfirmMemberTurn(_turn, _receiptKey);
+            }
             await _callbacks.Settled(text, cancelled, error).ConfigureAwait(false);
+            if (_receiptKey is not null && _callbacks.DeviceReceipt is { } apply && !cancelled && error is null)
+            {
+                var op = new BotGroupRemoteOperation(_turn.HostId, _turn.BotId, _turn.ChatId, _turn.GroupId, _turn.ThreadId, OperationId);
+                _owner.ResumeDeviceReports(op, apply);
+            }
         }
 
         public Task RejectAsync(Exception error, string cancellationDetail)
@@ -400,6 +456,7 @@ public sealed class RemoteBotGroupRuntime : IBotGroupRemoteRuntime, IDisposable
         private (string? Text, string? Error)? Evaluate()
         {
             var fresh = _timeline.Entries.Where(e => !_baseline.Contains(e.Id)).ToList();
+            if (_groupTaskId is not null) return EvaluateGroupOperation(fresh, _groupTaskId);
             foreach (var user in fresh.Where(e => e.Kind == AcpEntryKinds.User))
             {
                 if (_userId == user.Id) continue;
@@ -437,6 +494,30 @@ public sealed class RemoteBotGroupRuntime : IBotGroupRemoteRuntime, IDisposable
             if (_timeline.State != AcpStates.Ready || assistant is null || assistant.IsStreaming || PendingCards().Count > 0) return null;
             if (!string.IsNullOrWhiteSpace(assistant.ErrorText)) return (null, assistant.ErrorText);
             // No invented fallback reply: a tool-only/empty turn is not a successful group answer.
+            return string.IsNullOrWhiteSpace(assistant.Text)
+                ? (null, "The remote member finished without a text reply. Inspect its tools and conversation.")
+                : (assistant.Text, null);
+        }
+
+        private (string? Text, string? Error)? EvaluateGroupOperation(List<AcpEntryMessage> fresh, string taskId)
+        {
+            var userIndex = fresh.FindIndex(e => e.Kind == AcpEntryKinds.User && e.Collab?.TaskId == taskId);
+            if (userIndex < 0) return null;
+            var nextUser = fresh.FindIndex(userIndex + 1, e => e.Kind == AcpEntryKinds.User);
+            var end = nextUser >= 0 ? nextUser : fresh.Count;
+            var assistantIndex = fresh.FindIndex(userIndex + 1, end - userIndex - 1,
+                e => e.Kind == AcpEntryKinds.Assistant && e.Collab?.TaskId == taskId && e.Collab.ThreadId == fresh[userIndex].Collab!.ThreadId);
+            if (nextUser < 0) PublishApprovals();
+            if (assistantIndex < 0) return null;
+            var assistant = fresh[assistantIndex];
+            if (_preview != assistant.Text)
+            {
+                _preview = assistant.Text;
+                _callbacks.Streaming(_preview ?? "");
+            }
+            if (assistant.IsStreaming || (nextUser < 0 && _timeline.State is not (AcpStates.Ready or AcpStates.Error))) return null;
+            if (!string.IsNullOrWhiteSpace(assistant.ErrorText)) return (null, assistant.ErrorText);
+            if (nextUser < 0 && _timeline.State == AcpStates.Error) return (null, _timeline.Error ?? "The remote member agent failed.");
             return string.IsNullOrWhiteSpace(assistant.Text)
                 ? (null, "The remote member finished without a text reply. Inspect its tools and conversation.")
                 : (assistant.Text, null);
@@ -502,7 +583,14 @@ public sealed class RemoteBotGroupRuntime : IBotGroupRemoteRuntime, IDisposable
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
             try
             {
-                await _peer.CancelAsync(_chatId, timeout.Token).ConfigureAwait(false);
+                if (_groupTaskId is not null)
+                {
+                    await _peer.CancelGroupAsync(_chatId, _groupTaskId, timeout.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    await _peer.CancelAsync(_chatId, timeout.Token).ConfigureAwait(false);
+                }
                 return _timeline.QueuedCount > 0 ? " Queued prompts cannot be withdrawn by this host version." : "";
             }
             catch (Exception e) when (e is not OutOfMemoryException)

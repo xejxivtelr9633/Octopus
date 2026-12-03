@@ -156,6 +156,8 @@ public sealed class BotGroupFileChange
     public BotGroupFileChange Copy() => (BotGroupFileChange)MemberwiseClone();
 }
 
+public sealed record BotGroupDeviceTask(string TaskId, string AgentId, string Status, string? Summary);
+
 /// <summary>One bot turn triggered by a <see cref="BotGroupMessage"/>.</summary>
 public sealed class BotGroupTurn
 {
@@ -175,6 +177,7 @@ public sealed class BotGroupTurn
     public List<string>? HandedOff { get; set; }
     /// <summary>Files created, modified, moved, or deleted during this turn; null when none were recorded.</summary>
     public List<BotGroupFileChange>? ImpactedFiles { get; set; }
+    public List<BotGroupDeviceTask>? DeviceTasks { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? CompletedAt { get; set; }
 
@@ -184,6 +187,7 @@ public sealed class BotGroupTurn
         var copy = (BotGroupTurn)MemberwiseClone();
         copy.HandedOff = HandedOff?.ToList();
         copy.ImpactedFiles = ImpactedFiles?.ConvertAll(f => f.Copy());
+        copy.DeviceTasks = DeviceTasks?.ToList();
         return copy;
     }
 }

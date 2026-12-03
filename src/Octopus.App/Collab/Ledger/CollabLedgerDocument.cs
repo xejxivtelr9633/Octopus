@@ -82,6 +82,8 @@ internal sealed class CollabTaskDocument
     [JsonPropertyName("title")] public string? Title { get; set; }
     [JsonPropertyName("goal")] public string Goal { get; set; } = "";
     [JsonPropertyName("isolation")] public string? Isolation { get; set; }
+    [JsonPropertyName("group_room_key")] public string? GroupRoomKey { get; set; }
+    [JsonPropertyName("group_operation_id")] public string? GroupOperationId { get; set; }
     [JsonPropertyName("worktree_branch")] public string? WorktreeBranch { get; set; }
     [JsonPropertyName("worktree_path")] public string? WorktreePath { get; set; }
     [JsonPropertyName("thread_id")] public string? ThreadId { get; set; }

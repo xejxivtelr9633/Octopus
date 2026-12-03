@@ -25,7 +25,8 @@ internal static class BotsModule
             sp.GetRequiredService<Octopus.Storage.IBotGroupStore>(),
             sp.GetRequiredService<IBotService>(),
             () => sp.GetService<Octopus.App.Workspace.ITabContentRegistry>(),
-            sp.GetRequiredService<Groups.IBotGroupRemoteRuntime>()));
+            sp.GetRequiredService<Groups.IBotGroupRemoteRuntime>(),
+            sp.GetService<Collab.CollabCoordinator>()));
         services.AddSingleton(sp => new BotScheduler(
             sp.GetRequiredService<IBotService>(),
             () => sp.GetService<Octopus.App.Workspace.ITabContentRegistry>()));

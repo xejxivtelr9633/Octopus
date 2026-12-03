@@ -1,13 +1,16 @@
+using System.Text.Json.Nodes;
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
 using Octopus.Acp.Protocol;
 using Octopus.App.AgentGui;
 using Octopus.App.Bots;
 using Octopus.App.Bots.Groups;
+using Octopus.App.Collab;
 using Octopus.App.Composition;
 using Octopus.App.Workspace;
 using Octopus.Core.Agents;
 using Octopus.Core.Bots;
+using Octopus.Remote.Protocol;
 using Octopus.Storage;
 using Xunit;
 
@@ -121,6 +124,160 @@ public sealed class BotGroupLocalDispatchTests
         await fixture.Tabs.ReleaseAllAsync();
     }
 
+    [AvaloniaTheory, FreshApp]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Group_member_collects_a_device_task_result_in_the_originating_group_turn(bool finishBeforeDevice)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var peer = new CollabDeviceDelegationTests.FakeDeviceHost();
+        var devices = new CollabDeviceDelegationTests.FakeDevices(peer, online: true);
+        var (coordinator, _, project, _) = CollabDeviceDelegationTests.Setup(devices);
+        using var coordinatorLifetime = coordinator;
+        CollabDeviceDelegationTests.InitRepository(project.Path);
+        using var fixture = new Fixture(project.Path, coordinator);
+        var group = fixture.Group;
+        var chatId = group.Members.Single(m => m.BotId == fixture.Local.Id).ChatId;
+        var memberAnswer = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Factory.ConfigureNext = session => session.PromptHandler = async (s, prompt, _, token) =>
+        {
+            if (!prompt.Contains("[Octopus Bot Group:", StringComparison.Ordinal))
+            {
+                s.Emit(new AcpTextDeltaEvent("assistant", "Private wakeup acknowledged.", null));
+                return new AcpPromptResult { StopReason = "end_turn" };
+            }
+            Assert.Contains("await_events", prompt, StringComparison.Ordinal);
+            var answer = await memberAnswer.Task.WaitAsync(token);
+            s.Emit(new AcpTextDeltaEvent("assistant", answer, null));
+            return new AcpPromptResult { StopReason = "end_turn" };
+        };
+        try
+        {
+            CollabDeviceDelegationTests.SetMentionable(true);
+            var original = await fixture.Groups.SendMessageAsync(group.Id, group.Revision, "@Local verify the device result", cancellationToken: ct);
+            Assert.True(await UntilAsync(() => fixture.Factory.Created.Count == 1 && fixture.Factory.Created[0].SentPrompts.Count == 1));
+            var tab = Assert.IsType<AgentGuiTabView>(fixture.Tabs.Find(chatId));
+            var bridge = Assert.IsAssignableFrom<ICollabSessionBridge>(tab.DataContext);
+            Assert.Equal(Assert.Single(original.Turns).OperationId, bridge.ActiveCollabTurn?.TaskId);
+            coordinator.RegisterGuiSession(bridge);
+            var response = await coordinator.CallToolAsync(chatId, "delegate_task", new JsonObject
+            {
+                ["target"] = "codex",
+                ["device"] = "host-1",
+                ["goal"] = "Check the fixture.",
+            }, ct);
+            Assert.Null(response["isError"]);
+            var delegated = CollabDeviceDelegationTests.Body(response);
+            Assert.Equal("running", delegated["status"]!.GetValue<string>());
+            Assert.Equal(project.Path, Assert.Single(devices.Prepared).BaseDirectory);
+            Assert.Equal("rw-1", Assert.Single(peer.Created).WorkspaceId);
+            var task = Assert.Single(coordinator.GetTasksForItem(chatId));
+            Assert.Equal(chatId, task.CallerItemId);
+            const string receipt = "The fixture passed on the target computer.";
+            if (finishBeforeDevice)
+            {
+                memberAnswer.SetResult("The device task is still running.");
+                Assert.True(await UntilAsync(() => fixture.LocalTurn()?.Status == BotGroupTurnStatus.Completed));
+            }
+            var waiting = finishBeforeDevice ? null : coordinator.CallToolAsync(chatId, "await_events", new JsonObject
+            {
+                ["ids"] = new JsonArray(task.TaskId),
+                ["timeout_seconds"] = 5,
+            }, ct);
+            coordinator.NotifyTurnCompleted(task.TargetItemId, receipt, new CollabTurnRef(task.ThreadId, task.TaskId, task.DeliveryId),
+                new AcpStructuredResultMessage { Outcome = "agreed", Summary = receipt });
+            if (waiting is not null)
+            {
+                var updates = CollabDeviceDelegationTests.Body(await waiting);
+                var reported = Assert.Single(updates["tasks"]!.AsArray())!;
+                Assert.Equal(receipt, reported["result"]!.GetValue<string>());
+                memberAnswer.SetResult(reported["result"]!.GetValue<string>());
+            }
+            Assert.True(await UntilAsync(() => fixture.Store.ReadRoom(group.Id).Messages
+                .Single(m => m.Id == original.Id).Turns.Any(t => t.Status == BotGroupTurnStatus.Completed && t.Reply == receipt)), fixture.Diagnostic());
+            var delivered = Assert.Single(fixture.Store.ReadRoom(group.Id).Messages, m => m.Id == original.Id);
+            var origin = delivered.Turns[0];
+            Assert.Equal(chatId, origin.ChatId);
+            Assert.Equal(bridge.LocalBotItem?.Id, origin.ChatId);
+            Assert.Equal(1, delivered.Turns.Count(t => t.Reply == receipt));
+            Assert.Equal(finishBeforeDevice ? 2 : 1, delivered.Turns.Count);
+            if (finishBeforeDevice)
+            {
+                Assert.Equal("The device task is still running.", origin.Reply);
+                var extra = delivered.Turns[1];
+                Assert.Equal($"device-result:{origin.OperationId}:{task.TaskId}", extra.OperationId);
+                Assert.Equal(origin.BotId, extra.BotId);
+                Assert.Equal(origin.ChatId, extra.ChatId);
+                var replay = Assert.Single(coordinator.GetGroupDeviceReceipts(chatId));
+                fixture.Groups.ApplyDeviceReceipt(group.Id, null, null, chatId, replay);
+                Assert.Equal(2, fixture.Store.ReadRoom(group.Id).Messages.Single(m => m.Id == original.Id).Turns.Count);
+            }
+            else
+            {
+                Assert.Single(Assert.Single(fixture.Factory.Created).SentPrompts);
+            }
+            Assert.Empty(fixture.Remote.Callbacks);
+        }
+        finally
+        {
+            memberAnswer.TrySetCanceled(ct);
+            CollabDeviceDelegationTests.SetMentionable(false);
+            await fixture.Tabs.ReleaseAllAsync();
+        }
+    }
+
+    [AvaloniaFact, FreshApp]
+    public async Task A_private_wakeup_cannot_settle_a_queued_group_operation_in_the_same_member_chat()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var fixture = new Fixture();
+        var releaseWakeup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseGroup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Factory.ConfigureNext = session => session.PromptHandler = async (s, prompt, _, token) =>
+        {
+            var reply = "Initial group reply";
+            if (prompt == "Private collaboration wakeup")
+            {
+                await releaseWakeup.Task.WaitAsync(token);
+                reply = "Private collaboration result";
+            }
+            else if (prompt.Contains("second group request", StringComparison.Ordinal))
+            {
+                await releaseGroup.Task.WaitAsync(token);
+                reply = "Second group reply";
+            }
+            s.Emit(new AcpTextDeltaEvent("assistant", reply, null));
+            return new AcpPromptResult { StopReason = "end_turn" };
+        };
+        try
+        {
+            var group = fixture.Group;
+            await fixture.Groups.SendMessageAsync(group.Id, group.Revision, "@Local start", cancellationToken: ct);
+            Assert.True(await UntilAsync(() => fixture.LocalTurn()?.Status == BotGroupTurnStatus.Completed));
+            var first = Assert.IsType<BotGroupTurn>(fixture.LocalTurn());
+            var tab = Assert.IsType<AgentGuiTabView>(fixture.Tabs.Find(first.ChatId));
+            var bridge = Assert.IsAssignableFrom<ICollabSessionBridge>(tab.DataContext);
+            Assert.True(await bridge.DeliverCollabPromptAsync("Private collaboration wakeup", threadId: "device-report", cancellationToken: ct));
+            var session = Assert.Single(fixture.Factory.Created);
+            Assert.True(await UntilAsync(() => session.SentPrompts.Count == 2));
+            var next = await fixture.Groups.SendMessageAsync(group.Id, group.Revision, "@Local second group request", cancellationToken: ct);
+            releaseWakeup.SetResult();
+            Assert.True(await UntilAsync(() => session.SentPrompts.Count == 3));
+            var pending = Assert.Single(fixture.Store.ReadRoom(group.Id).Messages.Single(m => m.Id == next.Id).Turns);
+            Assert.True(pending.Status is BotGroupTurnStatus.Running or BotGroupTurnStatus.Queued);
+            Assert.Null(pending.Reply);
+            releaseGroup.SetResult();
+            Assert.True(await UntilAsync(() => fixture.LocalTurn()?.Status == BotGroupTurnStatus.Completed));
+            Assert.Equal("Second group reply", fixture.LocalTurn()?.Reply);
+        }
+        finally
+        {
+            releaseWakeup.TrySetCanceled(ct);
+            releaseGroup.TrySetCanceled(ct);
+            await fixture.Tabs.ReleaseAllAsync();
+        }
+    }
+
     private static async Task<bool> UntilAsync(Func<bool> done)
     {
         var deadline = DateTime.UtcNow.AddSeconds(4);
@@ -143,15 +300,15 @@ public sealed class BotGroupLocalDispatchTests
         public BotDefinition Local { get; }
         public BotGroupDefinition Group { get; }
 
-        public Fixture()
+        public Fixture(string? workingDirectory = null, CollabCoordinator? collab = null)
         {
             AppHost.Get<ISettingsStore>().Update(settings => settings.Agents.DefaultSurface = AgentSurface.Gui);
             // A native ACP harness reaches FakeAcpSession without downloading a managed CLI adapter.
             Local = Bots.CreateBot(new NewBotRequest("Local", "opencode", "#5b5bd6", null, null));
-            Groups = new BotGroupService(Store, Bots, () => Tabs, Remote);
+            Groups = new BotGroupService(Store, Bots, () => Tabs, Remote, collab);
             var remote = new BotGroupMemberReference { HostId = "synthetic-peer", BotId = "remote-bot", BotName = "Remote" };
             Group = Groups.CreateGroup(new CreateBotGroupRequest("Synthetic dispatch", [Local.Id, remote.MemberId],
-                new BotGroupReplyMode { Kind = BotGroupReplyModeKind.All }, Members: [remote]));
+                new BotGroupReplyMode { Kind = BotGroupReplyModeKind.All }, WorkingDirectory: workingDirectory, Members: [remote]));
         }
 
         public BotGroupTurn? LocalTurn() => Store.ReadRoom(Group.Id).Messages.SelectMany(message => message.Turns).LastOrDefault(turn => turn.BotId == Local.Id);

@@ -94,7 +94,7 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         IModelProviderService? providers = null, IWorkspaceCleanupService? cleanup = null,
         IPluginCatalog? pluginCatalog = null, PluginManager? pluginManager = null, IAutoStartService? autoStart = null,
         IModelDiscovery? modelDiscovery = null,
-        RemoteClientRuntime? groupPeers = null, IBotGroupRemoteRuntime? groupMemberRuntime = null)
+        RemoteClientRuntime? groupPeers = null, IBotGroupRemoteRuntime? groupMemberRuntime = null, Collab.CollabCoordinator? groupDeviceCollab = null)
     {
         _files = files;
         _git = git;
@@ -109,6 +109,7 @@ public sealed partial class HostWorkspace : IHostWorkspace, IDisposable
         _botGroups = botGroups;
         _groupPeers = groupPeers;
         _groupMemberRuntime = groupMemberRuntime;
+        _groupDeviceCollab = groupDeviceCollab;
         _usage = usage;
         _accounts = accounts;
         _sshHosts = sshHosts;

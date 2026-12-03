@@ -344,6 +344,9 @@ internal sealed class HostConversations(ITabContentRegistry tabs)
         return result;
     }
 
+    public Task<bool> DeliverGroupPromptAsync(Project project, ProjectItem item, string text, string room, string operation, CancellationToken ct) =>
+        ModelOf(project, item).DeliverCollabPromptAsync(text, room, operation, ct);
+
     private AgentGuiTabViewModel ModelOf(Project project, ProjectItem item)
     {
         var tab = tabs.GetOrCreate(project, item);

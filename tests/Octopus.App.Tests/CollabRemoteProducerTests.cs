@@ -76,7 +76,7 @@ public sealed class CollabRemoteProducerTests
                 AppHost.Get<IShellResolver>(),
                 AppHost.Get<Octopus.FileSystem.IFileTreeService>(),
                 AppHost.Get<Octopus.Git.IGitService>(),
-                AppHost.Get<PathComparer>(), workspaces, bots: bots);
+                AppHost.Get<PathComparer>(), workspaces, bots: bots, groupDeviceCollab: hostCollab as CollabCoordinator);
             Service = new RemoteHostService(
                 Identity,
                 () => new DeviceDescription(name, DeviceKind.Desktop),
@@ -373,8 +373,10 @@ public sealed class CollabRemoteProducerTests
         return host.Identity.Id;
     }
 
-    [AvaloniaFact, FreshApp]
-    public async Task Paired_observer_mentions_a_device_on_a_bot_owner_and_the_worker_reports_to_that_bot()
+    [AvaloniaTheory, FreshApp]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Paired_observer_mentions_a_device_on_a_bot_owner_and_the_worker_reports_to_that_bot(bool groupMember)
     {
         var ct = TestContext.Current.CancellationToken;
         var projects = Assert.IsType<ProjectService>(AppHost.Get<IProjectService>());
@@ -399,7 +401,20 @@ public sealed class CollabRemoteProducerTests
 
         var bots = AppHost.Get<IBotService>();
         var bot = bots.CreateBot(new NewBotRequest("Delegating Bot", "claude", "#2f9e63", "blank", null, WorkingDirectory: source.Path));
-        var chat = bots.FindItem(bot.HomeChatId!)!;
+        var chatId = groupMember ? bots.CreateChat(bot.Id, "claude", "Remote group member")!.Id : bot.HomeChatId!;
+        var chat = bots.FindItem(chatId)!;
+        const string groupRequest = "Review this source checkout on the paired worker.";
+        var operation = new BotGroupMemberPromptMessage
+        {
+            BotId = bot.Id,
+            ChatId = chat.Id,
+            GroupId = "engineering",
+            ThreadId = "review",
+            OperationId = "review-turn",
+            ReceiptKey = new string('A', 64),
+            Text = groupRequest,
+        };
+        var releaseWorker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         chat.Surface = AgentSurface.Gui;
         var prompts = new ConcurrentQueue<string>();
         var launch = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -408,7 +423,7 @@ public sealed class CollabRemoteProducerTests
         AppHost.Get<FakeAcpSessionFactory>().ConfigureNext = session => session.PromptHandler = async (agent, prompt, _, token) =>
         {
             prompts.Enqueue(prompt);
-            if (prompt.Contains("<device-agent ", StringComparison.Ordinal))
+            if (prompt.Contains("<device-agent ", StringComparison.Ordinal) || prompt.Contains(groupRequest, StringComparison.Ordinal))
             {
                 try
                 {
@@ -430,6 +445,7 @@ public sealed class CollabRemoteProducerTests
             }
             else if (CollabEnvelope.TryExtractCorrelation(prompt) is { ExpectsReply: true })
             {
+                if (groupMember) await releaseWorker.Task.WaitAsync(token);
                 agent.Emit(new AcpTextDeltaEvent("assistant", "Result from worker checkout", null));
             }
             return new AcpPromptResult { StopReason = "end_turn" };
@@ -442,13 +458,21 @@ public sealed class CollabRemoteProducerTests
             await Wait(observer.Client.AttachConversationAsync(chat.Id, ct));
             var ownerVm = Assert.IsType<AgentGuiTabViewModel>(owner.Tabs.GetOrCreate(bots.GetBackingProject(bot), chat).DataContext);
             await Until(() => ownerVm.State == AgentGuiState.Ready, "the Bot GUI has connected to the fake agent on its owner");
-            var targets = await Wait(observer.Client.ListMentionTargetsAsync(chat.Id, "codex", ct));
-            var device = Assert.Single(targets.Targets, t => t.Kind == CollabMentionKinds.DeviceAgent);
-            Assert.Equal(CollabMentionKinds.DeviceAgentTarget(deviceId, "codex"), device.TargetId);
-            var label = "@" + device.Name;
-            await Wait(observer.Client.SendPromptAsync(chat.Id, label + " review this branch", null,
-                [new AcpMentionMessage { Kind = device.Kind, TargetId = device.TargetId, AgentId = device.AgentId, Text = label }], ct));
-            await Until(() => prompts.Any(p => p.Contains($"device_id=\"{deviceId}\"", StringComparison.Ordinal)), "the owner formats the device token for its Bot agent");
+            if (groupMember)
+            {
+                Assert.True(observer.Client.SupportsBotGroupDeviceTasks);
+                await Wait(observer.Client.PromptBotGroupMemberAsync(operation, ct));
+            }
+            else
+            {
+                var targets = await Wait(observer.Client.ListMentionTargetsAsync(chat.Id, "codex", ct));
+                var device = Assert.Single(targets.Targets, t => t.Kind == CollabMentionKinds.DeviceAgent);
+                Assert.Equal(CollabMentionKinds.DeviceAgentTarget(deviceId, "codex"), device.TargetId);
+                var label = "@" + device.Name;
+                await Wait(observer.Client.SendPromptAsync(chat.Id, label + " review this branch", null,
+                    [new AcpMentionMessage { Kind = device.Kind, TargetId = device.TargetId, AgentId = device.AgentId, Text = label }], ct));
+                await Until(() => prompts.Any(p => p.Contains($"device_id=\"{deviceId}\"", StringComparison.Ordinal)), "the owner formats the device token for its Bot agent");
+            }
 
             var receipt = await Wait(launch.Task);
             Assert.False(McpIsError(receipt), receipt["result"]?["content"]?[0]?["text"]?.GetValue<string>());
@@ -460,8 +484,25 @@ public sealed class CollabRemoteProducerTests
             Assert.Equal(workspace.Branch, delegated["worktree_branch"]!.GetValue<string>());
             Assert.Equal(await AppHost.Get<Octopus.Git.IGitService>().GetHeadHashAsync(source.Path, ct),
                 await AppHost.Get<Octopus.Git.IGitService>().GetHeadHashAsync(workspace.Path, ct));
+            if (groupMember)
+            {
+                await Until(() => ownerVm.State == AgentGuiState.Ready, "the group member ends its turn while the worker is still busy");
+                var running = Assert.Single((await Wait(observer.Client.ReadBotGroupMemberReportsAsync(operation, ct))).Tasks);
+                Assert.Equal(taskId, running.TaskId);
+                Assert.Equal("running", running.Status);
+                releaseWorker.TrySetResult();
+            }
             await Until(() => coordinator.GetTasksForItem(chat.Id).Any(t => t.TaskId == taskId && t.Status == CollabTaskStatus.Completed),
                 "the worker's ACP response completes the Bot's task on its owner");
+            if (groupMember)
+            {
+                var completed = Assert.Single((await Wait(observer.Client.ReadBotGroupMemberReportsAsync(operation, ct))).Tasks);
+                Assert.Equal(taskId, completed.TaskId);
+                Assert.Equal("completed", completed.Status);
+                Assert.Contains("Result from worker checkout", completed.Summary, StringComparison.Ordinal);
+                operation.ThreadId = "elsewhere";
+                Assert.Empty((await Wait(observer.Client.ReadBotGroupMemberReportsAsync(operation, ct))).Tasks);
+            }
             Assert.Empty(observer.Coordinator.GetTasksForItem(observer.Caller.Id));
             Assert.Equal(chat.Id, projects.FindItem(childId)!.ParentItemId);
             Assert.Contains(coordinator.FindThread(delegated["thread_id"]!.GetValue<string>())!.Messages,
@@ -469,6 +510,7 @@ public sealed class CollabRemoteProducerTests
         }
         finally
         {
+            releaseWorker.TrySetResult();
             await Wait(runtime.DisconnectAllAsync());
         }
     }

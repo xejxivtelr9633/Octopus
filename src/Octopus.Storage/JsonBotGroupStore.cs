@@ -186,6 +186,15 @@ public sealed class JsonBotGroupStore(IAppPaths paths) : IBotGroupStore, IDispos
         WritePending();
     }
 
+    public bool TryFlushRoom(string groupId)
+    {
+        Flush();
+        lock (_gate)
+        {
+            return !_dirtyRooms.Contains(groupId) && !_writingRooms.Contains(groupId);
+        }
+    }
+
     /// <summary>
     /// Arms the debounced write: after a pause of <see cref="WriteDelayMs"/> (longer for a big room, whose every write
     /// is a whole rewrite), and no later than <see cref="MaxWriteLatencyMs"/> after the first unwritten change.

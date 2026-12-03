@@ -378,6 +378,16 @@ internal sealed class HostConnection : IAsyncDisposable
             (request, _) => _workspace.ListMentionTargetsAsync(request));
     }
 
+    private string GroupDevicePeer()
+    {
+        if (!_workspace.SupportsBotGroupDeviceTasks || _theirs is not { } theirs ||
+            !RemoteHello.Shared(_hello, theirs).Contains(RemoteMethods.CapabilityBotGroupDeviceTasks))
+        {
+            throw new RemoteException(RemoteMethods.NotAllowed, "Group device-task reporting was not negotiated.");
+        }
+        return _connection.Peer.DeviceId;
+    }
+
     private void RegisterBots(RemoteJsonContext json)
     {
         _connection.Handle(RemoteMethods.BotList, json.Nothing, json.BotListMessage,
@@ -437,6 +447,13 @@ internal sealed class HostConnection : IAsyncDisposable
 
     private void RegisterBotGroups(RemoteJsonContext json)
     {
+        _connection.Handle(RemoteMethods.BotGroupMemberPrompt, json.BotGroupMemberPromptMessage, json.Nothing, async (request, ct) =>
+        {
+            await _workspace.PromptBotGroupMemberAsync(GroupDevicePeer(), request, ct).ConfigureAwait(false);
+            return new Nothing();
+        });
+        _connection.Handle(RemoteMethods.BotGroupMemberReports, json.BotGroupMemberOperationMessage, json.BotGroupMemberReportsMessage,
+            (request, _) => _workspace.ReadBotGroupMemberReportsAsync(GroupDevicePeer(), request));
         _connection.Handle(RemoteMethods.BotGroupCandidates, json.Nothing, json.BotGroupCandidateListMessage,
             async (_, ct) => new BotGroupCandidateListMessage { Members = [.. await _workspace.ListBotGroupCandidatesAsync(ct).ConfigureAwait(false)] });
         _connection.Handle(RemoteMethods.BotGroupList, json.Nothing, json.BotGroupListMessage,
