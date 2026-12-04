@@ -38,7 +38,7 @@
         </arcm:Navbar>
     </arcm:Page.Header>
 
-    <Grid RowDefinitions="Auto,*,Auto,Auto">
+    <Grid RowDefinitions="Auto,*,Auto">
         <!-- Thread switcher strip + subtitle -->
         <Border Grid.Row="0" Classes="projectWsBar">
             <StackPanel Spacing="6">
@@ -71,9 +71,9 @@
             </StackPanel>
         </Border>
 
-        <!-- Scrollable Transcript -->
-        <ScrollViewer Grid.Row="1"
-                      Name="TranscriptScroll"
+        <Grid Grid.Row="1" RowDefinitions="*,Auto" SizeChanged="OnRoomBodySizeChanged">
+            <!-- Scrollable Transcript -->
+            <ScrollViewer Name="TranscriptScroll"
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
             <StackPanel Margin="16,12,16,16" Spacing="12">
@@ -232,11 +232,15 @@
             </StackPanel>
         </ScrollViewer>
 
-        <!-- Pending Approvals Dock -->
-        <Border Grid.Row="2"
+            <!-- Pending Approvals Dock -->
+            <Border Grid.Row="1"
                 Name="ApprovalsDock"
+                MaxHeight="0"
                 Classes="bar"
                 IsVisible="{Binding HasPendingApprovals}">
+            <ScrollViewer Name="ApprovalScroll"
+                          VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled">
             <StackPanel Spacing="8" Margin="8,2">
                 <TextBlock Text="{Binding PendingApprovalsHeader}"
                            FontSize="{arc:ArcDesignTokenResource TypeXS}"
@@ -252,14 +256,12 @@
                         <DataTemplate x:DataType="vm:BotGroupApprovalCardViewModel">
                             <Border Classes="botTodoStrip" Margin="0">
                                 <StackPanel Spacing="6">
-                                    <StackPanel Orientation="Horizontal" Spacing="6">
-                                        <Border Classes="guiTag">
-                                            <TextBlock Text="{Binding BotName}" />
-                                        </Border>
-                                        <TextBlock Classes="sessionTitle" Text="{Binding Title}" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                    <TextBlock Classes="preview" Text="{Binding Detail}" TextWrapping="Wrap" IsVisible="{Binding HasDetail}" />
-                                    <TextBlock Classes="secondary" Text="{Binding WarningMessage}" TextWrapping="Wrap" IsVisible="{Binding HasWarning}" />
+                                    <Border Classes="guiTag" HorizontalAlignment="Left">
+                                        <TextBlock Text="{Binding BotName}" TextWrapping="Wrap" />
+                                    </Border>
+                                    <TextBlock Classes="sessionTitle" Text="{Binding Title}" TextWrapping="Wrap" TextTrimming="None" />
+                                    <TextBlock Classes="preview" Text="{Binding Detail}" TextWrapping="Wrap" TextTrimming="None" IsVisible="{Binding HasDetail}" />
+                                    <TextBlock Classes="secondary" Text="{Binding WarningMessage}" TextWrapping="Wrap" TextTrimming="None" IsVisible="{Binding HasWarning}" />
                                     <ItemsControl ItemsSource="{Binding Options}">
                                         <ItemsControl.ItemsPanel>
                                             <ItemsPanelTemplate>
@@ -268,8 +270,9 @@
                                         </ItemsControl.ItemsPanel>
                                         <ItemsControl.ItemTemplate>
                                             <DataTemplate x:DataType="vm:BotGroupApprovalOptionViewModel">
-                                                <Button Classes="botOptionBtn" Command="{Binding ChooseCommand}">
-                                                    <TextBlock Text="{Binding Label}" />
+                                                <Button Classes="botOptionBtn"
+                                                        Command="{Binding ChooseCommand}">
+                                                    <TextBlock Text="{Binding Label}" TextWrapping="Wrap" />
                                                 </Button>
                                             </DataTemplate>
                                         </ItemsControl.ItemTemplate>
@@ -280,10 +283,12 @@
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
             </StackPanel>
-        </Border>
+            </ScrollViewer>
+            </Border>
+        </Grid>
 
         <!-- ReplyMode Switcher + Composer -->
-        <Border Grid.Row="3" Classes="bar">
+        <Border Grid.Row="2" Classes="bar">
             <StackPanel Spacing="8" Margin="4,2">
                 <!-- Reply mode pills: Bot / All / @Mentions -->
                 <ScrollViewer HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
