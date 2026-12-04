@@ -191,14 +191,14 @@
                             </Grid>
 
                             <!-- Bot name + optional Paused badge -->
-                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                                <TextBlock Classes="body" FontWeight="SemiBold" Text="{Binding Name}"
+                            <Grid Grid.Column="2" ColumnDefinitions="*,Auto" ColumnSpacing="5" VerticalAlignment="Center">
+                                <TextBlock Grid.Column="0" Classes="body" FontWeight="SemiBold" Text="{Binding Name}"
                                     TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                <Border IsVisible="{Binding IsPaused}" Padding="4,0" CornerRadius="4"
+                                <Border Grid.Column="1" IsVisible="{Binding IsPaused}" Padding="4,0" CornerRadius="4"
                                     Background="{arc:ArcDesignTokenResource BorderSubtle}" VerticalAlignment="Center">
                                     <TextBlock Classes="hint" FontSize="10" Text="{l:AppLangResource BotPausedTag}" />
                                 </Border>
-                            </StackPanel>
+                            </Grid>
 
                             <!-- Collapsed attention count or working spinner -->
                             <Border Grid.Column="3" IsVisible="{Binding ShowCollapsedNeeds}"
