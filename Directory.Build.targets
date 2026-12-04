@@ -1,0 +1,18 @@
+<Project>
+    <!-- MiniPty.targets adds -lutil and -lproc to LinkerArg at evaluation time, before ILCompiler's
+         SetupOSSpecificProps appends @(NativeLibrary) (which contains libRuntime.*.a).
+         On macOS, libproc.tbd is a symlink to libSystem.B.tbd, so placing -lproc ahead of libRuntime.*.a
+         causes ld to bind libunwind::findDynamicUnwindSections to libSystem.B.dylib (exported in newer
+         macOS SDKs, absent on macOS 13.x) instead of libRuntime's bundled libunwind.cpp.o, crashing at
+         launch on macOS 13 with a DYLD missing-symbol error.
+         Move MiniPty's macOS system libraries into NativeSystemLibrary so ILCompiler appends them after
+         @(NativeLibrary). -->
+    <Target Name="FixMiniPtyMacOsLinkerOrder"
+            BeforeTargets="SetupOSSpecificProps"
+            Condition="'$(MiniPtyStaticUnixNative)' == 'true' And '$(RuntimeIdentifier)' != '' And $(RuntimeIdentifier.StartsWith('osx'))">
+        <ItemGroup>
+            <LinkerArg Remove="-lutil;-lproc" />
+            <NativeSystemLibrary Include="util;proc" />
+        </ItemGroup>
+    </Target>
+</Project>

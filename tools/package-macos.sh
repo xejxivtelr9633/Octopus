@@ -53,6 +53,13 @@ sed -e "s|@BUNDLE_ID@|$BUNDLE_ID|g" -e "s|@VERSION@|$NUMERIC_VERSION|g" \
   "$ROOT/packaging/macos/Info.plist" > "$APP/Contents/Info.plist"
 chmod +x "$APP/Contents/MacOS/Octopus"
 
+# Guard macOS 13 compatibility: libunwind::findDynamicUnwindSections is absent from macOS 13's libSystem.B.dylib and
+# must be statically resolved from libRuntime.*.a (see Directory.Build.targets FixMiniPtyMacOsLinkerOrder).
+if nm -u "$APP/Contents/MacOS/Octopus" | grep -q 'findDynamicUnwindSections'; then
+  echo "error: Octopus dynamically imports libunwind::findDynamicUnwindSections (breaks macOS 13 launch)" >&2
+  exit 1
+fi
+
 # Strip debug and local (non-global) symbols from bundled dylibs before codesign; exported symbols stay intact.
 while IFS= read -r -d '' dylib; do
   tmp="$WORK/$(basename "$dylib").stripped"
