@@ -67,6 +67,14 @@ public sealed class AgentAcpDefinition
     /// <summary>Whether permission modes are handled client-side or via native session modes.</summary>
     public AcpPermissionStrategy PermissionStrategy { get; set; } = AcpPermissionStrategy.ClientApproval;
 
+    /// <summary>
+    /// Optional ACP <c>configOptions</c> id that controls permission mode (e.g. <c>permissionMode</c> with
+    /// <c>category: "_permission"</c> on MiniMax Code). When set under <see cref="AcpPermissionStrategy.AgentMode"/>,
+    /// permission changes call <c>session/set_config_option</c> instead of <c>session/set_mode</c>, keeping
+    /// <c>modes</c> free for interaction modes such as Default/Plan.
+    /// </summary>
+    public string? PermissionConfigId { get; set; }
+
     /// <summary>Maps Octopus unified permission mode ids (<see cref="PermissionModes"/>) to the agent's native ACP mode id.</summary>
     public Dictionary<string, string>? PermissionModes { get; set; }
 

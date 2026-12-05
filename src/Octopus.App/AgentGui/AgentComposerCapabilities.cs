@@ -265,6 +265,7 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
     private readonly Func<string, bool, Task>? _onConfigBoolChanged;
 
     private string? _modeConfigId;
+    private string? _permissionConfigId;
     private string? _modelConfigId;
     private string? _effortConfigId;
     private string? _fastConfigId;
@@ -276,6 +277,7 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
     private bool _syncing;
     private int _highlightedModelIndex = -1;
     private IReadOnlyList<string> _effortStepLabels = [];
+    private IReadOnlyList<AcpConfigSelectOption> _sessionModelConfigOptions = [];
     private List<(string Id, string Label, string? Description, string? Meta)> _sessionModelItems = [];
     private List<(string Id, string Label, string? Description, string? Meta)> _discoveredModelItems = [];
     private readonly List<(string Id, string Label, string? Description, string? Meta)> _customModelItems = [];
@@ -380,6 +382,7 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
             ? AppLangResources.Format(AppLangResourceKind.UseCustomModel, ModelSearchQuery.Trim())
             : "";
     public bool ShowNoModelMatches => !HasFilteredModels && !CanUseCustomModelQuery;
+    public string? PermissionConfigId => _permissionConfigId;
     public string? ModelConfigId => _modelConfigId;
     public string? EffortConfigId => _effortConfigId;
     public string? FastConfigId => _fastConfigId;
@@ -905,12 +908,15 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
             SupportsSlashCommands = AllCommands.Count > 0;
 
             _modeConfigId = null;
+            _permissionConfigId = null;
             _modelConfigId = null;
             _effortConfigId = null;
             _fastConfigId = null;
             _thinkingConfigId = null;
+            _sessionModelConfigOptions = [];
 
             AcpSessionConfigOption? modeOpt = null;
+            AcpSessionConfigOption? permOpt = null;
             AcpSessionConfigOption? modelOpt = null;
             AcpSessionConfigOption? effortOpt = null;
             AcpSessionConfigOption? fastOpt = null;
@@ -921,6 +927,12 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
                 if (string.Equals(opt.Category, "mode", StringComparison.OrdinalIgnoreCase))
                 {
                     modeOpt ??= opt;
+                }
+                else if ((_definition.Acp?.PermissionConfigId is { Length: > 0 } permCfgId
+                        && string.Equals(opt.Id, permCfgId, StringComparison.OrdinalIgnoreCase))
+                    || string.Equals(opt.Category, "_permission", StringComparison.OrdinalIgnoreCase))
+                {
+                    permOpt ??= opt;
                 }
                 else if (string.Equals(opt.Category, "model", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(opt.Category, "model_config", StringComparison.OrdinalIgnoreCase)
@@ -939,6 +951,19 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
                 if (_dialect.ThinkingConfigId is { } thinkId && string.Equals(opt.Id, thinkId, StringComparison.OrdinalIgnoreCase))
                 {
                     thinkingOpt = opt;
+                }
+            }
+
+            if (permOpt is not null)
+            {
+                _permissionConfigId = permOpt.Id;
+                if ((!preserveConfiguredPermission || string.IsNullOrEmpty(configuredPerm))
+                    && _definition.Acp?.PermissionModes is { Count: > 0 } permMap
+                    && !string.IsNullOrEmpty(permOpt.CurrentValue))
+                {
+                    var matched = permMap
+                        .FirstOrDefault(kv => string.Equals(kv.Value, permOpt.CurrentValue, StringComparison.OrdinalIgnoreCase)).Key;
+                    if (!string.IsNullOrEmpty(matched)) SelectedPermissionId = matched;
                 }
             }
 
@@ -1003,6 +1028,7 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
             if (modelOpt is { Options.Count: > 0 })
             {
                 _modelConfigId = modelOpt.Id;
+                _sessionModelConfigOptions = modelOpt.Options;
                 _hasSessionModels = true;
                 _sessionModelItems = modelOpt.Options.Select(o => (o.Value, o.Name, o.Description, o.GroupName)).ToList();
                 SelectedModelId = modelOpt.CurrentValue ?? modelOpt.Options[0].Value;
@@ -1101,6 +1127,7 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
             foreach (var opt in configOptions)
             {
                 if (ReferenceEquals(opt, modeOpt)
+                    || ReferenceEquals(opt, permOpt)
                     || ReferenceEquals(opt, modelOpt)
                     || ReferenceEquals(opt, effortOpt)
                     || ReferenceEquals(opt, fastOpt)
@@ -1264,18 +1291,30 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
         var sessionIds = _sessionModelItems.Select(m => m.Id).ToHashSet(StringComparer.Ordinal);
         var staticIds = (_definition.Capabilities.Model?.Options ?? []).Select(o => o.Id).ToHashSet(StringComparer.Ordinal);
 
+        bool IsRepresentedInSession(string id)
+        {
+            if (sessionIds.Contains(id)) return true;
+            if (_sessionModelConfigOptions.Count > 0
+                && _dialect.ResolveModelConfigValue(id, _sessionModelConfigOptions) is { Length: > 0 } resolved
+                && sessionIds.Contains(resolved))
+            {
+                return true;
+            }
+            return false;
+        }
+
         // Put third-party discovered models that the ACP server did not already enumerate first so gateway models
         // (e.g. DeepSeek/Gemini/custom OpenAI-compatible endpoints) are immediately visible at the top of the picker.
         foreach (var item in _discoveredModelItems)
         {
-            if (!sessionIds.Contains(item.Id) && !staticIds.Contains(item.Id) && seen.Add(item.Id))
+            if (!IsRepresentedInSession(item.Id) && !staticIds.Contains(item.Id) && seen.Add(item.Id))
             {
                 combined.Add(item);
             }
         }
         foreach (var item in _customModelItems)
         {
-            if (!sessionIds.Contains(item.Id) && seen.Add(item.Id))
+            if (!IsRepresentedInSession(item.Id) && seen.Add(item.Id))
             {
                 combined.Add(item);
             }
@@ -1289,7 +1328,7 @@ public sealed partial class AgentComposerCapabilities : ObservableObject
         }
         foreach (var item in _discoveredModelItems)
         {
-            if (seen.Add(item.Id))
+            if (!IsRepresentedInSession(item.Id) && seen.Add(item.Id))
             {
                 combined.Add(item);
             }

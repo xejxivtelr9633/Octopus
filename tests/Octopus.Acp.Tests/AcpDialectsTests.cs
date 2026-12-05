@@ -777,4 +777,75 @@ public class AcpDialectsTests
         var textOnly = AcpProtocolParser.ParseToolCallUpdate(textOnlyDoc.RootElement, opencode);
         Assert.Equal("ses_textonly42", textOnly.SubagentChildSessionId);
     }
+
+    [Fact]
+    public void MiniMax_dialect_configures_elicitation_skills_auth_model_encoding_and_questionnaire_guard()
+    {
+        var dialect = _registry.Resolve("minimax");
+        Assert.IsType<MiniMaxAcpDialect>(dialect);
+        Assert.True(dialect.AdvertiseFormElicitation);
+        Assert.Contains("new", dialect.WithheldCommands);
+
+        Assert.Equal("Audit git history", dialect.ExtractSkillDescription(new AcpAvailableCommand { Name = "git-audit", Description = "[Skill] Audit git history" }));
+        Assert.Equal("", dialect.ExtractSkillDescription(new AcpAvailableCommand { Name = "empty-skill", Description = "[Skill]" }));
+        Assert.Null(dialect.ExtractSkillDescription(new AcpAvailableCommand { Name = "compact", Description = "Compact conversation" }));
+
+        var methods = new List<AcpAuthMethod>
+        {
+            new() { Id = "minimax-code-login", Name = "Sign in (CN)" },
+            new() { Id = "minimax-code-login-global", Name = "Sign in (Global)" },
+            new() { Id = "minimax-code-api-key", Name = "API key (CN)" },
+            new() { Id = "minimax-code-api-key-global", Name = "API key (Global)" },
+        };
+        Assert.Null(dialect.SelectAuthMethod(methods, new Dictionary<string, string>()));
+        Assert.Equal("minimax-code-api-key", dialect.SelectAuthMethod(methods, new Dictionary<string, string>
+        {
+            ["MCODE_PROVIDER_API_KEY"] = "sk-cn",
+        }));
+        Assert.Equal("minimax-code-api-key-global", dialect.SelectAuthMethod(methods, new Dictionary<string, string>
+        {
+            ["MCODE_PROVIDER_API_KEY"] = "sk-global",
+            ["MAVIS_REGION"] = "en",
+        }));
+
+        var options = new List<AcpConfigSelectOption>
+        {
+            new() { Value = "m:minimax:MiniMax-M2.7:u", Name = "MiniMax-M2.7" },
+            new() { Value = "m:minimax:MiniMax-M2.7:v:high", Name = "MiniMax-M2.7 · high" },
+            new() { Value = "m:octopus:claude-sonnet-4-6:u", Name = "Claude Sonnet 4.6" },
+        };
+        Assert.Equal("m:minimax:MiniMax-M2.7:u", dialect.ResolveModelConfigValue("m:minimax:MiniMax-M2.7:u", options));
+        Assert.Equal("m:minimax:MiniMax-M2.7:u", dialect.ResolveModelConfigValue("minimax/MiniMax-M2.7", options));
+        Assert.Equal("m:minimax:MiniMax-M2.7:v:high", dialect.ResolveModelConfigValue("minimax/MiniMax-M2.7#high", options));
+        Assert.Equal("m:minimax:MiniMax-M2.7:u", dialect.ResolveModelConfigValue("MiniMax-M2.7", options));
+        Assert.Equal("m:octopus:claude-sonnet-4-6:u", dialect.ResolveModelConfigValue("octopus/claude-sonnet-4-6", options));
+        Assert.Equal("m:octopus:gpt-5.4:u", dialect.ResolveModelConfigValue("octopus/gpt-5.4", options));
+
+        using var qDoc = JsonDocument.Parse(
+            """
+            {
+              "sessionId": "s1",
+              "toolCall": { "toolCallId": "q1", "title": "Choose target", "kind": "other" },
+              "options": [
+                { "optionId": "questionnaire:q1:opt-a", "name": "Option A", "kind": "allow_once" },
+                { "optionId": "questionnaire:q1:cancel", "name": "Cancel", "kind": "reject_once" }
+              ]
+            }
+            """);
+        var qHandling = dialect.TryHandleRequest("session/request_permission", qDoc.RootElement, "req-1");
+        Assert.NotNull(qHandling);
+        Assert.True(qHandling!.RequireManualApproval);
+
+        using var normalDoc = JsonDocument.Parse(
+            """
+            {
+              "sessionId": "s1",
+              "toolCall": { "toolCallId": "t1", "title": "bash", "kind": "execute" },
+              "options": [
+                { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" }
+              ]
+            }
+            """);
+        Assert.Null(dialect.TryHandleRequest("session/request_permission", normalDoc.RootElement, "req-2"));
+    }
 }

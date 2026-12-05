@@ -549,4 +549,68 @@ public class CatalogTests
         Assert.True(store.HasUserFile("devin"));
         Assert.Equal("My Devin", catalog.Find("devin")!.Name);
     }
+
+    [Fact]
+    public void Minimax_catalog_targets_official_mcode_cli_native_acp_accounts_and_provider_overlay()
+    {
+        var def = Builtins.Get("minimax");
+
+        Assert.Equal(["mcode"], def.Detect.Executables);
+        Assert.Contains("~/.minimax-code/bin", def.Detect.ExtraDirs);
+        Assert.Contains("%USERPROFILE%/.minimax-code", def.Detect.ExtraDirs);
+        Assert.Equal(["-m", "{value}"], def.Capabilities.Model?.Args);
+        Assert.Equal(["-c"], def.Capabilities.Resume?.ContinueLatest);
+        Assert.Equal(["--session", "{id}"], def.Capabilities.Resume?.ById);
+
+        Assert.NotNull(def.Accounts);
+        Assert.Equal(AccountModes.EnvDir, def.Accounts!.Mode);
+        Assert.Equal("MINIMAX_DATA_DIR", def.Accounts.Env);
+        Assert.Equal("~/.minimax", def.Accounts.DefaultDir);
+        Assert.Equal(["login"], def.Accounts.LoginArgs);
+
+        Assert.NotNull(def.Acp);
+        Assert.Equal("native", def.Acp!.Mode);
+        Assert.Equal(["acp"], def.Acp.Args);
+        Assert.Equal("minimax", def.Acp.Dialect);
+        Assert.Equal(AcpPermissionStrategy.AgentMode, def.Acp.PermissionStrategy);
+        Assert.Equal("permissionMode", def.Acp.PermissionConfigId);
+        Assert.Equal("default", def.Acp.PermissionModes!["default"]);
+        Assert.Equal("auto", def.Acp.PermissionModes["auto"]);
+        Assert.Equal("bypassPermissions", def.Acp.PermissionModes["full"]);
+
+        Assert.NotNull(def.ProviderSupport);
+        Assert.Equal(ProviderMaterializeStrategies.MinimaxDataDirOverlay, def.ProviderSupport!.Strategy);
+        Assert.Equal("octopus/", def.ProviderSupport.ModelPrefix);
+        Assert.True(def.ProviderSupport.SupportsProtocol(ProviderProtocol.Anthropic));
+        Assert.True(def.ProviderSupport.SupportsProtocol(ProviderProtocol.OpenAIChat));
+        Assert.True(def.ProviderSupport.SupportsProtocol(ProviderProtocol.OpenAIResponses));
+        Assert.True(def.ProviderSupport.SupportsProtocol(ProviderProtocol.Gemini));
+    }
+
+    [Fact]
+    public void User_override_inherits_built_in_permission_config_id_when_omitted()
+    {
+        using var dir = new TempDir();
+        var agents = Path.Combine(dir.Path, "data", "agents");
+        Directory.CreateDirectory(agents);
+        File.WriteAllText(Path.Combine(agents, "minimax.json"),
+            """
+            {
+              "id": "minimax",
+              "name": "MiniMax Code",
+              "detect": { "executables": ["mcode"] },
+              "acp": {
+                "mode": "native",
+                "args": ["acp"],
+                "dialect": "minimax"
+              }
+            }
+            """);
+
+        var catalog = new AgentCatalog(new TestPaths(dir.Path));
+        var acp = catalog.Find("minimax")!.Acp!;
+
+        Assert.Equal("permissionMode", acp.PermissionConfigId);
+        Assert.Equal("bypassPermissions", acp.PermissionModes!["full"]);
+    }
 }

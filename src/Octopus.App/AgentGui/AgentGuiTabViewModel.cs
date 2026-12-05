@@ -7781,7 +7781,15 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
         if (_session is null || _definition.Acp?.PermissionStrategy != AcpPermissionStrategy.AgentMode) return;
         if (_definition.Acp.PermissionModes?.TryGetValue(unifiedMode, out var nativeMode) == true)
         {
-            try { await _session.SetModeAsync(nativeMode); } catch { }
+            var permConfigId = Composer.PermissionConfigId ?? _definition.Acp.PermissionConfigId;
+            if (!string.IsNullOrWhiteSpace(permConfigId))
+            {
+                try { await _session.SetConfigOptionAsync(permConfigId, nativeMode); } catch { }
+            }
+            else
+            {
+                try { await _session.SetModeAsync(nativeMode); } catch { }
+            }
         }
     }
 
@@ -7897,32 +7905,44 @@ public sealed partial class AgentGuiTabViewModel : ObservableObject, IRecipient<
     private async Task ApplyInitialLaunchPreferencesAsync(IAcpSession session, CancellationToken ct)
     {
         if (!string.IsNullOrWhiteSpace(_desiredModelId)
-            && !string.Equals(Composer.SelectedModelId, _desiredModelId, StringComparison.OrdinalIgnoreCase)
             && (Composer.ShowModelSelector || Composer.ModelConfigId is not null || session.Models is not null))
         {
-            try
+            var modelOpt = Composer.ModelConfigId is { } cfgId
+                ? session.ConfigOptions.FirstOrDefault(o => string.Equals(o.Id, cfgId, StringComparison.OrdinalIgnoreCase))
+                : null;
+            var targetModelId = modelOpt is not null
+                ? (session.Dialect.ResolveModelConfigValue(_desiredModelId, modelOpt.Options) ?? _desiredModelId)
+                : _desiredModelId;
+            if (!string.Equals(Composer.SelectedModelId, targetModelId, StringComparison.OrdinalIgnoreCase))
             {
-                if (Composer.ModelConfigId is { } modelCfgId)
+                try
                 {
-                    await session.SetConfigOptionAsync(modelCfgId, _desiredModelId, ct).ConfigureAwait(false);
+                    if (Composer.ModelConfigId is { } modelCfgId)
+                    {
+                        await session.SetConfigOptionAsync(modelCfgId, targetModelId, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await session.SetModelAsync(targetModelId, ct).ConfigureAwait(false);
+                    }
+                    SetUi(() =>
+                    {
+                        Composer.SyncModelSelectionSilently(targetModelId);
+                        _confirmedModelId = targetModelId;
+                    });
                 }
-                else
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
-                    await session.SetModelAsync(_desiredModelId, ct).ConfigureAwait(false);
+                    throw;
                 }
-                SetUi(() =>
+                catch
                 {
-                    Composer.SyncModelSelectionSilently(_desiredModelId);
-                    _confirmedModelId = _desiredModelId;
-                });
+                    // Keep the session's active model if the server rejects the pre-selected model.
+                }
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            else
             {
-                throw;
-            }
-            catch
-            {
-                // Keep the session's active model if the server rejects the pre-selected model.
+                _confirmedModelId = targetModelId;
             }
         }
 

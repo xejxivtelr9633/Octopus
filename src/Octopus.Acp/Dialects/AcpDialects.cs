@@ -40,6 +40,7 @@ public sealed class AcpDialectRegistry
             new OmpAcpDialect(),
             new DevinAcpDialect(),
             new HermesAcpDialect(),
+            new MiniMaxAcpDialect(),
             new ClaudeAdapterDialect(),
             new CodexAdapterDialect(),
         ];
@@ -1141,5 +1142,189 @@ public sealed class CodexAdapterDialect : IAcpDialect
             config["model_reasoning_effort"] = effort;
         }
         env["CODEX_CONFIG"] = config.ToJsonString();
+    }
+}
+
+/// <summary>MiniMax Code (<c>mcode acp</c>).</summary>
+public sealed class MiniMaxAcpDialect : IAcpDialect
+{
+    public string Id => "minimax";
+    public bool AdvertiseFormElicitation => true;
+    public IReadOnlyCollection<string> WithheldCommands { get; } = ["new"];
+
+    public string? ExtractSkillDescription(AcpAvailableCommand command)
+    {
+        if (string.IsNullOrWhiteSpace(command.Description)) return null;
+        var trimmed = command.Description.Trim();
+        if (trimmed.Equals("[Skill]", StringComparison.OrdinalIgnoreCase))
+        {
+            return "";
+        }
+        const string prefix = "[Skill] ";
+        return trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            ? trimmed[prefix.Length..].Trim()
+            : null;
+    }
+
+    public string? SelectAuthMethod(IReadOnlyList<AcpAuthMethod> advertised, IReadOnlyDictionary<string, string> env)
+    {
+        if (!env.TryGetValue("MCODE_PROVIDER_API_KEY", out var apiKey) || string.IsNullOrWhiteSpace(apiKey))
+        {
+            return null;
+        }
+
+        var isGlobal = env.TryGetValue("MAVIS_REGION", out var region)
+            && (string.Equals(region.Trim(), "en", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(region.Trim(), "global", StringComparison.OrdinalIgnoreCase));
+        var preferred = isGlobal ? "minimax-code-api-key-global" : "minimax-code-api-key";
+        if (advertised.Any(m => string.Equals(m.Id, preferred, StringComparison.Ordinal)))
+        {
+            return preferred;
+        }
+        var fallback = isGlobal ? "minimax-code-api-key" : "minimax-code-api-key-global";
+        return advertised.Any(m => string.Equals(m.Id, fallback, StringComparison.Ordinal))
+            ? fallback
+            : null;
+    }
+
+    public string? ResolveModelConfigValue(string requestedModelId, IReadOnlyList<AcpConfigSelectOption> advertisedOptions)
+    {
+        var trimmed = requestedModelId?.Trim();
+        if (string.IsNullOrEmpty(trimmed)) return null;
+
+        if (advertisedOptions.FirstOrDefault(o => string.Equals(o.Value, trimmed, StringComparison.Ordinal)) is { } exact)
+        {
+            return exact.Value;
+        }
+        if (advertisedOptions.FirstOrDefault(o => string.Equals(o.Value, trimmed, StringComparison.OrdinalIgnoreCase)) is { } exactCi)
+        {
+            return exactCi.Value;
+        }
+
+        var rawModel = trimmed;
+        string? requestedVariant = null;
+        var hashIdx = rawModel.LastIndexOf('#');
+        if (hashIdx > 0 && hashIdx + 1 < rawModel.Length)
+        {
+            requestedVariant = rawModel[(hashIdx + 1)..].Trim();
+            rawModel = rawModel[..hashIdx].Trim();
+        }
+
+        string? requestedProvider = null;
+        var requestedModel = rawModel;
+        var slashIdx = rawModel.IndexOf('/');
+        if (slashIdx > 0 && slashIdx + 1 < rawModel.Length)
+        {
+            requestedProvider = rawModel[..slashIdx].Trim();
+            requestedModel = rawModel[(slashIdx + 1)..].Trim();
+        }
+
+        string? fallbackMatch = null;
+        foreach (var opt in advertisedOptions)
+        {
+            if (!TryParseEncodedModelValue(opt.Value, out var provider, out var model, out var variant))
+            {
+                continue;
+            }
+            if (requestedProvider is not null
+                && !string.Equals(provider, requestedProvider, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (!string.Equals(model, requestedModel, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (requestedVariant is not null)
+            {
+                if (string.Equals(variant, requestedVariant, StringComparison.OrdinalIgnoreCase))
+                {
+                    return opt.Value;
+                }
+                continue;
+            }
+
+            if (variant is null)
+            {
+                return opt.Value;
+            }
+            fallbackMatch ??= opt.Value;
+        }
+
+        if (fallbackMatch is not null)
+        {
+            return fallbackMatch;
+        }
+
+        if (requestedProvider is not null && requestedModel.Length > 0)
+        {
+            var encodedProvider = Uri.EscapeDataString(requestedProvider);
+            var encodedModel = Uri.EscapeDataString(requestedModel);
+            return requestedVariant is not null
+                ? $"m:{encodedProvider}:{encodedModel}:v:{Uri.EscapeDataString(requestedVariant)}"
+                : $"m:{encodedProvider}:{encodedModel}:u";
+        }
+
+        return null;
+    }
+
+    public AcpDialectRequestHandling? TryHandleRequest(string method, JsonElement? parameters, string requestId)
+    {
+        if (method != "session/request_permission" || parameters is not { ValueKind: JsonValueKind.Object } obj)
+        {
+            return null;
+        }
+        if (obj.TryGetProperty("options", out var optsEl) && optsEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var opt in optsEl.EnumerateArray())
+            {
+                var optionId = DialectJsonHelpers.Str(opt, "optionId");
+                if (optionId is not null && optionId.StartsWith("questionnaire:", StringComparison.Ordinal))
+                {
+                    return new AcpDialectRequestHandling { RequireManualApproval = true };
+                }
+            }
+        }
+        return null;
+    }
+
+    internal static bool TryParseEncodedModelValue(
+        string value,
+        out string providerId,
+        out string modelId,
+        out string? variant)
+    {
+        providerId = "";
+        modelId = "";
+        variant = null;
+
+        var parts = value.Split(':');
+        if (parts.Length == 4 && parts[0] == "m" && parts[3] == "u" && parts[1].Length > 0 && parts[2].Length > 0)
+        {
+            providerId = UnescapeSafe(parts[1]);
+            modelId = UnescapeSafe(parts[2]);
+            return true;
+        }
+        if (parts.Length == 5 && parts[0] == "m" && parts[3] == "v" && parts[1].Length > 0 && parts[2].Length > 0)
+        {
+            providerId = UnescapeSafe(parts[1]);
+            modelId = UnescapeSafe(parts[2]);
+            variant = UnescapeSafe(parts[4]);
+            return true;
+        }
+        return false;
+    }
+
+    private static string UnescapeSafe(string value)
+    {
+        try
+        {
+            return Uri.UnescapeDataString(value);
+        }
+        catch (UriFormatException)
+        {
+            return value;
+        }
     }
 }

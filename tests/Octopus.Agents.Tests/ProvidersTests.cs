@@ -573,6 +573,83 @@ public sealed class ProvidersTests : IDisposable
         Assert.DoesNotContain(secret, vtText);
     }
 
+    [Theory]
+    [InlineData(ProviderProtocol.Anthropic, "anthropic-messages")]
+    [InlineData(ProviderProtocol.OpenAIChat, "openai-completions")]
+    [InlineData(ProviderProtocol.OpenAIResponses, "openai-responses")]
+    [InlineData(ProviderProtocol.Gemini, "google-generative-ai")]
+    public void Minimax_overlay_materializes_custom_provider_yaml_without_plaintext_secrets(
+        ProviderProtocol protocol,
+        string expectedApiFormat)
+    {
+        var minimax = _catalog.Find("minimax")!;
+        var provider = new ModelProviderRecord
+        {
+            Id = $"mm-{protocol}",
+            Name = "Relay Gateway",
+            Protocol = protocol,
+            BaseUrl = "https://relay.example.com/v1/",
+            Headers = new Dictionary<string, string> { ["X-Tenant"] = "team-a" },
+            Models =
+            [
+                new ManagedModelSpec
+                {
+                    Id = "claude-sonnet-4-6",
+                    DisplayName = "Claude Sonnet 4.6",
+                    Enabled = true,
+                    ContextWindow = 200000,
+                    SupportedEfforts = ["low", "medium", "high"],
+                },
+            ],
+        };
+
+        var result = _materializer.Materialize(minimax, provider, "sk-super-secret-token", selectedModelId: "m:octopus:claude-sonnet-4-6:u");
+
+        Assert.Equal("octopus/", result.ModelPrefix);
+        Assert.True(result.Environment.TryGetValue("MINIMAX_DATA_DIR", out var dataDir));
+        Assert.Equal(dataDir, result.Environment["MAVIS_DATA_DIR"]);
+        Assert.Equal("sk-super-secret-token", result.Environment[ProviderMaterializer.ProviderKeyEnvName]);
+        Assert.Contains("MCODE_PROVIDER_API_KEY", result.UnsetEnvironment);
+        Assert.Contains("MINIMAX_API_KEY", result.UnsetEnvironment);
+        Assert.DoesNotContain("MAVIS_DATA_DIR", result.UnsetEnvironment);
+
+        var configPath = Path.Combine(dataDir!, "config.yaml");
+        Assert.True(File.Exists(configPath));
+        var yaml = File.ReadAllText(configPath);
+        Assert.DoesNotContain("sk-super-secret-token", yaml);
+        Assert.Contains("defaultModel: \"octopus/claude-sonnet-4-6\"", yaml);
+        Assert.Contains($"api: \"{expectedApiFormat}\"", yaml);
+        Assert.Contains("apiKey: \"${OCTOPUS_PROVIDER_KEY}\"", yaml);
+        Assert.Contains("baseURL: \"https://relay.example.com/v1\"", yaml);
+        Assert.Contains("\"X-Tenant\": \"team-a\"", yaml);
+        Assert.Contains("context: 200000", yaml);
+        Assert.Contains("effortOptions:", yaml);
+        Assert.Contains("- \"high\"", yaml);
+    }
+
+    [Fact]
+    public void Minimax_overlay_strips_provider_prefix_from_selected_model_and_supports_tunnel()
+    {
+        var minimax = _catalog.Find("minimax")!;
+        var tunnel = _materializer.MaterializeTunnel(
+            minimax,
+            new RemoteTunnelProviderSpec
+            {
+                GrantToken = "grant-abc",
+                DisplayName = "Remote Tunnel",
+                Protocol = ProviderProtocol.OpenAIChat,
+                Models = [new ManagedModelSpec { Id = "gpt-5.4", Enabled = true }],
+            },
+            "http://127.0.0.1:41999/v1",
+            selectedModelId: "octopus/gpt-5.4");
+
+        var yaml = File.ReadAllText(Path.Combine(tunnel.Environment["MINIMAX_DATA_DIR"], "config.yaml"));
+        Assert.Contains("defaultModel: \"octopus/gpt-5.4\"", yaml);
+        Assert.DoesNotContain("octopus/octopus/", yaml);
+        Assert.Contains("baseURL: \"http://127.0.0.1:41999/v1\"", yaml);
+        Assert.Equal("oct-tunnel-grant-abc", tunnel.Environment[ProviderMaterializer.ProviderKeyEnvName]);
+    }
+
     private sealed class TestAppPaths(string dir) : IAppPaths
     {
         public string DataDirectory => dir;

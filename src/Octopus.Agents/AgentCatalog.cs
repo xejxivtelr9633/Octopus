@@ -124,7 +124,15 @@ public sealed class AgentCatalog : IAgentCatalog
     /// </summary>
     private static void MergePermissionModeMappings(AgentDefinition def, AgentDefinition builtIn)
     {
-        if (def.Acp is null || builtIn.Acp?.PermissionModes is not { Count: > 0 } builtInModes)
+        if (def.Acp is null || builtIn.Acp is null)
+        {
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(def.Acp.PermissionConfigId) && !string.IsNullOrWhiteSpace(builtIn.Acp.PermissionConfigId))
+        {
+            def.Acp.PermissionConfigId = builtIn.Acp.PermissionConfigId;
+        }
+        if (builtIn.Acp.PermissionModes is not { Count: > 0 } builtInModes)
         {
             return;
         }

@@ -740,9 +740,20 @@ public sealed class AcpSessionRuntime : IAsyncDisposable
     public async Task SetConfigOptionAsync(string configId, string value, CancellationToken cancellationToken = default)
     {
         var sessionId = RequireSessionId();
-        var mapped = configId.Contains("effort", StringComparison.OrdinalIgnoreCase) || configId.Contains("thought", StringComparison.OrdinalIgnoreCase)
-            ? (_options.Dialect.ChatEffortIdAliases?.GetValueOrDefault(value) ?? value)
-            : value;
+        var mapped = value;
+        if (configId.Contains("effort", StringComparison.OrdinalIgnoreCase) || configId.Contains("thought", StringComparison.OrdinalIgnoreCase))
+        {
+            mapped = _options.Dialect.ChatEffortIdAliases?.GetValueOrDefault(value) ?? value;
+        }
+        else if (_configOptions.FirstOrDefault(c =>
+            string.Equals(c.Id, configId, StringComparison.OrdinalIgnoreCase)
+            && (string.Equals(c.Category, "model", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(c.Category, "model_config", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(c.Id, "model", StringComparison.OrdinalIgnoreCase))) is { } modelOpt)
+        {
+            var aliased = _options.Dialect.ChatModelIdAliases?.GetValueOrDefault(value) ?? value;
+            mapped = _options.Dialect.ResolveModelConfigValue(aliased, modelOpt.Options) ?? aliased;
+        }
         var parameters = new JsonObject { ["sessionId"] = sessionId, ["configId"] = configId, ["value"] = mapped };
         if ((_initialized?.ProtocolVersion ?? AcpProtocolConstants.MinSupportedVersion) >= 2)
         {

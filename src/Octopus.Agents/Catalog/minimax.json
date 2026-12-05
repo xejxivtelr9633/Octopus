@@ -3,42 +3,75 @@
   "id": "minimax",
   "name": "MiniMax Code",
   "icon": "minimax",
-  "homepage": "https://www.minimax.io",
+  "homepage": "https://github.com/MiniMax-AI/minimax-code",
   "verified": false,
   "detect": {
-    "executables": ["minimax-code-acp", "minimax"],
+    "executables": ["mcode"],
     "versionArgs": ["--version"],
     "versionRegex": "(\\d+\\.\\d+\\.\\d+)",
+    "extraDirs": ["~/.minimax-code/bin", "%USERPROFILE%/.minimax-code"],
     "installHints": [
-      { "kind": "npm", "command": "npm i -g @minimax-ai/code-acp" }
+      { "kind": "script", "command": "curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash" },
+      { "kind": "script", "command": "irm https://filecdn.minimax.chat/public/install.ps1 | iex" },
+      { "kind": "npm", "command": "npm install -g @minimax-ai/code@latest --registry=https://registry.npmjs.org/ --ignore-scripts=false --include=optional --allow-scripts=@minimax-ai/code,better-sqlite3" }
     ]
   },
   "capabilities": {
+    "model": {
+      "args": ["-m", "{value}"],
+      "allowCustom": true,
+      "options": []
+    },
     "permission": {
       "default": "default",
       "modes": {
-        "default": { "args": [] },
-        "auto": { "args": ["--auto"] }
+        "default": { "args": [] }
       }
     },
     "prompt": { "mode": "positional" },
+    "resume": { "continueLatest": ["-c"], "byId": ["--session", "{id}"] },
     "extraArgs": true,
     "env": {
       "known": [
-        { "name": "MINIMAX_API_KEY", "label": "MiniMax API key", "secret": true, "localized": { "zh-CN": { "label": "MiniMax API 密钥" } } }
+        { "name": "MINIMAX_DATA_DIR", "label": "Data directory", "localized": { "zh-CN": { "label": "数据目录" } } },
+        { "name": "MCODE_PROVIDER_API_KEY", "label": "MiniMax / BYOK API key", "secret": true, "localized": { "zh-CN": { "label": "MiniMax / BYOK API 密钥" } } },
+        { "name": "MAVIS_REGION", "label": "Account region (cn or en)", "localized": { "zh-CN": { "label": "账号区域（cn 或 en）" } } }
       ],
       "allowCustom": true
     }
   },
+  "accounts": {
+    "mode": "envDir",
+    "env": "MINIMAX_DATA_DIR",
+    "defaultDir": "~/.minimax",
+    "loginArgs": ["login"]
+  },
   "acp": {
-    "mode": "adapter",
-    "dialect": "generic",
-    "adapter": {
-      "registryId": "minimax-code",
-      "executables": ["minimax-code-acp"],
-      "args": ["acp"],
-      "npxPackage": "@minimax-ai/code-acp",
-      "npxArgs": ["acp"]
+    "mode": "native",
+    "args": ["acp"],
+    "dialect": "minimax",
+    "permissionStrategy": "agentMode",
+    "permissionConfigId": "permissionMode",
+    "permissionModes": {
+      "default": "default",
+      "auto": "auto",
+      "full": "bypassPermissions"
     }
+  },
+  "providerSupport": {
+    "protocols": [
+      "anthropic",
+      "openaiResponses",
+      "openaiChat",
+      "gemini",
+      "geminiOfficialKey"
+    ],
+    "strategy": "minimaxDataDirOverlay",
+    "modelPrefix": "octopus/",
+    "unsetEnv": [
+      "MCODE_PROVIDER_API_KEY",
+      "MINIMAX_API_KEY",
+      "MAVIS_DATA_DIR"
+    ]
   }
 }

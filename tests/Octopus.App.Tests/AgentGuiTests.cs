@@ -4335,6 +4335,187 @@ public class AgentGuiTests
         }
     }
 
+    [AvaloniaFact]
+    public void MiniMax_composer_binds_permission_config_option_separately_from_plan_mode_and_deduplicates_provider_models()
+    {
+        var catalog = AppHost.Get<IAgentCatalog>();
+        var collab = AppHost.Get<ICollabCoordinator>();
+        Assert.Equal("minimax", collab.ResolveAgentAlias("mcode"));
+        Assert.Equal("minimax", collab.ResolveAgentAlias("minimax-code"));
+
+        var minimax = catalog.Find("minimax")!;
+        var dialect = new AcpDialectRegistry().Resolve(minimax.Acp!.Dialect);
+
+        var composer = new AgentComposerCapabilities(
+            minimax,
+            dialect,
+            initialPermissionMode: PermissionModes.Default,
+            initialModelId: null,
+            initialEffortId: null,
+            initialFast: null);
+
+        using var commandsDoc = JsonDocument.Parse(
+            """
+            [
+              { "name": "compact", "description": "Compact history" },
+              { "name": "new", "description": "Start new session" },
+              { "name": "review", "description": "[Skill] Review staged changes" }
+            ]
+            """);
+        var parsedCommands = AcpProtocolParser.ParseAvailableCommands(commandsDoc.RootElement, dialect);
+
+        composer.UpdateFromSession(
+            initialized: new AcpInitializeResult
+            {
+                ProtocolVersion = 1,
+                AgentCapabilities = new() { PromptCapabilities = new() { Image = true } },
+            },
+            modes: new AcpSessionModeState
+            {
+                CurrentModeId = "default",
+                AvailableModes =
+                [
+                    new() { Id = "default", Name = "Default" },
+                    new() { Id = "plan", Name = "Plan" },
+                ],
+            },
+            models: null,
+            configOptions:
+            [
+                new()
+                {
+                    Id = "permissionMode",
+                    Name = "Permission mode",
+                    Category = "_permission",
+                    Type = "select",
+                    CurrentValue = "auto",
+                    Options =
+                    [
+                        new() { Value = "default", Name = "Ask" },
+                        new() { Value = "auto", Name = "Auto" },
+                        new() { Value = "bypassPermissions", Name = "Full access" },
+                    ],
+                },
+                new()
+                {
+                    Id = "model",
+                    Name = "Model",
+                    Category = "model",
+                    Type = "select",
+                    CurrentValue = "m:octopus:gpt-5.4:u",
+                    Options =
+                    [
+                        new() { Value = "m:octopus:gpt-5.4:u", Name = "GPT-5.4" },
+                        new() { Value = "m:minimax:MiniMax-M2.7:u", Name = "MiniMax-M2.7" },
+                    ],
+                },
+                new()
+                {
+                    Id = "thinkingEffort",
+                    Name = "Thinking effort",
+                    Category = "thought_level",
+                    Type = "select",
+                    CurrentValue = "medium",
+                    Options =
+                    [
+                        new() { Value = "low", Name = "Low" },
+                        new() { Value = "medium", Name = "Medium" },
+                        new() { Value = "high", Name = "High" },
+                    ],
+                },
+            ],
+            commands: parsedCommands,
+            preserveConfiguredPermission: false);
+
+        Assert.Equal("permissionMode", composer.PermissionConfigId);
+        Assert.Equal(PermissionModes.Auto, composer.SelectedPermissionId);
+        Assert.True(composer.ShowPermissionSelector);
+        Assert.True(composer.ShowModeSelector);
+        Assert.Equal(["default", "plan"], composer.ModeOptions.Select(o => o.Value?.ToString()));
+        Assert.Empty(composer.CustomConfigOptions);
+        Assert.False(composer.ShowCustomOptionsButton);
+        Assert.True(composer.ShowEffortSelector);
+        Assert.Equal("medium", composer.SelectedEffortId);
+        Assert.DoesNotContain(composer.AllCommands, c => c.Name == "new");
+        var skill = Assert.Single(composer.AllCommands, c => c.Name == "review");
+        Assert.True(skill.IsSkill);
+        Assert.Equal("Review staged changes", skill.Description);
+
+        // Managed provider supplemental model "octopus/gpt-5.4" resolves to the existing session option
+        // "m:octopus:gpt-5.4:u" and must not create a duplicate picker entry.
+        composer.MergeSupplementalModels([new AgentOption { Id = "octopus/gpt-5.4", Label = "GPT-5.4", Note = "Relay" }]);
+        Assert.Equal(2, composer.ModelChoices.Count);
+        Assert.Contains(composer.ModelChoices, m => m.Id == "m:octopus:gpt-5.4:u");
+        Assert.DoesNotContain(composer.ModelChoices, m => m.Id == "octopus/gpt-5.4");
+    }
+
+    [AvaloniaFact]
+    public async Task MiniMax_tab_applies_permission_mode_via_config_option_instead_of_session_mode()
+    {
+        var projects = AppHost.Get<IProjectService>();
+        var opener = AppHost.Get<IItemOpener>();
+        var tabs = AppHost.Get<ITabContentRegistry>();
+        var fakeFactory = AppHost.Get<FakeAcpSessionFactory>();
+
+        var dir = Directory.CreateTempSubdirectory("octopus-minimax-perm-").FullName;
+        var proj = projects.AddProject(dir, "MiniMaxPerm");
+        FakeAcpSession? created = null;
+
+        fakeFactory.ConfigureNext = session =>
+        {
+            created = session;
+            session.Modes = new AcpSessionModeState
+            {
+                CurrentModeId = "default",
+                AvailableModes =
+                [
+                    new() { Id = "default", Name = "Default" },
+                    new() { Id = "plan", Name = "Plan" },
+                ],
+            };
+            session.MutableConfigOptions =
+            [
+                new()
+                {
+                    Id = "permissionMode",
+                    Name = "Permission mode",
+                    Category = "_permission",
+                    Type = "select",
+                    CurrentValue = "default",
+                    Options =
+                    [
+                        new() { Value = "default", Name = "Ask" },
+                        new() { Value = "auto", Name = "Auto" },
+                        new() { Value = "bypassPermissions", Name = "Full access" },
+                    ],
+                },
+            ];
+        };
+
+        var item = opener.OpenAgent("minimax", new AgentLaunchOptions { Surface = AgentSurface.Gui, Permission = PermissionModes.Full })!;
+        var view = Assert.IsType<AgentGuiTabView>(tabs.GetOrCreate(proj, item));
+        var vm = Assert.IsType<AgentGuiTabViewModel>(view.DataContext);
+        var window = new Window { Width = 1000, Height = 700, Content = view };
+        window.Show();
+        try
+        {
+            await WaitUntilAsync(() => vm.State == AgentGuiState.Ready);
+            Assert.NotNull(created);
+            await WaitUntilAsync(() => created!.SetConfigs.Any(c => c.Id == "permissionMode" && c.Value == "bypassPermissions"));
+            Assert.Empty(created!.SetModes);
+            Assert.True(vm.Composer.ShowModeSelector);
+            Assert.Empty(vm.Composer.CustomConfigOptions);
+        }
+        finally
+        {
+            fakeFactory.ConfigureNext = null;
+            window.Close();
+            vm.Dispose();
+            await tabs.ReleaseAsync(item.Id);
+            try { Directory.Delete(dir, true); } catch (IOException) { }
+        }
+    }
+
     private static async Task PumpUntilAsync(Task task, int timeoutMs = 10000)
     {
         var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);

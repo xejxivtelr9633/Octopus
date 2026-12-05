@@ -231,6 +231,7 @@ public sealed class CollabCoordinator : ICollabCoordinator, ICollabToolHandler, 
         ["copilot"] = ["copilot", "github-copilot"],
         ["qwen"] = ["qwen", "qwen-code", "通义"],
         ["kimi"] = ["kimi", "kimi-code"],
+        ["minimax"] = ["minimax", "mcode", "minimax-code"],
     };
 
     internal enum ReplyDeliveryOutcome

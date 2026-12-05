@@ -100,6 +100,7 @@ public static class ProviderMaterializeStrategies
     public const string NanocoderEnvOverlay = "nanocoderEnvOverlay";
     public const string ContinueConfigOverlay = "continueConfigOverlay";
     public const string VtCodeConfigOverlay = "vtcodeConfigOverlay";
+    public const string MinimaxDataDirOverlay = "minimaxDataDirOverlay";
 }
 
 public static class ProviderProtocolNames

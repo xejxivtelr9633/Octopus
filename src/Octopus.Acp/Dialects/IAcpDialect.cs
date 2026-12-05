@@ -67,6 +67,13 @@ public interface IAcpDialect
     /// <summary>Maps CLI model aliases to ACP server model ids (e.g. Cursor <c>auto → default</c>).</summary>
     IReadOnlyDictionary<string, string>? ChatModelIdAliases => null;
 
+    /// <summary>
+    /// Maps a caller-supplied model identifier (e.g. <c>octopus/gpt-5</c> or <c>MiniMax-M2.7</c>) to the exact
+    /// option value expected by the ACP server's model <c>configOption</c> (e.g. MiniMax Code's
+    /// <c>m:&lt;provider&gt;:&lt;model&gt;:u</c> encoding). Return null to keep the original value.
+    /// </summary>
+    string? ResolveModelConfigValue(string requestedModelId, IReadOnlyList<AcpConfigSelectOption> advertisedOptions) => null;
+
     /// <summary>Maps CLI effort spellings to ACP server effort ids (e.g. Cursor <c>xhigh → extra-high</c>).</summary>
     IReadOnlyDictionary<string, string>? ChatEffortIdAliases => null;
 
