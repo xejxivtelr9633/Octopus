@@ -55,6 +55,8 @@ internal sealed class FakeRelay : IAsyncDisposable
     public List<string>? StunServers { get; set; }
     /// <summary>Optional QUIC tunnel endpoint advertised by <c>/v1/info</c> (relay protocol v2).</summary>
     public string? QuicEndpoint { get; set; }
+    /// <summary>Lets a test hold an authenticated device list before the reply is sent.</summary>
+    public Func<Task>? BeforeDevicesReplyAsync { get; set; }
 
     public FakeRelay()
     {
@@ -233,6 +235,7 @@ internal sealed class FakeRelay : IAsyncDisposable
                 if (includePublicKey && device.Value.PublicKey is { } pk) row["publicKey"] = pk;
                 return row;
             }).ToList();
+            if (BeforeDevicesReplyAsync is { } beforeReply) await beforeReply().ConfigureAwait(false);
             Respond(context, 200, JsonSerializer.Serialize(new Dictionary<string, object> { ["devices"] = devices }));
         }
         else if (path == "/v1/host" && context.Request.IsWebSocketRequest)

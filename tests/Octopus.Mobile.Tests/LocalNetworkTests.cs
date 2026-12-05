@@ -1,3 +1,6 @@
+using Octopus.Mobile.Remote;
+using Octopus.Remote.Client;
+using Octopus.Remote.Relay;
 using Avalonia.Headless.XUnit;
 using Octopus.Mobile.Account;
 using Octopus.Mobile.Hosts;
@@ -315,5 +318,62 @@ public class LocalNetworkTests
         Phone.Settle(300);
         Assert.Equal("Den", Assert.Single(hosts.Online).Name);
         Assert.Equal("Studio", Assert.Single(hosts.Unpaired).Name);
+    }
+
+    [AvaloniaFact]
+    public async Task A_device_list_finishing_after_sign_out_does_not_reopen_a_paired_lan_connection()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var directory = Directory.CreateTempSubdirectory("octopus-lan-sign-out-");
+        try
+        {
+            await using var relay = new FakeRelay();
+            await using var den = Computer.StartLocal();
+            using var identity = DeviceIdentity.Create();
+            Task<DeviceIdentity> GetIdentity() => Task.FromResult(identity);
+            var session = new RelaySession(() => relay.Url, new MobileVault(new FileMobileStore(directory.FullName)), GetIdentity, kind: "phone");
+            var login = await session.BeginSignInAsync("Phone", ct);
+            Assert.True(relay.Approve(login.UserCode, "ada"));
+            await session.CompleteSignInAsync(login, ct);
+            Assert.NotNull(session.Account);
+            using var connections = new RemoteHostConnections(GetIdentity, () => new PairedPeerStore(null),
+                () => new DeviceDescription("Phone", DeviceKind.Phone), MobileRemote.Hello, session);
+
+            den.Service.OpenPairing(Open);
+            var link = den.Service.CreatePairingLink([$"ws://{den.Address}"]);
+            Assert.NotNull(link);
+            await connections.PairAsync(link.ToString(), onPending: null, ct);
+            Assert.Equal(RemoteHostState.Connected, connections.StateOf(den.Identity.Id));
+
+            using var workspace = new RemoteWorkspace(session, connections, new MobileSettings(directory.FullName, relay.Url));
+            var devicesRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseDevices = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            relay.BeforeDevicesReplyAsync = () =>
+            {
+                devicesRequested.TrySetResult();
+                return releaseDevices.Task;
+            };
+            var staleRefresh = workspace.RefreshAsync();
+            try
+            {
+                await devicesRequested.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                await session.SignOutAsync();
+                Assert.Null(session.Account);
+                Assert.True(Phone.Until(() => den.Service.Connections.Count == 0), "the original LAN connection closes");
+            }
+            finally
+            {
+                releaseDevices.TrySetResult();
+                await staleRefresh.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            }
+
+            Assert.Equal(RemoteHostState.Disconnected, connections.StateOf(den.Identity.Id));
+            Assert.Empty(workspace.Hosts);
+            Assert.Single(connections.Hosts.Peers);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
     }
 }
