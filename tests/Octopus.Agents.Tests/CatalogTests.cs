@@ -572,6 +572,7 @@ public class CatalogTests
         Assert.Equal("native", def.Acp!.Mode);
         Assert.Equal(["acp"], def.Acp.Args);
         Assert.Equal("minimax", def.Acp.Dialect);
+        Assert.Equal("acp", def.Capabilities.Model!.Discover!.Kind);
         Assert.Equal(AcpPermissionStrategy.AgentMode, def.Acp.PermissionStrategy);
         Assert.Equal("permissionMode", def.Acp.PermissionConfigId);
         Assert.Equal("default", def.Acp.PermissionModes!["default"]);
