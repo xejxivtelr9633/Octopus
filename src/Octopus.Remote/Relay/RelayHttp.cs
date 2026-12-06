@@ -38,7 +38,10 @@ public static class RelayHttp
     {
         if (HandlerFactory is { } factory)
         {
-            return factory(automaticDecompression);
+            var handler = factory(automaticDecompression);
+            return OperatingSystem.IsAndroid() && bypassLoopbackProxy
+                ? new TailnetRelayHttpHandler(handler, TailnetRelayHttpHandler.CreateDirectTransport())
+                : handler;
         }
 
         if (OperatingSystem.IsAndroid())
