@@ -292,6 +292,7 @@ public sealed class SharedBotAggregationTests
             Assert.True(localPanel.TranslatePoint(origin, window)!.Value.X < center.TranslatePoint(origin, window)!.Value.X);
             Assert.True(center.TranslatePoint(origin, window)!.Value.X < inspector.TranslatePoint(origin, window)!.Value.X);
             Click(window, inspector.FindControl<Control>("BotSettingsButton")!);
+            await Until(() => shell.BotRightPanel!.IsSettingsOpen, "The settings page must open.");
             Assert.True(shell.BotRightPanel!.IsSettingsOpen);
             Assert.True(inspector.FindControl<Grid>("BotSettingsPage")!.IsEffectivelyVisible);
             Frames.Pump();

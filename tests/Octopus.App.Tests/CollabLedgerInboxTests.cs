@@ -67,7 +67,13 @@ public sealed class CollabLedgerInboxTests
         [JsonPropertyName("task_id")] public string TaskId { get; set; } = "";
     }
 
-    private const string RealV1Document = """
+    // The ledger only persists finished tasks and threads for 14 days, so the document's fixed-looking
+    // timestamps are rewritten to "now" at test time; a hard-coded date silently ages out of retention.
+    private static readonly string RealV1Document = RealV1DocumentTemplate
+        .Replace("2026-11-28T10:00:00+00:00", DateTimeOffset.UtcNow.AddMinutes(-2).ToString("yyyy-MM-dd'T'HH:mm:ss'+00:00'", System.Globalization.CultureInfo.InvariantCulture), StringComparison.Ordinal)
+        .Replace("2026-11-28T10:01:00+00:00", DateTimeOffset.UtcNow.AddMinutes(-1).ToString("yyyy-MM-dd'T'HH:mm:ss'+00:00'", System.Globalization.CultureInfo.InvariantCulture), StringComparison.Ordinal);
+
+    private const string RealV1DocumentTemplate = """
         {
           "version": 1,
           "id_seq": 12,
