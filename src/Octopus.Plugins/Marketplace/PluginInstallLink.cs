@@ -82,7 +82,7 @@ public static class PluginInstallLink
 
     private static Dictionary<string, string> ParseQuery(string query)
     {
-        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> map = [with(StringComparer.OrdinalIgnoreCase)];
         if (string.IsNullOrEmpty(query)) return map;
         var span = query.StartsWith('?') ? query[1..] : query;
         foreach (var pair in span.Split('&', StringSplitOptions.RemoveEmptyEntries))

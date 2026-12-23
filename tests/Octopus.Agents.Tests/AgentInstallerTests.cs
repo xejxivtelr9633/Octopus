@@ -26,6 +26,85 @@ public class AgentInstallerTests
         args.SequenceEqual(["prefix", "-g"]) ? new ProcessResult(0, prefix + "\n", "", false) : new ProcessResult(0, "", "", false));
 
     [Fact]
+    public async Task Native_Claude_keeps_its_reviewed_script_without_an_npm_offer()
+    {
+        var installer = Installer(new()
+        {
+            ["curl"] = ["/usr/bin/curl"],
+            ["bash"] = ["/bin/bash"],
+            ["npm"] = ["/usr/bin/npm"],
+        }, isWindows: false);
+        var installation = new AgentInstallation
+        {
+            AgentId = "claude",
+            Path = "/home/me/.local/bin/claude",
+            RealPath = "/home/me/.local/share/claude/versions/1.0.0",
+            Version = "1.0.0",
+        };
+        var agent = Builtins.Get("claude");
+        var ct = TestContext.Current.CancellationToken;
+        Assert.Null(await installer.CheckForUpgradeAsync(agent, installation, ct));
+        var plan = await installer.PlanUpgradeAsync(agent, installation, ct);
+        Assert.NotNull(plan);
+        Assert.True(plan.IsScript);
+        Assert.Equal(agent.Detect.InstallHints.Single(h => h.Kind == "native").Command, plan.CommandLine);
+    }
+
+    [Theory]
+    [InlineData("minimax", "@minimax-ai/code")]
+    [InlineData("doubao", "@bytedance/doubao-cli")]
+    public async Task Catalog_npm_update_preserves_install_options_and_probes_the_matching_registry(string id, string package)
+    {
+        var definition = Builtins.Get(id);
+        var hint = definition.Detect.InstallHints.Single(h => h.Kind == "npm");
+        var options = hint.Command.Split(' ').Skip(4).ToArray();
+        var calls = new List<string[]>();
+        var runner = new FakeRunner((_, args, _) =>
+        {
+            calls.Add([.. args]);
+            return new ProcessResult(0, args.First() == "prefix" ? "/tools" : "2.0.0", "", false);
+        });
+        var installer = Installer(new() { ["npm"] = ["/tools/bin/npm"], ["bash"] = ["/bin/bash"] }, isWindows: false, runner);
+        var installation = new AgentInstallation
+        {
+            AgentId = id,
+            Path = "/tools/bin/" + definition.Detect.Executables[0],
+            RealPath = "/tools/lib/node_modules/" + package + "/bin/cli.js",
+            Version = "1.0.0",
+        };
+        var ct = TestContext.Current.CancellationToken;
+        var offer = await installer.CheckForUpgradeAsync(definition, installation, ct);
+        Assert.NotNull(offer);
+        Assert.Equal("2.0.0", offer.AvailableVersion);
+        var query = Assert.Single(calls, a => a[0] == "view");
+        Assert.Contains(package + "@latest", query);
+        Assert.Equal(options.Where(o => o.StartsWith("--registry=", StringComparison.Ordinal)),
+            query.Where(o => o.StartsWith("--", StringComparison.Ordinal)));
+        Assert.True((await installer.InstallAsync(offer.Plan, ct)).Succeeded);
+        Assert.Equal(["install", "-g", package + "@latest", .. options], calls[^1]);
+    }
+
+    [Theory]
+    [InlineData(1, false, "2.0.0")]
+    [InlineData(2, false, null)]
+    [InlineData(1, true, null)]
+    public async Task Named_brew_outdated_accepts_its_outdated_exit_code_only_with_valid_results(int exitCode, bool timedOut, string? expected)
+    {
+        var runner = new FakeRunner((_, _, _) => new ProcessResult(exitCode,
+            """{"formulae":[],"casks":[{"name":"codex","installed_versions":["1.0.0"],"current_version":"2.0.0","pinned":false}]}""", "", timedOut));
+        var installer = Installer(new() { ["brew"] = ["/opt/homebrew/bin/brew"], ["bash"] = ["/bin/bash"] }, isWindows: false, runner);
+        var installation = new AgentInstallation
+        {
+            AgentId = "codex",
+            Path = "/opt/homebrew/bin/codex",
+            RealPath = "/opt/homebrew/Caskroom/codex/1.0.0/codex",
+            Version = "1.0.0",
+        };
+        var offer = await installer.CheckForUpgradeAsync(Builtins.Get("codex"), installation, TestContext.Current.CancellationToken);
+        Assert.Equal(expected, offer?.AvailableVersion);
+    }
+
+    [Fact]
     public async Task Picks_the_first_hint_whose_tool_exists_and_runs_it_through_bash()
     {
         var installer = Installer(new() { ["uv"] = ["/usr/bin/uv"], ["bash"] = ["/bin/bash"] }, isWindows: false);
@@ -206,6 +285,193 @@ public class AgentInstallerTests
         Assert.Contains("-ArgumentList '/d /s /c \"npm i -g @scope/demo\"'", script);
         Assert.Contains("-Verb RunAs -Wait -PassThru", script);
         Assert.EndsWith("exit $p.ExitCode", script);
+    }
+
+    [Theory]
+    [InlineData("/opt/homebrew/Cellar/demo/1.0.0/bin/demo", "brew", "2.0.0")]
+    [InlineData("/opt/homebrew/lib/node_modules/demo/bin/demo.js", "npm", "2.0.0")]
+    [InlineData("/opt/homebrew/bin/demo-native", null, null)]
+    public async Task Automatic_offer_uses_the_manager_that_owns_the_canonical_installation(
+        string realPath, string? expectedManager, string? expectedVersion)
+    {
+        var runner = new FakeRunner((file, args, _) => args.First() switch
+        {
+            "prefix" => new ProcessResult(0, "/opt/homebrew", "", false),
+            "outdated" when file.EndsWith("/brew", StringComparison.Ordinal) => new ProcessResult(0,
+                """{"formulae":[{"name":"demo","installed_versions":["1.0.0"],"current_version":"2.0.0","pinned":false}],"casks":[]}""", "", false),
+            "view" when file.EndsWith("/npm", StringComparison.Ordinal) => new ProcessResult(0, "2.0.0", "", false),
+            _ => new ProcessResult(1, "", "", false),
+        });
+        var installer = Installer(new()
+        {
+            ["npm"] = ["/opt/homebrew/bin/npm"],
+            ["brew"] = ["/opt/homebrew/bin/brew"],
+            ["bash"] = ["/bin/bash"],
+        }, isWindows: false, runner);
+        var agent = Agent(("npm", "npm i -g demo"), ("brew", "brew install demo"));
+        var installation = new AgentInstallation
+        {
+            AgentId = "demo",
+            Path = "/opt/homebrew/bin/demo",
+            RealPath = realPath,
+            Version = "1.0.0",
+        };
+        var ct = TestContext.Current.CancellationToken;
+
+        Assert.Equal(expectedVersion, await installer.CheckLatestVersionAsync(agent, installation, ct));
+        if (expectedManager is not null)
+        {
+            Assert.Equal(expectedManager, (await installer.PlanUpgradeAsync(agent, installation, ct))?.Tool);
+            Assert.Contains(runner.Calls, c => c.File == "/opt/homebrew/bin/" + expectedManager);
+            Assert.DoesNotContain(runner.Calls, c => c.File.EndsWith(expectedManager == "brew" ? "/npm" : "/brew", StringComparison.Ordinal));
+        }
+        else
+        {
+            Assert.Empty(runner.Calls);
+        }
+    }
+
+    [Fact]
+    public async Task Known_brew_installation_does_not_fall_back_to_npm_when_brew_is_missing()
+    {
+        var installer = Installer(new() { ["npm"] = ["/usr/bin/npm"], ["bash"] = ["/bin/bash"] }, isWindows: false);
+        var agent = Agent(("npm", "npm i -g demo"), ("brew", "brew install demo"));
+        var install = new AgentInstallation
+        {
+            AgentId = "demo",
+            Path = "/opt/homebrew/bin/demo",
+            RealPath = "/opt/homebrew/Cellar/demo/1.0.0/bin/demo",
+            Version = "1.0.0",
+        };
+
+        Assert.Null(await installer.PlanUpgradeAsync(agent, install, TestContext.Current.CancellationToken));
+    }
+
+    [Theory]
+    [InlineData("npm i -g demo@1.0.0", "/opt/homebrew/lib/node_modules/demo/bin/demo.js")]
+    [InlineData("npm i -g demo --prefix=/other", "/opt/homebrew/lib/node_modules/demo/bin/demo.js")]
+    [InlineData("npm i -g demo --registry=https://other.invalid/", "/opt/homebrew/lib/node_modules/demo/bin/demo.js")]
+    [InlineData("npm i -g other", "/opt/homebrew/lib/node_modules/demo/bin/demo.js")]
+    [InlineData("npm i -g demo", "/other-prefix/lib/node_modules/demo/bin/demo.js")]
+    public async Task Pinned_or_unmatched_npm_installation_does_not_advertise_an_upgrade(string hint, string realPath)
+    {
+        var operations = new List<string>();
+        var runner = new FakeRunner((_, args, _) =>
+        {
+            operations.Add(args.First());
+            return new ProcessResult(0, args.First() == "prefix" ? "/opt/homebrew" : "2.0.0", "", false);
+        });
+        var installer = Installer(new() { ["npm"] = ["/opt/homebrew/bin/npm"], ["bash"] = ["/bin/bash"] }, isWindows: false, runner);
+        var installation = new AgentInstallation { AgentId = "demo", Path = "/opt/homebrew/bin/demo", RealPath = realPath, Version = "1.0.0" };
+
+        Assert.Null(await installer.CheckLatestVersionAsync(Agent(("npm", hint)), installation, TestContext.Current.CancellationToken));
+        Assert.DoesNotContain("view", operations);
+    }
+
+    [Fact]
+    public async Task Windows_npm_offer_matches_the_actual_shim_without_writing_to_the_prefix()
+    {
+        using var directory = new TempDir();
+        var shim = Path.Combine(directory.Path, "demo.cmd");
+        var ct = TestContext.Current.CancellationToken;
+        await File.WriteAllTextAsync(shim, """@echo off & node "%dp0%\node_modules\demo\bin.js" %*""", ct);
+
+        var npm = Path.Combine(directory.Path, "npm.cmd");
+        var operations = new List<string>();
+        var runner = new FakeRunner((file, args, _) =>
+        {
+            Assert.Equal(npm, file);
+            operations.Add(args.First());
+            return new ProcessResult(0, args.First() == "prefix" ? directory.Path : "2.0.0", "", false);
+        });
+        var checkedWritable = false;
+        var installer = Installer(new()
+        {
+            ["npm"] = [npm],
+            ["cmd"] = ["C:\\Windows\\System32\\cmd.exe"],
+        }, isWindows: true, runner, (_, _) =>
+        {
+            checkedWritable = true;
+            return Task.FromResult(true);
+        });
+        var installation = new AgentInstallation { AgentId = "demo", Path = shim, Version = "1.0.0" };
+
+        Assert.Equal("2.0.0", await installer.CheckLatestVersionAsync(Agent(("npm", "npm i -g demo")), installation, ct));
+        Assert.False(checkedWritable);
+        Assert.Equal(["prefix", "view"], operations);
+    }
+
+    [Fact]
+    public async Task An_npm_on_path_with_a_different_global_prefix_does_not_own_the_upgrade()
+    {
+        var runner = new FakeRunner((file, args, _) =>
+        {
+            var right = file == "/installed/bin/npm";
+            return new ProcessResult(0, args.First() == "prefix" ? (right ? "/installed" : "/other") : (right ? "2.0.0" : "9.0.0"), "", false);
+        });
+        var installer = Installer(new()
+        {
+            ["npm"] = ["/other/bin/npm", "/installed/bin/npm"],
+            ["bash"] = ["/bin/bash"],
+        }, isWindows: false, runner);
+        var installation = new AgentInstallation
+        {
+            AgentId = "demo",
+            Path = "/symlinks/demo",
+            RealPath = "/installed/lib/node_modules/demo/bin/demo.js",
+            Version = "1.0.0",
+        };
+        var definition = Agent(("npm", "npm i -g demo"));
+        var ct = TestContext.Current.CancellationToken;
+
+        Assert.Equal("2.0.0", await installer.CheckLatestVersionAsync(definition, installation, ct));
+        Assert.Equal("/installed/bin/npm", (await installer.PlanUpgradeAsync(definition, installation, ct))?.ToolPath);
+    }
+
+    [Fact]
+    public async Task Homebrew_cask_offer_and_upgrade_use_cask_mode()
+    {
+        var runner = new FakeRunner((file, args, _) =>
+        {
+            Assert.Equal("/opt/homebrew/bin/brew", file);
+            Assert.Equal(["outdated", "--json=v2", "--cask", "demo"], args);
+            return new ProcessResult(0,
+                """{"formulae":[],"casks":[{"name":"demo","installed_versions":"1.0.0","current_version":"2.0.0"}]}""", "", false);
+        });
+        var installer = Installer(new() { ["brew"] = ["/opt/homebrew/bin/brew"], ["bash"] = ["/bin/bash"] }, isWindows: false, runner);
+        var installation = new AgentInstallation
+        {
+            AgentId = "demo",
+            Path = "/opt/homebrew/bin/demo",
+            RealPath = "/opt/homebrew/Caskroom/demo/1.0.0/demo",
+            Version = "1.0.0",
+        };
+        var definition = Agent(("brew", "brew install demo"));
+        var ct = TestContext.Current.CancellationToken;
+
+        Assert.Equal("2.0.0", await installer.CheckLatestVersionAsync(definition, installation, ct));
+        var plan = await installer.PlanUpgradeAsync(definition, installation, ct);
+        Assert.Equal("/opt/homebrew/bin/brew upgrade --cask demo", plan?.CommandLine);
+    }
+
+    [Fact]
+    public async Task Pinned_homebrew_formula_never_becomes_an_automatic_offer()
+    {
+        var runner = new FakeRunner((_, _, _) => new ProcessResult(0,
+            """{"formulae":[{"name":"demo","installed_versions":["1.0.0"],"current_version":"2.0.0","pinned":true}],"casks":[]}""", "", false));
+        var installer = Installer(new() { ["brew"] = ["/opt/homebrew/bin/brew"], ["bash"] = ["/bin/bash"] }, isWindows: false, runner);
+        var installation = new AgentInstallation
+        {
+            AgentId = "demo",
+            Path = "/opt/homebrew/bin/demo",
+            RealPath = "/opt/homebrew/Cellar/demo/1.0.0/bin/demo",
+            Version = "1.0.0",
+        };
+
+        var offer = await installer.CheckLatestVersionAsync(Agent(("brew", "brew install demo")), installation,
+            TestContext.Current.CancellationToken);
+        Assert.Null(offer);
+        Assert.Single(runner.Calls);
     }
 
     [Theory]

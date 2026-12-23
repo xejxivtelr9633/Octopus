@@ -1,0 +1,7 @@
+# Large vendored native binaries (re-fetchable from upstream; see PORTING-NOTES.md)
+prebuilt/
+runtime-native/
+
+# Build staging outputs (NativeAOT publish, staged HAP, hvigor/ohpm caches)
+build/
+verification/

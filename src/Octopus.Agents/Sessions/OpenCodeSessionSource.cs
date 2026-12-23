@@ -32,6 +32,9 @@ public sealed class OpenCodeSessionSource : ISessionSource
     public Task<IReadOnlyList<AgentSessionInfo>> ListAsync(string accountDirectory, string projectPath, CancellationToken cancellationToken = default) =>
         Task.Run<IReadOnlyList<AgentSessionInfo>>(() => List(accountDirectory, projectPath, cancellationToken), cancellationToken);
 
+    public Task<IReadOnlyList<AgentSessionInfo>> ListAllAsync(string accountDirectory, CancellationToken cancellationToken = default) =>
+        Task.Run<IReadOnlyList<AgentSessionInfo>>(() => List(accountDirectory, projectPath: null, cancellationToken), cancellationToken);
+
     public Task<SessionTranscript> ReadAsync(AgentSessionInfo session, CancellationToken cancellationToken = default) =>
         Task.Run(() => Read(session, cancellationToken), cancellationToken);
 
@@ -45,58 +48,104 @@ public sealed class OpenCodeSessionSource : ISessionSource
         return Path.Combine(accountDirectory, "opencode.db");
     }
 
-    private List<AgentSessionInfo> List(string accountDirectory, string projectPath, CancellationToken ct)
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, CachedDbSessions> _dbCache = new(StringComparer.Ordinal);
+    private sealed record CachedDbSessions(long Length, long WriteTicks, long WalLength, long WalTicks, IReadOnlyList<AgentSessionInfo> Sessions);
+
+    private static (long Length, long WriteTicks, long WalLength, long WalTicks) ReadDbStamp(string dbPath)
+    {
+        var dbInfo = new FileInfo(dbPath);
+        var walInfo = new FileInfo(dbPath + "-wal");
+        return (
+            dbInfo.Exists ? dbInfo.Length : -1,
+            dbInfo.Exists ? dbInfo.LastWriteTimeUtc.Ticks : 0,
+            walInfo.Exists ? walInfo.Length : -1,
+            walInfo.Exists ? walInfo.LastWriteTimeUtc.Ticks : 0);
+    }
+
+    private List<AgentSessionInfo> List(string accountDirectory, string? projectPath, CancellationToken ct)
     {
         var dbPath = DatabasePath(accountDirectory);
         if (!File.Exists(dbPath)) return [];
         try
         {
-            using var connection = OpenReadOnly(dbPath);
-            var rows = new List<SessionRow>();
-            using (var command = connection.CreateCommand())
+            var stamp = ReadDbStamp(dbPath);
+            IReadOnlyList<AgentSessionInfo> allSessions;
+            if (_dbCache.TryGetValue(dbPath, out var cached)
+                && cached.Length == stamp.Length
+                && cached.WriteTicks == stamp.WriteTicks
+                && cached.WalLength == stamp.WalLength
+                && cached.WalTicks == stamp.WalTicks)
             {
-                command.CommandText = """
-                    SELECT id, directory, title, model, time_created, time_updated
-                    FROM session
-                    WHERE (parent_id IS NULL OR parent_id = '')
-                      AND time_archived IS NULL
-                    ORDER BY time_updated DESC
-                    """;
-                using var reader = command.ExecuteReader();
-                while (reader.Read())
+                allSessions = cached.Sessions;
+            }
+            else
+            {
+                using var connection = OpenReadOnly(dbPath);
+                var rows = new List<SessionRow>();
+                using (var command = connection.CreateCommand())
+                {
+                    command.CommandText = """
+                        SELECT id, directory, title, model, time_created, time_updated
+                        FROM session
+                        WHERE (parent_id IS NULL OR parent_id = '')
+                          AND time_archived IS NULL
+                        ORDER BY time_updated DESC
+                        """;
+                    using var reader = command.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var directory = reader.IsDBNull(1) ? "" : reader.GetString(1);
+                        rows.Add(new SessionRow(
+                            reader.GetString(0),
+                            string.IsNullOrWhiteSpace(directory) ? null : directory,
+                            reader.IsDBNull(2) ? null : reader.GetString(2),
+                            reader.IsDBNull(3) ? null : reader.GetString(3),
+                            reader.GetInt64(4),
+                            reader.GetInt64(5)));
+                    }
+                }
+
+                List<AgentSessionInfo> built = [with(capacity: rows.Count)];
+                foreach (var row in rows)
                 {
                     ct.ThrowIfCancellationRequested();
-                    var directory = reader.IsDBNull(1) ? "" : reader.GetString(1);
-                    if (!SamePath(directory, projectPath)) continue;
-                    rows.Add(new SessionRow(
-                        reader.GetString(0),
-                        reader.IsDBNull(2) ? null : reader.GetString(2),
-                        reader.IsDBNull(3) ? null : reader.GetString(3),
-                        reader.GetInt64(4),
-                        reader.GetInt64(5)));
+                    var summary = ReadMessageSummary(connection, row.Id, ct);
+                    if (summary.UserCount + summary.AssistantCount == 0) continue;
+                    var title = NonEmpty(row.Title) ?? Shorten(summary.FirstPrompt) ?? row.Id;
+                    var preview = summary.LastAssistant;
+                    var previewRole = preview is not null ? "assistant" : null;
+                    built.Add(new AgentSessionInfo(
+                        Id,
+                        accountDirectory,
+                        row.Id,
+                        title,
+                        UnixMilliseconds(row.CreatedAt),
+                        UnixMilliseconds(row.UpdatedAt),
+                        summary.UserCount + summary.AssistantCount,
+                        summary.Model ?? ModelOf(row.ModelJson),
+                        GitBranch: null,
+                        dbPath,
+                        WorkingDirectory: row.Directory,
+                        Summary: preview,
+                        SummaryRole: previewRole));
                 }
+                built.Sort(static (a, b) => b.UpdatedAt.CompareTo(a.UpdatedAt));
+                if (_dbCache.Count >= 16) _dbCache.Clear();
+                _dbCache[dbPath] = new CachedDbSessions(stamp.Length, stamp.WriteTicks, stamp.WalLength, stamp.WalTicks, built);
+                allSessions = built;
             }
 
-            var result = new List<AgentSessionInfo>(rows.Count);
-            foreach (var row in rows)
+            if (projectPath is null) return [.. allSessions];
+            List<AgentSessionInfo> filtered = [];
+            foreach (var item in allSessions)
             {
-                ct.ThrowIfCancellationRequested();
-                var summary = ReadMessageSummary(connection, row.Id, ct);
-                if (summary.UserCount + summary.AssistantCount == 0) continue;
-                result.Add(new AgentSessionInfo(
-                    Id,
-                    accountDirectory,
-                    row.Id,
-                    NonEmpty(row.Title) ?? Shorten(summary.FirstPrompt) ?? row.Id,
-                    UnixMilliseconds(row.CreatedAt),
-                    UnixMilliseconds(row.UpdatedAt),
-                    summary.UserCount + summary.AssistantCount,
-                    summary.Model ?? ModelOf(row.ModelJson),
-                    GitBranch: null,
-                    dbPath));
+                if (SamePath(item.WorkingDirectory ?? "", projectPath))
+                {
+                    filtered.Add(item);
+                }
             }
-            result.Sort(static (a, b) => b.UpdatedAt.CompareTo(a.UpdatedAt));
-            return result;
+            return filtered;
         }
         catch (Exception e) when (e is SqliteException or IOException or UnauthorizedAccessException)
         {
@@ -182,14 +231,15 @@ public sealed class OpenCodeSessionSource : ISessionSource
         }
     }
 
-    private sealed record SessionRow(string Id, string? Title, string? ModelJson, long CreatedAt, long UpdatedAt);
-    private sealed record MessageSummary(int UserCount, int AssistantCount, string? FirstPrompt, string? Model);
+    private sealed record SessionRow(string Id, string? Directory, string? Title, string? ModelJson, long CreatedAt, long UpdatedAt);
+    private sealed record MessageSummary(int UserCount, int AssistantCount, string? FirstPrompt, string? LastAssistant, string? Model);
 
     private static MessageSummary ReadMessageSummary(SqliteConnection connection, string sessionId, CancellationToken ct)
     {
         var users = 0;
         var assistants = 0;
         string? firstPrompt = null;
+        string? lastAssistant = null;
         string? model = null;
         using var command = connection.CreateCommand();
         command.CommandText = """
@@ -225,9 +275,13 @@ public sealed class OpenCodeSessionSource : ISessionSource
             {
                 assistants++;
                 model = Str(root, "modelID") ?? model;
+                if (!string.IsNullOrWhiteSpace(text))
+                {
+                    lastAssistant = Shorten(text);
+                }
             }
         }
-        return new MessageSummary(users, assistants, firstPrompt, model);
+        return new MessageSummary(users, assistants, firstPrompt, lastAssistant, model);
     }
 
     private static SqliteConnection OpenReadOnly(string dbPath)

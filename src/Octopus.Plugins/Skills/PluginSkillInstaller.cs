@@ -61,7 +61,10 @@ internal sealed record RemoteSkillManifest(
     long BundleSize,
     string BundleUrl);
 
-[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, PropertyNameCaseInsensitive = true)]
+[JsonSourceGenerationOptions(
+    GenerationMode = JsonSourceGenerationMode.Metadata,
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(SkillMetaFile))]
 [JsonSerializable(typeof(RemoteSkillManifest))]
 internal sealed partial class SkillInstallerJson : JsonSerializerContext;
@@ -167,7 +170,7 @@ public sealed class PluginSkillInstaller
     public IReadOnlyList<SkillTargetStatus> InspectTargets(SkillInstallScope scope, string? projectRoot = null)
     {
         var baseDir = ResolveBaseDir(scope, projectRoot);
-        var list = new List<SkillTargetStatus>(BuiltInTargets.Count);
+        List<SkillTargetStatus> list = [with(capacity: BuiltInTargets.Count)];
         foreach (var spec in BuiltInTargets)
         {
             var rel = scope == SkillInstallScope.ProjectLocal ? spec.ProjectRelativePath : spec.GlobalRelativePath;
@@ -222,7 +225,7 @@ public sealed class PluginSkillInstaller
         try
         {
             var (sourceDir, version, sourceKind) = await PrepareSourceAsync(stagingRoot, serverBaseUrl, trustConfiguredServer, cancellationToken).ConfigureAwait(false);
-            var results = new List<SkillTargetWriteResult>(targetIdsOrPaths.Count);
+            List<SkillTargetWriteResult> results = [with(capacity: targetIdsOrPaths.Count)];
             string? canonicalAgentsPath = null;
 
             // Ensure "agents" is written first when symlink mode is enabled.

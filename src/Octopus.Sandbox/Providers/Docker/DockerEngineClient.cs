@@ -833,7 +833,7 @@ internal sealed class DockerEngineClient : IDisposable
 
     private static async Task<string> ReadHttpHeadersAsync(Stream stream, CancellationToken cancellationToken)
     {
-        var buffer = new List<byte>(256);
+        List<byte> buffer = [with(capacity: 256)];
         var one = new byte[1];
         while (buffer.Count < 16_384)
         {

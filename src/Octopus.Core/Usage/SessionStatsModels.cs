@@ -67,7 +67,7 @@ public sealed record SessionStatsRecord
             {
                 return new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             }
-            var result = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, int> result = [with(StringComparer.OrdinalIgnoreCase)];
             foreach (var prop in doc.RootElement.EnumerateObject())
             {
                 if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out var count) && count > 0)
@@ -186,7 +186,7 @@ public static class SessionStatsFormatting
         int failedToolCalls = 0,
         string? currency = null)
     {
-        var parts = new List<string>(5);
+        List<string> parts = [with(capacity: 5)];
         if (totalTokens > 0)
         {
             parts.Add($"{FormatTokens(totalTokens)} tokens");

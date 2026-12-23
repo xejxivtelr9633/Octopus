@@ -7,6 +7,14 @@ public enum DeviceKind : byte
 {
     Desktop = 1,
     Phone = 2,
+    /// <summary>An Octopus Cloud managed sandbox host (design/29).</summary>
+    Cloud = 3,
+}
+
+public static class DeviceKindExtensions
+{
+    /// <summary>True when a device can host projects, terminals, workspaces and agents (Desktop or Cloud).</summary>
+    public static bool IsHost(this DeviceKind kind) => kind is DeviceKind.Desktop or DeviceKind.Cloud;
 }
 
 /// <summary>A device's own description: the name people see, and what kind of device it is.</summary>

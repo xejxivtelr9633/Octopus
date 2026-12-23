@@ -1,0 +1,94 @@
+{
+  "schema": 1,
+  "id": "octopus.channel-bridge",
+  "name": "Local Bridge Channel",
+  "version": "1.0.0",
+  "description": "Connect external Node/Python/Go channel adapters over localhost WebSocket (ws://127.0.0.1) using a per-channel token.",
+  "publisher": "Octopus",
+  "icon": "lucide:cable",
+  "engines": {
+    "api": 0,
+    "engine": ">=2.0.0"
+  },
+  "main": "main.js",
+  "builtin": true,
+  "activation": [
+    "onChannel:bridge"
+  ],
+  "permissions": {
+    "channels": true
+  },
+  "contributes": {
+    "channels": [
+      {
+        "id": "bridge",
+        "title": "Local Bridge",
+        "icon": "lucide:cable",
+        "description": "Attach an external local process (Node/Python/Go) via ws://127.0.0.1:<port>/channels/bridge.",
+        "auth": {
+          "kind": "form",
+          "fields": [
+            {
+              "key": "bridgeName",
+              "type": "string",
+              "label": "Bridge Name",
+              "placeholder": "my-custom-adapter",
+              "help": "Name for your external bridge adapter. After adding, use the host's loopback WebSocket URL and token to connect.",
+              "localized": {
+                "zh-CN": {
+                  "label": "桥接适配器名称",
+                  "help": "外部桥接进程（Node/Python/Go 等）的标识名称。接入后使用宿主分配的本机 WebSocket 地址与令牌连接。"
+                }
+              }
+            }
+          ]
+        },
+        "settings": [],
+        "capabilities": {
+          "conversations": ["dm", "group", "thread"],
+          "ingress": "socket",
+          "text": {
+            "format": "markdown",
+            "maxLength": 4096
+          },
+          "streaming": {
+            "mode": "native",
+            "update": "full",
+            "minIntervalMs": 500,
+            "groupMinIntervalMs": 1000,
+            "maxUpdates": 200,
+            "maxDurationSec": 540,
+            "idleExpireSec": 0
+          },
+          "deliveryReceipts": "confirmed",
+          "ackDeadlineMs": 0,
+          "typing": true,
+          "edit": true,
+          "delete": true,
+          "replyTo": true,
+          "reactions": true,
+          "buttons": {
+            "callback": true,
+            "maxPerRow": 3
+          },
+          "media": {
+            "inbound": ["image", "file", "audio", "video"],
+            "outbound": ["image", "file"],
+            "maxUploadBytes": 52428800,
+            "maxDownloadBytes": 52428800
+          },
+          "voice": "audio",
+          "mentions": true,
+          "proactive": "any",
+          "replyWindowSec": 0
+        },
+        "localized": {
+          "zh-CN": {
+            "title": "本机桥接",
+            "description": "允许外部进程（Node/Python/Go）通过本机 ws://127.0.0.1 接入任意自定义平台。"
+          }
+        }
+      }
+    ]
+  }
+}

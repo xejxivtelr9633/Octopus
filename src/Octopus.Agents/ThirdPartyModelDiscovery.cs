@@ -48,7 +48,7 @@ public static class ThirdPartyModelDiscovery
         var config = ReadCodexConfig(Path.Combine(codexHome, "config.toml"), env, home);
 
         var discovered = new List<AgentOption>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seen = [with(StringComparer.Ordinal)];
 
         void AppendUnique(IEnumerable<AgentOption> items)
         {
@@ -138,7 +138,7 @@ public static class ThirdPartyModelDiscovery
         var authToken = FirstNonEmpty(GetEnv(env, "ANTHROPIC_AUTH_TOKEN"), settings.AuthToken);
 
         var discovered = new List<AgentOption>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seen = [with(StringComparer.Ordinal)];
 
         void Add(AgentOption option)
         {
@@ -213,7 +213,7 @@ public static class ThirdPartyModelDiscovery
         }
 
         var list = new List<AgentOption>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seen = [with(StringComparer.Ordinal)];
         foreach (var item in data.EnumerateArray())
         {
             if (item.ValueKind != JsonValueKind.Object) continue;
@@ -241,7 +241,7 @@ public static class ThirdPartyModelDiscovery
         if (root.TryGetProperty("models", out var modelsEl) && modelsEl.ValueKind == JsonValueKind.Array)
         {
             var entries = new List<(int Priority, int Order, AgentOption Option)>();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> seen = [with(StringComparer.Ordinal)];
             var index = 0;
             foreach (var item in modelsEl.EnumerateArray())
             {
@@ -274,7 +274,7 @@ public static class ThirdPartyModelDiscovery
         if (root.TryGetProperty("data", out var dataEl) && dataEl.ValueKind == JsonValueKind.Array)
         {
             var list = new List<AgentOption>();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> seen = [with(StringComparer.Ordinal)];
             foreach (var item in dataEl.EnumerateArray())
             {
                 if (item.ValueKind != JsonValueKind.Object) continue;
@@ -343,7 +343,7 @@ public static class ThirdPartyModelDiscovery
             return [];
         }
 
-        var candidateUrls = new List<string>(2);
+        List<string> candidateUrls = [with(capacity: 2)];
         if (trimmed.Contains("/backend-api/", StringComparison.OrdinalIgnoreCase))
         {
             candidateUrls.Add($"{trimmed}/models?client_version=0.171.0");
@@ -484,6 +484,7 @@ public static class ThirdPartyModelDiscovery
             return [];
         }
 
+        using var procStreams = new ProcessStreamLease(proc);
         _ = Task.Run(async () =>
         {
             try
@@ -612,7 +613,7 @@ public static class ThirdPartyModelDiscovery
         string? providerBaseUrl = null;
         string? providerEnvKey = null;
         string? providerBearer = null;
-        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> headers = [with(StringComparer.OrdinalIgnoreCase)];
 
         if (!string.IsNullOrWhiteSpace(providerId))
         {

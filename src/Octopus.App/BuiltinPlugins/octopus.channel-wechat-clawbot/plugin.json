@@ -1,0 +1,89 @@
+{
+  "schema": 1,
+  "id": "octopus.channel-wechat-clawbot",
+  "name": "WeChat ClawBot Channel",
+  "version": "1.0.0",
+  "description": "Official WeChat ClawBot messaging channel using QR code sign-in, iLink long polling, typing status, and AES-128-ECB encrypted CDN media.",
+  "publisher": "Octopus",
+  "icon": "lucide:message-circle",
+  "engines": {
+    "api": 0,
+    "engine": ">=2.0.0"
+  },
+  "main": "main.js",
+  "builtin": true,
+  "activation": [
+    "onChannel:wechat-clawbot"
+  ],
+  "permissions": {
+    "channels": true,
+    "net": {
+      "hosts": [
+        "ilinkai.weixin.qq.com",
+        "novac2c.cdn.weixin.qq.com",
+        "*.weixin.qq.com",
+        "*.cdn.weixin.qq.com"
+      ],
+      "requestsPerMinute": 180
+    }
+  },
+  "contributes": {
+    "channels": [
+      {
+        "id": "wechat-clawbot",
+        "title": "WeChat ClawBot",
+        "icon": "lucide:message-circle",
+        "description": "Connect your Bot to WeChat via QR code scan (DM only, block streaming, text approvals).",
+        "auth": {
+          "kind": "qr",
+          "fields": []
+        },
+        "settings": [],
+        "capabilities": {
+          "conversations": ["dm"],
+          "ingress": "poll",
+          "text": {
+            "format": "plain",
+            "maxLength": 4000
+          },
+          "streaming": {
+            "mode": "none",
+            "update": "full",
+            "minIntervalMs": 1500,
+            "groupMinIntervalMs": 3000,
+            "maxUpdates": 50,
+            "maxDurationSec": 540,
+            "idleExpireSec": 0
+          },
+          "deliveryReceipts": "best-effort",
+          "ackDeadlineMs": 0,
+          "typing": true,
+          "edit": false,
+          "delete": false,
+          "replyTo": false,
+          "reactions": false,
+          "buttons": {
+            "callback": false,
+            "maxPerRow": 1
+          },
+          "media": {
+            "inbound": ["image", "file", "audio", "video"],
+            "outbound": ["image", "file"],
+            "maxUploadBytes": 52428800,
+            "maxDownloadBytes": 104857600
+          },
+          "voice": "audio",
+          "mentions": false,
+          "proactive": "window",
+          "replyWindowSec": 86400
+        },
+        "localized": {
+          "zh-CN": {
+            "title": "微信 ClawBot",
+            "description": "通过微信扫码登录 ClawBot 接入私聊对话，支持分段回复、输入中提示、文字审批与加密文件收发。"
+          }
+        }
+      }
+    ]
+  }
+}

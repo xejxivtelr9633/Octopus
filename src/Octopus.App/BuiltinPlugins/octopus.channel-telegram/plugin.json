@@ -1,0 +1,100 @@
+{
+  "schema": 1,
+  "id": "octopus.channel-telegram",
+  "name": "Telegram Channel",
+  "version": "1.0.0",
+  "description": "Official Telegram Bot messaging channel supporting DM draft streaming, group edits, inline approval buttons, and file transfer.",
+  "publisher": "Octopus",
+  "icon": "lucide:send",
+  "engines": {
+    "api": 0,
+    "engine": ">=2.0.0"
+  },
+  "main": "main.js",
+  "builtin": true,
+  "activation": [
+    "onChannel:telegram"
+  ],
+  "permissions": {
+    "channels": true,
+    "net": {
+      "hosts": [
+        "api.telegram.org"
+      ],
+      "requestsPerMinute": 180
+    }
+  },
+  "contributes": {
+    "channels": [
+      {
+        "id": "telegram",
+        "title": "Telegram",
+        "icon": "lucide:send",
+        "description": "Connect your Bot to Telegram via BotFather token.",
+        "auth": {
+          "kind": "form",
+          "fields": [
+            {
+              "key": "token",
+              "type": "secret",
+              "label": "Bot Token",
+              "placeholder": "123456789:AA...",
+              "help": "Message @BotFather on Telegram, run /newbot, and paste the HTTP API token here.",
+              "helpUrl": "https://t.me/BotFather",
+              "localized": {
+                "zh-CN": {
+                  "label": "Bot Token",
+                  "help": "在 Telegram 中联系 @BotFather 发送 /newbot 创建机器人，并粘贴 HTTP API Token。"
+                }
+              }
+            }
+          ]
+        },
+        "capabilities": {
+          "conversations": ["dm", "group"],
+          "ingress": "poll",
+          "text": {
+            "format": "telegram-html",
+            "maxLength": 4096
+          },
+          "streaming": {
+            "mode": "draft",
+            "update": "full",
+            "minIntervalMs": 1000,
+            "groupMinIntervalMs": 3000,
+            "maxUpdates": 200,
+            "maxDurationSec": 540,
+            "idleExpireSec": 25
+          },
+          "deliveryReceipts": "confirmed",
+          "ackDeadlineMs": 0,
+          "typing": true,
+          "edit": true,
+          "delete": true,
+          "replyTo": true,
+          "reactions": true,
+          "buttons": {
+            "callback": true,
+            "maxPerRow": 3
+          },
+          "media": {
+            "inbound": ["image", "file", "audio", "video"],
+            "outbound": ["image", "file"],
+            "maxUploadBytes": 52428800,
+            "maxDownloadBytes": 20971520
+          },
+          "voice": "audio",
+          "mentions": true,
+          "proactive": "any",
+          "replyWindowSec": 0
+        },
+        "localized": {
+          "zh-CN": {
+            "title": "Telegram",
+            "description": "通过 @BotFather Token 将 Bot 接入 Telegram。"
+          }
+        }
+      }
+    ]
+  }
+}

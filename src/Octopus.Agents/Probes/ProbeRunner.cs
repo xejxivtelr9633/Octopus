@@ -30,6 +30,7 @@ public sealed partial class ProbeRunner : IProbeRunner, IDisposable
 
     private readonly ISignalHub? _hub;
     private readonly TimeProvider _time;
+    private readonly CursorUsageProbe? _cursorUsageOverride;
     private readonly SemaphoreSlim _global = new(MaxConcurrentProbes, MaxConcurrentProbes);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _exclusive = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ProbeState> _states = new(StringComparer.Ordinal);
@@ -40,6 +41,11 @@ public sealed partial class ProbeRunner : IProbeRunner, IDisposable
     {
         _hub = hub;
         _time = time ?? TimeProvider.System;
+    }
+
+    internal ProbeRunner(ISignalHub? hub, TimeProvider? time, CursorUsageProbe cursorUsage) : this(hub, time)
+    {
+        _cursorUsageOverride = cursorUsage;
     }
 
     public async Task<ProbeResult> RunAsync(ProbeRequest request, CancellationToken cancellationToken = default)
@@ -54,16 +60,17 @@ public sealed partial class ProbeRunner : IProbeRunner, IDisposable
 
         if (definition.Probes is null
             || !definition.Probes.TryGetValue(request.Probe, out var probe)
-            || probe.Kind is not (ProbeKinds.Command or ProbeKinds.JsonRpcStdio))
+            || probe.Kind is not (ProbeKinds.Command or ProbeKinds.JsonRpcStdio or ProbeKinds.CursorUsage)
+            || (probe.Kind == ProbeKinds.CursorUsage && !string.Equals(definition.Id, "cursor", StringComparison.OrdinalIgnoreCase)))
         {
             return Immediate(request, account, ProbeErrorKind.NotDeclared, $"'{request.Probe}' is not a probe of {definition.Id}");
         }
-        if (string.IsNullOrWhiteSpace(request.Executable))
+        if (string.IsNullOrWhiteSpace(request.Executable) && probe.Kind != ProbeKinds.CursorUsage)
         {
             return Immediate(request, account, ProbeErrorKind.StartFailed, $"{definition.Id} is not installed");
         }
 
-        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> values = [with(StringComparer.Ordinal)];
         foreach (var (name, value) in request.Arguments ?? new Dictionary<string, string>())
         {
             values[name] = value;
@@ -107,7 +114,9 @@ public sealed partial class ProbeRunner : IProbeRunner, IDisposable
             }
             if (state.RetryAt is { } retryAt && now < retryAt)
             {
-                return Immediate(request, account, ProbeErrorKind.BackingOff, state.LastFailure?.Message ?? "failed recently") with { RetryAt = retryAt };
+                return Immediate(request, account, ProbeErrorKind.BackingOff, state.LastFailure?.Message ?? "failed recently")
+                    with
+                { RetryAt = retryAt, Json = state.LastFailure?.Json };
             }
             if (state.InFlight is null)
             {
@@ -155,15 +164,17 @@ public sealed partial class ProbeRunner : IProbeRunner, IDisposable
                     stopwatch.Restart(); // waiting in line is not the probe's time
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
                     timeout.CancelAfter(Math.Clamp(probe.TimeoutMs, 100, MaxTimeoutMs));
-                    outcome = await ProbeProcess.RunAsync(
-                        probe,
-                        request.Executable,
-                        arguments,
-                        environment,
-                        request.WorkingDirectory ?? SignalAccounts.HomeOf(environment),
-                        text => Fill(text, values, validate: false)!,
-                        MaxOutputBytes,
-                        timeout.Token).ConfigureAwait(false);
+                    outcome = probe.Kind == ProbeKinds.CursorUsage
+                        ? await (_cursorUsageOverride ?? new CursorUsageProbe()).RunAsync(probe, environment, timeout.Token).ConfigureAwait(false)
+                        : await ProbeProcess.RunAsync(
+                            probe,
+                            request.Executable,
+                            arguments,
+                            environment,
+                            request.WorkingDirectory ?? SignalAccounts.HomeOf(environment),
+                            text => Fill(text, values, validate: false)!,
+                            MaxOutputBytes,
+                            timeout.Token).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -212,7 +223,9 @@ public sealed partial class ProbeRunner : IProbeRunner, IDisposable
             else if (result.Error != ProbeErrorKind.Canceled)
             {
                 state.Failures++;
-                state.RetryAt = result.CompletedAt + Backoff[Math.Min(state.Failures, Backoff.Count) - 1];
+                var backoff = Backoff[Math.Min(state.Failures, Backoff.Count) - 1];
+                var delay = outcome.RetryAfter is { } retryAfter && retryAfter > backoff ? retryAfter : backoff;
+                state.RetryAt = result.CompletedAt + delay;
                 state.LastFailure = result;
                 result = result with { RetryAt = state.RetryAt };
             }

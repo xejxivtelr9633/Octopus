@@ -1,4 +1,5 @@
 using Octopus.Core.Agents;
+using Octopus.Core.Bots.Channels;
 
 namespace Octopus.Core.Bots;
 
@@ -13,6 +14,8 @@ public sealed class BotDefinition
     public string AgentId { get; set; } = "claude";
     /// <summary>Optional default model id used for new chats of this bot; null follows the agent's global default model.</summary>
     public string? Model { get; set; }
+    /// <summary>Optional default backend ref (e.g. <c>provider:&lt;id&gt;</c>) used for new chats of this bot; null follows the agent's default backend.</summary>
+    public string? BackendRef { get; set; }
     /// <summary>Device/host key where this bot runs (e.g. <c>local</c>, <c>remote:&lt;id&gt;</c>, <c>ssh:&lt;alias&gt;</c>). Independent of projects.</summary>
     public string HostDeviceKey { get; set; } = "local";
     /// <summary>Optional working directory for this bot's agent sessions. Null uses the bot home directory, or a group's directory when the chat belongs to a group.</summary>
@@ -30,6 +33,12 @@ public sealed class BotDefinition
     /// <summary>Starter template id used to seed the bot (e.g. <c>blank</c>, <c>pr</c>, <c>ci</c>, <c>daily</c>).</summary>
     public string? TemplateId { get; set; }
     public bool IsPaused { get; set; }
+    /// <summary>Allows other local Bot chats to start dedicated tasks in this Bot. Off by default.</summary>
+    public bool AllowLocalBotDelegation { get; set; }
+    /// <summary>Optional id of the bot that dynamically created this bot via <c>bot_create</c>.</summary>
+    public string? CreatedByBotId { get; set; }
+    /// <summary>Dynamic creation depth (0 for user-created bots; caller depth + 1 for bots created via <c>bot_create</c>).</summary>
+    public int CreationDepth { get; set; }
     /// <summary>Manual unread marker toggled from the Bot's right-click menu.</summary>
     public bool IsUnread { get; set; }
     /// <summary>Permission policy: <c>same_as_chat</c>, <c>ask</c>, <c>read_only</c>, <c>auto</c>.</summary>
@@ -40,6 +49,10 @@ public sealed class BotDefinition
     public int LookAroundIntervalHours { get; set; } = 4;
     /// <summary>Whether nightly memory maintenance ("记忆维护") is enabled.</summary>
     public bool TidyUpMemoryEnabled { get; set; } = true;
+    /// <summary>Whether scheduled runs automatically compact context when usage reaches <see cref="AutoCompactThresholdPercent"/> (#351).</summary>
+    public bool AutoCompactEnabled { get; set; } = true;
+    /// <summary>Context utilization percentage (50–95, default 80) that triggers automatic compaction before scheduled runs (#351).</summary>
+    public int AutoCompactThresholdPercent { get; set; } = 80;
     /// <summary>Days of inactivity before a work item is marked stale.</summary>
     public int StaleAfterDays { get; set; } = 5;
     /// <summary>Access control scope: <c>only_you</c>, <c>members</c>, <c>anyone</c>.</summary>
@@ -60,6 +73,7 @@ public sealed class BotDefinition
     public string? DockLayout { get; set; }
     public List<BotChat> Chats { get; set; } = [];
     public List<BotConnectorBinding> Connectors { get; set; } = [];
+    public List<BotChannelBinding> Channels { get; set; } = [];
     public List<BotWorkItem> Items { get; set; } = [];
     /// <summary>Timed runs Octopus delivers to the bot: the built-in automations and the ones the bot or its owner scheduled.</summary>
     public List<BotSchedule> Schedules { get; set; } = [];
@@ -73,7 +87,9 @@ public enum BotChatKind
     Automation,
     Connector,
     /// <summary>Dedicated room session owned by a bot inside a Bot Group (hidden from the single-bot chat tree).</summary>
-    GroupMember
+    GroupMember,
+    /// <summary>Conversation mapped to an external messaging channel (Telegram, Feishu, etc.).</summary>
+    Channel
 }
 
 public enum BotChatStatus
@@ -96,6 +112,20 @@ public sealed class BotChat
     public string? AgentId { get; set; }
     /// <summary>Optional model id for this chat; null falls back to the parent bot's default model.</summary>
     public string? Model { get; set; }
+    /// <summary>Optional persisted reasoning effort id for this chat.</summary>
+    public string? Effort { get; set; }
+    /// <summary>Optional persisted fast-mode toggle for this chat.</summary>
+    public bool? Fast { get; set; }
+    /// <summary>Optional per-chat permission mode override; null falls back to the parent bot's permission mode.</summary>
+    public string? Permission { get; set; }
+    /// <summary>Optional persisted subscription account id for this chat.</summary>
+    public string? AccountId { get; set; }
+    /// <summary>Optional persisted backend ref (<c>account:*</c>, <c>provider:*</c>, or <c>""</c> for explicit default opt-out) for this chat.</summary>
+    public string? BackendRef { get; set; }
+    /// <summary>Optional per-chat environment overrides.</summary>
+    public Dictionary<string, string>? Env { get; set; }
+    /// <summary>Optional per-chat MCP server allowlist override; null follows global/project/agent default rules.</summary>
+    public List<string>? McpServers { get; set; }
     /// <summary>Short preview or status line shown under the chat title.</summary>
     public string? Subtitle { get; set; }
     public string? SessionId { get; set; }
@@ -111,6 +141,22 @@ public sealed class BotChat
     public string? GroupId { get; set; }
     /// <summary>When <see cref="Kind"/> is <see cref="BotChatKind.GroupMember"/>, the owning thread id (null for the main room).</summary>
     public string? GroupThreadId { get; set; }
+    /// <summary>When <see cref="Kind"/> is <see cref="BotChatKind.Channel"/>, the owning <see cref="BotChannelBinding.Id"/>.</summary>
+    public string? ChannelBindingId { get; set; }
+    /// <summary>When <see cref="Kind"/> is <see cref="BotChatKind.Channel"/>, the platform conversation key.</summary>
+    public string? ChannelConversationKey { get; set; }
+    /// <summary>Id of the chat that delegated this task (kept on <see cref="BotChatKind.Chat"/> rows so the Bot panel can nest them).</summary>
+    public string? ParentChatId { get; set; }
+    /// <summary>When this chat was created or reused via cross-bot messaging, the sender bot's id.</summary>
+    public string? DelegatedFromBotId { get; set; }
+    /// <summary>When this chat was created or reused via cross-bot messaging, the sender bot's display name.</summary>
+    public string? DelegatedFromBotName { get; set; }
+    /// <summary>When this chat was created or reused via cross-bot messaging, the sender chat's id.</summary>
+    public string? DelegatedFromChatId { get; set; }
+    /// <summary>Optional local project this chat runs in; null follows the bot's working directory or home folder.</summary>
+    public string? ProjectId { get; set; }
+    /// <summary>Directory captured when this chat was bound to a project (or set explicitly); null follows the bot's own directory.</summary>
+    public string? WorkingDirectory { get; set; }
 
     public string DisplayTitle => string.IsNullOrWhiteSpace(CustomTitle) ? Title : CustomTitle!;
 }
@@ -146,7 +192,14 @@ public enum BotWorkItemStatus
     Canceled
 }
 
-/// <summary>A tracked work item owned by a bot (shown on the Bot right panel's Home tab).</summary>
+public enum BotWorkItemPriority
+{
+    Low,
+    Normal,
+    High
+}
+
+/// <summary>A tracked work item owned by a bot (shown on the Bot right panel's Home tab and calendar).</summary>
 public sealed class BotWorkItem
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
@@ -157,8 +210,27 @@ public sealed class BotWorkItem
     public List<string> Options { get; set; } = [];
     public string? ChatId { get; set; }
     public string? Meta { get; set; }
+    /// <summary>Planned or actual start time (UTC; rendered in local time).</summary>
+    public DateTimeOffset? StartAt { get; set; }
+    /// <summary>Planned end or due time (UTC; rendered in local time).</summary>
+    public DateTimeOffset? DueAt { get; set; }
+    /// <summary>Timestamp when the work item entered <see cref="BotWorkItemStatus.Done"/> or <see cref="BotWorkItemStatus.Canceled"/>.</summary>
+    public DateTimeOffset? CompletedAt { get; set; }
+    /// <summary>True when <see cref="StartAt"/> and <see cref="DueAt"/> represent whole calendar days rather than exact timestamps.</summary>
+    public bool IsAllDay { get; set; }
+    public BotWorkItemPriority Priority { get; set; } = BotWorkItemPriority.Normal;
+    /// <summary>Optional completion percentage (0..100) rendered inside timeline bars.</summary>
+    public int? Progress { get; set; }
+    /// <summary>Ids of prerequisite work items owned by the same bot (drawn as dependency links in GanttTimeline).</summary>
+    public List<string> DependsOn { get; set; } = [];
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsClosed => Status is BotWorkItemStatus.Done or BotWorkItemStatus.Canceled;
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasScheduleDates => StartAt.HasValue || DueAt.HasValue;
 }
 
 public static class BotScheduleKinds
@@ -179,6 +251,30 @@ public static class BotScheduleRunStatus
     public const string Missed = "missed";
     /// <summary>The prompt could not be delivered (e.g. the chat's agent cannot be started).</summary>
     public const string Failed = "failed";
+    /// <summary>Skipped a redundant wake-up because the linked work item already has active progress without blockers (#426).</summary>
+    public const string Coalesced = "coalesced";
+}
+
+/// <summary>Live execution snapshot for a tracked work item used to coalesce redundant scheduled follow-ups (#426).</summary>
+public sealed record BotWorkItemActivitySnapshot(
+    bool HasActiveExecution,
+    IReadOnlyList<string> ActiveExecutors,
+    DateTimeOffset? LastActivityAt,
+    bool HasBlocker = false,
+    string? BlockerSummary = null);
+
+/// <summary>One historical run of a <see cref="BotSchedule"/>, shown as a past checkpoint on the Bot calendar.</summary>
+public sealed class BotScheduleRunRecord
+{
+    public DateTimeOffset ScheduledAt { get; set; }
+    public DateTimeOffset ExecutedAt { get; set; }
+    /// <summary>One of <see cref="BotScheduleRunStatus"/>.</summary>
+    public string Status { get; set; } = BotScheduleRunStatus.Sent;
+    /// <summary>Concise summary captured from the bot's reply (max 200 chars).</summary>
+    public string? Summary { get; set; }
+    public string? Error { get; set; }
+    /// <summary>Optional elapsed execution time in milliseconds, shown in AgentRoutines run history.</summary>
+    public int? DurationMs { get; set; }
 }
 
 /// <summary>
@@ -200,6 +296,24 @@ public sealed class BotSchedule
     public DateTimeOffset? RunAt { get; set; }
     /// <summary>Chat that receives the prompt; the Home chat when null or gone.</summary>
     public string? ChatId { get; set; }
+    /// <summary>Optional messaging channel conversation key/title to push the final run result to when proactive delivery is allowed.</summary>
+    public string? DeliverToChannel { get; set; }
+    /// <summary>Optional linked <see cref="BotWorkItem.Id"/> this schedule follows up on.</summary>
+    public string? WorkItemId { get; set; }
+    /// <summary>Optional start boundary for a recurring schedule; runs do not fire before this time.</summary>
+    public DateTimeOffset? StartsAt { get; set; }
+    /// <summary>Optional end boundary for a recurring schedule; automatically completes after this time.</summary>
+    public DateTimeOffset? EndsAt { get; set; }
+    /// <summary>Optional maximum number of runs before automatically completing.</summary>
+    public int? MaxRuns { get; set; }
+    /// <summary>Automatically disable and complete this schedule when its linked work item becomes Done or Canceled.</summary>
+    public bool StopWhenWorkItemClosed { get; set; } = true;
+    /// <summary>When true, recurring follow-ups bound to a work item skip redundant wake-ups while active progress runs without blockers (#426).</summary>
+    public bool CoalesceWhenActive { get; set; } = true;
+    /// <summary>Optional inactivity threshold in minutes before an active work item is treated as stale and wakes the bot (defaults to 30).</summary>
+    public int? StaleAfterMinutes { get; set; }
+    /// <summary>True once a one-shot run has fired or a recurring schedule reached its end boundary / max runs / closed work item.</summary>
+    public bool IsCompleted { get; set; }
     public bool Enabled { get; set; } = true;
     /// <summary><c>agent</c>, <c>user</c>, or <c>octopus</c> (built-in automations).</summary>
     public string CreatedBy { get; set; } = "agent";
@@ -210,6 +324,8 @@ public sealed class BotSchedule
     public string? LastRunStatus { get; set; }
     public string? LastRunError { get; set; }
     public int RunCount { get; set; }
+    /// <summary>Ring buffer of the most recent runs (newest last, capped at 30 entries).</summary>
+    public List<BotScheduleRunRecord> RecentRuns { get; set; } = [];
 
     [System.Text.Json.Serialization.JsonIgnore]
     public bool IsRecurring => !string.IsNullOrWhiteSpace(Cron);
@@ -279,6 +395,8 @@ public sealed class BotSharePayload
     public string? SoulMarkdown { get; set; }
     public string? MemoryMarkdown { get; set; }
     public List<BotShareConnectorDto> Connectors { get; set; } = [];
+    /// <summary>Non-secret channel metadata (credentials and private settings are stripped on export).</summary>
+    public List<BotShareChannelDto> Channels { get; set; } = [];
 }
 
 /// <summary>Single server entry written to <c>~/.octopus/bots/&lt;slug&gt;/.mcp.json</c> for CLI agents.</summary>

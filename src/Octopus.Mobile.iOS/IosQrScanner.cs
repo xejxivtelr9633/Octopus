@@ -1,6 +1,7 @@
 using AVFoundation;
 using CoreAnimation;
 using CoreFoundation;
+using Octopus.Mobile.Localization;
 
 namespace Octopus.Mobile.iOS;
 
@@ -22,37 +23,50 @@ internal static class IosQrScanner
     {
         try
         {
-            var presenter = FindTopViewController();
-            if (presenter is null)
-            {
-                tcs.TrySetResult(null);
-                return;
-            }
-
             var status = AVCaptureDevice.GetAuthorizationStatus(AVAuthorizationMediaType.Video);
             if (status == AVAuthorizationStatus.NotDetermined)
             {
-                var granted = await AVCaptureDevice.RequestAccessForMediaTypeAsync(AVAuthorizationMediaType.Video);
+                var granted = await AVCaptureDevice.RequestAccessForMediaTypeAsync(AVAuthorizationMediaType.Video).ConfigureAwait(false);
                 status = granted ? AVAuthorizationStatus.Authorized : AVAuthorizationStatus.Denied;
             }
 
-            if (status != AVAuthorizationStatus.Authorized)
+            UIApplication.SharedApplication.BeginInvokeOnMainThread(() =>
             {
-                ShowPermissionAlert(presenter, tcs);
-                return;
-            }
+                try
+                {
+                    var presenter = FindTopViewController();
+                    if (presenter is null
+                        || presenter.View?.Window is null
+                        || presenter.IsBeingDismissed
+                        || presenter.PresentedViewController is not null)
+                    {
+                        tcs.TrySetResult(null);
+                        return;
+                    }
 
-            if (AVCaptureDevice.GetDefaultDevice(AVMediaTypes.Video) is null)
-            {
-                ShowUnavailableAlert(presenter, tcs);
-                return;
-            }
+                    if (status != AVAuthorizationStatus.Authorized)
+                    {
+                        ShowPermissionAlert(presenter, tcs);
+                        return;
+                    }
 
-            var controller = new QrScannerViewController(tcs)
-            {
-                ModalPresentationStyle = UIModalPresentationStyle.FullScreen,
-            };
-            presenter.PresentViewController(controller, animated: true, completionHandler: null);
+                    if (AVCaptureDevice.GetDefaultDevice(AVMediaTypes.Video) is null)
+                    {
+                        ShowUnavailableAlert(presenter, tcs);
+                        return;
+                    }
+
+                    var controller = new QrScannerViewController(tcs)
+                    {
+                        ModalPresentationStyle = UIModalPresentationStyle.FullScreen,
+                    };
+                    presenter.PresentViewController(controller, animated: true, completionHandler: null);
+                }
+                catch
+                {
+                    tcs.TrySetResult(null);
+                }
+            });
         }
         catch
         {
@@ -60,18 +74,15 @@ internal static class IosQrScanner
         }
     }
 
-    private static bool IsChinese =>
-        NSLocale.PreferredLanguages.FirstOrDefault()?.StartsWith("zh", StringComparison.OrdinalIgnoreCase) == true;
+    private static string Text(MobileLangResourceKind kind) => MobileLangResources.Get(kind);
 
     private static void ShowPermissionAlert(UIViewController presenter, TaskCompletionSource<string?> tcs)
     {
-        var title = IsChinese ? "需要相机权限" : "Camera access required";
-        var message = IsChinese
-            ? "请在系统“设置 → Octopus”中允许访问相机，以便扫描电脑上的配对二维码。"
-            : "Allow camera access in Settings → Octopus to scan pairing QR codes from your computer.";
+        var title = Text(MobileLangResourceKind.QrScannerCameraRequired);
+        var message = Text(MobileLangResourceKind.QrScannerCameraHint);
         var alert = UIAlertController.Create(title, message, UIAlertControllerStyle.Alert);
-        alert.AddAction(UIAlertAction.Create(IsChinese ? "取消" : "Cancel", UIAlertActionStyle.Cancel, _ => tcs.TrySetResult(null)));
-        alert.AddAction(UIAlertAction.Create(IsChinese ? "前往设置" : "Open Settings", UIAlertActionStyle.Default, _ =>
+        alert.AddAction(UIAlertAction.Create(Text(MobileLangResourceKind.Cancel), UIAlertActionStyle.Cancel, _ => tcs.TrySetResult(null)));
+        alert.AddAction(UIAlertAction.Create(Text(MobileLangResourceKind.QrScannerOpenSettings), UIAlertActionStyle.Default, _ =>
         {
             tcs.TrySetResult(null);
             if (NSUrl.FromString(UIApplication.OpenSettingsUrlString) is { } url)
@@ -84,12 +95,9 @@ internal static class IosQrScanner
 
     private static void ShowUnavailableAlert(UIViewController presenter, TaskCompletionSource<string?> tcs)
     {
-        var title = IsChinese ? "未检测到相机" : "Camera unavailable";
-        var message = IsChinese
-            ? "当前设备没有可用的后置摄像头。"
-            : "No camera is available on this device.";
-        var alert = UIAlertController.Create(title, message, UIAlertControllerStyle.Alert);
-        alert.AddAction(UIAlertAction.Create(IsChinese ? "知道了" : "OK", UIAlertActionStyle.Default, _ => tcs.TrySetResult(null)));
+        var title = Text(MobileLangResourceKind.QrScannerUnavailable);
+        var alert = UIAlertController.Create(title, null, UIAlertControllerStyle.Alert);
+        alert.AddAction(UIAlertAction.Create(Text(MobileLangResourceKind.QrScannerOk), UIAlertActionStyle.Default, _ => tcs.TrySetResult(null)));
         presenter.PresentViewController(alert, animated: true, completionHandler: null);
     }
 
@@ -151,11 +159,19 @@ internal static class IosQrScanner
             LayoutOverlay();
         }
 
+        public override void ViewWillTransitionToSize(CGSize toSize, IUIViewControllerTransitionCoordinator coordinator)
+        {
+            base.ViewWillTransitionToSize(toSize, coordinator);
+            // 180-degree landscape flips (LandscapeLeft <-> LandscapeRight) can preserve Bounds and skip ViewDidLayoutSubviews.
+            coordinator.AnimateAlongsideTransition(_ => SyncPreviewOrientation(), _ => LayoutOverlay());
+        }
+
         public override void ViewDidDisappear(bool animated)
         {
             base.ViewDidDisappear(animated);
             StopSession();
-            if (Interlocked.Exchange(ref _completed, 1) == 0)
+            if ((IsBeingDismissed || IsMovingFromParentViewController || PresentingViewController?.IsBeingDismissed == true)
+                && Interlocked.Exchange(ref _completed, 1) == 0)
             {
                 _tcs.TrySetResult(null);
             }
@@ -223,50 +239,65 @@ internal static class IosQrScanner
 
             var hint = new UILabel
             {
-                Text = IsChinese ? "将电脑上的配对二维码放入框内" : "Align the computer's pairing QR code inside the frame",
+                Text = Text(MobileLangResourceKind.QrScannerHint),
                 TextColor = UIColor.White,
                 Font = UIFont.SystemFontOfSize(15, UIFontWeight.Medium)!,
                 TextAlignment = UITextAlignment.Center,
-                Lines = 2,
+                Lines = 3,
             };
             View.AddSubview(hint);
             _hintLabel = hint;
 
-            var close = CreateTopPillButton(IsChinese ? "取消" : "Cancel");
+            var closeTitle = Text(MobileLangResourceKind.Cancel);
+            var close = CreateTopPillButton(closeTitle, active: false);
+            close.AccessibilityLabel = closeTitle;
             close.TouchUpInside += (_, _) => Finish(null);
             View.AddSubview(close);
             _closeButton = close;
 
             if (_device is { HasTorch: true })
             {
-                var torch = CreateTopPillButton(IsChinese ? "手电筒" : "Torch");
+                var torchTitle = Text(MobileLangResourceKind.QrScannerTorchOff);
+                var torch = CreateTopPillButton(torchTitle, active: false);
+                torch.AccessibilityLabel = torchTitle;
                 torch.TouchUpInside += (_, _) => ToggleTorch();
                 View.AddSubview(torch);
                 _torchButton = torch;
             }
         }
 
-        private static UIButton CreateTopPillButton(string title)
+        private static UIButton CreateTopPillButton(string title, bool active)
         {
             var button = new UIButton(UIButtonType.System);
             button.SetTitle(title, UIControlState.Normal);
-            button.SetTitleColor(UIColor.White, UIControlState.Normal);
             button.TitleLabel!.Font = UIFont.SystemFontOfSize(15, UIFontWeight.Semibold)!;
-            button.BackgroundColor = UIColor.Black.ColorWithAlpha(0.5f);
-            button.Layer.CornerRadius = 18;
+            button.Layer.CornerRadius = 22;
             button.Layer.MasksToBounds = true;
+            ApplyTopPillStyle(button, active);
             return button;
+        }
+
+        private static void ApplyTopPillStyle(UIButton button, bool active)
+        {
+            button.SetTitleColor(active ? UIColor.Black : UIColor.White, UIControlState.Normal);
+            button.BackgroundColor = active
+                ? UIColor.FromRGBA(250, 204, 21, 235)
+                : UIColor.Black.ColorWithAlpha(0.55f);
         }
 
         private void LayoutOverlay()
         {
             var bounds = View!.Bounds;
             _previewLayer?.Frame = bounds;
+            SyncPreviewOrientation();
 
-            var side = Math.Min(bounds.Width * 0.70, 280.0);
+            var insets = View.SafeAreaInsets;
+            var safeW = Math.Max(120.0, bounds.Width - insets.Left - insets.Right);
+            var safeH = Math.Max(120.0, bounds.Height - insets.Top - insets.Bottom);
+            var side = Math.Min(Math.Min(safeW, safeH) * 0.68, 280.0);
             var frameRect = new CGRect(
-                (bounds.Width - side) / 2.0,
-                (bounds.Height - side) / 2.0 - 24.0,
+                insets.Left + (safeW - side) / 2.0,
+                insets.Top + (safeH - side) / 2.0 - 16.0,
                 side,
                 side);
 
@@ -303,10 +334,71 @@ internal static class IosQrScanner
                 _cornersLayer.Path = path.CGPath;
             }
 
-            var topInset = View.SafeAreaInsets.Top + 12.0;
-            _closeButton?.Frame = new CGRect(16, topInset, 76, 36);
-            _torchButton?.Frame = new CGRect(bounds.Width - 96, topInset, 80, 36);
-            _hintLabel?.Frame = new CGRect(24, frameRect.GetMaxY() + 24, bounds.Width - 48, 44);
+            const double buttonHeight = 44.0;
+            var topInset = insets.Top + 12.0;
+            if (_closeButton is not null)
+            {
+                var closeW = Math.Max(76.0, Math.Ceiling(_closeButton.SizeThatFits(new CGSize(200, buttonHeight)).Width) + 28.0);
+                _closeButton.Frame = new CGRect(insets.Left + 16.0, topInset, closeW, buttonHeight);
+            }
+            if (_torchButton is not null)
+            {
+                var torchW = Math.Max(84.0, Math.Ceiling(_torchButton.SizeThatFits(new CGSize(220, buttonHeight)).Width) + 28.0);
+                _torchButton.Frame = new CGRect(bounds.Width - insets.Right - 16.0 - torchW, topInset, torchW, buttonHeight);
+            }
+            var hintTop = Math.Min(frameRect.GetMaxY() + 20.0, bounds.Height - insets.Bottom - 60.0);
+            _hintLabel?.Frame = new CGRect(insets.Left + 24.0, hintTop, Math.Max(120.0, safeW - 48.0), 56.0);
+        }
+
+        private void SyncPreviewOrientation()
+        {
+            var connection = _previewLayer?.Connection;
+            if (connection is null) return;
+            var windowScene = View?.Window?.WindowScene;
+            UIInterfaceOrientation orientation;
+            if (windowScene is null)
+            {
+                orientation = UIInterfaceOrientation.Portrait;
+            }
+            else if (OperatingSystem.IsIOSVersionAtLeast(26))
+            {
+                orientation = windowScene.EffectiveGeometry.InterfaceOrientation;
+            }
+            else
+            {
+#pragma warning disable CA1422 // iOS 15–25 fallback; iOS 26+ uses EffectiveGeometry.InterfaceOrientation above.
+                orientation = windowScene.InterfaceOrientation;
+#pragma warning restore CA1422
+            }
+            if (OperatingSystem.IsIOSVersionAtLeast(17))
+            {
+                var angle = orientation switch
+                {
+                    UIInterfaceOrientation.LandscapeLeft => 180.0,
+                    UIInterfaceOrientation.LandscapeRight => 0.0,
+                    UIInterfaceOrientation.PortraitUpsideDown => 270.0,
+                    _ => 90.0,
+                };
+                if (connection.IsVideoRotationAngleSupported((System.Runtime.InteropServices.NFloat)angle))
+                {
+                    connection.VideoRotationAngle = (System.Runtime.InteropServices.NFloat)angle;
+                }
+            }
+            else
+            {
+#pragma warning disable CA1422 // iOS 15–16 fallback; iOS 17+ uses VideoRotationAngle above.
+                if (connection.SupportsVideoOrientation)
+                {
+                    connection.VideoOrientation = orientation switch
+                    {
+                        UIInterfaceOrientation.LandscapeLeft => AVCaptureVideoOrientation.LandscapeLeft,
+                        UIInterfaceOrientation.LandscapeRight => AVCaptureVideoOrientation.LandscapeRight,
+                        UIInterfaceOrientation.PortraitUpsideDown => AVCaptureVideoOrientation.PortraitUpsideDown,
+                        _ => AVCaptureVideoOrientation.Portrait,
+                    };
+                }
+#pragma warning restore CA1422
+            }
         }
 
         private void ToggleTorch()
@@ -317,9 +409,14 @@ internal static class IosQrScanner
             {
                 _torchOn = !_torchOn;
                 device.TorchMode = _torchOn ? AVCaptureTorchMode.On : AVCaptureTorchMode.Off;
-                _torchButton?.SetTitle(
-                    _torchOn ? (IsChinese ? "关闭照明" : "Torch On") : (IsChinese ? "手电筒" : "Torch"),
-                    UIControlState.Normal);
+                if (_torchButton is not null)
+                {
+                    var label = Text(_torchOn ? MobileLangResourceKind.QrScannerTorchOn : MobileLangResourceKind.QrScannerTorchOff);
+                    _torchButton.SetTitle(label, UIControlState.Normal);
+                    _torchButton.AccessibilityLabel = label;
+                    ApplyTopPillStyle(_torchButton, active: _torchOn);
+                    LayoutOverlay();
+                }
             }
             finally
             {

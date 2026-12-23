@@ -7,7 +7,14 @@ namespace Octopus.Ssh;
 /// Browses folders on an SSH host using single-shot POSIX commands over the shared SSH connection.
 /// Returns only directories, naturally sorted, with <c>~</c> and symlinks resolved via <c>pwd -P</c>.
 /// </summary>
-public sealed class SshFolderBrowser(string host, IProcessRunner runner, IReadOnlyList<string> options, string? displayName = null) : IFolderBrowser
+public sealed class SshFolderBrowser(
+    string host,
+    IProcessRunner runner,
+    IReadOnlyList<string> options,
+    string? displayName = null,
+    SshCredentialStore? credentials = null,
+    ISshPasswordPrompter? passwordPrompter = null,
+    SshHost? hostInfo = null) : IFolderBrowser
 {
     private const string Marker = "---OCTOPUS-BROWSE---";
     private static readonly TimeSpan RunTimeout = TimeSpan.FromSeconds(20);
@@ -100,12 +107,108 @@ public sealed class SshFolderBrowser(string host, IProcessRunner runner, IReadOn
         var arguments = SshCommands.Arguments(host, command, options);
         var result = await runner.RunAsync("ssh", arguments, timeout: RunTimeout, cancellationToken: cancellationToken).ConfigureAwait(false);
         if (result.TimedOut) throw new IOException("The SSH host did not answer in time.");
-        if (result.ExitCode != 0)
+        if (result.ExitCode == 0)
         {
-            var message = LastLine(result.StandardError);
-            throw new IOException(message.Length > 0 ? message : $"ssh ended with code {result.ExitCode}.");
+            return result.StandardOutput;
         }
-        return result.StandardOutput;
+
+        if (SshAuthErrorDetector.IsAuthenticationFailure(result.StandardError)
+            && (credentials is not null || passwordPrompter is not null))
+        {
+            var interactiveArgs = SshCommands.Arguments(host, command, SshCommands.WithInteractiveAuth(options));
+
+            // 1. Try cached session or keychain password before interrupting the user.
+            var cachedPassword = credentials is not null
+                ? await credentials.TryGetPasswordAsync(host, cancellationToken).ConfigureAwait(false)
+                : null;
+            if (!string.IsNullOrEmpty(cachedPassword))
+            {
+                using var askPass = new SshAskPassSession(cachedPassword);
+                var retry = await runner.RunAsync(
+                    "ssh",
+                    interactiveArgs,
+                    environment: askPass.BuildEnvironment(),
+                    timeout: RunTimeout,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                if (retry.TimedOut) throw new IOException("The SSH host did not answer in time.");
+                if (retry.ExitCode == 0) return retry.StandardOutput;
+
+                if (SshAuthErrorDetector.IsAuthenticationFailure(retry.StandardError))
+                {
+                    credentials!.InvalidateSessionPassword(host);
+                    result = retry;
+                }
+                else
+                {
+                    var retryMessage = LastLine(retry.StandardError);
+                    throw new IOException(retryMessage.Length > 0 ? retryMessage : $"ssh ended with code {retry.ExitCode}.");
+                }
+            }
+
+            // 2. Prompt interactively via secure password dialog; supports retry on wrong password or clean cancel.
+            if (passwordPrompter is not null)
+            {
+                var isRetry = !string.IsNullOrEmpty(cachedPassword);
+                var lastAuthError = isRetry ? LastLine(result.StandardError) : null;
+                while (true)
+                {
+                    var hasSaved = credentials is not null
+                        && await credentials.HasSavedPasswordAsync(host, cancellationToken).ConfigureAwait(false);
+                    var promptResult = await passwordPrompter.PromptAsync(
+                        new SshPasswordPromptRequest(
+                            HostAlias: host,
+                            HostName: hostInfo?.HostName ?? host,
+                            User: hostInfo?.User ?? string.Empty,
+                            Port: hostInfo?.Port ?? 22,
+                            IsRetry: isRetry,
+                            HasSavedPassword: hasSaved,
+                            ErrorMessage: lastAuthError),
+                        cancellationToken).ConfigureAwait(false);
+
+                    if (promptResult is null || string.IsNullOrEmpty(promptResult.Password))
+                    {
+                        throw new OperationCanceledException("SSH password authentication was cancelled.", cancellationToken);
+                    }
+
+                    using var askPass = new SshAskPassSession(promptResult.Password);
+                    var attempt = await runner.RunAsync(
+                        "ssh",
+                        interactiveArgs,
+                        environment: askPass.BuildEnvironment(),
+                        timeout: RunTimeout,
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+                    if (attempt.TimedOut) throw new IOException("The SSH host did not answer in time.");
+                    if (attempt.ExitCode == 0)
+                    {
+                        if (credentials is not null)
+                        {
+                            if (promptResult.SaveInKeychain)
+                            {
+                                await credentials.SavePasswordAsync(host, promptResult.Password, cancellationToken).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                credentials.SetSessionPassword(host, promptResult.Password);
+                            }
+                        }
+
+                        return attempt.StandardOutput;
+                    }
+
+                    if (!SshAuthErrorDetector.IsAuthenticationFailure(attempt.StandardError))
+                    {
+                        var attemptErr = LastLine(attempt.StandardError);
+                        throw new IOException(attemptErr.Length > 0 ? attemptErr : $"ssh ended with code {attempt.ExitCode}.");
+                    }
+
+                    isRetry = true;
+                    lastAuthError = LastLine(attempt.StandardError);
+                }
+            }
+        }
+
+        var message = LastLine(result.StandardError);
+        throw new IOException(message.Length > 0 ? message : $"ssh ended with code {result.ExitCode}.");
     }
 
     private static string? ParentOf(string path)

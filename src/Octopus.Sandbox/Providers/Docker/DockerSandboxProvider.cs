@@ -203,7 +203,7 @@ public class DockerSandboxProvider : ISandboxProvider, IDisposable
         try
         {
             var list = await client.ListContainersByLabelAsync(SandboxLabels.Managed, SandboxLabels.ManagedValue, cancellationToken).ConfigureAwait(false);
-            var results = new List<SandboxInstanceInfo>(list.Count);
+            List<SandboxInstanceInfo> results = [with(capacity: list.Count)];
             foreach (var item in list)
             {
                 if (string.IsNullOrWhiteSpace(item.Id))
@@ -351,7 +351,7 @@ public class DockerSandboxProvider : ISandboxProvider, IDisposable
             .Select(m => $"{m.HostPath}:{m.ContainerPath}{(m.ReadOnly ? ":ro" : ":rw")}")
             .ToList();
 
-        var exposedPorts = new Dictionary<string, DockerEmptyObject>(StringComparer.Ordinal);
+        Dictionary<string, DockerEmptyObject> exposedPorts = [with(StringComparer.Ordinal)];
         var portBindings = new Dictionary<string, List<DockerPortBinding>>(StringComparer.Ordinal);
         foreach (var port in spec.ExposedPorts)
         {

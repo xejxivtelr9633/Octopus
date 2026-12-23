@@ -6,6 +6,7 @@ using Octopus.Agents.Probes;
 using Octopus.Agents.Providers;
 using Octopus.Agents.Sessions;
 using Octopus.Agents.Signals;
+using Octopus.Core.Usage;
 using Octopus.Platform;
 using Octopus.Storage;
 
@@ -24,8 +25,29 @@ public static class AgentsServiceCollectionExtensions
     {
         services.AddSingleton<IAgentCatalog, AgentCatalog>();
         services.AddSingleton<IAgentDefinitionStore, AgentDefinitionStore>();
-        services.AddSingleton<IAgentScanner, AgentScanner>();
-        services.AddSingleton<IAgentInstaller, AgentInstaller>();
+        services.AddSingleton<IAgentScanner>(sp =>
+        {
+            var settings = sp.GetService<ISettingsStore>();
+            return new AgentScanner(
+                sp.GetRequiredService<IAgentCatalog>(),
+                sp.GetRequiredService<IExecutableLocator>(),
+                sp.GetRequiredService<IProcessRunner>(),
+                sp.GetRequiredService<ILoginEnvironment>(),
+                sp.GetRequiredService<IAppPaths>(),
+                preferredPath: id => settings?.Current.Agents.ProfileOf(id).PreferredPath);
+        });
+        services.TryAddSingleton(sp => new AgentReleaseClient(clock: sp.GetService<TimeProvider>()));
+        services.AddSingleton<IAgentInstaller>(sp =>
+        {
+            var settings = sp.GetService<ISettingsStore>();
+            return new AgentInstaller(
+                sp.GetRequiredService<IProcessRunner>(),
+                sp.GetRequiredService<IExecutableLocator>(),
+                sp.GetRequiredService<ILoginEnvironment>(),
+                sp.GetRequiredService<IAppPaths>(),
+                sp.GetRequiredService<AgentReleaseClient>(),
+                () => settings?.Current.Agents.NpmRegistry);
+        });
         services.AddSingleton<IAgentCommandCompiler, AgentCommandCompiler>();
         services.AddSingleton<IModelDiscovery, ModelDiscovery>();
         services.AddSingleton<ISystemProxy, SystemProxy>();
@@ -42,12 +64,19 @@ public static class AgentsServiceCollectionExtensions
         services.AddSingleton<IModelProviderService>(sp => new ModelProviderService(
             sp.GetRequiredService<IProviderStore>(),
             sp.GetRequiredService<ISecretStore>(),
+            coworkFactory: () => sp.GetService<ICoWorkProviderBridge>(),
+            teamBridgeFactory: () => sp.GetService<ITeamProviderBridge>()));
+        services.AddSingleton<IInlineAiClient>(sp => new InlineAiClient(
+            sp.GetRequiredService<IModelProviderService>(),
+            budgetGuard: sp.GetService<IUsageBudgetGuard>(),
             coworkFactory: () => sp.GetService<ICoWorkProviderBridge>()));
         services.AddSingleton<IAgentBackendResolver>(sp => new AgentBackendResolver(
             sp.GetRequiredService<IModelProviderService>(),
             sp.GetRequiredService<ProviderMaterializer>(),
             sp.GetService<IAgentAccountService>(),
-            sp.GetService<ICoWorkProviderBridge>()));
+            sp.GetService<ICoWorkProviderBridge>(),
+            sp.GetService<ITeamProviderBridge>(),
+            sp.GetService<Octopus.Core.Projects.ITeamConfigService>()));
         services.AddSingleton<IAgentAccountDiscovery>(sp => new AgentAccountDiscovery(
             sp.GetRequiredService<ISignalHub>(),
             sp.GetRequiredService<IAgentCatalog>(),
@@ -66,8 +95,11 @@ public static class AgentsServiceCollectionExtensions
         services.AddSingleton<ISessionSource, ClaudeSessionSource>();
         services.AddSingleton<ISessionSource, CodexSessionSource>();
         services.AddSingleton<ISessionSource, AgySessionSource>();
+        services.AddSingleton<ISessionSource, GrokSessionSource>();
         services.AddSingleton<ISessionSource, DevinSessionSource>();
         services.AddSingleton<ISessionSource, OpenCodeSessionSource>();
+        services.AddSingleton<ISessionSource>(_ => new PiSessionSource(PiSessionSource.OmpId));
+        services.AddSingleton<ISessionSource>(_ => new PiSessionSource(PiSessionSource.PiId));
         services.AddSingleton<ISessionConverter, ClaudeAccountCopyConverter>(_ => new ClaudeAccountCopyConverter());
         services.AddSingleton<ISessionConverter, HandoffSessionConverter>(_ => new HandoffSessionConverter());
         services.AddSingleton<IAgentSessionService>(sp => new AgentSessionService(

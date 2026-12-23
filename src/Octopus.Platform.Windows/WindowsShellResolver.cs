@@ -29,7 +29,7 @@ public sealed class WindowsShellResolver(IExecutableLocator locator) : IShellRes
         var pathVariable = WindowsLoginEnvironment.MergePath(Environment.GetEnvironmentVariable("PATH"));
         var system = Environment.GetFolderPath(Environment.SpecialFolder.System);
         var result = new List<ShellInfo> { GetDefaultShell() };
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { result[0].Path };
+        HashSet<string> seen = [with(StringComparer.OrdinalIgnoreCase), result[0].Path];
         void Add(string? path)
         {
             if (!string.IsNullOrWhiteSpace(path) && Describe(path) is { } info && seen.Add(info.Path)) result.Add(info);

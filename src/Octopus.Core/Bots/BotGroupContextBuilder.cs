@@ -17,6 +17,54 @@ public static class BotGroupContextBuilder
 
     public sealed record ContextEntry(string AuthorKind, string? AuthorId, string AuthorName, string Text);
 
+    /// <summary>Compact snapshot of an active or recently completed assignment injected into group prompts (#426).</summary>
+    public sealed record AssignmentEntry(
+        string BotId,
+        string BotName,
+        BotGroupTurnStatus Status,
+        BotGroupTurnVerificationState VerificationState,
+        string? WorkItemId,
+        DateTimeOffset? LastActivityAt,
+        string? Summary);
+
+    /// <summary>
+    /// Formats a compact <c>&lt;active_assignments&gt;</c> block summarizing in-progress turns and recent deliveries
+    /// so the orchestrator avoids redundant re-dispatch (#426).
+    /// </summary>
+    public static string BuildActiveAssignmentsBlock(IReadOnlyList<AssignmentEntry> assignments)
+    {
+        if (assignments.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var sb = new StringBuilder(assignments.Count * 96 + 64);
+        sb.AppendLine("<active_assignments>");
+        foreach (var entry in assignments)
+        {
+            sb.Append("- @").Append(entry.BotName).Append(": ").Append(entry.Status);
+            if (entry.VerificationState != BotGroupTurnVerificationState.None)
+            {
+                sb.Append(" (").Append(entry.VerificationState).Append(')');
+            }
+            if (!string.IsNullOrWhiteSpace(entry.WorkItemId))
+            {
+                sb.Append(" [work_item=").Append(entry.WorkItemId).Append(']');
+            }
+            if (entry.LastActivityAt is { } at)
+            {
+                sb.Append(" last=").Append(at.ToUniversalTime().ToString("HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture));
+            }
+            if (!string.IsNullOrWhiteSpace(entry.Summary))
+            {
+                sb.Append(" — ").Append(entry.Summary);
+            }
+            sb.AppendLine();
+        }
+        sb.Append("</active_assignments>");
+        return sb.ToString();
+    }
+
     /// <summary>Clips a completed assistant reply to the maximum length persisted for room history.</summary>
     public static string? ClipReplyForHistory(string? fullReply)
     {
@@ -139,11 +187,14 @@ public static class BotGroupContextBuilder
         IReadOnlyList<string> memberNames,
         string incrementalContextJson,
         BotGroupMessage message,
-        BotGroupMessage? originalOwnerMessage = null)
+        BotGroupMessage? originalOwnerMessage = null,
+        string? activeAssignmentsBlock = null,
+        BotGroupCollabMode collabMode = BotGroupCollabMode.OrchestratorLed)
     {
-        var sb = new StringBuilder(incrementalContextJson.Length + 512);
+        var sb = new StringBuilder(incrementalContextJson.Length + 512 + (activeAssignmentsBlock?.Length ?? 0));
         sb.Append("[Octopus Bot Group: ").Append(groupName)
             .Append(" | You are @").Append(selfBotName)
+            .Append(" | Mode: ").Append(collabMode)
             .Append(" | Members: ");
         for (var i = 0; i < memberNames.Count; i++)
         {
@@ -151,7 +202,13 @@ public static class BotGroupContextBuilder
             sb.Append('@').Append(memberNames[i]);
         }
         sb.AppendLine("]");
-        sb.AppendLine("Rules: Answer concisely as your role in this group. To hand off a follow-up to another member, address them with @MemberName outside code blocks. Do not address yourself or @everyone.");
+        sb.AppendLine("Rules: Answer concisely as your role in this group. To hand off a follow-up to another member, address them with @MemberName outside code blocks. Check <active_assignments> before dispatching so you do not duplicate active work. Do not address yourself or @everyone.");
+
+        if (!string.IsNullOrWhiteSpace(activeAssignmentsBlock))
+        {
+            sb.AppendLine();
+            sb.AppendLine(activeAssignmentsBlock.TrimEnd());
+        }
 
         if (!string.IsNullOrWhiteSpace(incrementalContextJson) && incrementalContextJson != "[]")
         {
@@ -193,7 +250,7 @@ public static class BotGroupContextBuilder
 
         // Serialize entries backwards from the newest entry, stopping as soon as adding an older entry exceeds the budget.
         var scratch = new ArrayBufferWriter<byte>(Math.Min(entries.Count * 256, MaxContextChars + 4096));
-        var spans = new List<(int Offset, int Length)>(Math.Min(entries.Count, 32));
+        List<(int Offset, int Length)> spans = [with(capacity: Math.Min(entries.Count, 32))];
         var totalChars = 2; // '[' and ']'
         var includedCount = 0;
 

@@ -35,7 +35,7 @@ internal static partial class HermesModelDiscovery
         }
 
         var options = new List<AgentOption>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seen = [with(StringComparer.Ordinal)];
         void Add(string? id, string? label = null)
         {
             id = Expand(id ?? "", env).Trim();

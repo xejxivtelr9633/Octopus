@@ -1,0 +1,132 @@
+{
+  "schema": 1,
+  "id": "octopus.channel-dingtalk",
+  "name": "DingTalk Channel",
+  "version": "1.0.0",
+  "description": "Official DingTalk enterprise bot channel using Stream Mode WebSocket and AI Card native streaming.",
+  "publisher": "Octopus",
+  "icon": "lucide:message-square-dot",
+  "engines": {
+    "api": 0,
+    "engine": ">=2.0.0"
+  },
+  "main": "main.js",
+  "builtin": true,
+  "activation": [
+    "onChannel:dingtalk"
+  ],
+  "permissions": {
+    "channels": true,
+    "net": {
+      "hosts": [
+        "api.dingtalk.com",
+        "oapi.dingtalk.com",
+        "*.dingtalk.com"
+      ],
+      "sockets": [
+        "*.dingtalk.com"
+      ],
+      "requestsPerMinute": 600
+    }
+  },
+  "contributes": {
+    "channels": [
+      {
+        "id": "dingtalk",
+        "title": "DingTalk",
+        "icon": "lucide:message-square-dot",
+        "description": "Connect your Bot to DingTalk via Stream Mode with AI Card streaming and interactive card approvals.",
+        "auth": {
+          "kind": "form",
+          "fields": [
+            {
+              "key": "clientId",
+              "type": "string",
+              "label": "Client ID (AppKey)",
+              "placeholder": "dingxxxxxxxxxxxx",
+              "help": "Create an enterprise app in DingTalk Open Platform, enable Robot (Stream Mode), grant Card.Instance.Write & Card.Streaming.Write, and copy Client ID.",
+              "helpUrl": "https://open-dev.dingtalk.com/",
+              "localized": {
+                "zh-CN": {
+                  "label": "Client ID（AppKey）",
+                  "help": "在钉钉开放平台创建企业内部应用，开启机器人（Stream 模式）并开通 Card.Instance.Write 与 Card.Streaming.Write 权限，复制 Client ID。"
+                }
+              }
+            },
+            {
+              "key": "clientSecret",
+              "type": "secret",
+              "label": "Client Secret (AppSecret)",
+              "placeholder": "Client Secret",
+              "help": "Copy the Client Secret from Credentials & Basic Info in DingTalk Open Platform.",
+              "helpUrl": "https://open-dev.dingtalk.com/",
+              "localized": {
+                "zh-CN": {
+                  "label": "Client Secret（AppSecret）",
+                  "help": "在钉钉开放平台「凭证与基础信息」页复制 Client Secret。"
+                }
+              }
+            }
+          ]
+        },
+        "settings": [
+          {
+            "key": "cardTemplateId",
+            "type": "string",
+            "label": "AI Card Template ID",
+            "default": "382e4302-551d-4880-bf29-a30acfab2e71.schema",
+            "localized": {
+              "zh-CN": {
+                "label": "AI 卡片模板 ID"
+              }
+            }
+          }
+        ],
+        "capabilities": {
+          "conversations": ["dm", "group"],
+          "ingress": "socket",
+          "text": {
+            "format": "dingtalk-md",
+            "maxLength": 4000
+          },
+          "streaming": {
+            "mode": "native",
+            "update": "full",
+            "minIntervalMs": 600,
+            "groupMinIntervalMs": 800,
+            "maxUpdates": 200,
+            "maxDurationSec": 540,
+            "idleExpireSec": 0
+          },
+          "deliveryReceipts": "confirmed",
+          "ackDeadlineMs": 3000,
+          "typing": false,
+          "edit": true,
+          "delete": false,
+          "replyTo": true,
+          "reactions": false,
+          "buttons": {
+            "callback": true,
+            "maxPerRow": 3
+          },
+          "media": {
+            "inbound": ["image", "file", "audio", "video"],
+            "outbound": ["image", "file"],
+            "maxUploadBytes": 20971520,
+            "maxDownloadBytes": 20971520
+          },
+          "voice": "platform-transcript",
+          "mentions": true,
+          "proactive": "any",
+          "replyWindowSec": 0
+        },
+        "localized": {
+          "zh-CN": {
+            "title": "钉钉",
+            "description": "通过钉钉 Stream 长连接接入 Bot，支持 AI 卡片原生流式、互动审批与文件收发。"
+          }
+        }
+      }
+    ]
+  }
+}

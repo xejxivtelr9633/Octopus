@@ -1,0 +1,2508 @@
+@using global::System.Globalization
+@using global::System.Runtime.InteropServices
+@using global::Octopus.Acp.Process
+@using global::Octopus.Acp.Protocol
+@using global::Octopus.Agents
+@using global::Octopus.Agents.Accounts
+@using global::Octopus.Agents.Jobs
+@using global::Octopus.App.Platform
+@using global::Octopus.Core.Agents
+@using global::Octopus.Core.Settings
+@using global::Octopus.Storage
+
+<div class="octo-agents-defaults-shell" data-slot="settings-agents-page" data-lang="@LangVersion" data-rev="@Revision" data-tick="@TickRevision">
+    @if (!string.IsNullOrEmpty(EditingAgentId))
+    {
+        <div class="octo-agents-defaults-scroll">
+            <div class="octo-agents-defaults-inner">
+                <AwAgentEditorView AgentId="@EditingAgentId"
+                                   DisplayName="@EditingAgentName"
+                                   InitialCommand="@EditingAgentCommand"
+                                   IsNewCustomAgent="@EditingIsNewCustom"
+                                   Settings="@EffectiveSettings"
+                                   AccountStore="@EffectiveAccountStore"
+                                   AccountService="@EffectiveAccountService"
+                                   Catalog="@EffectiveCatalog"
+                                   DefinitionStore="@EffectiveDefinitionStore"
+                                   OnClose="@(() => { EditingAgentId = ""; EditingIsNewCustom = false; })"
+                                   OnSaved="OnAgentSaved"
+                                   OnDefinitionDeleted="OnAgentDefinitionDeleted" />
+            </div>
+        </div>
+    }
+    else if (PageMode == "defaults")
+    {
+        <div class="octo-agents-defaults-header">
+            <div class="octo-settings-title-row">
+                <text class="octo-settings-title">@AppLangResources.Get(AppLangResourceKind.SettingsAgentsTitle)</text>
+                <AwSettingHelpTip Tip="@AppLangResources.Format(AppLangResourceKind.SettingsAgentsSubtitle, _agents.Count(static a => a.Installed))" />
+            </div>
+            <AwA.Arc.SegmentedControl Value="@PageMode"
+                                      ValueChanged="OnPageModeChanged"
+                                      Options="@PageModeOptions"
+                                      Size="ControlSize.Small" />
+        </div>
+
+        <div class="octo-agents-defaults-scroll" data-slot="agents-defaults-panel">
+            <div class="octo-agents-defaults-inner">
+                <!-- Launch Section -->
+                <text class="octo-settings-section-label">@AppLangResources.Get(AppLangResourceKind.AgentDefaultsSectionLaunch)</text>
+
+                <div class="octo-surface-grid">
+                    <div class="@(DefaultSurface == AgentSurface.Gui ? "octo-surface-card selected" : "octo-surface-card")"
+                         data-slot="surface-card-gui"
+                         @onclick="@(() => SelectDefaultSurface(AgentSurface.Gui))">
+                        <div class="octo-surface-preview-gui">
+                            <div class="octo-row-between">
+                                <div class="octo-row-inline" style="gap: 5px;">
+                                    <div style="width: 6px; height: 6px; border-radius: 999px; background-color: var(--arc-success);" />
+                                    <div style="width: 56px; height: 5px; border-radius: 3px; background-color: var(--arc-border);" />
+                                </div>
+                                <text style="font-size: 9px; font-weight: 600; color: var(--arc-accent-strong); padding: 1px 4px; border-radius: 3px; background-color: var(--arc-surface-muted);">ACP</text>
+                            </div>
+                            <div style="display: flex; flex-direction: row; align-items: center; gap: 5px; padding: 3px 6px; border-radius: 5px; background-color: var(--arc-surface); border: 1px solid var(--arc-border-subtle);">
+                                <Icon Document="@ArcIcons.FileCode" Size="9px" />
+                                <text class="octo-settings-mono" style="font-size: 9px;">Edit Program.cs</text>
+                                <text class="octo-settings-mono" style="font-size: 9px; color: var(--arc-success);">+14</text>
+                                <text class="octo-settings-mono" style="font-size: 9px; color: var(--arc-danger);">-3</text>
+                            </div>
+                        </div>
+                        <div class="octo-row-between">
+                            <div class="octo-row-inline" style="gap: 6px;">
+                                <Icon Document="@ArcIcons.MessageSquare" Size="13px" />
+                                <text style="font-weight: 500; font-size: var(--arc-type-sm);">@AppLangResources.Get(AppLangResourceKind.SettingsSurfaceGuiTitle)</text>
+                                <AwA.Arc.Badge Variant="BadgeVariant.Secondary">@AppLangResources.Get(AppLangResourceKind.SettingsSurfaceGuiBadge)</AwA.Arc.Badge>
+                            </div>
+                            @if (DefaultSurface == AgentSurface.Gui)
+                            {
+                                <AwA.Arc.Badge Variant="BadgeVariant.Success">@AppLangResources.Get(AppLangResourceKind.SettingsSurfaceSelectedBadge)</AwA.Arc.Badge>
+                            }
+                        </div>
+                    </div>
+
+                    <div class="@(DefaultSurface == AgentSurface.Terminal ? "octo-surface-card selected" : "octo-surface-card")"
+                         data-slot="surface-card-terminal"
+                         @onclick="@(() => SelectDefaultSurface(AgentSurface.Terminal))">
+                        <div class="octo-surface-preview-term">
+                            <div class="octo-row-inline" style="gap: 4px; margin-bottom: 2px;">
+                                <div style="width: 6px; height: 6px; border-radius: 999px; background-color: #f87171;" />
+                                <div style="width: 6px; height: 6px; border-radius: 999px; background-color: #fbbf24;" />
+                                <div style="width: 6px; height: 6px; border-radius: 999px; background-color: #4ade80;" />
+                                <text class="octo-settings-mono" style="font-size: 9px; color: #8b949e; margin-left: 4px;">zsh — 80×24</text>
+                            </div>
+                            <text class="octo-settings-mono" style="font-size: 9.5px; color: #e6edf3;">$ claude --model sonnet</text>
+                            <text class="octo-settings-mono" style="font-size: 9.5px; color: #3fb950;">  ✓ Updated src/Auth.cs (+14 -3)</text>
+                        </div>
+                        <div class="octo-row-between">
+                            <div class="octo-row-inline" style="gap: 6px;">
+                                <Icon Document="@ArcIcons.Terminal" Size="13px" />
+                                <text style="font-weight: 500; font-size: var(--arc-type-sm);">@AppLangResources.Get(AppLangResourceKind.SettingsSurfaceTerminalTitle)</text>
+                                <AwA.Arc.Badge Variant="BadgeVariant.Secondary">@AppLangResources.Get(AppLangResourceKind.SettingsSurfaceTerminalBadge)</AwA.Arc.Badge>
+                            </div>
+                            @if (DefaultSurface == AgentSurface.Terminal)
+                            {
+                                <AwA.Arc.Badge Variant="BadgeVariant.Success">@AppLangResources.Get(AppLangResourceKind.SettingsSurfaceSelectedBadge)</AwA.Arc.Badge>
+                            }
+                        </div>
+                    </div>
+                </div>
+
+                <AwSettingsGroup Card="true">
+                    <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.SettingsDefaultPermission)"
+                                   Tip="@AppLangResources.Get(AppLangResourceKind.SettingsDefaultPermissionHint)">
+                        <div class="octo-row-inline">
+                            <div style="width: 190px;">
+                                <AwA.Arc.Select Value="@GlobalPermission"
+                                                ValueChanged="OnGlobalPermissionChanged"
+                                                Options="@GlobalPermissionOptions"
+                                                Size="ControlSize.Small" />
+                            </div>
+                            <text class="octo-settings-row-desc">@LastScanText</text>
+                            <AwA.Arc.Button Variant="ButtonVariant.Secondary"
+                                            Size="ControlSize.Small"
+                                            IsLoading="@IsScanning"
+                                            Disabled="@(_updates?.IsBusy == true)"
+                                            OnClick="OnRescanClicked">
+                                @AppLangResources.Get(AppLangResourceKind.SettingsRescan)
+                            </AwA.Arc.Button>
+                        </div>
+                    </AwSettingsRow>
+
+                    <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.SettingsDefaultModel)"
+                                   Tip="@AppLangResources.Get(AppLangResourceKind.SettingsDefaultModelHint)">
+                        <div style="width: 260px;">
+                            <AwA.Arc.Input Value="@GlobalModel"
+                                           ValueChanged="OnGlobalModelChanged"
+                                           Placeholder="@AppLangResources.Get(AppLangResourceKind.SettingsDefaultModelPlaceholder)"
+                                           Size="ControlSize.Small" />
+                        </div>
+                    </AwSettingsRow>
+                </AwSettingsGroup>
+
+                @if (GlobalPermission == PermissionModes.Full)
+                {
+                    <AwA.Arc.Alert Tone="AlertTone.Warning"
+                                   Title="@AppLangResources.Get(AppLangResourceKind.SettingsFullAccessWarningTitle)"
+                                   Description="@AppLangResources.Get(AppLangResourceKind.SettingsFullAccessWarning)" />
+                }
+
+                <!-- Install & Updates Section -->
+                <text class="octo-settings-section-label">@AppLangResources.Get(AppLangResourceKind.AgentDefaultsSectionInstallUpdate)</text>
+                <AwSettingsGroup Card="true">
+                    <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.AgentDefaultsCheckInterval)">
+                        <div style="width: 190px;">
+                            <AwA.Arc.Select Value="@UpdateCheckHoursKey"
+                                            ValueChanged="OnUpdateCheckHoursChanged"
+                                            Options="@UpdateCheckIntervalOptions"
+                                            Size="ControlSize.Small" />
+                        </div>
+                    </AwSettingsRow>
+                    <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.AgentDefaultsUpdatePolicy)">
+                        <div style="width: 190px;">
+                            <AwA.Arc.Select Value="@DefaultUpdatePolicyKey"
+                                            ValueChanged="OnDefaultUpdatePolicyChanged"
+                                            Options="@DefaultUpdatePolicyOptions"
+                                            Size="ControlSize.Small" />
+                        </div>
+                    </AwSettingsRow>
+                    <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.AgentDefaultsNpmRegistry)"
+                                   Tip="@AppLangResources.Get(AppLangResourceKind.AgentDefaultsNpmRegistryHint)">
+                        <div style="width: 240px;">
+                            <AwA.Arc.Select Value="@NpmRegistryKey"
+                                            ValueChanged="OnNpmRegistryChanged"
+                                            Options="@NpmRegistryOptions"
+                                            Size="ControlSize.Small" />
+                        </div>
+                    </AwSettingsRow>
+                    <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.AgentDefaultsDeferWhileRunning)">
+                        <AwA.Arc.Switch Checked="@DeferUpdatesWhileRunning" CheckedChanged="OnDeferUpdatesChanged" />
+                    </AwSettingsRow>
+                    <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.SettingsUseSystemProxy)"
+                                   Tip="@AppLangResources.Get(AppLangResourceKind.SettingsUseSystemProxyHint)">
+                        <AwA.Arc.Switch Checked="@UseSystemProxy" CheckedChanged="OnUseSystemProxyChanged" />
+                    </AwSettingsRow>
+                </AwSettingsGroup>
+
+                <!-- ACP Section -->
+                <text class="octo-settings-section-label">@AppLangResources.Get(AppLangResourceKind.AgentDefaultsSectionAcp)</text>
+                <AwSettingsGroup Card="true">
+                    <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.SettingsAcpAdapterPolicy)"
+                                   Tip="@AppLangResources.Get(AppLangResourceKind.SettingsAcpAdapterPolicyHint)">
+                        <div style="width: 240px;">
+                            <AwA.Arc.Select Value="@AcpAdapterPolicyKey"
+                                            ValueChanged="OnAcpAdapterPolicyChanged"
+                                            Options="@AcpPolicyOptions"
+                                            Size="ControlSize.Small" />
+                        </div>
+                    </AwSettingsRow>
+                    <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.SettingsAcpFormElicitation)"
+                                   Tip="@AppLangResources.Get(AppLangResourceKind.SettingsAcpFormElicitationHint)">
+                        <AwA.Arc.Switch Checked="@AcpFormElicitation" CheckedChanged="OnAcpFormElicitationChanged" />
+                    </AwSettingsRow>
+                    <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.SettingsAcpUrlElicitation)"
+                                   Tip="@AppLangResources.Get(AppLangResourceKind.SettingsAcpUrlElicitationHint)">
+                        <AwA.Arc.Switch Checked="@AcpUrlElicitation" CheckedChanged="OnAcpUrlElicitationChanged" />
+                    </AwSettingsRow>
+                    <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.SettingsAcpClientFileSystem)"
+                                   Tip="@AppLangResources.Get(AppLangResourceKind.SettingsAcpClientFileSystemHint)">
+                        <AwA.Arc.Switch Checked="@AcpClientFileSystem" CheckedChanged="OnAcpClientFileSystemChanged" />
+                    </AwSettingsRow>
+                    <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.SettingsAcpClientTerminal)"
+                                   Tip="@AppLangResources.Get(AppLangResourceKind.SettingsAcpClientTerminalHint)">
+                        <AwA.Arc.Switch Checked="@AcpClientTerminal" CheckedChanged="OnAcpClientTerminalChanged" />
+                    </AwSettingsRow>
+                    <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.SettingsAcpPromptSuggestions)"
+                                   Tip="@AppLangResources.Get(AppLangResourceKind.SettingsAcpPromptSuggestionsHint)">
+                        <AwA.Arc.Switch Checked="@AcpPromptSuggestions" CheckedChanged="OnAcpPromptSuggestionsChanged" />
+                    </AwSettingsRow>
+                </AwSettingsGroup>
+
+                <!-- Collab Section -->
+                <text class="octo-settings-section-label">@AppLangResources.Get(AppLangResourceKind.AgentDefaultsSectionCollab)</text>
+                <AwSettingsGroup Card="true">
+                    <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.SettingsCollabEnabled)"
+                                   Tip="@AppLangResources.Get(AppLangResourceKind.SettingsCollabEnabledHint)">
+                        <AwA.Arc.Switch Checked="@CollabEnabled" CheckedChanged="OnCollabEnabledChanged" />
+                    </AwSettingsRow>
+                    @if (CollabEnabled)
+                    {
+                        <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.SettingsCollabDefaultIsolation)"
+                                       Tip="@AppLangResources.Get(AppLangResourceKind.SettingsCollabDefaultIsolationHint)">
+                            <div style="width: 240px;">
+                                <AwA.Arc.Select Value="@CollabIsolationKey"
+                                                ValueChanged="OnCollabIsolationChanged"
+                                                Options="@CollabIsolationOptions"
+                                                Size="ControlSize.Small" />
+                            </div>
+                        </AwSettingsRow>
+                        <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.SettingsCollabTerminalBridge)"
+                                       Tip="@AppLangResources.Get(AppLangResourceKind.SettingsCollabTerminalBridgeHint)">
+                            <AwA.Arc.Switch Checked="@CollabTerminalBridge" CheckedChanged="OnCollabTerminalBridgeChanged" />
+                        </AwSettingsRow>
+                        <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.SettingsCollabAllowRemoteHosts)"
+                                       Tip="@AppLangResources.Get(AppLangResourceKind.SettingsCollabAllowRemoteHostsHint)">
+                            <AwA.Arc.Switch Checked="@CollabAllowRemoteHosts" CheckedChanged="OnCollabAllowRemoteHostsChanged" />
+                        </AwSettingsRow>
+                        <AwSettingsRow Header="@AppLangResources.Get(AppLangResourceKind.SettingsCollabMaxHops)"
+                                       Tip="@AppLangResources.Get(AppLangResourceKind.SettingsCollabMaxHopsHint)">
+                            <div style="width: 110px;">
+                                <AwA.Arc.Select Value="@CollabMaxHopsKey"
+                                                ValueChanged="OnCollabMaxHopsChanged"
+                                                Options="@CollabMaxHopsOptions"
+                                                Size="ControlSize.Small" />
+                            </div>
+                        </AwSettingsRow>
+                    }
+                </AwSettingsGroup>
+            </div>
+        </div>
+    }
+    else if (PageMode == "registry")
+    {
+        <div class="octo-agents-defaults-header">
+            <div class="octo-row-inline" style="gap: 8px;">
+                <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => PageMode = "agents")">
+                    <text>← @AppLangResources.Get(AppLangResourceKind.AgentManageTabAgents)</text>
+                </AwA.Arc.Button>
+                <text class="octo-settings-title">@AwSettingsText.Bi("ACP 注册表发现", "ACP Registry Discovery")</text>
+                <AwA.Arc.Badge Variant="BadgeVariant.Secondary">@CurrentPlatformTarget</AwA.Arc.Badge>
+            </div>
+            <AwA.Arc.Button Variant="ButtonVariant.Secondary"
+                            Size="ControlSize.Small"
+                            IsLoading="@IsRegistryLoading"
+                            Disabled="@IsRegistryLoading"
+                            OnClick="OnRefreshRegistry">
+                <Icon Document="@ArcIcons.RefreshCw" Size="13px" />
+                <span>@AwSettingsText.Bi("刷新注册表", "Refresh")</span>
+            </AwA.Arc.Button>
+        </div>
+
+        <div class="octo-agents-defaults-scroll" data-slot="agents-acp-registry-panel">
+            <div class="octo-agents-defaults-inner">
+                @if (!string.IsNullOrWhiteSpace(StatusBanner))
+                {
+                    <AwA.Arc.Alert Tone="AlertTone.Success" Title="@StatusBanner" Dismissible="true" OnDismiss="@(() => StatusBanner = "")" />
+                }
+                @if (!string.IsNullOrWhiteSpace(ErrorBanner))
+                {
+                    <AwA.Arc.Alert Tone="AlertTone.Danger" Title="@ErrorBanner" Dismissible="true" OnDismiss="@(() => ErrorBanner = "")" />
+                }
+                <text class="octo-settings-row-desc">
+                    @AwSettingsText.Bi("浏览官方 Agent Client Protocol 注册表并一键安装/更新兼容适配器。", "Browse the official Agent Client Protocol Registry and install or update compatible adapters in one click.")
+                </text>
+                <div class="octo-row-between" style="flex-wrap: wrap;">
+                    <div style="flex: 1; min-width: 180px;">
+                        <AwA.Arc.SearchField Value="@RegistrySearchQuery"
+                                             ValueChanged="@(v => RegistrySearchQuery = v)"
+                                             Placeholder="@AwSettingsText.Bi("搜索 ACP 注册表智能体…", "Search ACP Registry agents…")"
+                                             Size="ControlSize.Small" />
+                    </div>
+                    <AwA.Arc.Checkbox Checked="@RegistryCompatibleOnly"
+                                      CheckedChanged="@(v => RegistryCompatibleOnly = v)"
+                                      Label="@AwSettingsText.Bi("仅显示兼容本机", "Compatible only")" />
+                </div>
+
+                @if (!string.IsNullOrWhiteSpace(RegistryWarning))
+                {
+                    <AwA.Arc.Alert Tone="AlertTone.Warning" Title="@RegistryWarning" Dismissible="true" OnDismiss="@(() => RegistryWarning = "")" />
+                }
+
+                @if (IsRegistryLoading && _registryEntries.Count == 0)
+                {
+                    <text class="octo-settings-row-desc">@AwSettingsText.Bi("正在从官方 ACP 注册表拉取目录…", "Fetching catalog from ACP Registry…")</text>
+                }
+                else if (FilteredRegistryEntries.Count == 0)
+                {
+                    <text class="octo-settings-row-desc">@AwSettingsText.Bi("没有匹配的 ACP 注册表条目。", "No matching ACP Registry entries.")</text>
+                }
+                else
+                {
+                    <div class="octo-settings-list-card">
+                        @foreach (var entry in FilteredRegistryEntries)
+                        {
+                            var captured = entry;
+                            var installingEntry = string.Equals(InstallingRegistryId, captured.Id, StringComparison.OrdinalIgnoreCase);
+                            <div @key="@captured.Id" class="octo-settings-list-row" data-slot="acp-registry-row">
+                                <div class="octo-col" style="flex: 1; min-width: 0; gap: 3px;">
+                                    <div class="octo-row-inline" style="flex-wrap: wrap;">
+                                        <text style="font-weight: 600; font-size: var(--arc-type-sm);">@captured.Name</text>
+                                        @if (!string.IsNullOrWhiteSpace(captured.Version))
+                                        {
+                                            <AwA.Arc.Badge Variant="BadgeVariant.Secondary">@($"v{captured.Version.TrimStart('v')}")</AwA.Arc.Badge>
+                                        }
+                                        <AwA.Arc.Badge Variant="@(captured.IsCompatible ? BadgeVariant.Accent : BadgeVariant.Outline)">@captured.DistLabel</AwA.Arc.Badge>
+                                        @if (captured.IsAdded)
+                                        {
+                                            <AwA.Arc.Badge Variant="BadgeVariant.Success">@AwSettingsText.Bi("已添加", "Added")</AwA.Arc.Badge>
+                                        }
+                                    </div>
+                                    @if (!string.IsNullOrWhiteSpace(captured.Description))
+                                    {
+                                        <text class="octo-settings-row-desc">@captured.Description</text>
+                                    }
+                                </div>
+                                <div class="octo-row-inline" style="gap: 6px;">
+                                    @if (!string.IsNullOrWhiteSpace(captured.ProjectUrl))
+                                    {
+                                        <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => OpenUrl(captured.ProjectUrl!))">
+                                            <Icon Document="@ArcIcons.ExternalLink" Size="12px" />
+                                        </AwA.Arc.Button>
+                                    }
+                                    <AwA.Arc.Button Variant="@(captured.IsAdded ? ButtonVariant.Secondary : ButtonVariant.Primary)"
+                                                    Size="ControlSize.Small"
+                                                    IsLoading="@installingEntry"
+                                                    Disabled="@(!captured.IsCompatible || !string.IsNullOrEmpty(InstallingRegistryId))"
+                                                    OnClick="@(_ => InstallRegistryEntry(captured))">
+                                        @(captured.IsAdded ? AwSettingsText.Bi("更新", "Update") : AwSettingsText.Bi("安装", "Install"))
+                                    </AwA.Arc.Button>
+                                </div>
+                            </div>
+                        }
+                    </div>
+                }
+            </div>
+        </div>
+    }
+    else
+    {
+        <!-- Two-Pane Agents Workbench -->
+        var attention = AttentionAgents;
+        var updatable = UpdatableAgents;
+        var installed = InstalledAgents;
+        var notInstalled = NotInstalledAgents;
+        var showUninstalled = IsNotInstalledExpanded || !string.IsNullOrWhiteSpace(SearchQuery);
+        var selected = SelectedAgent;
+        var activeJobs = _updates?.ActiveJobCount ?? 0;
+
+        <div class="octo-agents-workbench" data-slot="agents-workbench">
+            <!-- Left List Pane -->
+            <div class="octo-agents-list-pane" data-slot="agents-list-pane">
+                <div class="octo-agents-list-header">
+                    <text class="octo-settings-title" style="font-size: 15px;">@AppLangResources.Get(AppLangResourceKind.SettingsAgentsTitle)</text>
+                    <AwA.Arc.SegmentedControl Value="@PageMode"
+                                              ValueChanged="OnPageModeChanged"
+                                              Options="@PageModeOptions"
+                                              Size="ControlSize.Small" />
+                </div>
+
+                <div class="octo-agents-list-search">
+                    <AwA.Arc.SearchField Value="@SearchQuery"
+                                         ValueChanged="@(v => SearchQuery = v)"
+                                         Placeholder="@AppLangResources.Format(AppLangResourceKind.AgentSearchPlaceholder, _agents.Count)"
+                                         Size="ControlSize.Small" />
+                </div>
+
+                <div class="octo-agents-list-scroll">
+                    @if (attention.Count > 0)
+                    {
+                        <div class="octo-agents-group-header" data-slot="agents-group-attention">
+                            <text>@AppLangResources.Get(AppLangResourceKind.AgentGroupNeedsAttention)</text>
+                            <text>@attention.Count</text>
+                        </div>
+                        @foreach (var item in attention)
+                        {
+                            var captured = item;
+                            var job = _updates?.Job(captured.Id);
+                            var isSel = selected is not null && string.Equals(selected.Id, captured.Id, StringComparison.OrdinalIgnoreCase);
+                            <div @key="@($"att-{captured.Id}")"
+                                 class="@ListItemClass(isSel, captured.Enabled)"
+                                 data-slot="agent-list-item"
+                                 data-agent-id="@captured.Id"
+                                 @onclick="@(() => SelectAgent(captured.Id))">
+                                <AgentIcon AgentId="@captured.Id" AgentName="@captured.Name" Size="17" />
+                                <text class="octo-agents-list-item-name">@captured.Name</text>
+                                <div class="octo-agents-list-item-right">
+                                    @if (job?.Status == AgentJobStatus.NeedsAdmin)
+                                    {
+                                        <span style="color: var(--arc-warning); display: inline-flex;"><Icon Document="@ArcIcons.Lock" Size="12px" /></span>
+                                    }
+                                    else
+                                    {
+                                        <span style="color: var(--arc-danger); display: inline-flex;"><Icon Document="@ArcIcons.TriangleAlert" Size="12px" /></span>
+                                    }
+                                </div>
+                            </div>
+                        }
+                    }
+
+                    @if (updatable.Count > 0)
+                    {
+                        <div class="octo-agents-group-header" data-slot="agents-group-updatable">
+                            <text>@AppLangResources.Get(AppLangResourceKind.AgentGroupUpdatable)</text>
+                            <text>@updatable.Count</text>
+                        </div>
+                        @foreach (var item in updatable)
+                        {
+                            var captured = item;
+                            var job = _updates?.Job(captured.Id);
+                            var target = _updates?.AvailableVersion(captured.Id);
+                            var isSel = selected is not null && string.Equals(selected.Id, captured.Id, StringComparison.OrdinalIgnoreCase);
+                            <div @key="@($"upd-{captured.Id}")"
+                                 class="@ListItemClass(isSel, captured.Enabled)"
+                                 data-slot="agent-list-item"
+                                 data-agent-id="@captured.Id"
+                                 @onclick="@(() => SelectAgent(captured.Id))">
+                                <AgentIcon AgentId="@captured.Id" AgentName="@captured.Name" Size="17" />
+                                <text class="octo-agents-list-item-name">@captured.Name</text>
+                                <div class="octo-agents-list-item-right">
+                                    @if (job?.IsActive == true)
+                                    {
+                                        <text style="color: var(--arc-accent-strong);">…</text>
+                                    }
+                                    else if (target is not null)
+                                    {
+                                        <text style="color: var(--arc-accent-strong);">@target</text>
+                                    }
+                                </div>
+                            </div>
+                        }
+                    }
+
+                    @if (installed.Count > 0)
+                    {
+                        <div class="octo-agents-group-header" data-slot="agents-group-installed">
+                            <text>@AppLangResources.Get(AppLangResourceKind.SettingsInstalled)</text>
+                            <text>@installed.Count</text>
+                        </div>
+                        @foreach (var item in installed)
+                        {
+                            var captured = item;
+                            var job = _updates?.Job(captured.Id);
+                            var isPinned = _updates?.IsPinned(captured.Id) == true;
+                            var isSel = selected is not null && string.Equals(selected.Id, captured.Id, StringComparison.OrdinalIgnoreCase);
+                            <div @key="@($"ins-{captured.Id}")"
+                                 class="@ListItemClass(isSel, captured.Enabled)"
+                                 data-slot="agent-list-item"
+                                 data-agent-id="@captured.Id"
+                                 @onclick="@(() => SelectAgent(captured.Id))">
+                                <AgentIcon AgentId="@captured.Id" AgentName="@captured.Name" Size="17" />
+                                <text class="octo-agents-list-item-name">@captured.Name</text>
+                                <div class="octo-agents-list-item-right">
+                                    @if (job?.IsActive == true)
+                                    {
+                                        <text style="color: var(--arc-accent-strong);">…</text>
+                                    }
+                                    else
+                                    {
+                                        @if (isPinned)
+                                        {
+                                            <Icon Document="@ArcIcons.Pin" Size="11px" />
+                                        }
+                                        @if (!string.IsNullOrWhiteSpace(captured.Version))
+                                        {
+                                            <text>@captured.Version</text>
+                                        }
+                                    }
+                                </div>
+                            </div>
+                        }
+                    }
+
+                    @if (notInstalled.Count > 0)
+                    {
+                        <div class="octo-agents-group-header interactive"
+                             data-slot="agents-group-uninstalled"
+                             @onclick="@(() => IsNotInstalledExpanded = !IsNotInstalledExpanded)">
+                            <text>@AppLangResources.Get(AppLangResourceKind.AgentGroupNotInstalled)</text>
+                            <text>@notInstalled.Count</text>
+                            <div style="flex: 1;" />
+                            <Icon Document="@(showUninstalled ? ArcIcons.ChevronUp : ArcIcons.ChevronDown)" Size="12px" />
+                        </div>
+                        @if (showUninstalled)
+                        {
+                            @foreach (var item in notInstalled)
+                            {
+                                var captured = item;
+                                var job = _updates?.Job(captured.Id);
+                                var isSel = selected is not null && string.Equals(selected.Id, captured.Id, StringComparison.OrdinalIgnoreCase);
+                                <div @key="@($"un-{captured.Id}")"
+                                     class="@ListItemClass(isSel, enabled: true)"
+                                     data-slot="agent-list-item"
+                                     data-agent-id="@captured.Id"
+                                     @onclick="@(() => SelectAgent(captured.Id))">
+                                    <AgentIcon AgentId="@captured.Id" AgentName="@captured.Name" Size="17" />
+                                    <text class="octo-agents-list-item-name">@captured.Name</text>
+                                    <div class="octo-agents-list-item-right">
+                                        @if (job?.IsActive == true)
+                                        {
+                                            <text style="color: var(--arc-accent-strong);">…</text>
+                                        }
+                                    </div>
+                                </div>
+                            }
+                        }
+                    }
+                </div>
+
+                <!-- Left Footer Bar -->
+                <div class="octo-agents-list-footer" data-slot="agent-cli-updates">
+                    @if (activeJobs > 0)
+                    {
+                        <text style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" data-slot="agent-cli-summary">
+                            @AppLangResources.Format(AppLangResourceKind.AgentJobsRunningCount, activeJobs)
+                        </text>
+                    }
+                    else
+                    {
+                        <text style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" data-slot="agent-cli-summary">
+                            @FooterStatusText
+                        </text>
+                        @if (_updates is { } updCheck)
+                        {
+                            <AwA.Arc.Button Variant="ButtonVariant.Ghost"
+                                            Size="ControlSize.Small"
+                                            Disabled="@(IsScanning || updCheck.IsChecking)"
+                                            IsLoading="@updCheck.IsChecking"
+                                            OnClick="@(_ => CheckUpdates())">
+                                <span data-slot="agent-cli-check">
+                                    <Icon Document="@ArcIcons.RefreshCw" Size="13px" />
+                                </span>
+                            </AwA.Arc.Button>
+                        }
+                    }
+
+                    @if (_updates is { CanUpdateAll: true } updAll)
+                    {
+                        <AwA.Arc.Button Variant="ButtonVariant.Primary"
+                                        Size="ControlSize.Small"
+                                        Disabled="@IsScanning"
+                                        OnClick="@(_ => UpdateAll())">
+                            <span data-slot="agent-cli-update-all">@AppLangResources.Format(AppLangResourceKind.AgentUpdateCountButton, updAll.EligibleUpdateCount)</span>
+                        </AwA.Arc.Button>
+                    }
+
+                    <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="OnOpenRegistry">
+                        <Icon Document="@ArcIcons.Globe" Size="13px" />
+                    </AwA.Arc.Button>
+                    <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="OnAddCustomAgent">
+                        <Icon Document="@ArcIcons.Plus" Size="13px" />
+                    </AwA.Arc.Button>
+                </div>
+            </div>
+
+            <!-- Right Detail Pane -->
+            <div class="octo-agents-detail-pane" data-slot="agents-detail-pane">
+                @if (selected is null)
+                {
+                    <div class="octo-settings-empty" style="margin: auto;" data-slot="agents-empty-state">
+                        <Icon Document="@ArcIcons.Cpu" Size="22px" />
+                        <text class="octo-settings-row-desc">@AppLangResources.Get(AppLangResourceKind.SettingsNoneInstalled)</text>
+                    </div>
+                }
+                else
+                {
+                    var selDef = EffectiveCatalog?.Find(selected.Id);
+                    var copies = _updates?.GetCopies(selected.Id) ?? (selected.Installation is { } inst ? [inst] : []);
+                    var activeCopy = copies.Count > 0 ? copies[0] : selected.Installation;
+                    var source = selDef is not null && activeCopy is not null
+                        ? AgentSources.Detect(selDef, activeCopy)
+                        : AgentSource.Unknown;
+                    var job = _updates?.Job(selected.Id);
+                    var rowUpdate = _updates?.Row(selected.Id);
+                    var targetVersion = _updates?.AvailableVersion(selected.Id);
+                    var isPinned = _updates?.IsPinned(selected.Id) == true;
+                    var isDefault = string.Equals(DefaultAgentId, selected.Id, StringComparison.OrdinalIgnoreCase);
+                    var activeSessions = _updates?.ActiveSessionCount(selected.Id) ?? 0;
+                    var effectiveTab = selected.Installed || DetailTab is "inst" or "log" ? DetailTab : "inst";
+                    var selectedOption = GetSelectedInstallOption(selected.Id);
+
+                    <!-- Detail Header -->
+                    <div class="octo-agents-detail-header">
+                        <AgentIcon AgentId="@selected.Id" AgentName="@selected.Name" Size="38" />
+                        <div class="octo-col" style="flex: 1; min-width: 0; gap: 3px;">
+                            <div class="octo-row-inline" style="gap: 7px; flex-wrap: wrap;">
+                                <text class="octo-agents-detail-title">@selected.Name</text>
+                                @if (isDefault)
+                                {
+                                    <AwA.Arc.Badge Variant="BadgeVariant.Success">@AppLangResources.Get(AppLangResourceKind.SettingsDefaultBadge)</AwA.Arc.Badge>
+                                }
+                                @if (selected.IsCustom)
+                                {
+                                    <AwA.Arc.Badge Variant="BadgeVariant.Outline">@AwSettingsText.Bi("自定义", "Custom")</AwA.Arc.Badge>
+                                }
+                            </div>
+                            <text class="octo-settings-row-desc">@BuildHeaderSubtitle(selected, selDef, source, targetVersion, isPinned)</text>
+                        </div>
+
+                        <!-- Primary Action -->
+                        <div class="octo-row-inline" style="gap: 6px; flex-shrink: 0;">
+                            @if (job is { IsActive: true } activeJob)
+                            {
+                                <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(_ => CancelJob(activeJob.Id))">
+                                    <span data-slot="agent-job-cancel">@AppLangResources.Get(AppLangResourceKind.AgentJobCancel)</span>
+                                </AwA.Arc.Button>
+                            }
+                            else if (job is { Status: AgentJobStatus.NeedsAdmin })
+                            {
+                                <AwA.Arc.Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" OnClick="@(_ => ResolveNeedsAdmin(selected.Id, moveToUserDir: false))">
+                                    <Icon Document="@ArcIcons.Lock" Size="12px" />
+                                    <span data-slot="agent-cli-update">@AppLangResources.Get(AppLangResourceKind.AgentJobHandleAdmin)</span>
+                                </AwA.Arc.Button>
+                            }
+                            else if (job is { Status: AgentJobStatus.Failed } failedJob)
+                            {
+                                <AwA.Arc.Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" OnClick="@(_ => RetryJob(failedJob.Id))">
+                                    <span data-slot="agent-job-retry">@AppLangResources.Get(AppLangResourceKind.AgentJobRetry)</span>
+                                </AwA.Arc.Button>
+                            }
+                            else if (selected.Installed)
+                            {
+                                @if (targetVersion is not null && !isPinned)
+                                {
+                                    <AwA.Arc.Button Variant="ButtonVariant.Primary" Size="ControlSize.Small"
+                                                    Disabled="@(rowUpdate?.CanUpdate != true)"
+                                                    OnClick="@(_ => UpdateCli(selected.Id))">
+                                        <span data-slot="agent-cli-update">@AppLangResources.Get(AppLangResourceKind.SettingsUpdateAgent)</span>
+                                    </AwA.Arc.Button>
+                                }
+                                else if (rowUpdate is { HasPlan: true })
+                                {
+                                    <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small"
+                                                    Disabled="@(!rowUpdate.CanUpdate)"
+                                                    OnClick="@(_ => UpdateCli(selected.Id))">
+                                        <span data-slot="agent-cli-update">@AppLangResources.Get(AppLangResourceKind.AgentJobReinstall)</span>
+                                    </AwA.Arc.Button>
+                                }
+                            }
+                            else
+                            {
+                                @if (selectedOption?.Plan is not null)
+                                {
+                                    <AwA.Arc.Button Variant="ButtonVariant.Primary" Size="ControlSize.Small"
+                                                    OnClick="@(_ => InstallSelected(selected.Id, selectedOption.Plan))">
+                                        <Icon Document="@ArcIcons.Download" Size="12px" />
+                                        <span data-slot="agent-cli-install">@AppLangResources.Get(AppLangResourceKind.SettingsInstallAgent)</span>
+                                    </AwA.Arc.Button>
+                                }
+                                else if (GetInstallOptions(selected.Id).FirstOrDefault(static o => o.MissingTool is not null) is { MissingTool: { } missing })
+                                {
+                                    <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" Disabled="true">
+                                        <span>@AppLangResources.Format(AppLangResourceKind.AgentJobNeedsTool, [missing])</span>
+                                    </AwA.Arc.Button>
+                                }
+                                else if (GetDownloadUri(selected) is { } downloadUri)
+                                {
+                                    <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(_ => OpenUrl(downloadUri))">
+                                        <Icon Document="@ArcIcons.ExternalLink" Size="12px" />
+                                        <span>@AppLangResources.Get(AppLangResourceKind.AgentJobDownloadPage)</span>
+                                    </AwA.Arc.Button>
+                                }
+                            }
+                        </div>
+                    </div>
+
+                    <!-- Detail Tabs -->
+                    <div class="octo-agents-detail-tabs" data-slot="agents-detail-tabs">
+                        <div class="@(effectiveTab == "inst" ? "octo-agents-detail-tab active" : "octo-agents-detail-tab")"
+                             data-slot="agents-detail-tab-inst"
+                             @onclick="@(() => SelectDetailTab("inst"))">
+                            <text>@AppLangResources.Get(AppLangResourceKind.AgentManageTabInstall)</text>
+                        </div>
+                        @if (selected.Installed)
+                        {
+                            <div class="@(effectiveTab == "ver" ? "octo-agents-detail-tab active" : "octo-agents-detail-tab")"
+                                 data-slot="agents-detail-tab-ver"
+                                 @onclick="@(() => SelectDetailTab("ver"))">
+                                <text>@AppLangResources.Get(AppLangResourceKind.AgentManageTabVersions)</text>
+                            </div>
+                            <div class="@(effectiveTab == "cfg" ? "octo-agents-detail-tab active" : "octo-agents-detail-tab")"
+                                 data-slot="agents-detail-tab-cfg"
+                                 @onclick="@(() => SelectDetailTab("cfg"))">
+                                <text>@AppLangResources.Get(AppLangResourceKind.AgentManageTabConfig)</text>
+                            </div>
+                        }
+                        <div class="@(effectiveTab == "log" ? "octo-agents-detail-tab active" : "octo-agents-detail-tab")"
+                             data-slot="agents-detail-tab-log"
+                             @onclick="@(() => SelectDetailTab("log"))">
+                            <text>@AppLangResources.Get(AppLangResourceKind.AgentManageTabLog)</text>
+                        </div>
+                    </div>
+
+                    <!-- Detail Body -->
+                    <div class="octo-agents-detail-scroll">
+                        <div class="octo-agents-detail-body">
+                            @if (!string.IsNullOrWhiteSpace(StatusBanner))
+                            {
+                                <AwA.Arc.Alert Tone="AlertTone.Success" Title="@StatusBanner" Dismissible="true" OnDismiss="@(() => StatusBanner = "")" />
+                            }
+                            @if (!string.IsNullOrWhiteSpace(ErrorBanner))
+                            {
+                                <AwA.Arc.Alert Tone="AlertTone.Danger" Title="@ErrorBanner" Dismissible="true" OnDismiss="@(() => ErrorBanner = "")" />
+                            }
+
+                            <!-- Live Job / Deferred Banner -->
+                            @if (job is { IsActive: true } runningJob)
+                            {
+                                var stepIndex = StepIndexOf(runningJob);
+                                <div class="octo-agents-job-banner info" data-slot="agent-job-banner">
+                                    <div class="octo-row-between">
+                                        <div class="octo-agents-stepper">
+                                            <div class="@StepClass(0, stepIndex)">
+                                                @if (stepIndex > 0) { <Icon Document="@ArcIcons.Check" Size="11px" /> }
+                                                <text>@AppLangResources.Get(AppLangResourceKind.AgentJobStepQueued)</text>
+                                            </div>
+                                            <div class="octo-agents-step-line" />
+                                            <div class="@StepClass(1, stepIndex)">
+                                                @if (stepIndex > 1) { <Icon Document="@ArcIcons.Check" Size="11px" /> }
+                                                <text>@AppLangResources.Get(AppLangResourceKind.AgentJobStepChecking)</text>
+                                            </div>
+                                            <div class="octo-agents-step-line" />
+                                            <div class="@StepClass(2, stepIndex)">
+                                                @if (stepIndex > 2) { <Icon Document="@ArcIcons.Check" Size="11px" /> }
+                                                <text>@AppLangResources.Get(AppLangResourceKind.AgentJobStepRunning)</text>
+                                            </div>
+                                            <div class="octo-agents-step-line" />
+                                            <div class="@StepClass(3, stepIndex)">
+                                                <text>@AppLangResources.Get(AppLangResourceKind.AgentJobStepVerifying)</text>
+                                            </div>
+                                        </div>
+                                        <text class="octo-settings-mono">@FormatElapsed(runningJob)</text>
+                                    </div>
+                                    @if (!string.IsNullOrWhiteSpace(runningJob.LastLine))
+                                    {
+                                        <text class="octo-settings-mono" style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">@runningJob.LastLine</text>
+                                    }
+                                </div>
+                            }
+                            else if (job is { Status: AgentJobStatus.NeedsAdmin } adminJob)
+                            {
+                                <div class="octo-agents-job-banner warn" data-slot="agent-cli-result" data-error="true">
+                                    <div class="octo-row-between">
+                                        <div class="octo-row-inline" style="gap: 8px;">
+                                            <span style="color: var(--arc-warning); display: inline-flex;"><Icon Document="@ArcIcons.Lock" Size="15px" /></span>
+                                            <text style="font-weight: 600;">@AppLangResources.Get(AppLangResourceKind.AgentJobNeedsAdminTitle)</text>
+                                        </div>
+                                        <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => DismissJob(adminJob.Id))">
+                                            <Icon Document="@ArcIcons.X" Size="12px" />
+                                        </AwA.Arc.Button>
+                                    </div>
+                                    <text class="octo-settings-row-desc">@AppLangResources.Get(AppLangResourceKind.AgentJobNeedsAdminDesc)</text>
+                                    <div class="octo-row-inline" style="gap: 8px; flex-wrap: wrap;">
+                                        @if (CanMoveSelectedToUserDir)
+                                        {
+                                            <AwA.Arc.Button Variant="ButtonVariant.Primary" Size="ControlSize.Small"
+                                                            OnClick="@(_ => ResolveNeedsAdmin(selected.Id, moveToUserDir: true))">
+                                                <span data-slot="agent-admin-move">@AppLangResources.Get(AppLangResourceKind.AgentJobMoveToUserDir)</span>
+                                            </AwA.Arc.Button>
+                                        }
+                                        <AwA.Arc.Button Variant="@(CanMoveSelectedToUserDir ? ButtonVariant.Secondary : ButtonVariant.Primary)"
+                                                        Size="ControlSize.Small"
+                                                        OnClick="@(_ => ResolveNeedsAdmin(selected.Id, moveToUserDir: false))">
+                                            <span data-slot="agent-admin-elevate">@AppLangResources.Get(AppLangResourceKind.AgentJobRunAsAdmin)</span>
+                                        </AwA.Arc.Button>
+                                    </div>
+                                </div>
+                            }
+                            else if (job is { Status: AgentJobStatus.Failed } failJob)
+                            {
+                                <div class="octo-agents-job-banner danger" data-slot="agent-cli-result" data-error="true">
+                                    <div class="octo-row-between">
+                                        <div class="octo-row-inline" style="gap: 8px; flex: 1; min-width: 0;">
+                                            <span style="color: var(--arc-danger); display: inline-flex;"><Icon Document="@ArcIcons.TriangleAlert" Size="15px" /></span>
+                                            <div class="octo-col" style="gap: 2px; min-width: 0; flex: 1;">
+                                                <text style="font-weight: 600;">@AppLangResources.Format(AppLangResourceKind.AgentJobDidNotFinish, [AgentCliUpdates.FormatJobKind(failJob.Kind)])</text>
+                                                <text class="octo-settings-row-desc">@(_updates?.FormatJobMessage(failJob) ?? AgentCliUpdates.FormatJobFailure(failJob))</text>
+                                            </div>
+                                        </div>
+                                        <div class="octo-row-inline" style="gap: 4px; flex-shrink: 0;">
+                                            <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(_ => SelectDetailTab("log"))">
+                                                @AppLangResources.Get(AppLangResourceKind.AgentJobViewLog)
+                                            </AwA.Arc.Button>
+                                            <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => DismissJob(failJob.Id))">
+                                                <Icon Document="@ArcIcons.X" Size="12px" />
+                                            </AwA.Arc.Button>
+                                        </div>
+                                    </div>
+                                </div>
+                            }
+                            else if (job is { Status: AgentJobStatus.Succeeded } doneJob)
+                            {
+                                var canRollback = doneJob.Kind == AgentJobKind.Update
+                                    && !string.IsNullOrWhiteSpace(doneJob.FromVersion)
+                                    && source.CanSwitchVersion;
+                                <div class="octo-agents-job-banner success" data-slot="agent-cli-result" data-error="false">
+                                    <div class="octo-row-between">
+                                        <div class="octo-row-inline" style="gap: 8px; flex: 1; min-width: 0;">
+                                            <span style="color: var(--arc-success); display: inline-flex;"><Icon Document="@ArcIcons.Check" Size="15px" /></span>
+                                            <div class="octo-col" style="gap: 2px; min-width: 0; flex: 1;">
+                                                <text>@(_updates?.FormatJobMessage(doneJob) ?? "")</text>
+                                                @if (doneJob.Kind == AgentJobKind.Update && activeSessions > 0 && doneJob.FromVersion is not null && doneJob.ResultVersion is not null)
+                                                {
+                                                    <text class="octo-settings-row-desc">@AppLangResources.Format(AppLangResourceKind.AgentJobSucceededSessionsNote, [activeSessions, doneJob.FromVersion, doneJob.ResultVersion])</text>
+                                                }
+                                            </div>
+                                        </div>
+                                        <div class="octo-row-inline" style="gap: 4px; flex-shrink: 0;">
+                                            @if (canRollback)
+                                            {
+                                                var backVer = doneJob.FromVersion!;
+                                                <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small"
+                                                                OnClick="@(_ => SwitchVersion(selected.Id, backVer))">
+                                                    <Icon Document="@ArcIcons.Undo2" Size="12px" />
+                                                    <span>@AppLangResources.Format(AppLangResourceKind.AgentJobRollbackTo, [backVer])</span>
+                                                </AwA.Arc.Button>
+                                            }
+                                            <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => DismissJob(doneJob.Id))">
+                                                <Icon Document="@ArcIcons.X" Size="12px" />
+                                            </AwA.Arc.Button>
+                                        </div>
+                                    </div>
+                                </div>
+                            }
+                            else if (_updates?.IsWaitingForSessions(selected.Id) == true && targetVersion is not null)
+                            {
+                                <div class="octo-agents-job-banner info">
+                                    <div class="octo-row-inline" style="gap: 8px;">
+                                        <span style="color: var(--arc-accent-strong); display: inline-flex;"><Icon Document="@ArcIcons.Clock" Size="14px" /></span>
+                                        <text>@AppLangResources.Format(AppLangResourceKind.AgentJobDeferredAutoUpdate, [activeSessions, targetVersion])</text>
+                                    </div>
+                                </div>
+                            }
+
+                            <!-- Tab Content -->
+                            @if (effectiveTab == "inst")
+                            {
+                                @if (selected.Installed)
+                                {
+                                    <!-- Installed Copies Block -->
+                                    <div class="octo-agents-block">
+                                        <div class="octo-agents-block-title">
+                                            <text>@AppLangResources.Format(AppLangResourceKind.AgentCopiesSectionTitle, [selected.Name])</text>
+                                            @if (copies.Count > 1)
+                                            {
+                                                <AwA.Arc.Badge Variant="BadgeVariant.Warning">@AppLangResources.Format(AppLangResourceKind.AgentCopiesFoundBadge, copies.Count)</AwA.Arc.Badge>
+                                            }
+                                        </div>
+                                        <div class="octo-agents-list-box" data-slot="agent-copies-list">
+                                            @if (copies.Count == 0)
+                                            {
+                                                <div class="octo-agents-list-entry">
+                                                    <div class="octo-agents-radio-dot on" />
+                                                    <div class="octo-col" style="flex: 1; min-width: 0; gap: 2px;">
+                                                        <text class="octo-settings-mono">@selected.Command</text>
+                                                    </div>
+                                                    <AwA.Arc.Badge Variant="BadgeVariant.Success">@AppLangResources.Get(AppLangResourceKind.AgentCopyInUse)</AwA.Arc.Badge>
+                                                </div>
+                                            }
+                                            else
+                                            {
+                                                @for (var idx = 0; idx < copies.Count; idx++)
+                                                {
+                                                    var copy = copies[idx];
+                                                    var isActiveCopy = idx == 0;
+                                                    var copySource = selDef is not null ? AgentSources.Detect(selDef, copy) : AgentSource.Unknown;
+                                                    <div @key="@copy.Path" class="octo-agents-list-entry" data-slot="agent-copy-row">
+                                                        <div class="@(isActiveCopy ? "octo-agents-radio-dot on" : "octo-agents-radio-dot")" />
+                                                        <div class="octo-col" style="flex: 1; min-width: 0; gap: 2px;">
+                                                            <div class="octo-row-inline" style="gap: 6px;">
+                                                                @if (!string.IsNullOrWhiteSpace(copy.Version))
+                                                                {
+                                                                    <text style="font-weight: 600;">@copy.Version</text>
+                                                                }
+                                                                <text class="octo-settings-row-desc">@AgentCliUpdates.FormatSourceKind(copySource.Kind)</text>
+                                                            </div>
+                                                            <text class="octo-settings-mono" style="word-break: break-all;">@copy.Path</text>
+                                                        </div>
+                                                        @if (isActiveCopy)
+                                                        {
+                                                            <AwA.Arc.Badge Variant="BadgeVariant.Success">@AppLangResources.Get(AppLangResourceKind.AgentCopyInUse)</AwA.Arc.Badge>
+                                                        }
+                                                        else
+                                                        {
+                                                            <div class="octo-row-inline" style="gap: 4px; flex-shrink: 0;">
+                                                                <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small"
+                                                                                OnClick="@(_ => UseCopy(selected.Id, copy.Path))">
+                                                                    <span data-slot="agent-copy-use">@AppLangResources.Get(AppLangResourceKind.AgentCopyUseThis)</span>
+                                                                </AwA.Arc.Button>
+                                                                @if (copySource.CanRemove)
+                                                                {
+                                                                    <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small"
+                                                                                    OnClick="@(_ => RemoveAgent(selected.Id, copy))">
+                                                                        <span data-slot="agent-copy-remove" style="color: var(--arc-danger);">@AppLangResources.Get(AppLangResourceKind.AgentConfirmDeleteCopyAction)</span>
+                                                                    </AwA.Arc.Button>
+                                                                }
+                                                            </div>
+                                                        }
+                                                    </div>
+                                                }
+                                            }
+                                        </div>
+                                        @if (copies.Count > 1)
+                                        {
+                                            <text class="octo-settings-row-desc">@AppLangResources.Get(AppLangResourceKind.AgentCopyDuplicatesHint)</text>
+                                        }
+                                    </div>
+
+                                    <!-- Installed Details Block -->
+                                    <div class="octo-agents-block">
+                                        <div class="octo-agents-block-title">
+                                            <text>@AppLangResources.Get(AppLangResourceKind.AgentDetailSectionTitle)</text>
+                                        </div>
+                                        <div class="octo-agents-kv-list">
+                                            <div class="octo-agents-kv-row">
+                                                <text class="octo-agents-kv-key">@AppLangResources.Get(AppLangResourceKind.AgentDetailUpdateCommand)</text>
+                                                <text class="octo-agents-kv-val octo-settings-mono">@(rowUpdate?.UpdateCommand ?? "—")</text>
+                                            </div>
+                                            <div class="octo-agents-kv-row">
+                                                <text class="octo-agents-kv-key">@AppLangResources.Get(AppLangResourceKind.AgentDetailReleaseFeed)</text>
+                                                <text class="octo-agents-kv-val">@(selDef is not null ? AgentCliUpdates.FormatReleaseFeed(selDef, source) : "—")</text>
+                                            </div>
+                                            <div class="octo-agents-kv-row">
+                                                <text class="octo-agents-kv-key">ACP</text>
+                                                <text class="octo-agents-kv-val">@(selected.AcpSummary is not null ? $"{selected.AcpBadgeText} · {selected.AcpSummary}" : selected.AcpBadgeText)</text>
+                                            </div>
+                                            <div class="octo-agents-kv-row">
+                                                <text class="octo-agents-kv-key">@AppLangResources.Get(AppLangResourceKind.AgentDetailSessions)</text>
+                                                <text class="octo-agents-kv-val">@(activeSessions > 0 ? AppLangResources.Format(AppLangResourceKind.AgentDetailSessionsActive, activeSessions) : AppLangResources.Get(AppLangResourceKind.AgentDetailSessionsNone))</text>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <!-- Installed Actions Row -->
+                                    <div class="octo-row-inline" style="gap: 8px; flex-wrap: wrap;">
+                                        <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small"
+                                                        Disabled="@isDefault"
+                                                        OnClick="@(_ => ToggleDefaultAgent(selected.Id))">
+                                            <Icon Document="@ArcIcons.Star" Size="12px" />
+                                            <span>@AppLangResources.Get(isDefault ? AppLangResourceKind.AgentActionIsDefault : AppLangResourceKind.AgentActionSetDefault)</span>
+                                        </AwA.Arc.Button>
+                                        <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small"
+                                                        OnClick="@(_ => ToggleAgent(selected.Id, !selected.Enabled))">
+                                            <span>@AppLangResources.Get(selected.Enabled ? AppLangResourceKind.AgentActionDisable : AppLangResourceKind.AgentActionEnable)</span>
+                                        </AwA.Arc.Button>
+                                        <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small"
+                                                        OnClick="@(_ => OpenAgentEditor(selected))">
+                                            <Icon Document="@ArcIcons.Pencil" Size="12px" />
+                                            <span>@AppLangResources.Get(AppLangResourceKind.AgentActionEditDefinition)</span>
+                                        </AwA.Arc.Button>
+                                        <div style="flex: 1;" />
+                                        @if (source.CanRemove)
+                                        {
+                                            <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small"
+                                                            OnClick="@(_ => RemoveAgent(selected.Id, specificCopy: null))">
+                                                <span data-slot="agent-cli-remove" style="color: var(--arc-danger);">@AppLangResources.Get(AppLangResourceKind.AgentActionUninstall)</span>
+                                            </AwA.Arc.Button>
+                                        }
+                                    </div>
+                                }
+                                else
+                                {
+                                    <!-- Uninstalled: Install Methods -->
+                                    var options = GetInstallOptions(selected.Id);
+                                    <div class="octo-agents-block">
+                                        <div class="octo-agents-block-title">
+                                            <text>@AppLangResources.Get(options.Count > 0 ? AppLangResourceKind.AgentInstallMethodsTitle : AppLangResourceKind.AgentInstallNoCliTitle)</text>
+                                        </div>
+                                        @if (options.Count == 0)
+                                        {
+                                            <text class="octo-settings-row-desc">@AppLangResources.Get(AppLangResourceKind.AgentInstallNoCliDesc)</text>
+                                        }
+                                        else
+                                        {
+                                            <div class="octo-agents-list-box" data-slot="agent-install-options">
+                                                @for (var i = 0; i < options.Count; i++)
+                                                {
+                                                    var opt = options[i];
+                                                    var optIndex = i;
+                                                    var canRun = opt.Plan is not null;
+                                                    var isPicked = selectedOption is not null && ReferenceEquals(selectedOption, opt);
+                                                    <div @key="@($"{selected.Id}-opt-{optIndex}")"
+                                                         class="@(canRun ? "octo-agents-list-entry interactive" : "octo-agents-list-entry disabled")"
+                                                         @onclick="@(() => { if (canRun) SelectInstallOption(selected.Id, optIndex); })">
+                                                        <div class="@(isPicked ? "octo-agents-radio-dot on" : "octo-agents-radio-dot")" />
+                                                        <div class="octo-col" style="flex: 1; min-width: 0; gap: 2px;">
+                                                            <div class="octo-row-inline" style="gap: 6px; flex-wrap: wrap;">
+                                                                <text style="font-weight: 600;">@(opt.Page is not null ? AppLangResources.Get(AppLangResourceKind.AgentJobDownloadPage) : AgentCliUpdates.FormatSourceKind(opt.Source))</text>
+                                                                <text class="octo-settings-row-desc">@FormatInstallOptionCapability(opt)</text>
+                                                            </div>
+                                                            <text class="octo-settings-mono" style="word-break: break-all;">@opt.Hint.Command</text>
+                                                        </div>
+                                                        @if (opt.Page is { } pageUri)
+                                                        {
+                                                            <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => OpenUrl(pageUri.AbsoluteUri))">
+                                                                <Icon Document="@ArcIcons.ExternalLink" Size="12px" />
+                                                            </AwA.Arc.Button>
+                                                        }
+                                                        else
+                                                        {
+                                                            <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => CopyText(opt.Hint.Command))">
+                                                                <Icon Document="@ArcIcons.Copy" Size="12px" />
+                                                            </AwA.Arc.Button>
+                                                        }
+                                                    </div>
+                                                }
+                                            </div>
+                                        }
+                                    </div>
+
+                                    <!-- Uninstalled Details Block -->
+                                    <div class="octo-agents-block">
+                                        <div class="octo-agents-block-title">
+                                            <text>@AppLangResources.Get(AppLangResourceKind.AgentDetailSectionTitle)</text>
+                                        </div>
+                                        <div class="octo-agents-kv-list">
+                                            <div class="octo-agents-kv-row">
+                                                <text class="octo-agents-kv-key">ACP</text>
+                                                <text class="octo-agents-kv-val">@selected.AcpBadgeText</text>
+                                            </div>
+                                            <div class="octo-agents-kv-row">
+                                                <text class="octo-agents-kv-key">@AppLangResources.Get(AppLangResourceKind.AgentDetailExecutable)</text>
+                                                <text class="octo-agents-kv-val octo-settings-mono">@selected.DefaultCommand</text>
+                                            </div>
+                                            @if (!string.IsNullOrWhiteSpace(selected.Homepage))
+                                            {
+                                                <div class="octo-agents-kv-row">
+                                                    <text class="octo-agents-kv-key">@AppLangResources.Get(AppLangResourceKind.AgentDetailHomepage)</text>
+                                                    <div class="octo-agents-kv-val">
+                                                        <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => OpenUrl(selected.Homepage!))">
+                                                            <Icon Document="@ArcIcons.ExternalLink" Size="12px" />
+                                                            <span>@selected.Homepage</span>
+                                                        </AwA.Arc.Button>
+                                                    </div>
+                                                </div>
+                                            }
+                                        </div>
+                                    </div>
+
+                                    <div class="octo-row-inline">
+                                        <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="@(_ => OpenAgentEditor(selected))">
+                                            <Icon Document="@ArcIcons.Pencil" Size="12px" />
+                                            <span>@AppLangResources.Get(AppLangResourceKind.AgentActionEditDefinition)</span>
+                                        </AwA.Arc.Button>
+                                    </div>
+                                }
+                            }
+                            else if (effectiveTab == "ver" && selected.Installed)
+                            {
+                                var releases = GetReleases(selected.Id, activeCopy);
+                                var isLoadingRel = IsLoadingReleases && string.Equals(_loadingReleasesFor, selected.Id, StringComparison.OrdinalIgnoreCase);
+                                var policyKey = GetAgentUpdatePolicyKey(selected.Id);
+                                var effectivePolicy = EffectiveSettings?.Current.Agents.UpdatePolicyOf(selected.Id) ?? AgentUpdatePolicy.Notify;
+
+                                <div class="octo-agents-block">
+                                    <div class="octo-agents-block-title">
+                                        <text>@AppLangResources.Get(AppLangResourceKind.AgentVersionsAvailableTitle)</text>
+                                    </div>
+                                    @if (isLoadingRel)
+                                    {
+                                        <text class="octo-settings-row-desc">@AppLangResources.Get(AppLangResourceKind.AgentVersionsLoading)</text>
+                                    }
+                                    else if (releases.Count == 0)
+                                    {
+                                        <text class="octo-settings-row-desc">@AppLangResources.Get(AppLangResourceKind.AgentVersionsEmpty)</text>
+                                    }
+                                    else
+                                    {
+                                        <div class="octo-agents-list-box" data-slot="agent-versions-list">
+                                            @for (var rIdx = 0; rIdx < releases.Count; rIdx++)
+                                            {
+                                                var rel = releases[rIdx];
+                                                var isCurrent = SameSemver(selected.Version, rel.Version);
+                                                var isLatestTarget = targetVersion is not null && SameSemver(targetVersion, rel.Version);
+                                                <div @key="@rel.Version" class="octo-agents-list-entry" data-slot="agent-version-row">
+                                                    <text class="octo-settings-mono" style="@(isCurrent ? "width: 112px; font-weight: 600; color: var(--arc-foreground);" : "width: 112px;")">@rel.Version</text>
+                                                    <text class="octo-settings-row-desc" style="flex: 1; min-width: 0;">
+                                                        @(rIdx == 0 && !isCurrent && isLatestTarget
+                                                            ? AppLangResources.Get(AppLangResourceKind.AgentVersionLatest)
+                                                            : rel.PublishedAt is { } dt
+                                                                ? dt.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+                                                                : "")
+                                                    </text>
+                                                    @if (isCurrent)
+                                                    {
+                                                        <AwA.Arc.Badge Variant="BadgeVariant.Success">@AppLangResources.Get(AppLangResourceKind.AgentVersionCurrent)</AwA.Arc.Badge>
+                                                    }
+                                                    else if (isLatestTarget && rowUpdate?.HasPlan == true)
+                                                    {
+                                                        <AwA.Arc.Button Variant="ButtonVariant.Primary" Size="ControlSize.Small"
+                                                                        Disabled="@(job?.IsActive == true)"
+                                                                        OnClick="@(_ => UpdateCli(selected.Id))">
+                                                            @AppLangResources.Get(AppLangResourceKind.SettingsUpdateAgent)
+                                                        </AwA.Arc.Button>
+                                                    }
+                                                    else if (source.CanSwitchVersion)
+                                                    {
+                                                        var targetVer = rel.Version;
+                                                        <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small"
+                                                                        Disabled="@(job?.IsActive == true)"
+                                                                        OnClick="@(_ => SwitchVersion(selected.Id, targetVer))">
+                                                            <span data-slot="agent-version-switch">@AppLangResources.Get(AppLangResourceKind.AgentVersionSwitchAction)</span>
+                                                        </AwA.Arc.Button>
+                                                    }
+                                                    else
+                                                    {
+                                                        <text class="octo-settings-row-desc">@AppLangResources.Format(AppLangResourceKind.AgentVersionCannotDowngrade, [AgentCliUpdates.FormatSourceKind(source.Kind)])</text>
+                                                    }
+                                                </div>
+                                            }
+                                        </div>
+                                    }
+                                </div>
+
+                                <div class="octo-agents-block">
+                                    <div class="octo-agents-block-title">
+                                        <text>@AppLangResources.Get(AppLangResourceKind.AgentUpdatePolicyTitle)</text>
+                                    </div>
+                                    <div style="align-self: flex-start;">
+                                        <AwA.Arc.SegmentedControl Value="@policyKey"
+                                                                  ValueChanged="@(v => OnAgentUpdatePolicyChanged(selected.Id, v))"
+                                                                  Options="@AgentUpdatePolicyOptions"
+                                                                  Size="ControlSize.Small" />
+                                    </div>
+                                    <text class="octo-settings-row-desc">@FormatUpdatePolicyDescription(effectivePolicy, selected.Version)</text>
+                                </div>
+                            }
+                            else if (effectiveTab == "cfg" && selected.Installed)
+                            {
+                                <AwAgentConfigPanel @key="@selected.Id"
+                                                    AgentId="@selected.Id"
+                                                    DefaultCommand="@selected.DefaultCommand"
+                                                    SupportsAcp="@selected.SupportsAcp"
+                                                    AcpSummary="@selected.AcpSummary"
+                                                    Settings="@EffectiveSettings"
+                                                    ProviderStore="@EffectiveProviderStore"
+                                                    Catalog="@EffectiveCatalog"
+                                                    AccountService="@EffectiveAccountService"
+                                                    OnEditDefinition="@(() => OpenAgentEditor(selected))"
+                                                    OnOpenProviders="@(() => OnNavigateSection?.Invoke("providers"))"
+                                                    OnProfileChanged="LoadAgents" />
+                            }
+                            else if (effectiveTab == "log")
+                            {
+                                var logLines = job is not null && _updates is not null ? _updates.Log(job.Id) : [];
+                                var history = _updates?.History(selected.Id) ?? [];
+
+                                <div class="octo-agents-block">
+                                    <div class="octo-row-between">
+                                        <div class="octo-agents-block-title">
+                                            <text>@(job is not null ? $"{AgentCliUpdates.FormatJobKind(job.Kind)} {selected.Name}" : AppLangResources.Get(AppLangResourceKind.AgentLogLatestTitle))</text>
+                                        </div>
+                                        @if (logLines.Count > 0)
+                                        {
+                                            <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => CopyText(string.Join('\n', logLines)))">
+                                                <Icon Document="@ArcIcons.Copy" Size="12px" />
+                                                <span>@AppLangResources.Get(AppLangResourceKind.AgentLogCopy)</span>
+                                            </AwA.Arc.Button>
+                                        }
+                                    </div>
+                                    @if (logLines.Count == 0)
+                                    {
+                                        <text class="octo-settings-row-desc">@AppLangResources.Get(AppLangResourceKind.AgentLogEmpty)</text>
+                                    }
+                                    else
+                                    {
+                                        <div class="octo-agents-console" data-slot="agent-job-log">
+                                            <text>@string.Join('\n', logLines)</text>
+                                        </div>
+                                    }
+                                </div>
+
+                                <div class="octo-agents-block">
+                                    <div class="octo-agents-block-title">
+                                        <text>@AppLangResources.Get(AppLangResourceKind.AgentHistoryTitle)</text>
+                                    </div>
+                                    @if (history.Count == 0)
+                                    {
+                                        <text class="octo-settings-row-desc">@AppLangResources.Get(AppLangResourceKind.AgentHistoryEmpty)</text>
+                                    }
+                                    else
+                                    {
+                                        <div class="octo-agents-list-box" data-slot="agent-history-list">
+                                            @foreach (var rec in history)
+                                            {
+                                                <div @key="@($"{rec.FinishedAt.UtcTicks}-{rec.Kind}-{rec.ToVersion}")" class="octo-agents-list-entry">
+                                                    <text style="width: 72px; font-weight: 500;">@AgentCliUpdates.FormatJobKind(rec.Kind)</text>
+                                                    <text class="octo-settings-mono" style="flex: 1; min-width: 0;">@FormatHistoryVersion(rec)</text>
+                                                    <AwA.Arc.Badge Variant="@(rec.Succeeded ? BadgeVariant.Success : BadgeVariant.Danger)">
+                                                        @AppLangResources.Get(rec.Succeeded ? AppLangResourceKind.AgentHistorySucceeded : AppLangResourceKind.AgentHistoryFailed)
+                                                    </AwA.Arc.Badge>
+                                                    <text class="octo-settings-row-desc">@rec.FinishedAt.ToLocalTime().ToString("MM-dd HH:mm", CultureInfo.InvariantCulture)</text>
+                                                </div>
+                                            }
+                                        </div>
+                                    }
+                                </div>
+                            }
+                        </div>
+                    </div>
+                }
+            </div>
+        </div>
+    }
+</div>
+
+@code {
+    private sealed record AgentCatalogRow(
+        string Id,
+        string Name,
+        string Command,
+        string DefaultCommand,
+        string? Version,
+        AgentInstallation? Installation,
+        bool Installed,
+        bool SupportsAcp,
+        string AcpBadgeText,
+        string? AcpSummary,
+        string? InstallCommand,
+        string? Homepage,
+        bool IsCustom,
+        bool Enabled);
+
+    private sealed record RegistryEntryRow(
+        AcpRegistryAgent Raw,
+        string Id,
+        string Name,
+        string Version,
+        string Description,
+        string? ProjectUrl,
+        bool IsCompatible,
+        string DistLabel,
+        bool IsAdded);
+
+    public ISettingsStore? Settings { get; set; }
+    public IAgentCatalog? Catalog { get; set; }
+    public IAccountStore? AccountStore { get; set; }
+    public IAgentAccountService? AccountService { get; set; }
+    public IProviderStore? ProviderStore { get; set; }
+    public AgentCliUpdates? Updates { get; set; }
+    public IAgentScanner? Scanner { get; set; }
+    public IAgentDefinitionStore? DefinitionStore { get; set; }
+    public IAgentInstaller? Installer { get; set; }
+    public AcpRegistryClient? RegistryClient { get; set; }
+    public AcpAdapterInstaller? AdapterInstaller { get; set; }
+    public Action<string>? OnNavigateSection { get; set; }
+
+    private AgentCliUpdates? _updates;
+    private readonly List<AgentCatalogRow> _agents = [];
+    private readonly List<RegistryEntryRow> _registryEntries = [];
+    private readonly Dictionary<string, IReadOnlyList<AgentInstallOption>> _installOptionsCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _selectedOptionIndex = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, IReadOnlyList<AgentRelease>> _releasesCache = new(StringComparer.OrdinalIgnoreCase);
+    private string? _loadingReleasesFor;
+    private Timer? _elapsedTimer;
+    private bool _mounted;
+
+    [State]
+    private int _langVersion;
+
+    [State]
+    private string _pageMode = "agents";
+
+    [State]
+    private string _detailTab = "inst";
+
+    [State]
+    private string _selectedAgentId = "";
+
+    [State]
+    private string _searchQuery = "";
+
+    [State]
+    private bool _isNotInstalledExpanded;
+
+    [State]
+    private bool _isLoadingReleases;
+
+    [State]
+    private bool _canMoveSelectedToUserDir;
+
+    [State]
+    private string _editingAgentId = "";
+
+    [State]
+    private string _editingAgentName = "";
+
+    [State]
+    private string _editingAgentCommand = "";
+
+    [State]
+    private bool _editingIsNewCustom;
+
+    [State]
+    private string _registrySearchQuery = "";
+
+    [State]
+    private bool _registryCompatibleOnly = true;
+
+    [State]
+    private bool _isRegistryLoading;
+
+    [State]
+    private string _installingRegistryId = "";
+
+    [State]
+    private string _registryWarning = "";
+
+    [State]
+    private string _statusBanner = "";
+
+    [State]
+    private string _errorBanner = "";
+
+    [State]
+    private AgentSurface _defaultSurface = AgentSurface.Terminal;
+
+    [State]
+    private string _defaultAgentId = "";
+
+    [State]
+    private string _globalPermission = PermissionModes.Default;
+
+    [State]
+    private string _globalModel = "";
+
+    [State]
+    private string _updateCheckHoursKey = "1";
+
+    [State]
+    private string _defaultUpdatePolicyKey = nameof(AgentUpdatePolicy.Notify);
+
+    [State]
+    private string _npmRegistryKey = "";
+
+    [State]
+    private bool _deferUpdatesWhileRunning = true;
+
+    [State]
+    private string _acpAdapterPolicyKey = nameof(AcpAdapterPolicy.UseLocalRunners);
+
+    [State]
+    private bool _acpFormElicitation = true;
+
+    [State]
+    private bool _acpUrlElicitation = true;
+
+    [State]
+    private bool _acpClientFileSystem;
+
+    [State]
+    private bool _acpClientTerminal;
+
+    [State]
+    private bool _acpPromptSuggestions = true;
+
+    [State]
+    private bool _collabEnabled = true;
+
+    [State]
+    private string _collabIsolationKey = nameof(CollabIsolationMode.Shared);
+
+    [State]
+    private bool _collabTerminalBridge = true;
+
+    [State]
+    private bool _collabAllowRemoteHosts = true;
+
+    [State]
+    private string _collabMaxHopsKey = "6";
+
+    [State]
+    private bool _useSystemProxy = true;
+
+    [State]
+    private bool _isScanning;
+
+    [State]
+    private string _lastScanText = "";
+
+    [State]
+    private int _revision;
+
+    [State]
+    private int _tickRevision;
+
+    private ISettingsStore? EffectiveSettings => AwSettingsServices.Resolve(Settings);
+    private IAgentCatalog? EffectiveCatalog => AwSettingsServices.Resolve(Catalog);
+    private IAccountStore? EffectiveAccountStore => AwSettingsServices.Resolve(AccountStore);
+    private IAgentAccountService? EffectiveAccountService => AwSettingsServices.Resolve(AccountService);
+    private IProviderStore? EffectiveProviderStore => AwSettingsServices.Resolve(ProviderStore);
+    private IAgentScanner? EffectiveScanner => AwSettingsServices.Resolve(Scanner);
+    private IAgentDefinitionStore? EffectiveDefinitionStore => AwSettingsServices.Resolve(DefinitionStore);
+    private IAgentInstaller? EffectiveInstaller => AwSettingsServices.Resolve(Installer);
+    private AcpRegistryClient? EffectiveRegistryClient => AwSettingsServices.Resolve(RegistryClient);
+    private AcpAdapterInstaller? EffectiveAdapterInstaller => AwSettingsServices.Resolve(AdapterInstaller);
+
+    private static string CurrentPlatformTarget =>
+        AcpRegistryClient.CurrentTargetKey()
+        ?? $"{(OperatingSystem.IsMacOS() ? "darwin" : OperatingSystem.IsWindows() ? "windows" : "linux")}-{RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant()}";
+
+    private IReadOnlyList<SegmentedOption> PageModeOptions =>
+    [
+        new("agents", AppLangResources.Get(AppLangResourceKind.AgentManageTabAgents)),
+        new("defaults", AppLangResources.Get(AppLangResourceKind.AgentManageTabDefaults)),
+    ];
+
+    private IReadOnlyList<SegmentedOption> AgentUpdatePolicyOptions =>
+    [
+        new("follow", AppLangResources.Get(AppLangResourceKind.AgentUpdatePolicyFollow)),
+        new("auto", AppLangResources.Get(AppLangResourceKind.AgentUpdatePolicyAuto)),
+        new("notify", AppLangResources.Get(AppLangResourceKind.AgentUpdatePolicyNotify)),
+        new("pin", AppLangResources.Get(AppLangResourceKind.AgentUpdatePolicyPin)),
+    ];
+
+    private IReadOnlyList<SelectOption> GlobalPermissionOptions =>
+    [
+        new(PermissionModes.Default, AppLangResources.Get(AppLangResourceKind.SettingsPermDefault)),
+        new(PermissionModes.AcceptEdits, AppLangResources.Get(AppLangResourceKind.SettingsPermAcceptEdits)),
+        new(PermissionModes.Plan, AppLangResources.Get(AppLangResourceKind.SettingsPermPlan)),
+        new(PermissionModes.Auto, AppLangResources.Get(AppLangResourceKind.SettingsPermAuto)),
+        new(PermissionModes.DontAsk, AppLangResources.Get(AppLangResourceKind.SettingsPermDontAsk)),
+        new(PermissionModes.Full, AppLangResources.Get(AppLangResourceKind.SettingsPermFull)),
+    ];
+
+    private IReadOnlyList<SelectOption> UpdateCheckIntervalOptions =>
+    [
+        new("1", AppLangResources.Get(AppLangResourceKind.AgentDefaultsCheckInterval1h)),
+        new("6", AppLangResources.Get(AppLangResourceKind.AgentDefaultsCheckInterval6h)),
+        new("24", AppLangResources.Get(AppLangResourceKind.AgentDefaultsCheckInterval24h)),
+        new("0", AppLangResources.Get(AppLangResourceKind.AgentDefaultsCheckIntervalOff)),
+    ];
+
+    private IReadOnlyList<SelectOption> DefaultUpdatePolicyOptions =>
+    [
+        new(nameof(AgentUpdatePolicy.Notify), AppLangResources.Get(AppLangResourceKind.AgentUpdatePolicyNotify)),
+        new(nameof(AgentUpdatePolicy.Auto), AppLangResources.Get(AppLangResourceKind.AgentUpdatePolicyAuto)),
+        new(nameof(AgentUpdatePolicy.Pin), AppLangResources.Get(AppLangResourceKind.AgentUpdatePolicyPin)),
+    ];
+
+    private IReadOnlyList<SelectOption> NpmRegistryOptions =>
+    [
+        new("", AppLangResources.Get(AppLangResourceKind.AgentDefaultsNpmRegistryDefault)),
+        new("https://registry.npmjs.org", "registry.npmjs.org"),
+        new("https://registry.npmmirror.com", "registry.npmmirror.com"),
+    ];
+
+    private IReadOnlyList<SelectOption> AcpPolicyOptions =>
+    [
+        new(nameof(AcpAdapterPolicy.NativeOnly), AppLangResources.Get(AppLangResourceKind.SettingsAcpPolicyNativeOnly)),
+        new(nameof(AcpAdapterPolicy.UseLocalRunners), AppLangResources.Get(AppLangResourceKind.SettingsAcpPolicyLocalRunners)),
+        new(nameof(AcpAdapterPolicy.ManagedRegistry), AppLangResources.Get(AppLangResourceKind.SettingsAcpPolicyManagedRegistry)),
+    ];
+
+    private IReadOnlyList<SelectOption> CollabIsolationOptions =>
+    [
+        new(nameof(CollabIsolationMode.Shared), AppLangResources.Get(AppLangResourceKind.SettingsCollabIsolationShared)),
+        new(nameof(CollabIsolationMode.Worktree), AppLangResources.Get(AppLangResourceKind.SettingsCollabIsolationWorktree)),
+        new(nameof(CollabIsolationMode.ReadOnly), AppLangResources.Get(AppLangResourceKind.SettingsCollabIsolationReadOnly)),
+    ];
+
+    private static readonly IReadOnlyList<SelectOption> CollabMaxHopsOptions =
+    [
+        new("2", "2"),
+        new("4", "4"),
+        new("6", "6"),
+        new("8", "8"),
+        new("12", "12"),
+        new("16", "16"),
+        new("24", "24"),
+    ];
+
+    private string FooterStatusText =>
+        _updates is { StatusText.Length: > 0 } u ? u.StatusText : LastScanText;
+
+    private bool MatchesSearch(AgentCatalogRow a) =>
+        string.IsNullOrWhiteSpace(SearchQuery)
+        || a.Name.Contains(SearchQuery, StringComparison.OrdinalIgnoreCase)
+        || a.Id.Contains(SearchQuery, StringComparison.OrdinalIgnoreCase)
+        || a.Command.Contains(SearchQuery, StringComparison.OrdinalIgnoreCase);
+
+    private bool NeedsAttention(AgentCatalogRow a) => _updates?.Job(a.Id)?.NeedsAttention == true;
+
+    private bool IsUpdatable(AgentCatalogRow a) => a.Installed && !NeedsAttention(a) && _updates?.HasDueUpdate(a.Id) == true;
+
+    private IReadOnlyList<AgentCatalogRow> AttentionAgents =>
+        [.. _agents.Where(a => MatchesSearch(a) && NeedsAttention(a))];
+
+    private IReadOnlyList<AgentCatalogRow> UpdatableAgents =>
+        [.. _agents.Where(a => MatchesSearch(a) && IsUpdatable(a))];
+
+    private IReadOnlyList<AgentCatalogRow> InstalledAgents =>
+        [.. _agents.Where(a => MatchesSearch(a) && a.Installed && !NeedsAttention(a) && !IsUpdatable(a))];
+
+    private IReadOnlyList<AgentCatalogRow> NotInstalledAgents =>
+        [.. _agents.Where(a => MatchesSearch(a) && !a.Installed && !NeedsAttention(a))];
+
+    private AgentCatalogRow? SelectedAgent
+    {
+        get
+        {
+            if (!string.IsNullOrEmpty(SelectedAgentId)
+                && _agents.Find(a => string.Equals(a.Id, SelectedAgentId, StringComparison.OrdinalIgnoreCase)) is { } found)
+            {
+                return found;
+            }
+            return AttentionAgents.FirstOrDefault()
+                ?? UpdatableAgents.FirstOrDefault()
+                ?? InstalledAgents.FirstOrDefault()
+                ?? NotInstalledAgents.FirstOrDefault()
+                ?? _agents.FirstOrDefault();
+        }
+    }
+
+    private IReadOnlyList<RegistryEntryRow> FilteredRegistryEntries =>
+    [
+        .. _registryEntries.Where(e =>
+            (!RegistryCompatibleOnly || e.IsCompatible)
+            && (string.IsNullOrWhiteSpace(RegistrySearchQuery)
+                || e.Name.Contains(RegistrySearchQuery, StringComparison.OrdinalIgnoreCase)
+                || e.Id.Contains(RegistrySearchQuery, StringComparison.OrdinalIgnoreCase)
+                || e.Description.Contains(RegistrySearchQuery, StringComparison.OrdinalIgnoreCase))),
+    ];
+
+    protected override void OnMount()
+    {
+        _mounted = true;
+        _updates = AwSettingsServices.Resolve(Updates);
+        if (_updates is not null)
+        {
+            _updates.Changed += OnUpdatesChanged;
+            _updates.MarkJobsSeen();
+        }
+        AwSettingsStyles.EnsureRegistered();
+        SyncGlobalsFromSettings();
+        LoadAgents();
+        EnsureSelectedAgentDataLoaded();
+        SyncElapsedTimer();
+        AppLangResources.LanguageChanged += OnLanguageChanged;
+    }
+
+    protected override void OnUnmount()
+    {
+        _mounted = false;
+        _elapsedTimer?.Dispose();
+        _elapsedTimer = null;
+        if (_updates is not null) _updates.Changed -= OnUpdatesChanged;
+        AppLangResources.LanguageChanged -= OnLanguageChanged;
+    }
+
+    private void OnUpdatesChanged(object? sender, EventArgs e)
+    {
+        if (!_mounted) return;
+        UpdateLastScanText();
+        LoadAgents();
+        EnsureSelectedAgentDataLoaded();
+        SyncElapsedTimer();
+    }
+
+    private void SyncElapsedTimer()
+    {
+        var hasActive = _updates?.ActiveJobCount > 0;
+        if (hasActive && _elapsedTimer is null)
+        {
+            _elapsedTimer = new Timer(_ => AwSettingsUiThread.Post(() =>
+            {
+                if (_mounted) TickRevision++;
+            }), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+        }
+        else if (!hasActive && _elapsedTimer is not null)
+        {
+            _elapsedTimer.Dispose();
+            _elapsedTimer = null;
+        }
+    }
+
+    private void OnPageModeChanged(string value)
+    {
+        PageMode = value;
+        if (value == "agents") _updates?.MarkJobsSeen();
+    }
+
+    private void SelectAgent(string agentId)
+    {
+        SelectedAgentId = agentId;
+        DetailTab = "inst";
+        StatusBanner = "";
+        ErrorBanner = "";
+        EnsureSelectedAgentDataLoaded();
+    }
+
+    private void SelectDetailTab(string tab)
+    {
+        DetailTab = tab;
+        EnsureSelectedAgentDataLoaded();
+    }
+
+    private void EnsureSelectedAgentDataLoaded()
+    {
+        var selected = SelectedAgent;
+        if (selected is null) return;
+        if (!selected.Installed && !_installOptionsCache.ContainsKey(selected.Id))
+        {
+            _ = LoadInstallOptionsAsync(selected.Id);
+        }
+        if (selected.Installed && DetailTab == "ver")
+        {
+            var key = ReleaseCacheKey(selected.Id, selected.Installation);
+            if (!_releasesCache.ContainsKey(key)) _ = LoadReleasesAsync(selected.Id, selected.Installation);
+        }
+        if (_updates?.Job(selected.Id)?.Status == AgentJobStatus.NeedsAdmin)
+        {
+            _ = RefreshCanMoveToUserDirAsync(selected.Id);
+        }
+        else
+        {
+            CanMoveSelectedToUserDir = false;
+        }
+    }
+
+    private async Task LoadInstallOptionsAsync(string agentId)
+    {
+        if (EffectiveInstaller is not { } installer || EffectiveCatalog?.Find(agentId) is not { } def) return;
+        try
+        {
+            var options = await installer.ListOptionsAsync(def).ConfigureAwait(false);
+            AwSettingsUiThread.Post(() =>
+            {
+                if (!_mounted) return;
+                _installOptionsCache[agentId] = options;
+                if (!_selectedOptionIndex.ContainsKey(agentId))
+                {
+                    var firstRunnable = -1;
+                    for (var i = 0; i < options.Count; i++)
+                    {
+                        if (options[i].Plan is not null)
+                        {
+                            firstRunnable = i;
+                            break;
+                        }
+                    }
+                    if (firstRunnable >= 0) _selectedOptionIndex[agentId] = firstRunnable;
+                }
+                Revision++;
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
+        {
+        }
+    }
+
+    private async Task LoadReleasesAsync(string agentId, AgentInstallation? installation)
+    {
+        if (_updates is null) return;
+        var key = ReleaseCacheKey(agentId, installation);
+        _loadingReleasesFor = agentId;
+        IsLoadingReleases = true;
+        try
+        {
+            var releases = await _updates.ListReleasesAsync(agentId).ConfigureAwait(false);
+            AwSettingsUiThread.Post(() =>
+            {
+                if (!_mounted) return;
+                _releasesCache[key] = releases ?? [];
+                IsLoadingReleases = false;
+                Revision++;
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
+        {
+            AwSettingsUiThread.Post(() =>
+            {
+                if (_mounted) IsLoadingReleases = false;
+            });
+        }
+    }
+
+    private async Task RefreshCanMoveToUserDirAsync(string agentId)
+    {
+        if (_updates is null) return;
+        var canMove = await _updates.CanMoveToUserDirectoryAsync(agentId).ConfigureAwait(false);
+        AwSettingsUiThread.Post(() =>
+        {
+            if (_mounted && string.Equals(SelectedAgent?.Id, agentId, StringComparison.OrdinalIgnoreCase))
+            {
+                CanMoveSelectedToUserDir = canMove;
+            }
+        });
+    }
+
+    private IReadOnlyList<AgentInstallOption> GetInstallOptions(string agentId) =>
+        _installOptionsCache.TryGetValue(agentId, out var list) ? list : [];
+
+    private AgentInstallOption? GetSelectedInstallOption(string agentId)
+    {
+        var list = GetInstallOptions(agentId);
+        if (list.Count == 0) return null;
+        if (_selectedOptionIndex.TryGetValue(agentId, out var idx) && idx >= 0 && idx < list.Count && list[idx].Plan is not null)
+        {
+            return list[idx];
+        }
+        return list.FirstOrDefault(static o => o.Plan is not null);
+    }
+
+    private void SelectInstallOption(string agentId, int index)
+    {
+        _selectedOptionIndex[agentId] = index;
+        Revision++;
+    }
+
+    private IReadOnlyList<AgentRelease> GetReleases(string agentId, AgentInstallation? installation)
+    {
+        var key = ReleaseCacheKey(agentId, installation);
+        var list = new List<AgentRelease>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void Add(string? version, DateTimeOffset? publishedAt)
+        {
+            if (string.IsNullOrWhiteSpace(version) || !seen.Add(version)) return;
+            list.Add(new AgentRelease(version, publishedAt));
+        }
+
+        if (_updates?.AvailableVersion(agentId) is { } target) Add(target, null);
+        if (_releasesCache.TryGetValue(key, out var cached))
+        {
+            foreach (var r in cached) Add(r.Version, r.PublishedAt);
+        }
+        if (installation?.Version is { } current) Add(current, null);
+        if (_updates is not null)
+        {
+            foreach (var h in _updates.History(agentId))
+            {
+                Add(h.ToVersion, h.FinishedAt);
+                Add(h.FromVersion, null);
+            }
+        }
+        return list;
+    }
+
+    private static string ReleaseCacheKey(string agentId, AgentInstallation? installation) =>
+        $"{agentId}|{installation?.Path ?? ""}|{installation?.Version ?? ""}";
+
+    private void CheckUpdates()
+    {
+        if (_updates is not null) _ = _updates.CheckAsync();
+    }
+
+    private void UpdateAll()
+    {
+        if (_updates is not null) _ = _updates.UpdateAllAsync();
+    }
+
+    private void UpdateCli(string id)
+    {
+        if (_updates is not null && !IsScanning) _ = _updates.UpdateOneAsync(id);
+    }
+
+    private void InstallSelected(string id, AgentInstallPlan plan)
+    {
+        if (_updates is not null) _ = _updates.InstallAsync(id, plan);
+    }
+
+    private void SwitchVersion(string id, string version)
+    {
+        if (_updates is not null) _ = _updates.SwitchVersionAsync(id, version);
+    }
+
+    private void RemoveAgent(string id, AgentInstallation? specificCopy)
+    {
+        if (_updates is not null) _ = _updates.RemoveAsync(id, specificCopy);
+    }
+
+    private void UseCopy(string id, string path)
+    {
+        if (_updates is not null) _ = _updates.UseCopyAsync(id, path);
+    }
+
+    private void ResolveNeedsAdmin(string id, bool moveToUserDir)
+    {
+        if (_updates is not null) _ = _updates.ResolveNeedsAdminAsync(id, moveToUserDir);
+    }
+
+    private void CancelJob(int jobId) => _updates?.CancelJob(jobId);
+
+    private void DismissJob(int jobId) => _updates?.DismissJob(jobId);
+
+    private void RetryJob(int jobId)
+    {
+        if (_updates is not null) _ = _updates.RetryJobAsync(jobId);
+    }
+
+    private void OnLanguageChanged(object? sender, string _)
+    {
+        LangVersion++;
+        UpdateLastScanText();
+    }
+
+    private void SyncGlobalsFromSettings()
+    {
+        if (EffectiveSettings is { Current.Agents: { } ag })
+        {
+            DefaultSurface = ag.DefaultSurface;
+            DefaultAgentId = ag.DefaultAgentId ?? "";
+            GlobalPermission = string.IsNullOrWhiteSpace(ag.DefaultPermission) ? PermissionModes.Default : ag.DefaultPermission;
+            GlobalModel = ag.DefaultModel ?? "";
+            UpdateCheckHoursKey = ag.UpdateCheckHours switch
+            {
+                <= 0 => "0",
+                <= 1 => "1",
+                <= 6 => "6",
+                _ => "24",
+            };
+            DefaultUpdatePolicyKey = ag.DefaultUpdatePolicy.ToString();
+            NpmRegistryKey = ag.NpmRegistry ?? "";
+            DeferUpdatesWhileRunning = ag.DeferUpdatesWhileRunning;
+            AcpAdapterPolicyKey = ag.AcpAdapterPolicy.ToString();
+            AcpFormElicitation = ag.AcpEnableFormElicitation;
+            AcpUrlElicitation = ag.AcpEnableUrlElicitation;
+            AcpClientFileSystem = ag.AcpEnableClientFileSystem;
+            AcpClientTerminal = ag.AcpEnableClientTerminal;
+            AcpPromptSuggestions = ag.AcpEnablePromptSuggestions;
+            CollabEnabled = ag.Collab.Enabled;
+            CollabIsolationKey = ag.Collab.DefaultIsolation.ToString();
+            CollabTerminalBridge = ag.Collab.EnableTerminalBridge;
+            CollabAllowRemoteHosts = ag.Collab.AllowRemoteHosts;
+            CollabMaxHopsKey = ag.Collab.MaxNegotiationHops.ToString(CultureInfo.InvariantCulture);
+            UseSystemProxy = ag.UseSystemProxy;
+        }
+        UpdateLastScanText();
+    }
+
+    private void UpdateLastScanText()
+    {
+        var scannedAt = EffectiveScanner?.Current.ScannedAt ?? default;
+        LastScanText = scannedAt == default
+            ? AppLangResources.Get(AppLangResourceKind.SettingsNeverScanned)
+            : scannedAt.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+    }
+
+    private void LoadAgents()
+    {
+        _agents.Clear();
+        var profiles = EffectiveSettings?.Current.Agents.Profiles;
+        var scanner = EffectiveScanner;
+        var hasScan = scanner is { Current.Installations.Count: > 0 } or { Current.ScannedAt.Ticks: > 0 };
+
+        if (EffectiveCatalog is { } catalog)
+        {
+            foreach (var def in catalog.Definitions)
+            {
+                AgentProfile? profile = null;
+                profiles?.TryGetValue(def.Id, out profile);
+                var installed = scanner?.Find(def.Id);
+                var isInstalled = installed is not null || !hasScan || !string.IsNullOrWhiteSpace(profile?.Command);
+                var defaultCmd = def.Detect.Executables.FirstOrDefault() ?? def.Id;
+                var command = !string.IsNullOrWhiteSpace(profile?.Command)
+                    ? profile!.Command!
+                    : installed?.Path ?? defaultCmd;
+                var acpBadge = def.Acp is null
+                    ? AppLangResources.Get(AppLangResourceKind.SettingsAcpBadgeTerminalOnly)
+                    : string.Equals(def.Acp.Mode, "adapter", StringComparison.OrdinalIgnoreCase)
+                        ? AppLangResources.Get(AppLangResourceKind.SettingsAcpBadgeAdapter)
+                        : AppLangResources.Get(AppLangResourceKind.SettingsAcpBadgeNative);
+                var acpSummary = BuildAcpSummary(def);
+                var installCmd = def.Detect.InstallHints.FirstOrDefault()?.Command;
+                var isCustom = def.IsCustom || (EffectiveDefinitionStore?.HasUserFile(def.Id) == true);
+
+                _agents.Add(new AgentCatalogRow(
+                    def.Id,
+                    def.Name,
+                    command,
+                    defaultCmd,
+                    installed?.Version,
+                    installed,
+                    isInstalled,
+                    SupportsAcp: def.Acp is not null,
+                    AcpBadgeText: acpBadge,
+                    AcpSummary: acpSummary,
+                    InstallCommand: installCmd,
+                    Homepage: def.Homepage,
+                    IsCustom: isCustom,
+                    Enabled: profile?.Enabled ?? true));
+            }
+        }
+        else if (profiles is { Count: > 0 })
+        {
+            foreach (var (id, profile) in profiles.OrderBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                _agents.Add(new AgentCatalogRow(
+                    id,
+                    id,
+                    string.IsNullOrWhiteSpace(profile.Command) ? id : profile.Command,
+                    id,
+                    null,
+                    null,
+                    Installed: true,
+                    SupportsAcp: false,
+                    AcpBadgeText: AppLangResources.Get(AppLangResourceKind.SettingsAcpBadgeTerminalOnly),
+                    AcpSummary: null,
+                    InstallCommand: null,
+                    Homepage: null,
+                    IsCustom: false,
+                    Enabled: profile.Enabled));
+            }
+        }
+        Revision++;
+    }
+
+    private static string ListItemClass(bool isSelected, bool enabled) =>
+        isSelected
+            ? (enabled ? "octo-agents-list-item selected" : "octo-agents-list-item selected disabled")
+            : (enabled ? "octo-agents-list-item" : "octo-agents-list-item disabled");
+
+    private static int StepIndexOf(AgentJobState job) => job.Status == AgentJobStatus.Queued ? 0 : job.Step switch
+    {
+        AgentJobStep.Checking => 1,
+        AgentJobStep.Running => 2,
+        AgentJobStep.Verifying => 3,
+        _ => 0,
+    };
+
+    private static string StepClass(int step, int current) =>
+        step < current ? "octo-agents-step done" : step == current ? "octo-agents-step active" : "octo-agents-step";
+
+    private static string FormatElapsed(AgentJobState job)
+    {
+        var start = job.StartedAt ?? job.QueuedAt;
+        var seconds = Math.Max(0, (int)(DateTimeOffset.UtcNow - start).TotalSeconds);
+        return $"{seconds}s";
+    }
+
+    private static string BuildHeaderSubtitle(
+        AgentCatalogRow row, AgentDefinition? def, AgentSource source, string? targetVersion, bool isPinned)
+    {
+        if (!row.Installed) return $"{AppLangResources.Get(AppLangResourceKind.AgentGroupNotInstalled)} · {row.AcpBadgeText}";
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(row.Version)) parts.Add(row.Version);
+        parts.Add(AgentCliUpdates.FormatSourceKind(source.Kind));
+        if (targetVersion is not null)
+        {
+            parts.Add(isPinned
+                ? AppLangResources.Format(AppLangResourceKind.AgentStatusPinnedLatest, [targetVersion])
+                : AppLangResources.Format(AppLangResourceKind.AgentStatusUpdateAvailable, [targetVersion]));
+        }
+        else if (source.Kind == AgentSourceKind.Script && def?.Detect.Latest is null)
+        {
+            parts.Add(AppLangResources.Get(AppLangResourceKind.AgentStatusNoUpdateFeed));
+        }
+        else
+        {
+            parts.Add(AppLangResources.Get(AppLangResourceKind.AgentStatusUpToDate));
+        }
+        return string.Join(" · ", parts);
+    }
+
+    private static string FormatInstallOptionCapability(AgentInstallOption option)
+    {
+        if (option.Page is not null) return option.Page.Host;
+        if (option.Plan is null && option.MissingTool is not null)
+        {
+            return AppLangResources.Format(AppLangResourceKind.AgentInstallMethodMissingTool, [option.MissingTool]);
+        }
+        return option.Source switch
+        {
+            AgentSourceKind.Script => AppLangResources.Get(AppLangResourceKind.AgentInstallMethodScriptCaps),
+            AgentSourceKind.Homebrew or AgentSourceKind.HomebrewCask => AppLangResources.Get(AppLangResourceKind.AgentInstallMethodBrewCaps),
+            _ => AppLangResources.Get(AppLangResourceKind.AgentInstallMethodFullCaps),
+        };
+    }
+
+    private string? GetDownloadUri(AgentCatalogRow row)
+    {
+        if (GetInstallOptions(row.Id).FirstOrDefault(static o => o.Page is not null)?.Page is { } page) return page.AbsoluteUri;
+        return string.IsNullOrWhiteSpace(row.Homepage) ? null : row.Homepage;
+    }
+
+    private string GetAgentUpdatePolicyKey(string agentId) =>
+        EffectiveSettings?.Current.Agents.ProfileOf(agentId).UpdatePolicy switch
+        {
+            AgentUpdatePolicy.Auto => "auto",
+            AgentUpdatePolicy.Notify => "notify",
+            AgentUpdatePolicy.Pin => "pin",
+            _ => "follow",
+        };
+
+    private void OnAgentUpdatePolicyChanged(string agentId, string value)
+    {
+        AgentUpdatePolicy? policy = value switch
+        {
+            "auto" => AgentUpdatePolicy.Auto,
+            "notify" => AgentUpdatePolicy.Notify,
+            "pin" => AgentUpdatePolicy.Pin,
+            _ => null,
+        };
+        EffectiveSettings?.Update(s =>
+        {
+            if (!s.Agents.Profiles.TryGetValue(agentId, out var profile))
+            {
+                profile = new AgentProfile();
+                s.Agents.Profiles[agentId] = profile;
+            }
+            profile.UpdatePolicy = policy;
+        });
+        Revision++;
+    }
+
+    private static string FormatUpdatePolicyDescription(AgentUpdatePolicy effective, string? version) => effective switch
+    {
+        AgentUpdatePolicy.Pin => AppLangResources.Format(AppLangResourceKind.AgentUpdatePolicyPinDesc, [version ?? ""]),
+        AgentUpdatePolicy.Auto => AppLangResources.Get(AppLangResourceKind.AgentUpdatePolicyAutoDesc),
+        _ => AppLangResources.Get(AppLangResourceKind.AgentUpdatePolicyNotifyDesc),
+    };
+
+    private static string FormatHistoryVersion(AgentJobRecord rec) => (rec.FromVersion, rec.ToVersion) switch
+    {
+        ({ Length: > 0 } from, { Length: > 0 } to) when !string.Equals(from, to, StringComparison.Ordinal) => $"{from} → {to}",
+        (_, { Length: > 0 } to) => to,
+        ({ Length: > 0 } from, _) => from,
+        _ => "—",
+    };
+
+    private static bool SameSemver(string? first, string? second) =>
+        first is not null && second is not null
+        && ((AgentUpgradePlanner.TryParseSemver(first, out var a) && AgentUpgradePlanner.TryParseSemver(second, out var b) && a == b)
+            || string.Equals(first.TrimStart('v'), second.TrimStart('v'), StringComparison.OrdinalIgnoreCase));
+
+    private static string? BuildAcpSummary(AgentDefinition def)
+    {
+        if (def.Acp is null) return null;
+        var parts = new List<string>();
+        if (def.Acp.Adapter?.Executables.FirstOrDefault() is { Length: > 0 } exec) parts.Add(exec);
+        if (!string.IsNullOrWhiteSpace(def.Acp.Adapter?.NpxPackage)) parts.Add($"npx {def.Acp.Adapter.NpxPackage}");
+        if (parts.Count == 0 && def.Detect.Executables.FirstOrDefault() is { Length: > 0 } cli)
+        {
+            var args = def.Acp.Args.Count > 0 ? " " + string.Join(' ', def.Acp.Args) : "";
+            parts.Add(cli + args);
+        }
+        return $"{string.Join(" / ", parts)} (dialect: {def.Acp.Dialect})";
+    }
+
+    private void SelectDefaultSurface(AgentSurface surface)
+    {
+        DefaultSurface = surface;
+        EffectiveSettings?.Update(s => s.Agents.DefaultSurface = surface);
+    }
+
+    private void OnGlobalPermissionChanged(string value)
+    {
+        GlobalPermission = value;
+        EffectiveSettings?.Update(s => s.Agents.DefaultPermission = value);
+    }
+
+    private void OnGlobalModelChanged(string value)
+    {
+        GlobalModel = value;
+        EffectiveSettings?.Update(s => s.Agents.DefaultModel = string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+    }
+
+    private void OnUpdateCheckHoursChanged(string value)
+    {
+        UpdateCheckHoursKey = value;
+        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var hours))
+        {
+            EffectiveSettings?.Update(s => s.Agents.UpdateCheckHours = Math.Clamp(hours, 0, 168));
+        }
+    }
+
+    private void OnDefaultUpdatePolicyChanged(string value)
+    {
+        DefaultUpdatePolicyKey = value;
+        if (Enum.TryParse<AgentUpdatePolicy>(value, out var policy))
+        {
+            EffectiveSettings?.Update(s => s.Agents.DefaultUpdatePolicy = policy);
+        }
+    }
+
+    private void OnNpmRegistryChanged(string value)
+    {
+        NpmRegistryKey = value;
+        EffectiveSettings?.Update(s => s.Agents.NpmRegistry = string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+    }
+
+    private void OnDeferUpdatesChanged(bool value)
+    {
+        DeferUpdatesWhileRunning = value;
+        EffectiveSettings?.Update(s => s.Agents.DeferUpdatesWhileRunning = value);
+    }
+
+    private void OnAcpAdapterPolicyChanged(string value)
+    {
+        AcpAdapterPolicyKey = value;
+        if (Enum.TryParse<AcpAdapterPolicy>(value, out var policy))
+        {
+            EffectiveSettings?.Update(s => s.Agents.AcpAdapterPolicy = policy);
+        }
+    }
+
+    private void OnAcpFormElicitationChanged(bool v)
+    {
+        AcpFormElicitation = v;
+        EffectiveSettings?.Update(s => s.Agents.AcpEnableFormElicitation = v);
+    }
+
+    private void OnAcpUrlElicitationChanged(bool v)
+    {
+        AcpUrlElicitation = v;
+        EffectiveSettings?.Update(s => s.Agents.AcpEnableUrlElicitation = v);
+    }
+
+    private void OnAcpClientFileSystemChanged(bool v)
+    {
+        AcpClientFileSystem = v;
+        EffectiveSettings?.Update(s => s.Agents.AcpEnableClientFileSystem = v);
+    }
+
+    private void OnAcpClientTerminalChanged(bool v)
+    {
+        AcpClientTerminal = v;
+        EffectiveSettings?.Update(s => s.Agents.AcpEnableClientTerminal = v);
+    }
+
+    private void OnAcpPromptSuggestionsChanged(bool v)
+    {
+        AcpPromptSuggestions = v;
+        EffectiveSettings?.Update(s => s.Agents.AcpEnablePromptSuggestions = v);
+    }
+
+    private void OnCollabEnabledChanged(bool v)
+    {
+        CollabEnabled = v;
+        EffectiveSettings?.Update(s => s.Agents.Collab.Enabled = v);
+    }
+
+    private void OnCollabIsolationChanged(string value)
+    {
+        CollabIsolationKey = value;
+        if (Enum.TryParse<CollabIsolationMode>(value, out var mode))
+        {
+            EffectiveSettings?.Update(s => s.Agents.Collab.DefaultIsolation = mode);
+        }
+    }
+
+    private void OnCollabTerminalBridgeChanged(bool v)
+    {
+        CollabTerminalBridge = v;
+        EffectiveSettings?.Update(s => s.Agents.Collab.EnableTerminalBridge = v);
+    }
+
+    private void OnCollabAllowRemoteHostsChanged(bool v)
+    {
+        CollabAllowRemoteHosts = v;
+        EffectiveSettings?.Update(s => s.Agents.Collab.AllowRemoteHosts = v);
+    }
+
+    private void OnCollabMaxHopsChanged(string value)
+    {
+        CollabMaxHopsKey = value;
+        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var hops))
+        {
+            var clamped = Math.Clamp(hops, CollabSettings.MinNegotiationHops, CollabSettings.MaxAllowedNegotiationHops);
+            EffectiveSettings?.Update(s => s.Agents.Collab.MaxNegotiationHops = clamped);
+        }
+    }
+
+    private void OnUseSystemProxyChanged(bool v)
+    {
+        UseSystemProxy = v;
+        EffectiveSettings?.Update(s => s.Agents.UseSystemProxy = v);
+    }
+
+    private void OnRescanClicked(global::AwAUI.UI.PointerEvent e)
+    {
+        if (EffectiveScanner is not { } scanner)
+        {
+            LoadAgents();
+            return;
+        }
+        _ = RunScanAsync(scanner);
+    }
+
+    private async Task RunScanAsync(IAgentScanner scanner)
+    {
+        IsScanning = true;
+        try
+        {
+            await scanner.ScanAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
+        {
+        }
+        finally
+        {
+            AwSettingsUiThread.Post(() =>
+            {
+                if (!_mounted) return;
+                IsScanning = false;
+                UpdateLastScanText();
+                LoadAgents();
+            });
+        }
+    }
+
+    private void ToggleDefaultAgent(string id)
+    {
+        var next = string.Equals(DefaultAgentId, id, StringComparison.OrdinalIgnoreCase) ? null : id;
+        DefaultAgentId = next ?? "";
+        EffectiveSettings?.Update(s => s.Agents.DefaultAgentId = next);
+        Revision++;
+    }
+
+    private void ToggleAgent(string id, bool enabled)
+    {
+        EffectiveSettings?.Update(s =>
+        {
+            if (!s.Agents.Profiles.TryGetValue(id, out var profile))
+            {
+                profile = new AgentProfile();
+                s.Agents.Profiles[id] = profile;
+            }
+            profile.Enabled = enabled;
+        });
+        var idx = _agents.FindIndex(a => string.Equals(a.Id, id, StringComparison.Ordinal));
+        if (idx >= 0)
+        {
+            _agents[idx] = _agents[idx] with { Enabled = enabled };
+            Revision++;
+        }
+    }
+
+    private void OpenAgentEditor(AgentCatalogRow row)
+    {
+        EditingIsNewCustom = false;
+        EditingAgentId = row.Id;
+        EditingAgentName = row.Name;
+        EditingAgentCommand = row.Command;
+    }
+
+    private void OnAddCustomAgent(global::AwAUI.UI.PointerEvent _)
+    {
+        EditingIsNewCustom = true;
+        var suggested = EffectiveDefinitionStore?.SuggestId("custom-agent") ?? $"custom-{_agents.Count + 1}";
+        EditingAgentId = suggested;
+        EditingAgentName = AppLangResources.Get(AppLangResourceKind.SettingsCustomAgent);
+        EditingAgentCommand = "";
+    }
+
+    private void OnAgentSaved(string id, string command, string model)
+    {
+        EffectiveSettings?.Update(s =>
+        {
+            if (!s.Agents.Profiles.TryGetValue(id, out var profile))
+            {
+                profile = new AgentProfile();
+                s.Agents.Profiles[id] = profile;
+            }
+            profile.Command = string.IsNullOrWhiteSpace(command) ? null : command.Trim();
+            profile.Model = string.IsNullOrWhiteSpace(model) ? null : model.Trim();
+        });
+        EditingIsNewCustom = false;
+        EditingAgentId = "";
+        SelectedAgentId = id;
+        LoadAgents();
+    }
+
+    private void OnAgentDefinitionDeleted(string id)
+    {
+        EditingIsNewCustom = false;
+        EditingAgentId = "";
+        StatusBanner = AwSettingsText.Bi($"已删除/重置智能体「{id}」。", $"Deleted/reset agent '{id}'.");
+        LoadAgents();
+    }
+
+    private void OnOpenRegistry(global::AwAUI.UI.PointerEvent e)
+    {
+        PageMode = "registry";
+        if (_registryEntries.Count == 0 && EffectiveRegistryClient is not null)
+        {
+            _ = FetchRegistryAsync(forceRefresh: false);
+        }
+    }
+
+    private void OnRefreshRegistry(global::AwAUI.UI.PointerEvent e) => _ = FetchRegistryAsync(forceRefresh: true);
+
+    private async Task FetchRegistryAsync(bool forceRefresh)
+    {
+        if (EffectiveRegistryClient is not { } client || IsRegistryLoading) return;
+        IsRegistryLoading = true;
+        RegistryWarning = "";
+        try
+        {
+            var items = forceRefresh
+                ? await client.RefreshAsync().ConfigureAwait(false)
+                : await client.ListAsync().ConfigureAwait(false);
+            var targetKey = AcpRegistryClient.CurrentTargetKey();
+            var built = new List<RegistryEntryRow>(items.Count);
+            foreach (var item in items.OrderBy(static a => a.Name, StringComparer.OrdinalIgnoreCase))
+            {
+                var (compatible, distLabel) = InspectRegistryDistribution(item, targetKey);
+                var projectUrl = ResolveRegistryUrl(item);
+                var isAdded = EffectiveCatalog?.Find(item.Id) is not null;
+                built.Add(new RegistryEntryRow(
+                    item,
+                    item.Id,
+                    string.IsNullOrWhiteSpace(item.Name) ? item.Id : item.Name.Trim(),
+                    item.Version ?? "",
+                    item.Description?.Trim() ?? "",
+                    projectUrl,
+                    compatible,
+                    distLabel,
+                    isAdded));
+            }
+            AwSettingsUiThread.Post(() =>
+            {
+                if (!_mounted) return;
+                _registryEntries.Clear();
+                _registryEntries.AddRange(built);
+                if (client.IsUsingCachedFallback)
+                {
+                    RegistryWarning = AwSettingsText.Bi("无法联网访问注册表，当前展示本地缓存目录。", "Offline: showing cached ACP Registry entries.");
+                }
+                else if (client.LastFetchFailed && !string.IsNullOrWhiteSpace(client.LastError))
+                {
+                    RegistryWarning = client.LastError;
+                }
+                Revision++;
+            });
+        }
+        catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException or InvalidOperationException)
+        {
+            AwSettingsUiThread.Post(() => { if (_mounted) RegistryWarning = ex.Message; });
+        }
+        finally
+        {
+            AwSettingsUiThread.Post(() => { if (_mounted) IsRegistryLoading = false; });
+        }
+    }
+
+    private void InstallRegistryEntry(RegistryEntryRow entry) => _ = InstallRegistryEntryAsync(entry);
+
+    private async Task InstallRegistryEntryAsync(RegistryEntryRow entry)
+    {
+        if (!string.IsNullOrEmpty(InstallingRegistryId)) return;
+        InstallingRegistryId = entry.Id;
+        ErrorBanner = "";
+        StatusBanner = "";
+        try
+        {
+            var targetKey = AcpRegistryClient.CurrentTargetKey();
+            var raw = entry.Raw;
+            AcpRegistryBinary? binaryDist = null;
+            if (raw.Distribution?.Binary is { } binaries && !string.IsNullOrWhiteSpace(targetKey))
+            {
+                binaries.TryGetValue(targetKey, out binaryDist);
+            }
+            var adapterSpec = new AgentAcpAdapterSpec
+            {
+                RegistryId = raw.Id,
+                Executables = !string.IsNullOrWhiteSpace(binaryDist?.Cmd)
+                    ? [Path.GetFileName(binaryDist.Cmd.TrimStart('.', '/', '\\'))]
+                    : [raw.Id],
+                Args = binaryDist?.Args is { Count: > 0 } ? [.. binaryDist.Args] : [],
+                NpxPackage = raw.Distribution?.Npx?.Package,
+                NpxArgs = raw.Distribution?.Npx?.Args is { Count: > 0 } ? [.. raw.Distribution.Npx.Args] : [],
+                UvxPackage = raw.Distribution?.Uvx?.Package,
+                UvxArgs = raw.Distribution?.Uvx?.Args is { Count: > 0 } ? [.. raw.Distribution.Uvx.Args] : [],
+            };
+
+            string? installedPath = null;
+            if (EffectiveAdapterInstaller is { } adapterInstaller && binaryDist is not null)
+            {
+                installedPath = await adapterInstaller.TryEnsureRegistryBinaryAsync(raw.Id, adapterSpec).ConfigureAwait(false);
+            }
+
+            if (EffectiveDefinitionStore is { } defStore)
+            {
+                var existing = EffectiveCatalog?.Find(raw.Id);
+                var def = existing is not null
+                    ? defStore.Clone(existing)
+                    : new AgentDefinition
+                    {
+                        Schema = 1,
+                        Id = defStore.IsValidId(raw.Id) ? raw.Id : defStore.SuggestId(entry.Name),
+                        Name = entry.Name,
+                        Homepage = entry.ProjectUrl,
+                        Capabilities = new AgentCapabilities
+                        {
+                            ExtraArgs = true,
+                            Env = new EnvCapability { AllowCustom = true },
+                        },
+                    };
+                def.Acp = new AgentAcpDefinition
+                {
+                    Mode = "adapter",
+                    Dialect = "generic",
+                    Adapter = adapterSpec,
+                };
+                if (!string.IsNullOrWhiteSpace(installedPath))
+                {
+                    var exeName = Path.GetFileName(installedPath);
+                    if (!def.Detect.Executables.Contains(exeName, StringComparer.OrdinalIgnoreCase)) def.Detect.Executables.Insert(0, exeName);
+                    var exeDir = Path.GetDirectoryName(installedPath);
+                    if (!string.IsNullOrWhiteSpace(exeDir) && !def.Detect.ExtraDirs.Contains(exeDir, StringComparer.OrdinalIgnoreCase))
+                    {
+                        def.Detect.ExtraDirs.Add(exeDir);
+                    }
+                }
+                else if (def.Detect.Executables.Count == 0)
+                {
+                    def.Detect.Executables.Add(def.Id);
+                }
+                defStore.Save(def);
+            }
+
+            if (EffectiveScanner is { } scanner) await scanner.ScanAsync().ConfigureAwait(false);
+
+            AwSettingsUiThread.Post(() =>
+            {
+                if (!_mounted) return;
+                StatusBanner = AwSettingsText.Bi($"已安装/更新 ACP 智能体「{entry.Name}」。", $"Installed/updated ACP agent '{entry.Name}'.");
+                LoadAgents();
+                var idx = _registryEntries.FindIndex(r => string.Equals(r.Id, entry.Id, StringComparison.OrdinalIgnoreCase));
+                if (idx >= 0) _registryEntries[idx] = _registryEntries[idx] with { IsAdded = true };
+                Revision++;
+            });
+        }
+        catch (Exception ex) when (ex is IOException or HttpRequestException or InvalidOperationException or UnauthorizedAccessException or OperationCanceledException)
+        {
+            AwSettingsUiThread.Post(() => { if (_mounted) ErrorBanner = ex.Message; });
+        }
+        finally
+        {
+            AwSettingsUiThread.Post(() => { if (_mounted) InstallingRegistryId = ""; });
+        }
+    }
+
+    private void CopyText(string text)
+    {
+        if (AwSettingsServices.Resolve<AwPlatformServices>(null) is { Clipboard.IsSupported: true } platform)
+        {
+            _ = platform.Clipboard.SetTextAsync(text);
+        }
+        StatusBanner = AwSettingsText.Bi("已复制到剪贴板。", "Copied to clipboard.");
+    }
+
+    private static void OpenUrl(string url)
+    {
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            && AwSettingsServices.Resolve<AwPlatformServices>(null) is { Launcher.IsSupported: true } platform)
+        {
+            _ = platform.Launcher.LaunchUriAsync(uri);
+        }
+    }
+
+    private static (bool IsCompatible, string Label) InspectRegistryDistribution(AcpRegistryAgent entry, string? targetKey)
+    {
+        var dist = entry.Distribution;
+        if (dist?.Binary is { } binaries && !string.IsNullOrWhiteSpace(targetKey)
+            && binaries.TryGetValue(targetKey, out var bin) && !string.IsNullOrWhiteSpace(bin.Archive))
+        {
+            return (true, $"Binary ({targetKey})");
+        }
+        if (dist?.Npx is { Package.Length: > 0 }) return (true, "npx");
+        if (dist?.Uvx is { Package.Length: > 0 }) return (true, "uvx");
+        return (false, AwSettingsText.Bi("不兼容当前平台", "Incompatible"));
+    }
+
+    private static string? ResolveRegistryUrl(AcpRegistryAgent entry)
+    {
+        string?[] candidates = [entry.Repository, entry.Homepage, entry.Website, entry.Url];
+        foreach (var raw in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(raw)
+                && Uri.TryCreate(raw.Trim(), UriKind.Absolute, out var uri)
+                && (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp))
+            {
+                return raw.Trim();
+            }
+        }
+        return null;
+    }
+}

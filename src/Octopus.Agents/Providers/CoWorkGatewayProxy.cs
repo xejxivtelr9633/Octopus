@@ -312,6 +312,73 @@ public sealed class CoWorkGatewayProxy : IDisposable
         }
     }
 
+    /// <summary>
+    /// Normalizes bare gateway API paths (such as <c>/messages</c>, <c>/messages/count_tokens</c>,
+    /// <c>/chat/completions</c>, <c>/responses</c>, or <c>/models</c>) to their <c>/v1/...</c> form without
+    /// double-prefixing paths that already begin with <c>/v1/</c>.
+    /// </summary>
+    public static string NormalizeGatewayPathAndQuery(string rawPathAndQuery)
+    {
+        if (string.IsNullOrEmpty(rawPathAndQuery))
+        {
+            return "/";
+        }
+
+        var relative = rawPathAndQuery.StartsWith('/') ? rawPathAndQuery : "/" + rawPathAndQuery;
+        var queryIndex = relative.IndexOfAny(['?', '#']);
+        var path = queryIndex >= 0 ? relative[..queryIndex] : relative;
+        var suffix = queryIndex >= 0 ? relative[queryIndex..] : "";
+
+        return IsBareApiPath(path) ? "/v1" + path + suffix : relative;
+    }
+
+    /// <summary>
+    /// Joins an upstream gateway <paramref name="baseUrl"/> with an incoming request's raw path and query while
+    /// normalizing bare API paths to <c>/v1/...</c> and preserving any non-root path prefix on
+    /// <paramref name="baseUrl"/> (for example,
+    /// <c>https://octoterm.si/v1/ai</c> + <c>/messages</c> -&gt; <c>https://octoterm.si/v1/ai/v1/messages</c>).
+    /// </summary>
+    public static Uri BuildTargetUri(Uri baseUrl, string rawPathAndQuery)
+    {
+        ArgumentNullException.ThrowIfNull(baseUrl);
+        var relative = NormalizeGatewayPathAndQuery(rawPathAndQuery);
+        var basePath = baseUrl.AbsolutePath.TrimEnd('/');
+        if (string.IsNullOrEmpty(basePath))
+        {
+            return new Uri(baseUrl, relative);
+        }
+
+        if (MatchesSegmentSuffix(basePath, "/v1")
+            && (relative.Equals("/v1", StringComparison.OrdinalIgnoreCase)
+                || relative.StartsWith("/v1/", StringComparison.OrdinalIgnoreCase)
+                || relative.StartsWith("/v1?", StringComparison.OrdinalIgnoreCase)
+                || relative.StartsWith("/v1#", StringComparison.OrdinalIgnoreCase)))
+        {
+            relative = relative.Length == 3 ? "" : relative[3..];
+        }
+
+        var root = new Uri(baseUrl.GetLeftPart(UriPartial.Authority), UriKind.Absolute);
+        return new Uri(root, basePath + relative);
+    }
+
+    private static bool IsBareApiPath(string path) =>
+        MatchesSegmentPrefix(path, "/messages")
+        || MatchesSegmentPrefix(path, "/chat/completions")
+        || MatchesSegmentPrefix(path, "/responses")
+        || MatchesSegmentPrefix(path, "/models");
+
+    private static bool MatchesSegmentPrefix(string path, string prefix) =>
+        path.Equals(prefix, StringComparison.OrdinalIgnoreCase)
+        || (path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            && path.Length > prefix.Length
+            && path[prefix.Length] == '/');
+
+    private static bool MatchesSegmentSuffix(string path, string suffix) =>
+        path.Equals(suffix, StringComparison.OrdinalIgnoreCase)
+        || (path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)
+            && path.Length > suffix.Length
+            && path[path.Length - suffix.Length - 1] == '/');
+
     private Task<HttpResponseMessage> ForwardOnceAsync(
         HttpListenerRequest req,
         byte[]? requestBody,
@@ -319,7 +386,7 @@ public sealed class CoWorkGatewayProxy : IDisposable
         CancellationToken cancellationToken)
     {
         var rawPathAndQuery = req.RawUrl ?? "/";
-        var targetUri = new Uri(upstream.BaseUrl, rawPathAndQuery);
+        var targetUri = BuildTargetUri(upstream.BaseUrl, rawPathAndQuery);
         var outbound = new HttpRequestMessage(new HttpMethod(req.HttpMethod), targetUri);
         outbound.Headers.Authorization = new AuthenticationHeaderValue("Bearer", upstream.DelegatedAccessToken);
         outbound.Headers.TryAddWithoutValidation("User-Agent", _userAgent);

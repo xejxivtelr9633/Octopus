@@ -83,6 +83,7 @@ public sealed class AcpAuthMethod
 public sealed class AcpInitializeResult
 {
     public int ProtocolVersion { get; set; } = AcpProtocolConstants.ProtocolVersion;
+    internal bool UsesV2WireFormat { get; init; }
     public AcpAgentCapabilities AgentCapabilities { get; set; } = new();
     public List<AcpAuthMethod> AuthMethods { get; set; } = [];
     public AcpImplementation? AgentInfo { get; set; }
@@ -138,6 +139,21 @@ public sealed class AcpSessionModelState
     public List<AcpModelInfo> AvailableModels { get; set; } = [];
 }
 
+public enum AcpMcpAttachmentState
+{
+    Loaded,
+    SkippedUnsupportedTransport,
+    SkippedInvalidConfig,
+    FailedAndDropped,
+}
+
+public sealed record AcpMcpAttachmentStatus(
+    string Name,
+    string RequestedTransport,
+    string? EffectiveTransport,
+    AcpMcpAttachmentState State,
+    string? Reason = null);
+
 public sealed class AcpSessionStartResult
 {
     public string Kind { get; set; } = "new";
@@ -145,8 +161,12 @@ public sealed class AcpSessionStartResult
     public AcpSessionModeState? Modes { get; set; }
     public List<AcpSessionConfigOption> ConfigOptions { get; set; } = [];
     public AcpSessionModelState? Models { get; set; }
+    /// <summary>Initial slash commands returned inline by ACP v2 <c>session/new</c>, <c>session/load</c>, <c>session/resume</c>, or <c>session/fork</c> responses (null when omitted).</summary>
+    public List<AcpAvailableCommand>? AvailableCommands { get; set; }
     /// <summary>Populated when a requested <c>session/load</c> or <c>session/resume</c> failed and fell back to <c>session/new</c>.</summary>
     public string? ResumeFallbackReason { get; set; }
+    /// <summary>Effective status of every MCP server evaluated during session startup (loaded, skipped, or dropped on fallback).</summary>
+    public List<AcpMcpAttachmentStatus> McpAttachments { get; set; } = [];
 }
 
 public sealed class AcpAvailableCommand
@@ -188,6 +208,8 @@ public sealed class AcpToolDiff
     public string Path { get; set; } = "";
     public string? OldText { get; set; }
     public string NewText { get; set; } = "";
+    public string? GitPatch { get; init; }
+    public string? Operation { get; init; }
 }
 
 public sealed class AcpToolLocation
@@ -201,6 +223,13 @@ public sealed class AcpSessionInfo
     public string SessionId { get; set; } = "";
     public string? Cwd { get; set; }
     public string? Title { get; set; }
+    public string? Summary { get; set; }
+    /// <summary>Optional role of <see cref="Summary"/> (<c>assistant</c> or <c>user</c>).</summary>
+    public string? SummaryRole { get; set; }
+    public string? Model { get; set; }
+    public int? MessageCount { get; set; }
+    public string? GitBranch { get; set; }
+    public DateTimeOffset? CreatedAt { get; set; }
     public DateTimeOffset? UpdatedAt { get; set; }
     public JsonElement? Meta { get; set; }
 }
@@ -216,6 +245,36 @@ public sealed class AcpSessionInfoUpdate
     public string? Title { get; set; }
     public DateTimeOffset? UpdatedAt { get; set; }
     public JsonElement? Meta { get; set; }
+}
+
+/// <summary>
+/// A user-facing session notice, warning, or transient/session-scoped error reported by an ACP agent
+/// (for example ACP v2 <c>notice</c>, Codex <c>_meta.codex.error</c>, <c>threadStatus=systemError</c>,
+/// or an unowned <c>state_update</c> with <c>stopReason="error"</c>).
+/// </summary>
+public sealed class AcpSessionNotice
+{
+    /// <summary><c>info</c>, <c>warning</c>, or <c>error</c>.</summary>
+    public string Severity { get; set; } = "warning";
+    public string Title { get; set; } = "";
+    public string? Description { get; set; }
+    /// <summary>True when the agent indicates it is automatically retrying (e.g. Codex <c>willRetry: true</c>).</summary>
+    public bool WillRetry { get; set; }
+    /// <summary>Optional machine-readable error code or kind (e.g. <c>usageLimitExceeded</c>, <c>rateLimitExceeded</c>).</summary>
+    public string? Code { get; set; }
+    public JsonElement? Meta { get; set; }
+
+    public string FormatDisplayText()
+    {
+        var title = Title.Trim();
+        var description = string.IsNullOrWhiteSpace(Description) ? null : Description.Trim();
+        if (string.IsNullOrEmpty(title)) return description ?? "";
+        if (string.IsNullOrEmpty(description) || title.Contains(description, StringComparison.OrdinalIgnoreCase))
+        {
+            return title;
+        }
+        return $"{title} — {description}";
+    }
 }
 
 public sealed class AcpCompactionUpdate
@@ -304,26 +363,29 @@ public sealed class AcpToolCallUpdate
     public string? Command { get; set; }
     public string? WorkingDirectory { get; set; }
     public string? Stdout { get; set; }
+    public string? StdoutDelta { get; set; }
     public string? Stderr { get; set; }
     public int? ExitCode { get; set; }
     /// <summary>True when started with <c>run_in_background: true</c> or reported as a background shell/subagent.</summary>
     public bool IsBackground { get; set; }
-    /// <summary>True when this tool call spawns a subagent (<c>Agent</c> / <c>Task</c> / <c>invoke_subagent</c>).</summary>
+    /// <summary>True when this tool call spawns a subagent (<c>Agent</c> / <c>Task</c> / <c>invoke_subagent</c> / Codex <c>spawnAgent</c> / <c>spawn_agent</c>).</summary>
     public bool IsSubagentLaunch { get; set; }
-    /// <summary>True when the launch tool completes as soon as the subagent is spawned while the subagent keeps running asynchronously (e.g. Antigravity <c>invoke_subagent</c>).</summary>
+    /// <summary>True when the launch tool completes as soon as the subagent is spawned while the subagent keeps running asynchronously (e.g. Antigravity <c>invoke_subagent</c>, Codex <c>spawnAgent</c>).</summary>
     public bool SubagentRunsAsynchronously { get; set; }
     public string? SubagentType { get; set; }
     public string? SubagentModel { get; set; }
-    /// <summary>Full task prompt dispatched to a spawned subagent (e.g. <c>Agent.prompt</c> or <c>invoke_subagent.Prompt</c>).</summary>
+    /// <summary>Full task prompt dispatched to a spawned subagent (e.g. <c>Agent.prompt</c>, <c>invoke_subagent.Prompt</c>, or Codex <c>spawnAgent.prompt</c>).</summary>
     public string? SubagentPrompt { get; set; }
-    /// <summary>Session id of the child session a spawned subagent runs in, when the agent reports it (OpenCode <c>rawOutput.metadata.sessionId</c>/<c>taskId</c>).</summary>
+    /// <summary>Session or thread id of the child session a spawned subagent runs in, when reported (OpenCode <c>rawOutput.metadata.sessionId</c>/<c>taskId</c>, Codex <c>receiverThreadIds</c>/<c>agentThreadId</c>/<c>session</c> content).</summary>
     public string? SubagentChildSessionId { get; set; }
     public string? WorktreeIsolation { get; set; }
-    /// <summary>Subagent conversation or tool-call IDs targeted by a management tool (e.g. Antigravity <c>manage_subagents</c>).</summary>
+    /// <summary>Subagent conversation, thread, session, or tool-call IDs targeted by a management/collab tool (e.g. Antigravity <c>manage_subagents</c>, Codex <c>wait</c>/<c>sendInput</c>/<c>closeAgent</c>).</summary>
     public List<string> TargetSubagentIds { get; set; } = [];
+    /// <summary>Per-subagent status snapshots extracted from Codex <c>agentsStates</c> payloads.</summary>
+    public List<AcpSubagentStatusSnapshot> SubagentStates { get; set; } = [];
     /// <summary>Identifier linking a background Bash/Task with follow-up <c>TaskOutput</c>/<c>BashOutput</c>/<c>TaskStop</c>/<c>KillShell</c> calls.</summary>
     public string? BackgroundTaskId { get; set; }
-    /// <summary>Structured workflow tool kind: <c>enter_plan</c> | <c>exit_plan</c> | <c>todo_write</c> | <c>task_create</c> | <c>task_update</c> | <c>background_output</c> | <c>background_stop</c> | <c>subagent_stop</c> | <c>subagent_stop_all</c>.</summary>
+    /// <summary>Structured workflow tool kind: <c>enter_plan</c> | <c>exit_plan</c> | <c>todo_write</c> | <c>task_create</c> | <c>task_update</c> | <c>background_output</c> | <c>background_stop</c> | <c>subagent_stop</c> | <c>subagent_stop_all</c> | <c>subagent_wait</c> | <c>subagent_interact</c> | <c>subagent_resume</c> | <c>subagent_complete</c> | <c>subagent_list</c>.</summary>
     public string? WorkflowAction { get; set; }
     /// <summary>Tasks parsed from <c>TodoWrite</c>, <c>TaskCreate</c>, or <c>TaskUpdate</c>.</summary>
     public List<AcpPlanEntry> WorkflowTasks { get; set; } = [];
@@ -332,6 +394,40 @@ public sealed class AcpToolCallUpdate
     public JsonElement? RawInput { get; set; }
     public JsonElement? RawOutput { get; set; }
     public JsonElement? Meta { get; set; }
+}
+
+/// <summary>Status snapshot of one Codex subagent reported inside <c>agentsStates</c>.</summary>
+public sealed class AcpSubagentStatusSnapshot
+{
+    public string AgentId { get; set; } = "";
+    public string? Status { get; set; }
+    public string? Message { get; set; }
+}
+
+/// <summary>Structured subagent announcement or lifecycle update (<c>subagent_update</c>, <c>subagent_spawned</c>, <c>subagent_state_update</c>, or child <c>state_update</c>).</summary>
+public sealed class AcpSubagentUpdate
+{
+    public string ChildSessionId { get; set; } = "";
+    public string? ParentSessionId { get; set; }
+    public string? Title { get; set; }
+    public string? Description { get; set; }
+    public string? Prompt { get; set; }
+    public string? WorkingDirectory { get; set; }
+    /// <summary>running | requires_action | idle | unknown | completed | cancelled | failed</summary>
+    public string? State { get; set; }
+    public string? StopReason { get; set; }
+    public string? ErrorMessage { get; set; }
+    public bool? CanCancel { get; set; }
+}
+
+/// <summary>Inter-session message (<c>session_message</c> / <c>session_message_chunk</c>) exchanged between a parent session and a child subagent session.</summary>
+public sealed class AcpSessionMessageUpdate
+{
+    public string MessageId { get; set; } = "";
+    public string? SenderSessionId { get; set; }
+    public string? RecipientSessionId { get; set; }
+    public string? Text { get; set; }
+    public bool IsChunk { get; set; }
 }
 
 public sealed class AcpPlanEntry
@@ -363,6 +459,7 @@ public sealed class AcpPermissionRequest
     public List<AcpPermissionOption> Options { get; set; } = [];
     public string? WarningMessage { get; set; }
     public string? ActionDetail { get; set; }
+    internal bool RequireManualApproval { get; init; }
     /// <summary>True when this request represents an interactive Plan approval gate (e.g. Claude Code <c>ExitPlanMode</c>).</summary>
     public bool IsPlanApproval { get; set; }
     /// <summary>Structured plan markdown to display inside the Plan Approval gate card.</summary>

@@ -40,6 +40,8 @@ public sealed class ClaudeSessionSource : ISessionSource
         long WriteTicks,
         string? Cwd,
         string? Title,
+        string? Summary,
+        string? SummaryRole,
         DateTimeOffset? Started,
         DateTimeOffset? Updated,
         int MessageCount,
@@ -53,6 +55,9 @@ public sealed class ClaudeSessionSource : ISessionSource
     public Task<IReadOnlyList<AgentSessionInfo>> ListAsync(string accountDirectory, string projectPath, CancellationToken cancellationToken = default) =>
         Task.Run<IReadOnlyList<AgentSessionInfo>>(() => List(accountDirectory, projectPath, cancellationToken), cancellationToken);
 
+    public Task<IReadOnlyList<AgentSessionInfo>> ListAllAsync(string accountDirectory, CancellationToken cancellationToken = default) =>
+        Task.Run<IReadOnlyList<AgentSessionInfo>>(() => ListAll(accountDirectory, cancellationToken), cancellationToken);
+
     public Task<SessionTranscript> ReadAsync(AgentSessionInfo session, CancellationToken cancellationToken = default) =>
         Task.Run(() => new SessionTranscript(session, ReadTurnsFromFile(session.FilePath, cancellationToken)), cancellationToken);
 
@@ -65,37 +70,69 @@ public sealed class ClaudeSessionSource : ISessionSource
         var result = new List<AgentSessionInfo>();
         foreach (var folder in ClaudeProjectFolder.Candidates(accountDirectory, projectPath))
         {
-            string[] files;
-            try
-            {
-                files = Directory.GetFiles(folder, "*.jsonl", SearchOption.TopDirectoryOnly);
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                continue;
-            }
-            foreach (var file in files)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var scan = ScanCached(file, cancellationToken);
-                if (scan is null || !SamePath(scan.Cwd, projectPath)) continue;
-                var sessionId = Path.GetFileNameWithoutExtension(file);
-                var fallback = new DateTimeOffset(scan.WriteTicks, TimeSpan.Zero);
-                result.Add(new AgentSessionInfo(
-                    Id,
-                    accountDirectory,
-                    sessionId,
-                    scan.Title ?? sessionId,
-                    scan.Started ?? scan.Updated ?? fallback,
-                    scan.Updated ?? fallback,
-                    scan.MessageCount,
-                    scan.Model,
-                    scan.GitBranch,
-                    file));
-            }
+            AppendFolderSessions(folder, accountDirectory, projectPath, result, cancellationToken);
         }
         result.Sort((a, b) => b.UpdatedAt.CompareTo(a.UpdatedAt));
         return result;
+    }
+
+    private List<AgentSessionInfo> ListAll(string accountDirectory, CancellationToken cancellationToken)
+    {
+        var projectsRoot = Path.Combine(accountDirectory, "projects");
+        if (!Directory.Exists(projectsRoot)) return [];
+        var result = new List<AgentSessionInfo>();
+        IEnumerable<string> folders;
+        try
+        {
+            folders = Directory.EnumerateDirectories(projectsRoot);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return [];
+        }
+        foreach (var folder in folders)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            AppendFolderSessions(folder, accountDirectory, projectPath: null, result, cancellationToken);
+        }
+        result.Sort((a, b) => b.UpdatedAt.CompareTo(a.UpdatedAt));
+        return result;
+    }
+
+    private void AppendFolderSessions(string folder, string accountDirectory, string? projectPath, List<AgentSessionInfo> result, CancellationToken cancellationToken)
+    {
+        string[] files;
+        try
+        {
+            files = Directory.GetFiles(folder, "*.jsonl", SearchOption.TopDirectoryOnly);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return;
+        }
+        foreach (var file in files)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var scan = ScanCached(file, cancellationToken);
+            if (scan is null) continue;
+            if (projectPath is not null && !SamePath(scan.Cwd, projectPath)) continue;
+            var sessionId = Path.GetFileNameWithoutExtension(file);
+            var fallback = new DateTimeOffset(scan.WriteTicks, TimeSpan.Zero);
+            result.Add(new AgentSessionInfo(
+                Id,
+                accountDirectory,
+                sessionId,
+                scan.Title ?? sessionId,
+                scan.Started ?? scan.Updated ?? fallback,
+                scan.Updated ?? fallback,
+                scan.MessageCount,
+                scan.Model,
+                scan.GitBranch,
+                file,
+                WorkingDirectory: string.IsNullOrWhiteSpace(scan.Cwd) ? null : scan.Cwd,
+                Summary: scan.Summary,
+                SummaryRole: scan.SummaryRole));
+        }
     }
 
     /// <summary>The scan of a file, from the cache while its size and write time are unchanged; null for files that cannot be read or have no messages.</summary>
@@ -120,10 +157,10 @@ public sealed class ClaudeSessionSource : ISessionSource
 
     private static Scan ScanFile(string path, long length, long ticks, CancellationToken cancellationToken)
     {
-        string? cwd = null, custom = null, ai = null, firstPrompt = null, model = null, branch = null;
+        string? cwd = null, custom = null, ai = null, firstPrompt = null, lastUser = null, lastAssistant = null, model = null, branch = null;
         DateTimeOffset? started = null, updated = null;
         var prompts = 0;
-        var assistantIds = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> assistantIds = [with(StringComparer.Ordinal)];
         var anonymousAssistant = 0;
         var any = false;
         ReadRecords(path, cancellationToken, root =>
@@ -157,23 +194,37 @@ public sealed class ClaudeSessionSource : ISessionSource
                 {
                     prompts++;
                     firstPrompt ??= TitleFromPrompt(text) is { Length: > 0 } t ? t : null;
+                    if (TitleFromPrompt(text) is { Length: > 0 } u) lastUser = u;
                 }
                 return;
             }
             if (StringOf(message, "model") is { Length: > 0 } m && m != "<synthetic>") model = m;
-            if (AssistantText(message) is null) return;
+            if (AssistantText(message) is not { } reply) return;
+            if (TitleFromPrompt(reply) is { Length: > 0 } aPreview) lastAssistant = aPreview;
             if (StringOf(message, "id") is { Length: > 0 } id) assistantIds.Add(id);
             else anonymousAssistant++;
         });
         var title = custom ?? ai ?? firstPrompt;
-        return new Scan(length, ticks, any ? cwd ?? "" : null, title, started, updated, prompts + assistantIds.Count + anonymousAssistant, model, branch);
+        string? summary = null;
+        string? summaryRole = null;
+        if (lastAssistant is not null)
+        {
+            summary = lastAssistant;
+            summaryRole = "assistant";
+        }
+        else if (lastUser is not null && !string.Equals(lastUser, title, StringComparison.Ordinal))
+        {
+            summary = lastUser;
+            summaryRole = "user";
+        }
+        return new Scan(length, ticks, any ? cwd ?? "" : null, title, summary, summaryRole, started, updated, prompts + assistantIds.Count + anonymousAssistant, model, branch);
     }
 
     private static List<SessionTurn> ReadTurns(string filePath, CancellationToken cancellationToken)
     {
         var turns = new List<TurnBuilder>();
-        var assistantByMessage = new Dictionary<string, TurnBuilder>(StringComparer.Ordinal);
-        var toolByUse = new Dictionary<string, TurnBuilder>(StringComparer.Ordinal);
+        Dictionary<string, TurnBuilder> assistantByMessage = [with(StringComparer.Ordinal)];
+        Dictionary<string, TurnBuilder> toolByUse = [with(StringComparer.Ordinal)];
         ReadRecords(filePath, cancellationToken, root =>
         {
             var type = StringOf(root, "type");
@@ -398,68 +449,90 @@ public sealed class ClaudeSessionSource : ISessionSource
         return !(name.SequenceEqual("ai-title"u8) || name.SequenceEqual("custom-title"u8));
     }
 
+    private const int MaxLineBufferBytes = 32 * 1024 * 1024;
+
     /// <summary>Streams a transcript's lines, parsing those not ignorable; unparsable lines are dropped.</summary>
     private static void ReadRecords(string path, CancellationToken cancellationToken, Action<JsonElement> handle)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
-        var buffer = new byte[64 * 1024];
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(64 * 1024);
         int start = 0, end = 0;
         var eof = false;
         var skipping = false;
         var lines = 0;
-        while (true)
+        try
         {
-            if ((++lines & 63) == 0) cancellationToken.ThrowIfCancellationRequested();
-            if (skipping)
+            while (true)
             {
-                // Inside an ignorable line: drop bytes until its newline.
-                var newline = buffer.AsSpan(start, end - start).IndexOf((byte)'\n');
-                if (newline >= 0)
+                if ((++lines & 63) == 0) cancellationToken.ThrowIfCancellationRequested();
+                if (skipping)
                 {
-                    start += newline + 1;
-                    skipping = false;
+                    // Inside an ignorable line: drop bytes until its newline.
+                    var newline = buffer.AsSpan(start, end - start).IndexOf((byte)'\n');
+                    if (newline >= 0)
+                    {
+                        start += newline + 1;
+                        skipping = false;
+                        continue;
+                    }
+                    start = end = 0;
+                    if (!Fill(stream, buffer, ref start, ref end, ref eof)) return;
                     continue;
                 }
-                start = end = 0;
-                if (!Fill(stream, buffer, ref start, ref end, ref eof)) return;
-                continue;
+                var span = buffer.AsSpan(start, end - start);
+                var nl = span.IndexOf((byte)'\n');
+                if (nl < 0)
+                {
+                    if (!eof && span.Length < PrefixProbe)
+                    {
+                        if (!Fill(stream, buffer, ref start, ref end, ref eof)) { }
+                        continue;
+                    }
+                    if (IsIgnorable(span))
+                    {
+                        skipping = true;
+                        if (eof) return;
+                        continue;
+                    }
+                    if (eof)
+                    {
+                        if (span.Length > 0) Handle(span, handle);
+                        return;
+                    }
+                    // A long line that matters: make room for the rest of it (pooled & capped to prevent LOH OOM).
+                    if (start > 0)
+                    {
+                        Buffer.BlockCopy(buffer, start, buffer, 0, end - start);
+                        end -= start;
+                        start = 0;
+                    }
+                    if (end == buffer.Length)
+                    {
+                        if (buffer.Length >= MaxLineBufferBytes)
+                        {
+                            start = end = 0;
+                            skipping = true;
+                            continue;
+                        }
+                        var nextSize = Math.Min(MaxLineBufferBytes, buffer.Length * 2);
+                        var grown = System.Buffers.ArrayPool<byte>.Shared.Rent(nextSize);
+                        Buffer.BlockCopy(buffer, 0, grown, 0, end);
+                        System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+                        buffer = grown;
+                    }
+                    var read = stream.Read(buffer, end, buffer.Length - end);
+                    if (read == 0) eof = true;
+                    end += read;
+                    continue;
+                }
+                var line = span[..nl];
+                if (!IsIgnorable(line)) Handle(line, handle);
+                start += nl + 1;
             }
-            var span = buffer.AsSpan(start, end - start);
-            var nl = span.IndexOf((byte)'\n');
-            if (nl < 0)
-            {
-                if (!eof && span.Length < PrefixProbe)
-                {
-                    if (!Fill(stream, buffer, ref start, ref end, ref eof)) { }
-                    continue;
-                }
-                if (IsIgnorable(span))
-                {
-                    skipping = true;
-                    if (eof) return;
-                    continue;
-                }
-                if (eof)
-                {
-                    if (span.Length > 0) Handle(span, handle);
-                    return;
-                }
-                // A long line that matters: make room for the rest of it.
-                if (start > 0)
-                {
-                    Buffer.BlockCopy(buffer, start, buffer, 0, end - start);
-                    end -= start;
-                    start = 0;
-                }
-                if (end == buffer.Length) Array.Resize(ref buffer, buffer.Length * 2);
-                var read = stream.Read(buffer, end, buffer.Length - end);
-                if (read == 0) eof = true;
-                end += read;
-                continue;
-            }
-            var line = span[..nl];
-            if (!IsIgnorable(line)) Handle(line, handle);
-            start += nl + 1;
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 

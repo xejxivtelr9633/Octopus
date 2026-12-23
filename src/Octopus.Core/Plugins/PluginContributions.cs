@@ -1,3 +1,5 @@
+using Octopus.Core.Bots.Channels;
+
 namespace Octopus.Core.Plugins;
 
 /// <summary>
@@ -29,6 +31,8 @@ public sealed class PluginContributions
     public IReadOnlyList<LayoutPresetContribution> LayoutPresets { get; init; } = [];
     /// <summary>Agent skill directories or <c>SKILL.md</c> files bundled by a plugin (zero code required).</summary>
     public IReadOnlyList<SkillContribution> Skills { get; init; } = [];
+    /// <summary>Host-managed external CLI/sidecar binaries downloaded on demand with mandatory SHA-256 verification.</summary>
+    public IReadOnlyList<BinaryContribution> Binaries { get; init; } = [];
 
     // ---- need code
 
@@ -55,6 +59,18 @@ public sealed class PluginContributions
     public IReadOnlyList<NamedContribution> LaunchContributors { get; init; } = [];
     /// <summary>Tool-approval guardrail/audit hooks evaluated before an agent executes a privileged tool.</summary>
     public IReadOnlyList<NamedContribution> ApprovalHooks { get; init; } = [];
+    /// <summary>External messaging channels (Telegram, Feishu, etc.) that bots can bind to.</summary>
+    public IReadOnlyList<ChannelContribution> Channels { get; init; } = [];
+    /// <summary>Toolbar action buttons/popovers contributed inside agent composer cards (<c>contributes.composerActions</c>).</summary>
+    public IReadOnlyList<ComposerActionContribution> ComposerActions { get; init; } = [];
+    /// <summary>Custom <c>/command</c> entries contributed into the composer slash-command picker (<c>contributes.slashCommands</c>).</summary>
+    public IReadOnlyList<SlashCommandContribution> SlashCommands { get; init; } = [];
+    /// <summary>Per-message action buttons/popovers contributed to Agent GUI timeline turns (<c>contributes.timelineActions</c>).</summary>
+    public IReadOnlyList<TimelineActionContribution> TimelineActions { get; init; } = [];
+    /// <summary>Inline declarative cards contributed below Agent GUI timeline turns (<c>contributes.timelineCards</c>).</summary>
+    public IReadOnlyList<TimelineCardContribution> TimelineCards { get; init; } = [];
+    /// <summary>Lightweight UI fragments injected into named workbench slots (<c>contributes.slots</c>).</summary>
+    public IReadOnlyList<SlotContribution> Slots { get; init; } = [];
 
     /// <summary>True when the plugin has nothing that needs its code to run.</summary>
     public bool IsDeclarativeOnly =>
@@ -62,6 +78,8 @@ public sealed class PluginContributions
         && SidebarLayouts.Count == 0 && StatusBar.Count == 0
         && Indicators.Count == 0 && UsageProviders.Count == 0 && TaskProviders.Count == 0 && StatusProviders.Count == 0
         && McpTools.Count == 0 && ContextProviders.Count == 0 && LaunchContributors.Count == 0 && ApprovalHooks.Count == 0
+        && Channels.Count == 0 && ComposerActions.Count == 0 && SlashCommands.Count == 0
+        && TimelineActions.Count == 0 && TimelineCards.Count == 0 && Slots.Count == 0
         && !McpServers.Any(s => s.Dynamic);
 }
 
@@ -150,8 +168,25 @@ public enum ViewSingleton
     App,
 }
 
+public enum ViewRendererKind
+{
+    /// <summary>Declarative <c>octopus.ui</c> tree rendered natively with Avalonia.</summary>
+    Ui,
+    /// <summary>Sandboxed HTML/JS/CSS page served from the plugin package and hosted in a native WebView.</summary>
+    Webview,
+}
+
 /// <summary>A plugin tab type (design/plugins/06-标签与渲染.md §3).</summary>
-public sealed record ViewContribution(string Id, string Title, string? Icon, bool Launcher, ViewSingleton Singleton, bool Restore, PluginLocalized Localized);
+public sealed record ViewContribution(
+    string Id,
+    string Title,
+    string? Icon,
+    bool Launcher,
+    ViewSingleton Singleton,
+    bool Restore,
+    PluginLocalized Localized,
+    ViewRendererKind Renderer = ViewRendererKind.Ui,
+    string? Entry = null);
 
 public enum EditorPriority
 {
@@ -178,7 +213,9 @@ public sealed record EditorContribution(
     FileAccessKind Access,
     long? MaxSize,
     bool Binary,
-    PluginLocalized Localized);
+    PluginLocalized Localized,
+    ViewRendererKind Renderer = ViewRendererKind.Ui,
+    string? Entry = null);
 
 /// <summary>When a right-panel tab contributed by a plugin is eligible to appear.</summary>
 public enum PanelScope
@@ -199,7 +236,9 @@ public sealed record PanelContribution(
     PanelScope Scope,
     string? When,
     int Order,
-    PluginLocalized Localized);
+    PluginLocalized Localized,
+    ViewRendererKind Renderer = ViewRendererKind.Ui,
+    string? Entry = null);
 
 /// <summary>A contribution that only needs an id, a title and an icon in the manifest (indicators, providers…).</summary>
 public sealed record NamedContribution(string Id, string? Title, string? Icon, PluginLocalized Localized);
@@ -282,4 +321,121 @@ public sealed record ContextProviderContribution(
     string Title,
     string? Description,
     string? Icon,
+    PluginLocalized Localized);
+
+/// <summary>An authentication form field declared by a channel contribution.</summary>
+public sealed record ChannelAuthFieldContribution(
+    string Key,
+    string Type,
+    string Label,
+    string? Placeholder,
+    string? Help,
+    string? HelpUrl,
+    PluginLocalized Localized);
+
+/// <summary>Authentication configuration (<c>form</c> or <c>qr</c>) for a channel contribution.</summary>
+public sealed record ChannelAuthContribution(
+    string Kind,
+    IReadOnlyList<ChannelAuthFieldContribution> Fields);
+
+/// <summary>An extra per-binding setting field declared by a channel contribution.</summary>
+public sealed record ChannelSettingContribution(
+    string Key,
+    string Type,
+    string Label,
+    string? Description,
+    string? DefaultJson,
+    IReadOnlyList<string> Options,
+    PluginLocalized Localized);
+
+/// <summary>An external messaging channel contributed by a plugin (<c>contributes.channels</c>).</summary>
+public sealed record ChannelContribution(
+    string Id,
+    string Title,
+    string? Icon,
+    string? Description,
+    ChannelAuthContribution Auth,
+    IReadOnlyList<ChannelSettingContribution> Settings,
+    ChannelCapabilities Capabilities,
+    PluginLocalized Localized);
+
+/// <summary>Platform-specific download target for a host-managed binary (<c>contributes.binaries[].source.targets</c>).</summary>
+public sealed record BinaryTargetSpec(
+    string Archive,
+    string Format,
+    string Entry,
+    string? Sha256 = null,
+    string? Url = null);
+
+/// <summary>Remote distribution metadata for a host-managed binary (<c>contributes.binaries[].source</c>).</summary>
+public sealed record BinarySourceSpec(
+    string Type,
+    string BaseUrl,
+    string? VersionUrl,
+    string? VersionField,
+    string? Version,
+    string? ChecksumFile,
+    IReadOnlyDictionary<string, BinaryTargetSpec> Targets,
+    long MaxArchiveBytes = 128L * 1024 * 1024,
+    long MaxUnpackedBytes = 256L * 1024 * 1024);
+
+/// <summary>A host-managed external CLI or sidecar binary declared by a plugin (<c>contributes.binaries</c>).</summary>
+public sealed record BinaryContribution(
+    string Id,
+    string Title,
+    string? Description,
+    BinarySourceSpec Source,
+    PluginLocalized Localized);
+
+/// <summary>A toolbar action button/popover contributed inside agent composer cards (<c>contributes.composerActions</c>).</summary>
+public sealed record ComposerActionContribution(
+    string Id,
+    string Title,
+    string? Icon,
+    string? Tooltip,
+    int Order,
+    PluginLocalized Localized);
+
+/// <summary>A custom slash command contributed to the composer <c>/</c> picker (<c>contributes.slashCommands</c>).</summary>
+public sealed record SlashCommandContribution(
+    string Id,
+    string Name,
+    string Title,
+    string? Description,
+    string? Icon,
+    PluginLocalized Localized);
+
+/// <summary>Which message roles a timeline action or inline card applies to.</summary>
+public enum TimelineActionRole
+{
+    Assistant,
+    User,
+    Any,
+}
+
+/// <summary>A per-turn action button or popover contributed to the Agent GUI timeline (<c>contributes.timelineActions</c>).</summary>
+public sealed record TimelineActionContribution(
+    string Id,
+    string Title,
+    string? Icon,
+    string? Tooltip,
+    TimelineActionRole Role,
+    int Order,
+    PluginLocalized Localized);
+
+/// <summary>An inline declarative card provider contributed below Agent GUI timeline turns (<c>contributes.timelineCards</c>).</summary>
+public sealed record TimelineCardContribution(
+    string Id,
+    string Title,
+    string? Icon,
+    TimelineActionRole Role,
+    int Order,
+    PluginLocalized Localized);
+
+/// <summary>A lightweight UI fragment injected into a named workbench slot (<c>contributes.slots</c>).</summary>
+public sealed record SlotContribution(
+    string Id,
+    string Slot,
+    string? When,
+    int Order,
     PluginLocalized Localized);

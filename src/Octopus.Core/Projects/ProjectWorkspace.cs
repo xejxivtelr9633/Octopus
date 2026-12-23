@@ -12,6 +12,46 @@ public enum WorkspaceTaskKind
     Note
 }
 
+/// <summary>Cross-device worktree lifecycle sync state (design/29 §4.2).</summary>
+public enum WorkspaceSyncState
+{
+    None,
+    Preparing,
+    Active,
+    Unfetched,
+    Fetched,
+    Conflict,
+    Merged,
+    RemoteMissing,
+}
+
+public static class WorkspaceSyncStates
+{
+    public static string? ToKey(WorkspaceSyncState state) => state switch
+    {
+        WorkspaceSyncState.Preparing => "preparing",
+        WorkspaceSyncState.Active => "active",
+        WorkspaceSyncState.Unfetched => "unfetched",
+        WorkspaceSyncState.Fetched => "fetched",
+        WorkspaceSyncState.Conflict => "conflict",
+        WorkspaceSyncState.Merged => "merged",
+        WorkspaceSyncState.RemoteMissing => "remote_missing",
+        _ => null,
+    };
+
+    public static WorkspaceSyncState Parse(string? key) => key?.Trim().ToLowerInvariant() switch
+    {
+        "preparing" => WorkspaceSyncState.Preparing,
+        "active" => WorkspaceSyncState.Active,
+        "unfetched" => WorkspaceSyncState.Unfetched,
+        "fetched" => WorkspaceSyncState.Fetched,
+        "conflict" => WorkspaceSyncState.Conflict,
+        "merged" => WorkspaceSyncState.Merged,
+        "remote_missing" or "remotemissing" => WorkspaceSyncState.RemoteMissing,
+        _ => WorkspaceSyncState.None,
+    };
+}
+
 /// <summary>Optional task context (GitHub issue, PR, link or note) attached to a branch workspace.</summary>
 public sealed class WorkspaceTaskLink
 {
@@ -64,9 +104,42 @@ public sealed class ProjectWorkspace
     public WorkspaceDeviceBinding? Device { get; set; }
     /// <summary>Dedicated sandbox binding when the project runs with per-worktree sandboxes (design/22-沙盒与Worktree隔离执行环境.md §3.1).</summary>
     public Sandboxes.WorkspaceSandboxBinding? Sandbox { get; set; }
+    /// <summary>Immutable device id of the computer that delegated this workspace here (executor side, design/29).</summary>
+    public string? OriginDeviceId { get; set; }
+    /// <summary>Display name of the originating computer (executor side, design/29).</summary>
+    public string? OriginDeviceName { get; set; }
+    /// <summary>Originating session id on the caller computer, when delegated.</summary>
+    public string? OriginSessionId { get; set; }
+    /// <summary>Originating session display label on the caller computer, when delegated.</summary>
+    public string? OriginSessionTitle { get; set; }
+    /// <summary>Cross-device lifecycle sync state cached for sidebar/header badges (design/29).</summary>
+    public WorkspaceSyncState SyncState { get; set; }
+    /// <summary>Local branch where remote commits were fetched (controller side, e.g. <c>octopus/device/cloud/collab/agy-8097</c>).</summary>
+    public string? FetchedLocalBranch { get; set; }
+    /// <summary>Latest remote commit SHA confirmed fetched locally (controller side).</summary>
+    public string? FetchedHeadSha { get; set; }
+    /// <summary>Latest local HEAD SHA confirmed fetched by the originating controller (executor side anti-loss guard).</summary>
+    public string? OriginFetchedHeadSha { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 
     public string DisplayName => !string.IsNullOrWhiteSpace(Branch) ? Branch : Name;
+
+    /// <summary>Compact branch label for tight UI slots: strips the verbose <c>collab/</c> prefix so <c>collab/agy-8097</c> reads as <c>agy-8097</c>.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string ShortBranchName => FormatShortBranchName(DisplayName);
+
+    /// <summary>Formats a branch name for compact pills/subtitles while keeping user branches intact.</summary>
+    public static string FormatShortBranchName(string? branch)
+    {
+        if (string.IsNullOrWhiteSpace(branch)) return "";
+        var trimmed = branch.Trim();
+        const string collabPrefix = "collab/";
+        if (trimmed.StartsWith(collabPrefix, StringComparison.OrdinalIgnoreCase) && trimmed.Length > collabPrefix.Length)
+        {
+            return trimmed[collabPrefix.Length..];
+        }
+        return trimmed;
+    }
 }
 
 /// <summary>Where a <see cref="ProjectWorkspace"/> of a local project lives when it is on another computer.</summary>
@@ -76,6 +149,8 @@ public sealed class WorkspaceDeviceBinding
     public string HostId { get; set; } = "";
     /// <summary>The host's name when the workspace was made; shown while the host is offline.</summary>
     public string HostName { get; set; } = "";
+    /// <summary>True when the target host is an Octopus Cloud machine so cloud icons and tints remain accurate offline (design/29).</summary>
+    public bool IsCloud { get; set; }
     /// <summary>The id, on the host, of the project whose repository holds the worktree.</summary>
     public string RemoteProjectId { get; set; } = "";
     /// <summary>The id of the workspace on the host.</summary>

@@ -15,8 +15,15 @@ internal static class ProjectsDocumentNormalizer
         {
             project.Items ??= [];
             project.Items.RemoveAll(i => i is null || !itemIds.Add(i.Id ?? ""));
+            ProjectItemOrder.NormalizeMetadata(project);
             if (project.ActiveItemId is not null && project.Items.All(i => i.Id != project.ActiveItemId))
                 project.ActiveItemId = null;
+            project.RightPanelTab = string.IsNullOrWhiteSpace(project.RightPanelTab) ? null : project.RightPanelTab.Trim();
+            project.RememberedActiveItemId = string.IsNullOrWhiteSpace(project.RememberedActiveItemId) ? null : project.RememberedActiveItemId.Trim();
+            project.RememberedDockLayout = string.IsNullOrWhiteSpace(project.RememberedDockLayout) ? null : project.RememberedDockLayout;
+            project.RememberedClosedItemIds ??= [];
+            HashSet<string> closedSeen = [with(StringComparer.Ordinal)];
+            project.RememberedClosedItemIds.RemoveAll(id => string.IsNullOrWhiteSpace(id) || !closedSeen.Add(id));
             project.Workspaces ??= [];
             var workspaceIds = new HashSet<string>();
             project.Workspaces.RemoveAll(w => w is null || string.IsNullOrWhiteSpace(w.Id) || string.IsNullOrWhiteSpace(w.Path) || !workspaceIds.Add(w.Id));
@@ -35,7 +42,7 @@ internal static class ProjectsDocumentNormalizer
             project.Workspaces.RemoveAll(w => string.IsNullOrWhiteSpace(w.Path) && workspaceIds.Remove(w.Id));
             // One binding per host; incomplete ones are dropped.
             project.DeviceRepos ??= [];
-            var repoHosts = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> repoHosts = [with(StringComparer.Ordinal)];
             project.DeviceRepos.RemoveAll(b => b is null
                 || string.IsNullOrWhiteSpace(b.HostId)
                 || string.IsNullOrWhiteSpace(b.RemoteProjectId)
@@ -56,8 +63,14 @@ internal static class ProjectsDocumentNormalizer
             {
                 project.AgentAccounts.Remove(key);
             }
+            project.AgentBackends ??= [];
+            project.RemoteItemBackends ??= [];
+            foreach (var key in project.RemoteItemBackends.Keys.Where(k => string.IsNullOrWhiteSpace(k) || string.IsNullOrWhiteSpace(project.RemoteItemBackends[k])).ToList())
+            {
+                project.RemoteItemBackends.Remove(key);
+            }
             project.RunConfigurations ??= [];
-            var runConfigIds = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> runConfigIds = [with(StringComparer.Ordinal)];
             project.RunConfigurations.RemoveAll(c => c is null || string.IsNullOrWhiteSpace(c.Id) || !runConfigIds.Add(c.Id));
             foreach (var config in project.RunConfigurations)
             {

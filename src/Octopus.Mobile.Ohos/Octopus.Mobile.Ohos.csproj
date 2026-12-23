@@ -1,0 +1,63 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <!-- Pure HarmonyOS NEXT host built directly on official AwAUI.HarmonyOS (zero Avalonia.OpenHarmony,
+         zero Skia/HarfBuzz native libs). Builds as a plain net11.0 library by default so solutions and CI
+         lint/compile checks run without the OpenHarmony NDK; pass -p:OpenHarmonyBuild=true -r linux-musl-arm64
+         to publish the NativeAOT shared library (liboctopus_ohos_awaui.so) for ArkUI XComponent / NAPI. -->
+    <PropertyGroup>
+        <AssemblyName>Octopus.Mobile.Ohos</AssemblyName>
+        <RootNamespace>Octopus.Mobile.Ohos</RootNamespace>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+        <IsPackable>false</IsPackable>
+        <!-- Enable IL2xxx/IL3xxx AOT & trimming analyzers during regular managed builds. -->
+        <IsAotCompatible>true</IsAotCompatible>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="'$(OpenHarmonyBuild)' == 'true'">
+        <!-- .NET 11 NativeAOT prefixes shared libraries with 'lib', emitting libAwAUIApp.so. -->
+        <AssemblyName>AwAUIApp</AssemblyName>
+        <NativeLib>Shared</NativeLib>
+        <PublishAot>true</PublishAot>
+        <InvariantGlobalization>true</InvariantGlobalization>
+        <PredefinedCulturesOnly>false</PredefinedCulturesOnly>
+        <OptimizationPreference>Speed</OptimizationPreference>
+        <IlcFoldIdenticalMethodBodies>true</IlcFoldIdenticalMethodBodies>
+        <StripSymbols>true</StripSymbols>
+        <EventSourceSupport>false</EventSourceSupport>
+        <DebuggerSupport>false</DebuggerSupport>
+        <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+        <MetricsSupport>false</MetricsSupport>
+        <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
+        <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
+        <!-- Preserve readable BCL exception messages in hilog / crash dumps. -->
+        <UseSystemResourceKeys>false</UseSystemResourceKeys>
+        <DefineConstants>$(DefineConstants);OHOS</DefineConstants>
+        <!-- Export all [UnmanagedCallersOnly] awaui_ohos_* and octopus_ohos_* C ABI symbols. -->
+        <IlcExportUnmanagedEntrypoints>true</IlcExportUnmanagedEntrypoints>
+        <!-- Let packaging/ohos/toolchain/OpenHarmonyCross.targets drive clang/lld/seccompfix without duplicating AwAUI's auto-link. -->
+        <AwAUIHarmonyOSAutoLink>false</AwAUIHarmonyOSAutoLink>
+    </PropertyGroup>
+
+    <ItemGroup Condition="'$(OpenHarmonyBuild)' == 'true'">
+        <UnmanagedEntryPointsAssembly Include="AwAUI.HarmonyOS" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <!-- Bundled public root CAs (shared with Android, zero duplication) for Alpine musl OpenSSL TLS fallback. -->
+        <EmbeddedResource Include="../Octopus.Mobile.Android/Resources/raw/ca_roots.pem"
+                          Link="Resources/ca_roots.pem"
+                          LogicalName="Octopus.Mobile.Ohos.ca_roots.pem" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <!-- Official AwAUI HarmonyOS stack: zero Avalonia.OpenHarmony / Avalonia.Skia / Avalonia.HarfBuzz. -->
+        <PackageReference Include="AwAUI" />
+        <PackageReference Include="AwAUI.HarmonyOS" />
+        <PackageReference Include="AwAUI.Media.HarmonyOS" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="../Octopus.Mobile/Octopus.Mobile.csproj" />
+    </ItemGroup>
+
+    <Import Project="../../packaging/ohos/toolchain/OpenHarmonyCross.targets" Condition="'$(OpenHarmonyBuild)' == 'true'" />
+</Project>

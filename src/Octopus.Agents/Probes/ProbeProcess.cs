@@ -10,9 +10,9 @@ using Octopus.Platform;
 namespace Octopus.Agents.Probes;
 
 /// <summary>What one execution produced, before caching and back-off.</summary>
-internal sealed record ProbeOutcome(ProbeErrorKind Error, string? Message, string? Json)
+internal sealed record ProbeOutcome(ProbeErrorKind Error, string? Message, string? Json, TimeSpan? RetryAfter = null)
 {
-    public static ProbeOutcome Fail(ProbeErrorKind error, string message) => new(error, message, null);
+    public static ProbeOutcome Fail(ProbeErrorKind error, string message, TimeSpan? retryAfter = null) => new(error, message, null, RetryAfter: retryAfter);
 }
 
 /// <summary>
@@ -54,44 +54,52 @@ internal static class ProbeProcess
             start.WorkingDirectory = workingDirectory;
         }
 
-        using var process = new Process { StartInfo = start };
+        var process = new Process { StartInfo = start };
         try
         {
-            if (!process.Start())
+            try
             {
-                return ProbeOutcome.Fail(ProbeErrorKind.StartFailed, "the program did not start");
+                if (!process.Start())
+                {
+                    return ProbeOutcome.Fail(ProbeErrorKind.StartFailed, "the program did not start");
+                }
             }
-        }
-        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or IOException or PlatformNotSupportedException)
-        {
-            return ProbeOutcome.Fail(ProbeErrorKind.StartFailed, ex.Message);
-        }
+            catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or IOException or PlatformNotSupportedException)
+            {
+                return ProbeOutcome.Fail(ProbeErrorKind.StartFailed, ex.Message);
+            }
 
-        // Standard error is read only so a chatty program cannot block on a full pipe; its content is not kept.
-        var stderr = DrainAsync(process.StandardError.BaseStream);
-        try
-        {
-            return string.Equals(probe.Kind, ProbeKinds.JsonRpcStdio, StringComparison.Ordinal)
-                ? await RunJsonRpcAsync(probe, process, fillPlaceholders, maxOutputBytes, cancellationToken).ConfigureAwait(false)
-                : await RunCommandAsync(probe, process, maxOutputBytes, cancellationToken).ConfigureAwait(false);
+            // Standard error is read only so a chatty program cannot block on a full pipe; its content is not kept.
+            var stderr = DrainAsync(process.StandardError.BaseStream);
+            try
+            {
+                return string.Equals(probe.Kind, ProbeKinds.JsonRpcStdio, StringComparison.Ordinal)
+                    ? await RunJsonRpcAsync(probe, process, fillPlaceholders, maxOutputBytes, cancellationToken).ConfigureAwait(false)
+                    : await RunCommandAsync(probe, process, maxOutputBytes, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                Kill(process);
+                try
+                {
+                    await process.WaitForExitAsync(CancellationToken.None).WaitAsync(ExitGrace).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                }
+                try
+                {
+                    await stderr.WaitAsync(ExitGrace).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                }
+            }
         }
         finally
         {
-            Kill(process);
-            try
-            {
-                await process.WaitForExitAsync(CancellationToken.None).WaitAsync(ExitGrace).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-            }
-            try
-            {
-                await stderr.WaitAsync(ExitGrace).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-            }
+            // Process.Dispose alone leaks the redirected pipe handles; every probe run would keep them for app lifetime.
+            ProcessDisposal.Dispose(process);
         }
     }
 

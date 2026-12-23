@@ -41,6 +41,18 @@ public sealed record RelayTokens(string AccessToken, string RefreshToken, DateTi
 /// <summary>A sign-in this device started: the code to show the person and the page where they confirm it.</summary>
 public sealed record RelayDeviceLogin(string DeviceCode, string UserCode, Uri VerificationUri, Uri VerificationUriComplete, DateTimeOffset ExpiresAt, TimeSpan Interval);
 
+/// <summary>Sign-in methods enabled on the Octopus server (<c>GET /api/config</c>).</summary>
+public sealed record RelayAuthProviders(bool Email, bool GitHub, bool Google, bool Apple)
+{
+    public bool HasThirdParty => GitHub || Google || Apple;
+}
+
+/// <summary>Result of sending a 6-digit email sign-in code (<c>POST /v1/auth/email/start</c>).</summary>
+public sealed record RelayEmailStartResult(int ExpiresIn, int ResendIn);
+
+/// <summary>A direct third-party OAuth sign-in started by a mobile app (<c>POST /v1/auth/oauth/{provider}/start</c>).</summary>
+public sealed record RelayOAuthLogin(string DeviceCode, Uri AuthorizeUrl, DateTimeOffset ExpiresAt, TimeSpan Interval);
+
 /// <summary>Cloud machine state attached to a <c>kind = "cloud"</c> device in <c>GET /v1/devices</c>.</summary>
 public sealed record RelayDeviceCloudInfo(string MachineId, string State, string Stage);
 
@@ -71,7 +83,7 @@ public sealed record RelayDevice(
 public sealed record RelayCloudMachinePreview(string Slug, string OriginTemplate);
 
 /// <summary>A cloud machine of the account, as the relay describes it at <c>GET /v1/cloud/machines/{id}</c>.</summary>
-public sealed record RelayCloudMachine(string Id, string State, string Stage, RelayCloudMachinePreview? Preview);
+public sealed record RelayCloudMachine(string Id, string State, string Stage, RelayCloudMachinePreview? Preview, bool DesktopEnabled = true);
 
 public enum RelayLoginStatus
 {
@@ -83,6 +95,8 @@ public enum RelayLoginStatus
     Denied,
     /// <summary>Too late: the code is no longer good.</summary>
     Expired,
+    /// <summary>The account has reached its maximum number of signed-in devices.</summary>
+    DeviceLimit,
     SignedIn,
 }
 
@@ -276,6 +290,8 @@ internal sealed class RelayTokenRequest
     public string? DeviceCode { get; set; }
     public string? Signature { get; set; }
     public string? RefreshToken { get; set; }
+    public string? Platform { get; set; }
+    public string? AppVersion { get; set; }
 }
 
 internal sealed class RelayCloudEnrollRequest
@@ -303,6 +319,81 @@ internal sealed class RelayTokenResponse
     public int ExpiresIn { get; set; }
     public RelayAccountBody? Account { get; set; }
     public string? Error { get; set; }
+    public int? RetryAfter { get; set; }
+    public int? AttemptsLeft { get; set; }
+    public int? MaxDevices { get; set; }
+}
+
+internal sealed class RelayProvidersBody
+{
+    public bool Email { get; set; }
+    public bool Github { get; set; }
+    public bool Google { get; set; }
+    public bool Apple { get; set; }
+}
+
+internal sealed class RelayConfigResponse
+{
+    public RelayProvidersBody? Providers { get; set; }
+}
+
+internal sealed class RelayEmailStartRequest
+{
+    public string? Email { get; set; }
+    public string? PublicKey { get; set; }
+    public long Timestamp { get; set; }
+    public string? Signature { get; set; }
+}
+
+internal sealed class RelayEmailStartResponse
+{
+    public int ExpiresIn { get; set; }
+    public int ResendIn { get; set; }
+    public string? Error { get; set; }
+    public int? RetryAfter { get; set; }
+}
+
+internal sealed class RelayEmailVerifyRequest
+{
+    public string? Email { get; set; }
+    public string? Code { get; set; }
+    public string? DeviceName { get; set; }
+    public string? Kind { get; set; }
+    public string? PublicKey { get; set; }
+    public string? Signature { get; set; }
+    public string? Platform { get; set; }
+    public string? AppVersion { get; set; }
+}
+
+internal sealed class RelayOAuthStartRequest
+{
+    public string? DeviceName { get; set; }
+    public string? Kind { get; set; }
+    public string? PublicKey { get; set; }
+    public string? Platform { get; set; }
+    public string? AppVersion { get; set; }
+}
+
+internal sealed class RelayOAuthStartResponse
+{
+    public string? DeviceCode { get; set; }
+    public string? AuthorizeUrl { get; set; }
+    public int ExpiresIn { get; set; }
+    public int Interval { get; set; }
+    public string? Error { get; set; }
+}
+
+internal sealed class RelayAppleSignInRequest
+{
+    public string? IdentityToken { get; set; }
+    public string? AuthorizationCode { get; set; }
+    public string? FullName { get; set; }
+    public string? DeviceName { get; set; }
+    public string? Kind { get; set; }
+    public string? PublicKey { get; set; }
+    public string? Signature { get; set; }
+    public string? Platform { get; set; }
+    public string? AppVersion { get; set; }
 }
 
 internal sealed class RelayDeviceCloudBody
@@ -344,6 +435,7 @@ internal sealed class RelayCloudMachineBody
     public string? State { get; set; }
     public string? Stage { get; set; }
     public RelayCloudMachinePreviewBody? Preview { get; set; }
+    public bool DesktopEnabled { get; set; }
 }
 
 internal sealed class RelayCloudMachineEnvelope
@@ -351,7 +443,10 @@ internal sealed class RelayCloudMachineEnvelope
     public RelayCloudMachineBody? Machine { get; set; }
 }
 
-[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSourceGenerationOptions(
+    GenerationMode = JsonSourceGenerationMode.Metadata,
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(RelayInfoResponse))]
 [JsonSerializable(typeof(RelayKeyChallengeResponse))]
 [JsonSerializable(typeof(RelayKeyLoginRequest))]
@@ -363,6 +458,14 @@ internal sealed class RelayCloudMachineEnvelope
 [JsonSerializable(typeof(RelayTokenRequest))]
 [JsonSerializable(typeof(RelayTokenResponse))]
 [JsonSerializable(typeof(RelayAccountBody))]
+[JsonSerializable(typeof(RelayProvidersBody))]
+[JsonSerializable(typeof(RelayConfigResponse))]
+[JsonSerializable(typeof(RelayEmailStartRequest))]
+[JsonSerializable(typeof(RelayEmailStartResponse))]
+[JsonSerializable(typeof(RelayEmailVerifyRequest))]
+[JsonSerializable(typeof(RelayOAuthStartRequest))]
+[JsonSerializable(typeof(RelayOAuthStartResponse))]
+[JsonSerializable(typeof(RelayAppleSignInRequest))]
 internal sealed partial class RelayAccountJsonContext : JsonSerializerContext;
 
 /// <summary>What a device says about itself when it signs in, for the account's list of devices (the relay's design/04-设备管理.md §6).</summary>
@@ -399,7 +502,7 @@ public static class RelayClientInfo
 /// </summary>
 public static class RelayAccountClient
 {
-    private static readonly Lazy<HttpClient> HttpClientLazy = new(static () => new HttpClient(RelayHttp.CreateRelayHandler())
+    private static readonly Lazy<HttpClient> HttpClientLazy = new(static () => new HttpClient(RelayHttp.SharedRelayHandler, disposeHandler: false)
     {
         Timeout = TimeSpan.FromSeconds(20),
     });
@@ -407,6 +510,9 @@ public static class RelayAccountClient
     private static readonly byte[] LoginLabel = Encoding.ASCII.GetBytes("octopus-relay/1 login\n");
     private static readonly byte[] KeyLoginLabel = Encoding.ASCII.GetBytes("octopus-relay/1 key-login\n");
     private static readonly byte[] CloudEnrollLabel = Encoding.ASCII.GetBytes("octopus-relay/1 cloud-enroll\n");
+    private static readonly byte[] EmailStartLabel = Encoding.ASCII.GetBytes("octopus-relay/1 email-start\n");
+    private static readonly byte[] EmailVerifyLabel = Encoding.ASCII.GetBytes("octopus-relay/1 email-verify\n");
+    private static readonly byte[] AppleSignInLabel = Encoding.ASCII.GetBytes("octopus-relay/1 apple\n");
     private const int MaxAnswerBytes = 16 * 1024;
 
     /// <summary>The relay's address from what a person types (see <see cref="RelayEndpoint.TryCreate"/>); null when it is none.</summary>
@@ -594,11 +700,208 @@ public static class RelayAccountClient
             "authorization_pending" => (RelayLoginStatus.Pending, null),
             "slow_down" => (RelayLoginStatus.SlowDown, null),
             "access_denied" => (RelayLoginStatus.Denied, null),
+            "device_limit" => (RelayLoginStatus.DeviceLimit, null),
             "expired_token" => (RelayLoginStatus.Expired, null),
             "invalid_grant" => throw new RelayException(RelayFailure.Unauthorized, "The relay does not accept this device's key for the sign-in."),
             _ when status == HttpStatusCode.TooManyRequests => (RelayLoginStatus.SlowDown, null),
             _ => throw new RelayException(RelayFailure.Protocol, $"The relay answered {(int)status} to the sign-in."),
         };
+    }
+
+    /// <summary>Queries <c>GET /api/config</c> to discover which sign-in methods the server currently offers.</summary>
+    public static async Task<RelayAuthProviders> GetAuthProvidersAsync(Uri relay, CancellationToken cancellationToken = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(relay, "api/config"));
+        HttpStatusCode status;
+        byte[] bytes;
+        try
+        {
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            status = response.StatusCode;
+            bytes = response.Content.Headers.ContentLength > MaxAnswerBytes ? [] : await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is HttpRequestException or IOException || e is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            throw new RelayException(RelayFailure.Unreachable, e is OperationCanceledException ? "The server did not answer in time." : $"The server cannot be reached: {RelayHttp.DescribeError(e)}", e);
+        }
+
+        if (status == HttpStatusCode.TooManyRequests) throw new RelayException(RelayFailure.Busy, "The server is busy; try again later.");
+        var parsed = status == HttpStatusCode.OK ? Parse(bytes, RelayAccountJsonContext.Default.RelayConfigResponse) : null;
+        if (parsed?.Providers is not { } p)
+        {
+            throw new RelayException(RelayFailure.Protocol, $"The server answered {(int)status} to the sign-in configuration request.");
+        }
+
+        return new RelayAuthProviders(p.Email, p.Github, p.Google, p.Apple);
+    }
+
+    /// <summary>Requests a 6-digit email sign-in code directly from the server (<c>POST /v1/auth/email/start</c>).</summary>
+    public static async Task<RelayEmailStartResult> StartEmailLoginAsync(Uri relay, string email, DeviceIdentity identity, CancellationToken cancellationToken = default)
+    {
+        var normalized = email.Trim().ToLowerInvariant();
+        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var request = new RelayEmailStartRequest
+        {
+            Email = normalized,
+            PublicKey = Convert.ToBase64String(identity.PublicKey.Bytes),
+            Timestamp = timestamp,
+            Signature = Convert.ToBase64String(identity.Sign(EmailStartHash(normalized, timestamp))),
+        };
+        var (status, bytes) = await PostAsync(new Uri(relay, "v1/auth/email/start"),
+            JsonSerializer.SerializeToUtf8Bytes(request, RelayAccountJsonContext.Default.RelayEmailStartRequest), cancellationToken).ConfigureAwait(false);
+        var answer = Parse(bytes, RelayAccountJsonContext.Default.RelayEmailStartResponse);
+        if (status == HttpStatusCode.OK && answer is not null)
+        {
+            return new RelayEmailStartResult(Math.Clamp(answer.ExpiresIn, 60, 3600), Math.Clamp(answer.ResendIn, 10, 600));
+        }
+
+        throw status switch
+        {
+            HttpStatusCode.BadRequest => new RelayException(RelayFailure.Rejected, answer?.Error ?? "invalid_email") { Code = answer?.Error ?? "invalid_email" },
+            HttpStatusCode.TooManyRequests => new RelayException(RelayFailure.Busy, "too_many_requests") { Code = "too_many_requests", RetryAfter = answer?.RetryAfter },
+            HttpStatusCode.NotFound => new RelayException(RelayFailure.Rejected, "not_found") { Code = "not_found" },
+            HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable => new RelayException(RelayFailure.Busy, "email_unavailable") { Code = "email_unavailable" },
+            _ => new RelayException(RelayFailure.Protocol, $"The server answered {(int)status} to the email sign-in request.") { Code = answer?.Error },
+        };
+    }
+
+    /// <summary>Verifies a 6-digit email sign-in code and signs this device in (<c>POST /v1/auth/email/verify</c>).</summary>
+    public static async Task<RelayTokens> VerifyEmailLoginAsync(Uri relay, string email, string code, DeviceIdentity identity, string deviceName, string kind = "phone", CancellationToken cancellationToken = default)
+    {
+        var normalized = email.Trim().ToLowerInvariant();
+        var trimmedCode = code.Trim();
+        var request = new RelayEmailVerifyRequest
+        {
+            Email = normalized,
+            Code = trimmedCode,
+            DeviceName = deviceName,
+            Kind = kind,
+            PublicKey = Convert.ToBase64String(identity.PublicKey.Bytes),
+            Signature = Convert.ToBase64String(identity.Sign(EmailVerifyHash(normalized, trimmedCode))),
+            Platform = RelayClientInfo.Platform,
+            AppVersion = RelayClientInfo.AppVersion,
+        };
+        var (status, bytes) = await PostAsync(new Uri(relay, "v1/auth/email/verify"),
+            JsonSerializer.SerializeToUtf8Bytes(request, RelayAccountJsonContext.Default.RelayEmailVerifyRequest), cancellationToken).ConfigureAwait(false);
+        return ReadDirectSignInTokens(status, bytes, "email sign-in");
+    }
+
+    /// <summary>Starts a direct third-party OAuth sign-in (<c>POST /v1/auth/oauth/{provider}/start</c>).</summary>
+    public static async Task<RelayOAuthLogin> StartOAuthLoginAsync(Uri relay, string provider, DeviceIdentity identity, string deviceName, string kind = "phone", CancellationToken cancellationToken = default)
+    {
+        var request = new RelayOAuthStartRequest
+        {
+            DeviceName = deviceName,
+            Kind = kind,
+            PublicKey = Convert.ToBase64String(identity.PublicKey.Bytes),
+            Platform = RelayClientInfo.Platform,
+            AppVersion = RelayClientInfo.AppVersion,
+        };
+        var (status, bytes) = await PostAsync(new Uri(relay, $"v1/auth/oauth/{Uri.EscapeDataString(provider)}/start"),
+            JsonSerializer.SerializeToUtf8Bytes(request, RelayAccountJsonContext.Default.RelayOAuthStartRequest), cancellationToken).ConfigureAwait(false);
+        if (status == HttpStatusCode.TooManyRequests) throw new RelayException(RelayFailure.Busy, "The server is busy; try again later.") { Code = "too_many_requests" };
+        if (status == HttpStatusCode.NotFound) throw new RelayException(RelayFailure.Rejected, "not_found") { Code = "not_found" };
+        var answer = status == HttpStatusCode.OK ? Parse(bytes, RelayAccountJsonContext.Default.RelayOAuthStartResponse) : null;
+        if (answer is not { DeviceCode: { Length: > 0 and <= 128 } deviceCode }
+            || !deviceCode.All(char.IsAscii)
+            || PageUri(answer.AuthorizeUrl) is not { } authorizeUrl)
+        {
+            throw new RelayException(RelayFailure.Protocol, status == HttpStatusCode.OK
+                ? "The server's OAuth sign-in response could not be understood."
+                : $"The server answered {(int)status} to the OAuth sign-in request.");
+        }
+
+        return new RelayOAuthLogin(deviceCode, authorizeUrl,
+            DateTimeOffset.UtcNow + TimeSpan.FromSeconds(Math.Clamp(answer.ExpiresIn, 30, 3600)),
+            TimeSpan.FromSeconds(Math.Clamp(answer.Interval, 1, 60)));
+    }
+
+    /// <summary>Polls or redeems a pending third-party OAuth sign-in started by <see cref="StartOAuthLoginAsync"/>.</summary>
+    public static Task<(RelayLoginStatus Status, RelayTokens? Tokens)> PollOAuthLoginAsync(Uri relay, RelayOAuthLogin login, DeviceIdentity identity, CancellationToken cancellationToken = default) =>
+        PollLoginAsync(relay, new RelayDeviceLogin(login.DeviceCode, "", login.AuthorizeUrl, login.AuthorizeUrl, login.ExpiresAt, login.Interval), identity, cancellationToken);
+
+    /// <summary>Signs this iOS device in using a native Sign in with Apple identity token (<c>POST /v1/auth/apple</c>).</summary>
+    public static async Task<RelayTokens> SignInWithAppleAsync(Uri relay, string identityToken, string? authorizationCode, string? fullName, DeviceIdentity identity, string deviceName, string kind = "phone", CancellationToken cancellationToken = default)
+    {
+        var token = identityToken.Trim();
+        var request = new RelayAppleSignInRequest
+        {
+            IdentityToken = token,
+            AuthorizationCode = string.IsNullOrWhiteSpace(authorizationCode) ? null : authorizationCode.Trim(),
+            FullName = string.IsNullOrWhiteSpace(fullName) ? null : fullName.Trim(),
+            DeviceName = deviceName,
+            Kind = kind,
+            PublicKey = Convert.ToBase64String(identity.PublicKey.Bytes),
+            Signature = Convert.ToBase64String(identity.Sign(AppleSignInHash(token))),
+            Platform = RelayClientInfo.Platform,
+            AppVersion = RelayClientInfo.AppVersion,
+        };
+        var (status, bytes) = await PostAsync(new Uri(relay, "v1/auth/apple"),
+            JsonSerializer.SerializeToUtf8Bytes(request, RelayAccountJsonContext.Default.RelayAppleSignInRequest), cancellationToken).ConfigureAwait(false);
+        return ReadDirectSignInTokens(status, bytes, "Apple sign-in");
+    }
+
+    private static RelayTokens ReadDirectSignInTokens(HttpStatusCode status, byte[] bytes, string label)
+    {
+        var answer = Parse(bytes, RelayAccountJsonContext.Default.RelayTokenResponse);
+        if (status == HttpStatusCode.OK && Tokens(answer) is { } tokens) return tokens;
+        throw status switch
+        {
+            HttpStatusCode.BadRequest => new RelayException(RelayFailure.Rejected, answer?.Error ?? "invalid_request")
+            {
+                Code = answer?.Error ?? "invalid_request",
+                AttemptsLeft = answer?.AttemptsLeft,
+            },
+            HttpStatusCode.Unauthorized => new RelayException(RelayFailure.Unauthorized, answer?.Error ?? "unauthorized")
+            {
+                Code = answer?.Error ?? "unauthorized",
+            },
+            HttpStatusCode.Forbidden => new RelayException(RelayFailure.Rejected, answer?.Error ?? "account_disabled")
+            {
+                Code = answer?.Error ?? "account_disabled",
+            },
+            HttpStatusCode.Conflict => new RelayException(RelayFailure.Rejected, answer?.Error ?? "device_limit")
+            {
+                Code = answer?.Error ?? "device_limit",
+            },
+            HttpStatusCode.NotFound => new RelayException(RelayFailure.Rejected, "not_found")
+            {
+                Code = "not_found",
+            },
+            HttpStatusCode.TooManyRequests => new RelayException(RelayFailure.Busy, "too_many_requests")
+            {
+                Code = "too_many_requests",
+                RetryAfter = answer?.RetryAfter,
+            },
+            _ => new RelayException(RelayFailure.Protocol, $"The server answered {(int)status} to the {label}.")
+            {
+                Code = answer?.Error,
+            },
+        };
+    }
+
+    internal static byte[] EmailStartHash(string normalizedEmail, long timestamp)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(EmailStartLabel);
+        hash.AppendData(Encoding.UTF8.GetBytes($"{normalizedEmail}\n{timestamp.ToString(System.Globalization.CultureInfo.InvariantCulture)}"));
+        return hash.GetHashAndReset();
+    }
+
+    internal static byte[] EmailVerifyHash(string normalizedEmail, string code)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(EmailVerifyLabel);
+        hash.AppendData(Encoding.UTF8.GetBytes($"{normalizedEmail}\n{code}"));
+        return hash.GetHashAndReset();
+    }
+
+    internal static byte[] AppleSignInHash(string identityToken)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(AppleSignInLabel);
+        hash.AppendData(Encoding.ASCII.GetBytes(identityToken));
+        return hash.GetHashAndReset();
     }
 
     /// <summary>
@@ -607,7 +910,13 @@ public static class RelayAccountClient
     /// </summary>
     public static async Task<RelayTokens?> RefreshAsync(Uri relay, string refreshToken, CancellationToken cancellationToken = default)
     {
-        var (status, answer) = await TokenAsync(relay, new RelayTokenRequest { GrantType = "refresh_token", RefreshToken = refreshToken }, cancellationToken).ConfigureAwait(false);
+        var (status, answer) = await TokenAsync(relay, new RelayTokenRequest
+        {
+            GrantType = "refresh_token",
+            RefreshToken = refreshToken,
+            Platform = RelayClientInfo.Platform,
+            AppVersion = RelayClientInfo.AppVersion,
+        }, cancellationToken).ConfigureAwait(false);
         if (status == HttpStatusCode.OK && Tokens(answer) is { } tokens) return tokens;
         if (status == HttpStatusCode.BadRequest && answer?.Error is "invalid_grant") return null;
         throw status == HttpStatusCode.TooManyRequests
@@ -677,7 +986,8 @@ public static class RelayAccountClient
         return new RelayCloudMachine(machine.Id!, machine.State ?? "", machine.Stage ?? "",
             machine.Preview is { Slug.Length: > 0, OriginTemplate.Length: > 0 } preview
                 ? new RelayCloudMachinePreview(preview.Slug!, preview.OriginTemplate!)
-                : null);
+                : null,
+            machine.DesktopEnabled);
     }
 
     /// <summary>The most bytes the relay takes for an account picture. Larger files are not sent at all.</summary>
@@ -739,6 +1049,31 @@ public static class RelayAccountClient
         catch (Exception e) when (e is RelayException or OperationCanceledException)
         {
         }
+    }
+
+    /// <summary>
+    /// Permanently deletes the signed-in account and revokes every device/provider token (<c>DELETE /v1/me</c>).
+    /// Throws <see cref="RelayException"/> on network, auth, or protocol failure.
+    /// </summary>
+    public static async Task DeleteAccountAsync(RelayEndpoint relay, CancellationToken cancellationToken = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Delete, relay.Http("v1/me"));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", relay.Token);
+        HttpStatusCode status;
+        try
+        {
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            status = response.StatusCode;
+        }
+        catch (Exception e) when (e is HttpRequestException or IOException || e is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            throw new RelayException(RelayFailure.Unreachable, e is OperationCanceledException ? "The server did not answer in time." : $"The server cannot be reached: {RelayHttp.DescribeError(e)}", e);
+        }
+
+        if (status is HttpStatusCode.NoContent or HttpStatusCode.OK) return;
+        if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden) throw new RelayException(RelayFailure.Unauthorized, "The server did not accept the access token.");
+        if (status == HttpStatusCode.TooManyRequests) throw new RelayException(RelayFailure.Busy, "The server is busy; try again later.");
+        throw new RelayException(RelayFailure.Protocol, $"The server answered {(int)status} to the account deletion request.");
     }
 
     /// <summary>What a device signs to finish signing in: SHA-256 of the label and the device code's characters.</summary>

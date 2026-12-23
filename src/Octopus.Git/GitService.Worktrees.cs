@@ -287,7 +287,7 @@ public sealed partial class GitService
         CancellationToken cancellationToken)
     {
         var refs = new List<(string Ref, bool IsRemote)>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seen = [with(StringComparer.Ordinal)];
         string? branch = null;
 
         async Task TryAddRefAsync(string candidate, bool isRemote)

@@ -237,4 +237,35 @@ public sealed class DevinSessionSourceTests : IDisposable
         AddSession("empty", title: "Empty", mainChain: 0);
         Assert.Empty(await _source.ListAsync(_account, _project));
     }
+
+    [Fact]
+    public async Task Array_block_assistant_content_extracts_text_summary_and_tool_only_blocks_preserve_previous_summary()
+    {
+        AddSession("blocks", title: "Block test", mainChain: 3);
+        AddNode("blocks", 1, null, User("Check the build"), 1796000001);
+        AddNode("blocks", 2, 1, new
+        {
+            role = "assistant",
+            content = new object[]
+            {
+                new { type = "thinking", text = "hidden thought" },
+                new { type = "text", text = "Build succeeded with zero warnings." },
+            },
+            metadata = new { generation_model = "devin-v2" },
+        }, 1796000002);
+        // A later assistant node with only tool_use blocks (no text) must NOT overwrite the previous text summary with raw JSON.
+        AddNode("blocks", 3, 2, new
+        {
+            role = "assistant",
+            content = new object[]
+            {
+                new { type = "tool_use", id = "call-9", name = "exec", input = new { cmd = "ls" } },
+            },
+        }, 1796000003);
+
+        var session = Assert.Single(await _source.ListAsync(_account, _project));
+        Assert.Equal("Build succeeded with zero warnings.", session.Summary);
+        Assert.Equal("assistant", session.SummaryRole);
+        Assert.Equal(_project, session.WorkingDirectory);
+    }
 }

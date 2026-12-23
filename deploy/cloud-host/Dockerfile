@@ -21,9 +21,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY global.json Directory.Build.props Directory.Packages.props .editorconfig Octopus.slnx ./
 COPY src/ src/
 
-RUN --mount=type=cache,id=octopus-nuget,target=/root/.nuget/packages \
-    RID="linux-${TARGETARCH}" \
-    && [ "${TARGETARCH}" = "amd64" ] && RID="linux-x64" || true \
+RUN --mount=type=cache,id=octopus-nuget-${TARGETARCH},target=/root/.nuget/packages \
+    case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+        amd64) RID="linux-x64" ;; \
+        arm64) RID="linux-arm64" ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 2 ;; \
+    esac \
     && dotnet publish src/Octopus.Host/Octopus.Host.csproj \
         -c Release \
         -r "${RID}" \
@@ -40,8 +43,12 @@ RUN --mount=type=cache,id=octopus-nuget,target=/root/.nuget/packages \
 
 FROM ${RUNTIME_BASE_IMAGE} AS runtime
 ARG DEBIAN_FRONTEND=noninteractive
+ARG APP_VERSION=1.0.0
+ARG BASE_IMAGE_VERSION=2026.12.22
 
-# Base developer toolchain + Avalonia Skia runtime libraries (libfontconfig1, libicu, etc.).
+LABEL org.octopus.base-image-version="${BASE_IMAGE_VERSION}"
+
+# Base developer toolchain + .NET runtime libraries (libicu, libssl, zlib; octopus-host has zero Avalonia/Skia/fontconfig deps).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
@@ -54,8 +61,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         locales \
         openssh-client \
         libicu74 \
-        libfontconfig1 \
-        libfreetype6 \
         libssl3 \
         zlib1g \
     && locale-gen en_US.UTF-8 \
@@ -70,21 +75,53 @@ RUN if id -u ubuntu >/dev/null 2>&1; then \
     && echo "octo ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/octo \
     && chmod 0440 /etc/sudoers.d/octo
 
-# Install fnm + Node LTS, uv + latest stable Python, and coding agent CLIs into /usr/local/share/octo-tools.
+# Install lightweight full desktop environment (XFCE4 minimal + TigerVNC Xvnc + CJK fonts) for paid cloud plans.
+# Intentionally excludes xfce4-screensaver, light-locker, and xfce4-power-manager so containers never lock/blank.
+# Processes are NOT started at container boot; Octopus.Host lazily starts Xvnc/XFCE4/Chromium only for entitled plans.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        tigervnc-standalone-server \
+        tigervnc-common \
+        xfwm4 \
+        xfce4-panel \
+        xfce4-session \
+        xfce4-settings \
+        xfdesktop4 \
+        xfce4-terminal \
+        thunar \
+        dbus-x11 \
+        x11-xserver-utils \
+        libx11-6 \
+        libxext6 \
+        libxdamage1 \
+        libxtst6 \
+        libxrandr2 \
+        ffmpeg \
+        xclip \
+        autocutsel \
+        adwaita-icon-theme \
+        fonts-noto-cjk \
+        fonts-noto-color-emoji \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install fnm + Node LTS, uv + latest stable Python, Playwright Chromium (amd64 + arm64, zero snapd), and coding agent CLIs into /usr/local/share/octo-tools.
 # Placed before COPY --from=build so host code rebuilds reuse this toolchain layer from BuildKit cache.
 # Note: in production, mounting a persistent XFS volume over /home/octo hides files baked inside /home/octo,
 # so tool binaries live under /usr/local/share/octo-tools and are added to PATH.
 ENV FNM_DIR=/usr/local/share/octo-tools/fnm \
     UV_INSTALL_DIR=/usr/local/bin \
     UV_PYTHON_INSTALL_DIR=/usr/local/share/octo-tools/python \
-    NPM_CONFIG_PREFIX=/usr/local/share/octo-tools/npm
-RUN mkdir -p "${FNM_DIR}" "${NPM_CONFIG_PREFIX}" "${UV_PYTHON_INSTALL_DIR}" \
+    NPM_CONFIG_PREFIX=/usr/local/share/octo-tools/npm \
+    PLAYWRIGHT_BROWSERS_PATH=/usr/local/share/octo-tools/playwright
+RUN mkdir -p "${FNM_DIR}" "${NPM_CONFIG_PREFIX}" "${UV_PYTHON_INSTALL_DIR}" "${PLAYWRIGHT_BROWSERS_PATH}" \
     && curl -fsSL https://fnm.vercel.app/install | bash -s -- --install-dir /usr/local/bin --skip-shell \
     && fnm install --lts \
     && fnm default lts-latest \
     && ln -sf "$(fnm exec --using=lts-latest which node)" /usr/local/bin/node \
     && ln -sf "$(fnm exec --using=lts-latest which npm)" /usr/local/bin/npm \
     && ln -sf "$(fnm exec --using=lts-latest which npx)" /usr/local/bin/npx \
+    && npx --yes playwright install-deps chromium \
+    && npx --yes playwright install chromium \
+    && rm -rf /var/lib/apt/lists/* /root/.npm \
     && curl -LsSf https://astral.sh/uv/install.sh | sh \
     && uv python install \
     && PY_BIN="$(ls -d "${UV_PYTHON_INSTALL_DIR}"/cpython-3*/bin | sort -V | tail -1)" \
@@ -92,24 +129,49 @@ RUN mkdir -p "${FNM_DIR}" "${NPM_CONFIG_PREFIX}" "${UV_PYTHON_INSTALL_DIR}" \
     && ln -sf "${PY_BIN}/python3" /usr/local/bin/python \
     && ln -sf "${PY_BIN}/pip3" /usr/local/bin/pip3 \
     && ln -sf "${PY_BIN}/pip3" /usr/local/bin/pip \
-    && npm install -g @anthropic-ai/claude-code @openai/codex @agentclientprotocol/claude-agent-acp @agentclientprotocol/codex-acp \
     && chown -R octo:octo /usr/local/share/octo-tools
 
+# Install coding agent CLIs and ACP adapters in a dedicated layer with pinned versions
+# so version bumps deterministically invalidate BuildKit cache without reinstalling Node/Python.
+ARG CLAUDE_CODE_VERSION=2.1.346
+ARG CODEX_VERSION=0.177.4
+ARG CLAUDE_AGENT_ACP_VERSION=0.117.1
+ARG CODEX_ACP_VERSION=2.14.1
+ARG DEEPSEEK_HARNESS_VERSION=0.3.0-rc.4
+RUN npm install -g \
+        "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
+        "@openai/codex@${CODEX_VERSION}" \
+        "@agentclientprotocol/claude-agent-acp@${CLAUDE_AGENT_ACP_VERSION}" \
+        "@agentclientprotocol/codex-acp@${CODEX_ACP_VERSION}" \
+        "@deepseek-ai/dsh@${DEEPSEEK_HARNESS_VERSION}" \
+    && npm cache clean --force \
+    && chown -R octo:octo "${NPM_CONFIG_PREFIX}"
+
 COPY --from=build /out/host /opt/octopus-host
-RUN ln -sf /opt/octopus-host/octopus-host /usr/local/bin/octopus-host \
+COPY deploy/cloud-host/octopus-supervisor.sh /usr/local/bin/octopus-supervisor
+COPY deploy/cloud-host/octopus-chrome /usr/local/bin/octopus-chrome
+COPY deploy/cloud-host/octopus-desktop-xstartup /usr/local/bin/octopus-desktop-xstartup
+COPY deploy/cloud-host/xfwm4.xml /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml
+COPY deploy/cloud-host/octopus-chrome.desktop /usr/share/applications/octopus-chrome.desktop
+RUN printf '%s\n' "${APP_VERSION}" > /opt/octopus-host/version.txt \
+    && printf '%s\n' "${BASE_IMAGE_VERSION}" > /etc/octopus-base-image-version \
+    && ln -sf /opt/octopus-host/octopus-host /usr/local/bin/octopus-host \
     && chmod +x /opt/octopus-host/octopus-host /opt/octopus-host/octopus-signal \
-    && mkdir -p /var/lib/octopus \
-    && chown octo:octo /var/lib/octopus \
+        /usr/local/bin/octopus-supervisor /usr/local/bin/octopus-chrome /usr/local/bin/octopus-desktop-xstartup \
+    && mkdir -p /var/lib/octopus/runtime/releases /var/lib/octopus/runtime/staging \
+    && chown -R octo:octo /var/lib/octopus \
     && chmod 0700 /var/lib/octopus
 
 ENV HOME=/home/octo \
     LANG=en_US.UTF-8 \
     LC_ALL=en_US.UTF-8 \
-    OCTOPUS_DATA_DIR=/var/lib/octopus \
+    OCTOPUS_DATA_DIR=/home/octo/.octopus \
+    OCTOPUS_STATE_DIR=/var/lib/octopus \
+    OCTOPUS_RUNTIME_DIR=/var/lib/octopus/runtime \
     PATH="/usr/local/share/octo-tools/npm/bin:/home/octo/.local/bin:/home/octo/.local/share/fnm/aliases/default/bin:${PATH}"
 
 USER octo
 WORKDIR /home/octo
 VOLUME ["/home/octo"]
 
-ENTRYPOINT ["/opt/octopus-host/octopus-host"]
+ENTRYPOINT ["/usr/local/bin/octopus-supervisor"]

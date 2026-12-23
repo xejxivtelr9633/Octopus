@@ -20,6 +20,17 @@
       "allowCustom": true,
       "options": []
     },
+    "effort": {
+      "label": "Reasoning effort",
+      "args": ["--reasoning-effort", "{value}"],
+      "options": [
+        { "id": "low", "label": "Low" },
+        { "id": "medium", "label": "Medium" },
+        { "id": "high", "label": "High" },
+        { "id": "xhigh", "label": "Extra high" },
+        { "id": "max", "label": "Max" }
+      ]
+    },
     "permission": {
       "default": "default",
       "modes": {
@@ -94,6 +105,13 @@
       "kind": "jsonPaths",
       "jsonPaths": ["last_logged_in_user.login", "user.login"]
     }
+  },
+  // A private --additional-mcp-config @<file> per item/lease under the cache directory; ${VAR} references keep
+  // the bearer token in the process environment instead of the file.
+  "cliMcp": {
+    "mode": "copilotConfig",
+    "minVersion": "1.0.88",
+    "note": "--additional-mcp-config @<file> with a private session file; Copilot CLI expands ${VAR} from the process environment."
   },
   "acp": {
     "mode": "native",

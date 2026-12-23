@@ -18,7 +18,11 @@ public sealed class AcpPeerHandlers
     public Action<string>? OnResponse { get; init; }
     public Action<string>? OnOtherLine { get; init; }
     public Action<string>? OnDiagnostic { get; init; }
+    /// <summary>Optional opt-in raw wire observer: (direction "-->" or "<--", jsonLine).</summary>
+    public Action<string, string>? OnWireTrace { get; init; }
     public Action<Exception>? OnClose { get; init; }
+    public Func<CancellationToken, Task<string?>>? DescribeEofCloseAsync { get; init; }
+    public TimeSpan EofDescriptionTimeout { get; init; } = TimeSpan.FromMilliseconds(250);
 }
 
 /// <summary>
@@ -31,18 +35,24 @@ public sealed class AcpJsonRpcPeer : IAsyncDisposable
     private const int DefaultMaxPendingRequests = 128;
     private const int DefaultMaxIncomingRequests = 64;
 
+    private readonly record struct WriteEntry(string Line, Action? OnWritten);
+
     private readonly IAcpTransport _transport;
     private readonly AcpPeerHandlers _handlers;
-    private readonly Channel<string> _writeQueue = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+    private readonly Channel<WriteEntry> _writeQueue = Channel.CreateUnbounded<WriteEntry>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
     private readonly ConcurrentDictionary<string, PendingCall> _pending = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource> _orphanedReplies = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _incoming = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _lifecycle = new();
-    private readonly Task _readTask;
-    private readonly Task _writeTask;
+    private readonly object _startGate = new();
+    private Task? _readTask;
+    private Task? _writeTask;
+    private bool _started;
     private long _nextId;
     private volatile Exception? _closedError;
     private volatile bool _drainingNotifications;
     private int _closed;
+    private int _eofObserved;
 
     public AcpJsonRpcPeer(Stream input, Stream output, AcpPeerHandlers? handlers = null, int maxLineBytes = NdjsonLineFramer.DefaultMaxLineBytes)
         : this(new AcpStreamTransport(input, output, maxLineBytes), handlers)
@@ -53,59 +63,110 @@ public sealed class AcpJsonRpcPeer : IAsyncDisposable
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _handlers = handlers ?? new AcpPeerHandlers();
-        _writeTask = Task.Run(WriteLoopAsync);
-        _readTask = Task.Run(ReadLoopAsync);
+    }
+
+    public void Start()
+    {
+        lock (_startGate)
+        {
+            if (_started || Volatile.Read(ref _closed) != 0) return;
+            _started = true;
+            _writeTask = Task.Run(WriteLoopAsync);
+            _readTask = Task.Run(ReadLoopAsync);
+        }
     }
 
     public bool IsClosed => _closedError is not null;
+    public Exception? ClosedError => _closedError;
+    internal bool HasObservedEof => Volatile.Read(ref _eofObserved) != 0;
+    public bool HasIncomingRequests => !_incoming.IsEmpty;
 
     /// <summary>Sends a JSON-RPC request and waits for the matching result.</summary>
-    public async Task<JsonElement> RequestAsync(
+    public Task<JsonElement> RequestAsync(
         string method,
         JsonNode? parameters = null,
         TimeSpan? timeout = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        SendRequestCore(method, parameters, timeout, trackServerSettlement: false, cancellationToken, onWritten: null).Response;
+
+    /// <summary>
+    /// Sends a JSON-RPC request and returns both the caller-cancellable response task and a server-settlement task
+    /// that completes only when the remote peer actually sends the matching JSON-RPC reply (or the transport closes).
+    /// </summary>
+    public (Task<JsonElement> Response, Task ServerSettled) SendRequestWithSettlement(
+        string method,
+        JsonNode? parameters = null,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default,
+        Action? onWritten = null) =>
+        SendRequestCore(method, parameters, timeout, trackServerSettlement: true, cancellationToken, onWritten);
+
+    private (Task<JsonElement> Response, Task ServerSettled) SendRequestCore(
+        string method,
+        JsonNode? parameters,
+        TimeSpan? timeout,
+        bool trackServerSettlement,
+        CancellationToken cancellationToken,
+        Action? onWritten)
     {
         if (_closedError is { } closed)
         {
-            throw closed;
+            return (Task.FromException<JsonElement>(closed), Task.CompletedTask);
+        }
+        Start();
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return (Task.FromCanceled<JsonElement>(cancellationToken), Task.CompletedTask);
         }
         if (_pending.Count >= DefaultMaxPendingRequests)
         {
-            throw new AcpException("ACP pending request capacity exceeded.");
+            return (Task.FromException<JsonElement>(new AcpException("ACP pending request capacity exceeded.")), Task.CompletedTask);
         }
 
         var idNum = Interlocked.Increment(ref _nextId);
         var idKey = idNum.ToString();
         var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var call = new PendingCall(method, tcs);
+        var serverSettled = trackServerSettlement
+            ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            : null;
+        var call = new PendingCall(method, tcs, serverSettled);
         _pending[idKey] = call;
 
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifecycle.Token);
+        var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifecycle.Token);
         if (timeout is { } limit && limit > TimeSpan.Zero)
         {
             linkedCts.CancelAfter(limit);
         }
 
-        using var reg = linkedCts.Token.Register(() =>
+        var reg = linkedCts.Token.Register(() =>
         {
-            if (!_pending.TryRemove(idKey, out _)) return;
+            if (!_pending.TryRemove(idKey, out var removed)) return;
             if (cancellationToken.IsCancellationRequested)
             {
+                if (removed.ServerSettled is { } orphan)
+                {
+                    TrackOrphanedReply(idKey, orphan);
+                }
                 _ = TryNotifyCancelRequestAsync(idNum);
                 tcs.TrySetCanceled(cancellationToken);
             }
             else if (_closedError is { } err)
             {
+                removed.ServerSettled?.TrySetResult();
                 tcs.TrySetException(err);
             }
             else if (timeout is { } expired)
             {
+                if (removed.ServerSettled is { } orphan)
+                {
+                    TrackOrphanedReply(idKey, orphan);
+                }
                 _ = TryNotifyCancelRequestAsync(idNum);
                 tcs.TrySetException(new AcpTimeoutException(method, expired));
             }
             else
             {
+                removed.ServerSettled?.TrySetResult();
                 tcs.TrySetException(new AcpConnectionClosedException());
             }
         });
@@ -123,26 +184,67 @@ public sealed class AcpJsonRpcPeer : IAsyncDisposable
 
         try
         {
-            EnqueueLine(envelope.ToJsonString());
+            EnqueueLine(envelope.ToJsonString(), onWritten);
         }
         catch (Exception ex)
         {
-            if (_pending.TryRemove(idKey, out _))
+            if (_pending.TryRemove(idKey, out var removed))
             {
+                removed.ServerSettled?.TrySetResult();
                 tcs.TrySetException(ex);
             }
         }
 
-        return await tcs.Task.ConfigureAwait(false);
+        return (AwaitResponseAsync(tcs.Task, linkedCts, reg), serverSettled?.Task ?? Task.CompletedTask);
+    }
+
+    private static async Task<JsonElement> AwaitResponseAsync(
+        Task<JsonElement> task,
+        CancellationTokenSource linkedCts,
+        CancellationTokenRegistration reg)
+    {
+        using (linkedCts)
+        using (reg)
+        {
+            return await task.ConfigureAwait(false);
+        }
+    }
+
+    private void TrackOrphanedReply(string idKey, TaskCompletionSource orphan)
+    {
+        if (_closedError is not null || _drainingNotifications)
+        {
+            orphan.TrySetResult();
+            return;
+        }
+        if (_orphanedReplies.Count >= DefaultMaxPendingRequests)
+        {
+            foreach (var (oldKey, oldTcs) in _orphanedReplies)
+            {
+                if (_orphanedReplies.TryRemove(oldKey, out _))
+                {
+                    oldTcs.TrySetResult();
+                }
+            }
+        }
+        _orphanedReplies[idKey] = orphan;
+        if (_closedError is not null || _drainingNotifications)
+        {
+            if (_orphanedReplies.TryRemove(idKey, out _))
+            {
+                orphan.TrySetResult();
+            }
+        }
     }
 
     /// <summary>Sends a one-way JSON-RPC notification.</summary>
-    public Task NotifyAsync(string method, JsonNode? parameters = null)
+    public Task NotifyAsync(string method, JsonNode? parameters = null, Action? onWritten = null)
     {
         if (_closedError is { } closed)
         {
             return Task.FromException(closed);
         }
+        Start();
         var envelope = new JsonObject
         {
             ["jsonrpc"] = "2.0",
@@ -152,7 +254,7 @@ public sealed class AcpJsonRpcPeer : IAsyncDisposable
         {
             envelope["params"] = parameters;
         }
-        EnqueueLine(envelope.ToJsonString());
+        EnqueueLine(envelope.ToJsonString(), onWritten);
         return Task.CompletedTask;
     }
 
@@ -175,11 +277,14 @@ public sealed class AcpJsonRpcPeer : IAsyncDisposable
     public void Close(Exception? error = null)
     {
         var terminal = error ?? new AcpConnectionClosedException();
-        if (Interlocked.Exchange(ref _closed, 1) != 0)
+        lock (_startGate)
         {
-            return;
+            if (Interlocked.Exchange(ref _closed, 1) != 0)
+            {
+                return;
+            }
+            _closedError = terminal;
         }
-        _closedError = terminal;
         _writeQueue.Writer.TryComplete();
         CancelIncomingRequests();
         FailPending(terminal);
@@ -192,22 +297,35 @@ public sealed class AcpJsonRpcPeer : IAsyncDisposable
     {
         Close();
         try { await _transport.DisposeAsync().ConfigureAwait(false); } catch { }
-        try { await Task.WhenAll(_readTask, _writeTask).WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false); }
-        catch { /* Shutdown is best-effort. */ }
+        var readTask = _readTask;
+        var writeTask = _writeTask;
+        if (readTask is not null && writeTask is not null)
+        {
+            try { await Task.WhenAll(readTask, writeTask).WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false); }
+            catch { /* Shutdown is best-effort. */ }
+        }
         _lifecycle.Dispose();
     }
 
-    private void EnqueueLine(string json)
+    private void EnqueueLine(string json, Action? onWritten = null)
     {
         var byteCount = Encoding.UTF8.GetByteCount(json) + 1;
         if (byteCount > _transport.MaxLineBytes)
         {
             throw new AcpException($"Outgoing ACP line exceeds max size ({byteCount} bytes).");
         }
-        if (!_writeQueue.Writer.TryWrite(json))
+        if (!_writeQueue.Writer.TryWrite(new WriteEntry(json, onWritten)))
         {
             throw _closedError ?? new AcpConnectionClosedException();
         }
+        TraceWire("-->", json);
+    }
+
+    private void TraceWire(string direction, string json)
+    {
+        if (_handlers.OnWireTrace is not { } trace) return;
+        try { trace(direction, json); }
+        catch { /* Wire trace observers cannot break transport. */ }
     }
 
     private async Task TryNotifyCancelRequestAsync(long requestId)
@@ -226,9 +344,14 @@ public sealed class AcpJsonRpcPeer : IAsyncDisposable
     {
         try
         {
-            await foreach (var line in _writeQueue.Reader.ReadAllAsync(_lifecycle.Token).ConfigureAwait(false))
+            await foreach (var entry in _writeQueue.Reader.ReadAllAsync(_lifecycle.Token).ConfigureAwait(false))
             {
-                await _transport.SendAsync(line, _lifecycle.Token).ConfigureAwait(false);
+                await _transport.SendAsync(entry.Line, _lifecycle.Token).ConfigureAwait(false);
+                if (entry.OnWritten is { } written)
+                {
+                    try { written(); }
+                    catch (Exception ex) { Diagnose($"ACP on-written listener failed: {ex.Message}"); }
+                }
             }
         }
         catch (OperationCanceledException) { }
@@ -243,7 +366,13 @@ public sealed class AcpJsonRpcPeer : IAsyncDisposable
         try
         {
             await _transport.RunReceiveLoopAsync(DispatchMessage, OnOtherLine, OnOversizedLine, _lifecycle.Token).ConfigureAwait(false);
-            Close(new AcpConnectionClosedException("ACP transport closed."));
+            Volatile.Write(ref _eofObserved, 1);
+            string? closeDescription = null;
+            if (_handlers.DescribeEofCloseAsync is { } describeEof)
+            {
+                closeDescription = await DescribeEofCloseSafelyAsync(describeEof).ConfigureAwait(false);
+            }
+            Close(new AcpConnectionClosedException(string.IsNullOrWhiteSpace(closeDescription) ? "ACP transport closed." : closeDescription));
         }
         catch (OperationCanceledException)
         {
@@ -252,6 +381,122 @@ public sealed class AcpJsonRpcPeer : IAsyncDisposable
         catch (Exception ex)
         {
             Close(new AcpConnectionClosedException($"ACP read failed: {ex.Message}", ex));
+        }
+    }
+
+
+    private async Task<string?> DescribeEofCloseSafelyAsync(Func<CancellationToken, Task<string?>> describeEof)
+    {
+        var timeout = _handlers.EofDescriptionTimeout;
+        if (timeout <= TimeSpan.Zero) timeout = TimeSpan.FromMilliseconds(250);
+        var eofCancel = new EofDescriptionCancellation();
+
+        Task<string?> descriptionTask;
+        try
+        {
+            var token = eofCancel.Token;
+            descriptionTask = Task.Run(() => describeEof(token), token);
+        }
+        catch (OperationCanceledException)
+        {
+            eofCancel.Release();
+            return null;
+        }
+        catch (Exception ex)
+        {
+            eofCancel.Release();
+            Diagnose($"ACP EOF description failed: {ex.Message}");
+            return null;
+        }
+
+        _ = descriptionTask.ContinueWith(
+            static (task, state) =>
+            {
+                _ = task.Exception;
+                ((EofDescriptionCancellation)state!).Release();
+            },
+            eofCancel,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+        try
+        {
+            return await descriptionTask.WaitAsync(timeout, _lifecycle.Token).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            Diagnose("ACP EOF description timed out; closing transport with the fallback reason.");
+            CancelEofDescriptionOffReadLoop(eofCancel);
+        }
+        catch (OperationCanceledException)
+        {
+            CancelEofDescriptionOffReadLoop(eofCancel);
+        }
+        catch (Exception ex)
+        {
+            Diagnose($"ACP EOF description failed: {ex.Message}");
+        }
+        return null;
+    }
+
+    private static void CancelEofDescriptionOffReadLoop(EofDescriptionCancellation eofCancel)
+    {
+        if (!eofCancel.TryAddRef()) return;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                eofCancel.Cancel();
+            }
+            finally
+            {
+                eofCancel.Release();
+            }
+        });
+    }
+
+    private sealed class EofDescriptionCancellation
+    {
+        private readonly CancellationTokenSource _cts = new();
+        private readonly object _gate = new();
+        private int _references = 1;
+        private bool _disposed;
+
+        public CancellationToken Token => _cts.Token;
+
+        public bool TryAddRef()
+        {
+            lock (_gate)
+            {
+                if (_disposed || _references <= 0) return false;
+                _references++;
+                return true;
+            }
+        }
+
+        public void Cancel()
+        {
+            try { _cts.Cancel(); }
+            catch { }
+        }
+
+        public void Release()
+        {
+            var shouldDispose = false;
+            lock (_gate)
+            {
+                if (_disposed) return;
+                if (--_references == 0)
+                {
+                    _disposed = true;
+                    shouldDispose = true;
+                }
+            }
+            if (shouldDispose)
+            {
+                try { _cts.Dispose(); } catch { }
+            }
         }
     }
 
@@ -265,9 +510,17 @@ public sealed class AcpJsonRpcPeer : IAsyncDisposable
     {
         Diagnose($"Ignored oversized ACP line ({oversized.ByteCount} bytes).");
         OnOtherLine(oversized.Prefix);
-        if (oversized.ExtractedRequestId is { } id && _pending.TryRemove(id, out var pending))
+        if (oversized.ExtractedRequestId is { } id)
         {
-            pending.Tcs.TrySetException(new AcpException($"ACP response for '{pending.Method}' exceeded max line size ({oversized.ByteCount} bytes)."));
+            if (_pending.TryRemove(id, out var pending))
+            {
+                pending.ServerSettled?.TrySetResult();
+                pending.Tcs.TrySetException(new AcpException($"ACP response for '{pending.Method}' exceeded max line size ({oversized.ByteCount} bytes)."));
+            }
+            else if (_orphanedReplies.TryRemove(id, out var orphan))
+            {
+                orphan.TrySetResult();
+            }
         }
     }
 
@@ -276,6 +529,10 @@ public sealed class AcpJsonRpcPeer : IAsyncDisposable
         using (doc)
         {
             if (IsClosed && !_drainingNotifications) return;
+            if (_handlers.OnWireTrace is not null)
+            {
+                TraceWire("<--", doc.RootElement.GetRawText());
+            }
             var root = doc.RootElement;
             var hasMethod = root.TryGetProperty("method", out var methodEl) && methodEl.ValueKind == JsonValueKind.String;
             var hasId = root.TryGetProperty("id", out var idEl) && idEl.ValueKind is JsonValueKind.Number or JsonValueKind.String;
@@ -316,8 +573,13 @@ public sealed class AcpJsonRpcPeer : IAsyncDisposable
             var idKey = IdToKey(idEl);
             if (!_pending.TryRemove(idKey, out var pending))
             {
+                if (_orphanedReplies.TryRemove(idKey, out var orphan))
+                {
+                    orphan.TrySetResult();
+                }
                 return;
             }
+            pending.ServerSettled?.TrySetResult();
             try { _handlers.OnResponse?.Invoke(pending.Method); }
             catch { /* Observers cannot break reply dispatch. */ }
 
@@ -436,7 +698,15 @@ public sealed class AcpJsonRpcPeer : IAsyncDisposable
         {
             if (_pending.TryRemove(key, out _))
             {
+                call.ServerSettled?.TrySetResult();
                 call.Tcs.TrySetException(error);
+            }
+        }
+        foreach (var (key, orphan) in _orphanedReplies)
+        {
+            if (_orphanedReplies.TryRemove(key, out _))
+            {
+                orphan.TrySetResult();
             }
         }
     }
@@ -450,5 +720,5 @@ public sealed class AcpJsonRpcPeer : IAsyncDisposable
         catch { /* Diagnostics never break transport. */ }
     }
 
-    private sealed record PendingCall(string Method, TaskCompletionSource<JsonElement> Tcs);
+    private sealed record PendingCall(string Method, TaskCompletionSource<JsonElement> Tcs, TaskCompletionSource? ServerSettled = null);
 }

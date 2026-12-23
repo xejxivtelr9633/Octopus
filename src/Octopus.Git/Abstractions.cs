@@ -87,6 +87,28 @@ public sealed record GitWorkspaceCleanupProbe(
     int UncommittedChangeCount,
     bool StatusUnavailable);
 
+/// <summary>The three NUL-separated read-only inputs used for source snapshot preflight bounds and unsupported-file checks.</summary>
+public sealed record GitSnapshotInputMetadata(string HeadTreeEntriesNul, string IndexEntriesNul, string UntrackedFilesNul);
+
+/// <summary>Result status for reading a git blob object as UTF-8 text.</summary>
+public enum GitObjectReadStatus : byte
+{
+    Found,
+    NotFound,
+    Binary,
+    TooLarge,
+    InvalidSpec,
+}
+
+/// <summary>Outcome of <see cref="IGitService.ReadObjectTextAsync"/>.</summary>
+public sealed record GitObjectReadResult(GitObjectReadStatus Status, string? Text = null)
+{
+    public static GitObjectReadResult NotFound { get; } = new(GitObjectReadStatus.NotFound);
+    public static GitObjectReadResult Binary { get; } = new(GitObjectReadStatus.Binary);
+    public static GitObjectReadResult TooLarge { get; } = new(GitObjectReadStatus.TooLarge);
+    public static GitObjectReadResult InvalidSpec { get; } = new(GitObjectReadStatus.InvalidSpec);
+}
+
 /// <summary>
 /// A git repository, through the user's own <c>git</c>. The <c>Get</c> methods only read; the others change the
 /// repository the way the same git command in a terminal would. Commands that reach a remote use the login shell's
@@ -129,6 +151,73 @@ public interface IGitService
     /// Null when it is not in a repository.
     /// </summary>
     Task<GitDirectories?> GetGitDirectoriesAsync(string directory, CancellationToken cancellationToken = default);
+
+    /// <summary>Like <see cref="GetGitDirectoriesAsync"/>, but always asks git at the path now; ownership checks must not use a stale pathname cache entry.</summary>
+    Task<GitDirectories?> GetGitDirectoriesUncachedAsync(string directory, CancellationToken cancellationToken = default) =>
+        GetGitDirectoriesAsync(directory, cancellationToken);
+
+    /// <summary>
+    /// Writes the tracked working-state patch split at the index boundary: staged (index against HEAD) or unstaged
+    /// (working tree against index), binary-safe and with full object ids. Used by host-verified source snapshots.
+    /// </summary>
+    Task<GitCommandResult> WriteWorktreePatchAsync(string repositoryRoot, string outputPath, bool staged, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new GitCommandResult(false, "Worktree patch capture is not supported on this git backend."));
+
+    /// <summary>The NUL-separated unignored untracked file list exactly as <c>git ls-files --others --exclude-standard -z</c> reports it; null on failure.</summary>
+    Task<string?> ListUntrackedFilesNulAsync(string repositoryRoot, CancellationToken cancellationToken = default) =>
+        Task.FromResult<string?>(null);
+
+    /// <summary>The NUL-separated semantic index exactly as <c>git ls-files --stage -z</c> reports it; null on failure.</summary>
+    Task<string?> ListIndexEntriesNulAsync(string repositoryRoot, CancellationToken cancellationToken = default) =>
+        Task.FromResult<string?>(null);
+
+    /// <summary>The byte length of a blob object, or null when it cannot be read. Read-only object metadata; never blob contents.</summary>
+    Task<long?> GetBlobSizeAsync(string repositoryRoot, string objectId, CancellationToken cancellationToken = default) =>
+        Task.FromResult<long?>(null);
+
+    /// <summary>The byte lengths of blob objects in one batched read-only metadata query. Null when any object cannot be inspected.</summary>
+    Task<IReadOnlyDictionary<string, long>?> GetBlobSizesAsync(string repositoryRoot, IReadOnlyList<string> objectIds, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyDictionary<string, long>?>(null);
+
+    /// <summary>The NUL-separated raw changed-entry list at one worktree patch boundary, without file contents or rename detection; null on failure.</summary>
+    Task<string?> ListWorktreeDiffRawNulAsync(string repositoryRoot, bool staged, CancellationToken cancellationToken = default) =>
+        Task.FromResult<string?>(null);
+
+    /// <summary>Intersects repository-relative paths with git's ignore rules in one bounded check-ignore call; null when git cannot answer.</summary>
+    Task<IReadOnlySet<string>?> FilterIgnoredPathsAsync(string repositoryRoot, IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlySet<string>?>(null);
+
+    /// <summary>Reads tree, index and untracked metadata as one preflight abstraction; null when any read fails.</summary>
+    Task<GitSnapshotInputMetadata?> ListSnapshotInputMetadataAsync(string repositoryRoot, CancellationToken cancellationToken = default) =>
+        Task.FromResult<GitSnapshotInputMetadata?>(null);
+
+    /// <summary>The NUL-separated recursive tree entries of <c>HEAD</c> exactly as <c>git ls-tree -r -z HEAD</c> reports them; null on failure.</summary>
+    Task<string?> ListHeadTreeEntriesNulAsync(string repositoryRoot, CancellationToken cancellationToken = default) =>
+        Task.FromResult<string?>(null);
+
+    /// <summary>Replaces the index of a worktree owned by the caller with NUL-separated <c>ls-files --stage</c> rows. Never use this on the user's source worktree.</summary>
+    Task<GitCommandResult> ReplaceIndexEntriesAsync(string repositoryRoot, ReadOnlyMemory<byte> indexEntriesNul, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new GitCommandResult(false, "Index replacement is not supported on this git backend."));
+
+    /// <summary>Applies a binary-safe unified patch inside the repository, optionally updating the index as well.</summary>
+    Task<GitCommandResult> ApplyPatchAsync(string repositoryRoot, string patchPath, bool updateIndex, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new GitCommandResult(false, "Patch application is not supported on this git backend."));
+
+    /// <summary>
+    /// Reads a blob at <paramref name="gitRef"/> (<c>HEAD</c>, <c>INDEX</c>, branch, tag, or commit hash) and
+    /// repository-relative <paramref name="relativePath"/> as UTF-8 text, bounded by <paramref name="maxBytes"/>.
+    /// </summary>
+    Task<GitObjectReadResult> ReadObjectTextAsync(
+        string repositoryRoot,
+        string gitRef,
+        string relativePath,
+        int maxBytes = 2 * 1024 * 1024,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(GitObjectReadResult.NotFound);
+
+    /// <summary>Stages a zero-context unified patch directly into the git index (<c>git apply --cached --unidiff-zero</c>).</summary>
+    Task<GitCommandResult> StagePatchAsync(string repositoryRoot, string unifiedPatch, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new GitCommandResult(false, "Hunk staging is not supported on this git backend."));
 
     /// <summary>Puts the files as they are now into the index: changed, new and deleted alike (<c>git add -A</c>). Paths are relative to the root.</summary>
     Task<GitCommandResult> StageAsync(string repositoryRoot, IReadOnlyList<string> paths, CancellationToken cancellationToken = default);

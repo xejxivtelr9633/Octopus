@@ -39,6 +39,7 @@ internal sealed class FakeRelay : IAsyncDisposable
     private readonly ConcurrentDictionary<string, (TaskCompletionSource<WebSocket> Host, TaskCompletionSource<WebSocket> Device)> _tunnels = new();
     private readonly ConcurrentBag<WebSocket> _sockets = [];
     private readonly ConcurrentDictionary<string, Login> _logins = new();
+    private readonly ConcurrentDictionary<string, string> _emailCodes = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte[]> _keyChallenges = new();
     private readonly ConcurrentDictionary<string, (string Account, string DeviceName)> _cloudEnrollTokens = new();
     // What is signed in: refresh token → (account, device), access token → the same.
@@ -51,6 +52,10 @@ internal sealed class FakeRelay : IAsyncDisposable
 
     /// <summary>When set, this fake relay also exposes <c>/v1/info</c> and <c>/v1/auth/key*</c> as a self-hosted relay.</summary>
     public string? SelfHostedAccessKey { get; set; }
+    /// <summary>Providers advertised by <c>GET /api/config</c>.</summary>
+    public RelayAuthProviders AuthProviders { get; set; } = new(Email: true, GitHub: true, Google: true, Apple: true);
+    /// <summary>Most recent 6-digit email sign-in code issued by <c>POST /v1/auth/email/start</c>.</summary>
+    public string? LastEmailCode { get; private set; }
     /// <summary>Optional STUN servers advertised by <c>/v1/info</c> (relay protocol v2).</summary>
     public List<string>? StunServers { get; set; }
     /// <summary>Optional QUIC tunnel endpoint advertised by <c>/v1/info</c> (relay protocol v2).</summary>
@@ -83,6 +88,10 @@ internal sealed class FakeRelay : IAsyncDisposable
     public ConcurrentQueue<string> LoginNames { get; } = new();
     /// <summary>What each device said it runs on when it started signing in: its platform and the app's version, as sent (null when left out).</summary>
     public ConcurrentQueue<(string? Platform, string? AppVersion)> LoginClients { get; } = new();
+    public ConcurrentQueue<(string? Platform, string? AppVersion)> RefreshClients { get; } = new();
+    public ConcurrentQueue<(string? Platform, string? AppVersion)> RegisterClients { get; } = new();
+    /// <summary>Accounts permanently deleted via <c>DELETE /v1/me</c>.</summary>
+    public ConcurrentQueue<string> DeletedAccounts { get; } = new();
     /// <summary>How many requests arrived, of any kind: zero means nothing ever asked this relay for anything.</summary>
     public int Requests;
     public int Refreshes;
@@ -164,6 +173,23 @@ internal sealed class FakeRelay : IAsyncDisposable
     {
         Interlocked.Increment(ref Requests);
         var path = context.Request.Url!.AbsolutePath;
+        if (path == "/api/config" && context.Request.HttpMethod == "GET")
+        {
+            var config = new Dictionary<string, object>
+            {
+                ["providers"] = new Dictionary<string, bool>
+                {
+                    ["email"] = AuthProviders.Email,
+                    ["github"] = AuthProviders.GitHub,
+                    ["google"] = AuthProviders.Google,
+                    ["apple"] = AuthProviders.Apple,
+                },
+                ["dev"] = false,
+                ["maxDevices"] = 5,
+            };
+            Respond(context, 200, JsonSerializer.Serialize(config));
+            return;
+        }
         if (path == "/v1/info" && context.Request.HttpMethod == "GET")
         {
             if (SelfHostedAccessKey is null)
@@ -205,6 +231,17 @@ internal sealed class FakeRelay : IAsyncDisposable
         else
         {
             Respond(context, 401, """{"error":"unauthorized"}""");
+            return;
+        }
+        if (path == "/v1/me" && context.Request.HttpMethod == "DELETE")
+        {
+            DeletedAccounts.Enqueue(caller.Account);
+            foreach (var deviceId in _devices.Where(d => d.Value.Account == caller.Account).Select(d => d.Key).ToList())
+            {
+                SignOut(deviceId);
+            }
+            context.Response.StatusCode = 204;
+            context.Response.Close();
             return;
         }
         if (path == "/v1/me/avatar" && context.Request.HttpMethod is "PUT" or "DELETE")
@@ -255,6 +292,7 @@ internal sealed class FakeRelay : IAsyncDisposable
                 return;
             }
             Interlocked.Increment(ref Registrations);
+            RegisterClients.Enqueue((register.TryGetProperty("platform", out var platform) ? platform.GetString() : null, register.TryGetProperty("appVersion", out var version) ? version.GetString() : null));
             _features[key.DeviceId] = Features(register);
             _hosts[key.DeviceId] = (socket, caller.Account);
             await SendTextAsync(socket, JsonSerializer.Serialize(new Dictionary<string, string> { ["type"] = "registered", ["deviceId"] = key.DeviceId }));
@@ -384,6 +422,124 @@ internal sealed class FakeRelay : IAsyncDisposable
                 _devices[cloudPeer.DeviceId] = (enrollEntry.Account, cloudName, "cloud", Convert.ToBase64String(cloudPeer.Bytes));
                 Respond(context, 200, Issue(enrollEntry.Account, cloudPeer.DeviceId));
                 break;
+            case "/v1/auth/email/start":
+                if (!AuthProviders.Email)
+                {
+                    Respond(context, 404, """{"error":"not_found"}""");
+                    break;
+                }
+                var emailStartAddr = Text("email")?.Trim().ToLowerInvariant();
+                if (string.IsNullOrEmpty(emailStartAddr) || !emailStartAddr.Contains('@'))
+                {
+                    Respond(context, 400, """{"error":"invalid_email"}""");
+                    break;
+                }
+                var emailStartKey = DevicePublicKey.Parse(Convert.FromBase64String(Text("publicKey")!));
+                var ts = request.GetProperty("timestamp").GetInt64();
+                var startHash = SHA256.HashData([.. Encoding.ASCII.GetBytes("octopus-relay/1 email-start\n"), .. Encoding.UTF8.GetBytes($"{emailStartAddr}\n{ts.ToString(System.Globalization.CultureInfo.InvariantCulture)}")]);
+                if (Text("signature") is not { } emailStartSig || !emailStartKey.Verify(startHash, Convert.FromBase64String(emailStartSig)))
+                {
+                    Respond(context, 401, """{"error":"invalid_signature"}""");
+                    break;
+                }
+                var otp = RandomNumberGenerator.GetString("0123456789", 6);
+                _emailCodes[emailStartAddr] = otp;
+                LastEmailCode = otp;
+                Respond(context, 200, """{"expiresIn":600,"resendIn":60}""");
+                break;
+            case "/v1/auth/email/verify":
+                if (!AuthProviders.Email)
+                {
+                    Respond(context, 404, """{"error":"not_found"}""");
+                    break;
+                }
+                var verifyAddr = Text("email")?.Trim().ToLowerInvariant();
+                var verifyCode = Text("code")?.Trim();
+                if (string.IsNullOrEmpty(verifyAddr) || string.IsNullOrEmpty(verifyCode))
+                {
+                    Respond(context, 400, """{"error":"invalid_request"}""");
+                    break;
+                }
+                var verifyKey = DevicePublicKey.Parse(Convert.FromBase64String(Text("publicKey")!));
+                var verifyHash = SHA256.HashData([.. Encoding.ASCII.GetBytes("octopus-relay/1 email-verify\n"), .. Encoding.UTF8.GetBytes($"{verifyAddr}\n{verifyCode}")]);
+                if (Text("signature") is not { } verifySig || !verifyKey.Verify(verifyHash, Convert.FromBase64String(verifySig)))
+                {
+                    Respond(context, 401, """{"error":"invalid_signature"}""");
+                    break;
+                }
+                if (!_emailCodes.TryGetValue(verifyAddr, out var expectedOtp))
+                {
+                    Respond(context, 400, """{"error":"expired_code"}""");
+                    break;
+                }
+                if (!string.Equals(expectedOtp, verifyCode, StringComparison.Ordinal))
+                {
+                    Respond(context, 400, """{"error":"invalid_code","attemptsLeft":4}""");
+                    break;
+                }
+                _emailCodes.TryRemove(verifyAddr, out _);
+                var emailAccount = verifyAddr.Split('@')[0];
+                var emailDeviceName = Text("deviceName") ?? "";
+                var emailDeviceKind = Text("kind") == "phone" ? "phone" : "desktop";
+                LoginNames.Enqueue(emailDeviceName);
+                LoginClients.Enqueue((Text("platform"), Text("appVersion")));
+                _devices[verifyKey.DeviceId] = (emailAccount, emailDeviceName, emailDeviceKind, Convert.ToBase64String(verifyKey.Bytes));
+                Respond(context, 200, Issue(emailAccount, verifyKey.DeviceId));
+                break;
+            case "/v1/auth/apple":
+                if (!AuthProviders.Apple)
+                {
+                    Respond(context, 404, """{"error":"not_found"}""");
+                    break;
+                }
+                var appleToken = Text("identityToken")?.Trim();
+                if (string.IsNullOrEmpty(appleToken))
+                {
+                    Respond(context, 400, """{"error":"invalid_request"}""");
+                    break;
+                }
+                var appleKey = DevicePublicKey.Parse(Convert.FromBase64String(Text("publicKey")!));
+                var appleHash = SHA256.HashData([.. Encoding.ASCII.GetBytes("octopus-relay/1 apple\n"), .. Encoding.ASCII.GetBytes(appleToken)]);
+                if (Text("signature") is not { } appleSig || !appleKey.Verify(appleHash, Convert.FromBase64String(appleSig)))
+                {
+                    Respond(context, 401, """{"error":"invalid_signature"}""");
+                    break;
+                }
+                var appleDeviceName = Text("deviceName") ?? "";
+                var appleDeviceKind = Text("kind") == "phone" ? "phone" : "desktop";
+                LoginNames.Enqueue(appleDeviceName);
+                LoginClients.Enqueue((Text("platform"), Text("appVersion")));
+                _devices[appleKey.DeviceId] = ("ada", appleDeviceName, appleDeviceKind, Convert.ToBase64String(appleKey.Bytes));
+                Respond(context, 200, Issue("ada", appleKey.DeviceId));
+                break;
+            case var oauthPath when oauthPath.StartsWith("/v1/auth/oauth/", StringComparison.Ordinal) && oauthPath.EndsWith("/start", StringComparison.Ordinal):
+                var provider = oauthPath["/v1/auth/oauth/".Length..^"/start".Length];
+                var enabled = provider switch
+                {
+                    "github" => AuthProviders.GitHub,
+                    "google" => AuthProviders.Google,
+                    "apple" => AuthProviders.Apple,
+                    _ => false,
+                };
+                if (!enabled)
+                {
+                    Respond(context, 404, """{"error":"not_found"}""");
+                    break;
+                }
+                var oauthDeviceCode = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(24));
+                var oauthLetters = RandomNumberGenerator.GetString("BCDFGHJKLMNPQRSTVWXZ", 8);
+                var oauthLogin = new Login { UserCode = $"{oauthLetters[..4]}-{oauthLetters[4..]}", Key = DevicePublicKey.Parse(Convert.FromBase64String(Text("publicKey")!)), Name = Text("deviceName") ?? "", Kind = Text("kind") == "phone" ? "phone" : "desktop" };
+                _logins[oauthDeviceCode] = oauthLogin;
+                LoginNames.Enqueue(oauthLogin.Name);
+                LoginClients.Enqueue((Text("platform"), Text("appVersion")));
+                Respond(context, 200, JsonSerializer.Serialize(new Dictionary<string, object>
+                {
+                    ["deviceCode"] = oauthDeviceCode,
+                    ["authorizeUrl"] = $"{Url}/api/auth/oauth/{provider}/start?mobile_code={oauthLogin.UserCode}",
+                    ["expiresIn"] = 600,
+                    ["interval"] = 1,
+                }));
+                break;
             case "/v1/auth/device":
                 var deviceCode = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(24));
                 var letters = RandomNumberGenerator.GetString("BCDFGHJKLMNPQRSTVWXZ", 8);
@@ -430,6 +586,7 @@ internal sealed class FakeRelay : IAsyncDisposable
                 if (Text("refreshToken") is { } refresh && _refresh.TryRemove(refresh, out var session))
                 {
                     Interlocked.Increment(ref Refreshes);
+                    RefreshClients.Enqueue((Text("platform"), Text("appVersion")));
                     Respond(context, 200, Issue(session.Account, session.DeviceId));
                 }
                 else

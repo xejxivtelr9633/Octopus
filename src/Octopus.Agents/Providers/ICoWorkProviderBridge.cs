@@ -24,6 +24,9 @@ public sealed record CoWorkRuntimeEndpoint(string BaseUrl, string LocalApiKey);
 /// </summary>
 public interface ICoWorkProviderBridge
 {
+    /// <summary>True when this device is signed in to an Octopus account that can use the CoWork integration.</summary>
+    bool IsSignedIn { get; }
+
     /// <summary>
     /// Ensures the local CoWork loopback proxy is running and a valid delegated token is available, then returns
     /// the protocol-appropriate local base URL (<c>http://127.0.0.1:&lt;port&gt;</c> or <c>.../v1</c>) and local token.

@@ -7,6 +7,15 @@ public enum ProviderImportConflictAction
     UpdateExisting,
 }
 
+/// <summary>Target environment(s) requested by an <c>octopus://provider/import</c> (OPIP v1) deep link.</summary>
+[Flags]
+public enum ProviderImportTarget
+{
+    Local = 1,
+    Cloud = 2,
+    Both = Local | Cloud,
+}
+
 /// <summary>
 /// Decoded payload of an <c>octopus://provider/import</c> (OPIP v1) deep link or pasted JSON bundle
 /// (design/25-提供商深链导入协议.md).
@@ -16,6 +25,12 @@ public sealed class ProviderImportPayload
     public int Version { get; init; } = 1;
     public string? Source { get; init; }
     public string? HomepageUrl { get; init; }
+
+    /// <summary>Target environment(s) pre-selected when opening the import confirmation dialog.</summary>
+    public ProviderImportTarget Target { get; init; } = ProviderImportTarget.Local;
+
+    /// <summary>Optional specific Octopus Cloud machine ID to pre-select when targeting Cloud.</summary>
+    public string? CloudMachineId { get; init; }
 
     /// <summary>
     /// True when the incoming link omitted <c>protocol</c> or set <c>protocol=auto</c>, indicating a multi-protocol

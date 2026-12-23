@@ -5,6 +5,7 @@ namespace Octopus.Agents;
 
 /// <summary>Source-generated JSON metadata for agent definitions and the scan cache (AOT friendly).</summary>
 [JsonSourceGenerationOptions(
+    GenerationMode = JsonSourceGenerationMode.Metadata,
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     ReadCommentHandling = System.Text.Json.JsonCommentHandling.Skip,
@@ -14,5 +15,6 @@ namespace Octopus.Agents;
     WriteIndented = true)]
 [JsonSerializable(typeof(AgentDefinition))]
 [JsonSerializable(typeof(AgentScanResult))]
+[JsonSerializable(typeof(Jobs.AgentJobHistoryDocument))]
 [JsonSerializable(typeof(List<AgentOption>))]
 public partial class AgentJsonContext : JsonSerializerContext;

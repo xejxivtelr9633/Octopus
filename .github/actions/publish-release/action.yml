@@ -21,6 +21,10 @@ inputs:
     description: Octopus Server origin
     required: false
     default: https://octoterm.si
+  allow-empty-manifest:
+    description: "'true' when this job's packages never enter update.json (e.g. the HarmonyOS hap), so a zero-match dist is fine"
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -42,6 +46,7 @@ runs:
         UPDATE_SIGNING_KEY: ${{ inputs.update-signing-key }}
         TAG: ${{ inputs.tag }}
         REPO: ${{ github.repository }}
+        OCTOPUS_ALLOW_EMPTY_MANIFEST: ${{ inputs.allow-empty-manifest }}
       run: |
         PY="$(command -v python3 || command -v python)"
         KEY_ARGS=()
@@ -67,6 +72,7 @@ runs:
         UPDATE_SIGNING_KEY: ${{ inputs.update-signing-key }}
         TAG: ${{ inputs.tag }}
         REPO: ${{ github.repository }}
+        OCTOPUS_ALLOW_EMPTY_MANIFEST: ${{ inputs.allow-empty-manifest }}
       run: |
         if [ -z "$OCTOPUS_RELEASE_TOKEN" ]; then
           echo "::warning::OCTOPUS_RELEASE_TOKEN is not set: skipping publish to $OCTOPUS_RELEASE_SERVER."

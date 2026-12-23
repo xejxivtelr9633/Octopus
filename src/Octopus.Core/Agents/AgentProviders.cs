@@ -53,7 +53,7 @@ public sealed class AgentProviderCapability
     /// <summary>Optional map from tier id (<c>flagship</c>, <c>balanced</c>, <c>fast</c>) to agent env var (e.g. <c>ANTHROPIC_DEFAULT_OPUS_MODEL</c>).</summary>
     public Dictionary<string, string>? TierModelEnvs { get; set; }
 
-    /// <summary>Optional config-directory env var isolated per provider so OAuth subscription state does not collide (e.g. <c>CLAUDE_CONFIG_DIR</c>).</summary>
+    /// <summary>Optional config-directory env var isolated per provider so OAuth subscription state does not collide (e.g. <c>CLAUDE_CONFIG_DIR</c> or <c>RPI_CODING_AGENT_DIR</c> for the Pi agent-dir overlay).</summary>
     public string? IsolateConfigDirEnv { get; set; }
 
     /// <summary>Optional prefix prepended to model ids passed on the CLI (e.g. <c>octopus/</c> for OpenCode or <c>openai/</c> for Aider).</summary>
@@ -101,6 +101,7 @@ public static class ProviderMaterializeStrategies
     public const string ContinueConfigOverlay = "continueConfigOverlay";
     public const string VtCodeConfigOverlay = "vtcodeConfigOverlay";
     public const string MinimaxDataDirOverlay = "minimaxDataDirOverlay";
+    public const string DeepSeekHarnessHomeOverlay = "deepseekHarnessHomeOverlay";
 }
 
 public static class ProviderProtocolNames
@@ -137,6 +138,8 @@ public sealed class ModelProviderRecord
 {
     public string Id { get; set; } = "";
     public string Name { get; set; } = "";
+    /// <summary>Explicit upstream model vendor when the provider record itself declares one; a wire protocol alone is not vendor evidence.</summary>
+    public string? ModelVendor { get; set; }
     public ProviderProtocol Protocol { get; set; } = ProviderProtocol.Anthropic;
     public string BaseUrl { get; set; } = "";
     /// <summary>Optional override of which API key env var to inject for <c>env</c> agents (e.g. <c>ANTHROPIC_API_KEY</c> vs <c>ANTHROPIC_AUTH_TOKEN</c>).</summary>
@@ -166,7 +169,7 @@ public sealed class ManagedModelSpec
     public string? DisplayName { get; set; }
     public bool Enabled { get; set; } = true;
     public ModelSlotTier Tier { get; set; } = ModelSlotTier.None;
-    /// <summary>Supported reasoning effort levels (e.g. <c>low</c>, <c>medium</c>, <c>high</c>, <c>xhigh</c>, <c>max</c>); null/empty allows all.</summary>
+    /// <summary>Supported reasoning effort levels (e.g. <c>low</c>, <c>medium</c>, <c>high</c>, <c>xhigh</c>, <c>max</c>, <c>ultra</c>, <c>persistent</c>); null/empty allows all.</summary>
     public List<string>? SupportedEfforts { get; set; }
     public int? ContextWindow { get; set; }
 
@@ -189,6 +192,8 @@ public sealed class PinnedLaunchPreset
 /// <summary>The content of <c>&lt;DataDirectory&gt;/providers.json</c>. Contains zero API keys or secrets.</summary>
 public sealed class ProvidersDocument
 {
+    public const int CurrentVersion = 2;
+
     public int Version { get; set; } = 1;
     public List<ModelProviderRecord> Providers { get; set; } = [];
     public List<PinnedLaunchPreset> PinnedPresets { get; set; } = [];

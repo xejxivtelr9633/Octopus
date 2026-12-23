@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Starts the lightweight XFCE4 desktop session inside Xvnc :1 with clipboard sync and zero screensaver/locker.
+set -euo pipefail
+
+export DISPLAY="${DISPLAY:-:1}"
+export XDG_SESSION_TYPE="x11"
+export XDG_CURRENT_DESKTOP="XFCE"
+export HOME="${HOME:-/home/octo}"
+
+# Seed a Chromium desktop shortcut on first boot of the persistent volume.
+mkdir -p "${HOME}/Desktop"
+if [ ! -f "${HOME}/Desktop/Chromium.desktop" ] && [ -f /usr/share/applications/octopus-chrome.desktop ]; then
+    cp /usr/share/applications/octopus-chrome.desktop "${HOME}/Desktop/Chromium.desktop"
+    chmod +x "${HOME}/Desktop/Chromium.desktop"
+fi
+
+# Synchronize CLIPBOARD and PRIMARY selections with Xvnc ClientCutText/ServerCutText.
+if command -v autocutsel >/dev/null 2>&1; then
+    autocutsel -fork -selection CLIPBOARD || true
+    autocutsel -fork -selection PRIMARY || true
+fi
+
+exec dbus-launch --exit-with-session startxfce4

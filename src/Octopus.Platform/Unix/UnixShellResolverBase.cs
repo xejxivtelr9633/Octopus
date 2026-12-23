@@ -43,7 +43,7 @@ public abstract class UnixShellResolverBase : IShellResolver
     public IReadOnlyList<ShellInfo> GetAvailableShells()
     {
         var result = new List<ShellInfo> { GetDefaultShell() };
-        var seen = new HashSet<string>(StringComparer.Ordinal) { Identity(result[0].Path) };
+        HashSet<string> seen = [with(StringComparer.Ordinal), Identity(result[0].Path)];
         void Add(string? path)
         {
             if (string.IsNullOrWhiteSpace(path)) return;

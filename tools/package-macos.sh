@@ -53,12 +53,20 @@ sed -e "s|@BUNDLE_ID@|$BUNDLE_ID|g" -e "s|@VERSION@|$NUMERIC_VERSION|g" \
   "$ROOT/packaging/macos/Info.plist" > "$APP/Contents/Info.plist"
 chmod +x "$APP/Contents/MacOS/Octopus"
 
-# Guard macOS 13 compatibility: libunwind::findDynamicUnwindSections is absent from macOS 13's libSystem.B.dylib and
-# must be statically resolved from libRuntime.*.a (see Directory.Build.targets FixMiniPtyMacOsLinkerOrder).
-if nm -u "$APP/Contents/MacOS/Octopus" | grep -q 'findDynamicUnwindSections'; then
-  echo "error: Octopus dynamically imports libunwind::findDynamicUnwindSections (breaks macOS 13 launch)" >&2
-  exit 1
-fi
+# Guard macOS 13 compatibility across all bundled executables (Octopus, octopus-signal, ...):
+# - libunwind::findDynamicUnwindSections is absent from macOS 13's libSystem.B.dylib (see Directory.Build.targets FixMiniPtyMacOsLinkerOrder).
+# - _swift_getTypeByMangledNameInContext2 and _swift_getTypeByMangledNameInContextInMetadataState2 are absent from macOS 13's
+#   libswiftCore.dylib (see Directory.Build.targets AddMacOs13SwiftCompatShim).
+while IFS= read -r -d '' bin; do
+  if file -b "$bin" | grep -q 'Mach-O'; then
+    bad_syms="$(nm -u "$bin" | grep -E 'findDynamicUnwindSections|swift_getTypeByMangledNameInContext(InMetadataState)?2$' || true)"
+    if [ -n "$bad_syms" ]; then
+      echo "error: $(basename "$bin") dynamically imports macOS 14+ symbol(s) (breaks macOS 13 launch):" >&2
+      echo "$bad_syms" >&2
+      exit 1
+    fi
+  fi
+done < <(find "$APP/Contents/MacOS" -maxdepth 1 -type f -print0)
 
 # Strip debug and local (non-global) symbols from bundled dylibs before codesign; exported symbols stay intact.
 while IFS= read -r -d '' dylib; do

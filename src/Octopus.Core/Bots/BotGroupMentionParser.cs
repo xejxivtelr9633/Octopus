@@ -254,7 +254,7 @@ public static partial class BotGroupMentionParser
         var mentions = FindMentions(masked, members, everyone, isReplyContext: true);
 
         var result = new List<BotGroupReplyMention>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seen = [with(StringComparer.Ordinal)];
         foreach (var mention in mentions)
         {
             if (mention.Match != BotGroupMentionMatch.Member || mention.Ids.Count != 1) continue;

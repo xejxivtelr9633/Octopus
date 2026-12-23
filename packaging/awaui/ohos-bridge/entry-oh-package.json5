@@ -1,0 +1,7 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "dependencies": {
+    "libawaui_ohos_bridge.so": "file:./src/main/cpp/types/libawaui_ohos_bridge"
+  }
+}

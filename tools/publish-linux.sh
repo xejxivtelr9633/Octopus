@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Publishes Octopus (NativeAOT, linux-x64) inside an AlmaLinux 8 (glibc 2.28) container so the release
-# binaries run on glibc 2.28+ distributions (UOS V20, Kylin V10, Debian 10, RHEL/AlmaLinux 8, Ubuntu 20.04+).
+# Publishes Octopus (NativeAOT; linux-x64 by default, or OCTOPUS_LINUX_RID=linux-arm64) inside an
+# AlmaLinux 8 (glibc 2.28) container so the release binaries run on glibc 2.28+ distributions
+# (UOS V20, Kylin V10, Debian 10, RHEL/AlmaLinux 8, Ubuntu 20.04+).
 #
 #   tools/publish-linux.sh <version> <out-dir> [extra dotnet publish args...]
 set -euo pipefail
@@ -11,19 +12,28 @@ shift 2
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="${OCTOPUS_LINUX_BUILD_IMAGE:-almalinux:8}"
+RID="${OCTOPUS_LINUX_RID:-linux-x64}"
 MAX_GLIBC="${OCTOPUS_MAX_GLIBC:-2.28}"
 MAX_GLIBCXX="${OCTOPUS_MAX_GLIBCXX:-3.4.25}"
 
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 
+case "$RID" in
+  linux-x64) DOCKER_PLATFORM=linux/amd64 ;;
+  linux-arm64) DOCKER_PLATFORM=linux/arm64 ;;
+  *) echo "error: unsupported OCTOPUS_LINUX_RID: $RID (expected linux-x64 or linux-arm64)" >&2; exit 2 ;;
+esac
+DOCKER_PLATFORM="${OCTOPUS_LINUX_PLATFORM:-$DOCKER_PLATFORM}"
+
 HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
 
-docker run --rm -i --platform linux/amd64 \
+docker run --rm -i --platform "$DOCKER_PLATFORM" \
   -v "$ROOT:/src:ro" \
   -v "$OUT:/out" \
   -e "VERSION=$VERSION" \
+  -e "RID=$RID" \
   -e "MAX_GLIBC=$MAX_GLIBC" \
   -e "MAX_GLIBCXX=$MAX_GLIBCXX" \
   -e "HOST_UID=$HOST_UID" \
@@ -65,7 +75,7 @@ export PATH="/opt/dotnet:$PATH"
 export CppCompilerAndLinker=gcc
 
 rm -rf /tmp/publish
-dotnet publish src/Octopus.App -c Release -r linux-x64 \
+dotnet publish src/Octopus.App -c Release -r "$RID" \
   -p:Version="$VERSION" -p:DebugType=None -p:DebugSymbols=false \
   "$@" -o /tmp/publish
 # Remove stripped symbol files, PDBs, XML docs and link-time static archives recursively.

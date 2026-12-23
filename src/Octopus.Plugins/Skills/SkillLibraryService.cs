@@ -350,7 +350,7 @@ public sealed class SkillLibraryService : ISkillLibraryService, IDisposable
     public IReadOnlyList<SkillTargetStatus> InspectTargetsForSkill(string slug, SkillInstallScope scope, string? projectRoot = null)
     {
         var normalized = SkillMarkdownCodec.NormalizeSlug(slug);
-        var list = new List<SkillTargetStatus>(PluginSkillInstaller.BuiltInTargets.Count);
+        List<SkillTargetStatus> list = [with(capacity: PluginSkillInstaller.BuiltInTargets.Count)];
         foreach (var spec in PluginSkillInstaller.BuiltInTargets)
         {
             var resolved = ResolveTargetPathForSkill(spec.Id, normalized, scope, projectRoot);
@@ -382,7 +382,7 @@ public sealed class SkillLibraryService : ISkillLibraryService, IDisposable
         }
 
         var version = PluginSkillInstaller.ReadInstalledVersion(sourceDir) ?? "1.0.0";
-        var results = new List<SkillTargetWriteResult>(targetIdsOrPaths.Count);
+        List<SkillTargetWriteResult> results = [with(capacity: targetIdsOrPaths.Count)];
         foreach (var target in targetIdsOrPaths.Where(t => !string.IsNullOrWhiteSpace(t)).Distinct(StringComparer.OrdinalIgnoreCase))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -546,7 +546,7 @@ public sealed class SkillLibraryService : ISkillLibraryService, IDisposable
         var backupDest = destFull + ".bak-" + Guid.NewGuid().ToString("N");
         // When the destination lives inside the source tree (e.g. re-importing a folder that already
         // contains the target), keep the staged copy from folding back into itself.
-        var excluded = new HashSet<string>(StringComparer.Ordinal) { destFull, tempDest, backupDest };
+        HashSet<string> excluded = [with(StringComparer.Ordinal), destFull, tempDest, backupDest];
         var movedAside = false;
         var fullyMerged = true;
         var keepBackupFile = false;

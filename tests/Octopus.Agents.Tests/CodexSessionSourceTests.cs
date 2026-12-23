@@ -285,4 +285,24 @@ public sealed class CodexSessionSourceTests : IDisposable
         File.Delete(path);
         await Assert.ThrowsAnyAsync<IOException>(() => _source.ReadAsync(info));
     }
+
+    [Fact]
+    public async Task ListAllAsync_caches_files_without_cwd_or_with_zero_messages()
+    {
+        // File with no cwd header
+        Write("2026/11/02", "no-cwd-1", [Json(new { type = "session_meta", payload = new { id = "no-cwd-1" } })]);
+        // File with cwd but zero user/assistant messages
+        Write("2026/11/02", "zero-msg-1", [Meta("zero-msg-1", _project)]);
+        // Valid session
+        Write("2026/11/02", Id1, [Meta(Id1, _project), Msg("user", "Hello Codex", "2026-11-02T10:00:01Z")]);
+
+        var first = await _source.ListAllAsync(_home);
+        Assert.Single(first);
+        var scansAfterFirst = _source.FullScans;
+
+        // Second ListAllAsync hits cache for all three files (valid, missing-cwd, zero-message).
+        var second = await _source.ListAllAsync(_home);
+        Assert.Single(second);
+        Assert.Equal(scansAfterFirst, _source.FullScans);
+    }
 }

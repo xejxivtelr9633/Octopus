@@ -1,9 +1,9 @@
 using Octopus.Core.Agents;
 using Octopus.Core.Bots;
+using Octopus.Core.Bots.Channels;
 using Octopus.Core.Plugins;
 using Octopus.Core.Projects;
 using Octopus.Core.Sandboxes;
-using Octopus.Core.Settings;
 using Octopus.Core.Usage;
 
 namespace Octopus.Storage;
@@ -14,29 +14,6 @@ public interface IProjectStore
     /// <summary>The saved projects; an empty document when there is no file. A damaged file is set aside, not deleted.</summary>
     Task<ProjectsDocument> LoadAsync(CancellationToken cancellationToken = default);
     Task SaveAsync(ProjectsDocument document, CancellationToken cancellationToken = default);
-}
-
-/// <summary>Reads and writes settings.json and holds the settings of this run.</summary>
-public interface ISettingsStore
-{
-    AppSettingsModel Current { get; }
-    /// <summary>Raised after <see cref="Update"/> or <see cref="Load"/> changed <see cref="Current"/>.</summary>
-    event EventHandler? Changed;
-
-    /// <summary>Reads the file (synchronously: the theme of the first frame needs it). Defaults when missing or damaged.</summary>
-    void Load();
-
-    /// <summary>Changes <see cref="Current"/> and raises <see cref="Changed"/> at once; the file is written shortly after.</summary>
-    void Update(Action<AppSettingsModel> mutate);
-
-    /// <summary>
-    /// Changes <see cref="Current"/> and schedules writing the file without raising <see cref="Changed"/>.
-    /// Use for pure UI persistence (such as active tab or panel sizes) that no other subsystem subscribes to.
-    /// </summary>
-    void UpdateQuiet(Action<AppSettingsModel> mutate) => Update(mutate);
-
-    /// <summary>Writes a change that is still waiting to be written, before returning (the end of the app).</summary>
-    void Flush();
 }
 
 /// <summary>
@@ -135,6 +112,30 @@ public interface IBotGroupStore
     void DeleteRoom(string groupId);
 
     /// <summary>Writes any pending debounced index or room changes to disk immediately (e.g. on shutdown).</summary>
+    void Flush() { }
+}
+
+/// <summary>
+/// Persists per-channel runtime state (conversation mappings, 24h/5000-item dedup window,
+/// pending final outbound deliveries, plugin <c>conn.state</c>, and audit log) in
+/// <c>&lt;DataDirectory&gt;/bot-channels/&lt;bindingId&gt;.json</c>.
+/// </summary>
+public interface IBotChannelStore
+{
+    BotChannelStateDocument Read(string bindingId);
+
+    /// <summary>
+    /// Updates a channel's runtime state. Pass <paramref name="immediate"/> = <c>true</c> for
+    /// pending final outbound messages that must be durably written to disk before returning.
+    /// </summary>
+    BotChannelStateDocument Update(string bindingId, Action<BotChannelStateDocument> mutate, bool immediate = false);
+
+    /// <summary>Records an inbound message id in the 24h / 5000-entry dedup window; returns false if already seen.</summary>
+    bool TryMarkSeen(string bindingId, string messageId, DateTimeOffset? now = null);
+
+    /// <summary>Removes persisted state when a channel binding is deleted.</summary>
+    void Delete(string bindingId);
+
     void Flush() { }
 }
 

@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <!-- Pure AwAUI native-drawn remote desktop surface (DrawingSurface + RFB 3.8) shared across Desktop and Mobile. -->
+    <PropertyGroup>
+        <IsAotCompatible>true</IsAotCompatible>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+        <AwAUIUseMarkup>false</AwAUIUseMarkup>
+    </PropertyGroup>
+    <ItemGroup>
+        <ProjectReference Include="../Octopus.Remote/Octopus.Remote.csproj" />
+        <ProjectReference Include="../Octopus.Remote.Client/Octopus.Remote.Client.csproj" />
+    </ItemGroup>
+    <ItemGroup>
+        <PackageReference Include="AwAUI.Foundation" />
+        <PackageReference Include="AwAUI.Graphics" />
+        <PackageReference Include="AwAUI.Imaging" />
+        <PackageReference Include="AwAUI.Platform" />
+        <PackageReference Include="AwAUI.UI" />
+    </ItemGroup>
+</Project>

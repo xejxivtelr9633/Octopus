@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Buffers.Text;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
@@ -26,6 +28,7 @@ public sealed class RemoteLlmLoopbackProxy : IAsyncDisposable
     public const int MaxRequestBodyBytes = 64 * 1024 * 1024;
 
     private const int MaxHeaderBytes = 64 * 1024;
+    private static readonly byte[] ChunkedTerminator = "0\r\n\r\n"u8.ToArray();
 
     private static readonly HashSet<string> StrippedRequestHeaders = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -88,6 +91,13 @@ public sealed class RemoteLlmLoopbackProxy : IAsyncDisposable
 
         EnsureStarted();
         PruneExpiredGrants();
+
+        if (_grants.TryGetValue(grantToken, out var existing)
+            && string.Equals(existing.DeviceId, deviceId, StringComparison.Ordinal)
+            && existing.TryRebind(connection))
+        {
+            return $"http://127.0.0.1:{Port}/t/{grantToken}";
+        }
 
         var entry = new GrantEntry(grantToken, deviceId, connection);
         _grants[grantToken] = entry;
@@ -335,13 +345,30 @@ public sealed class RemoteLlmLoopbackProxy : IAsyncDisposable
                 await foreach (var chunk in call.ResponseChunks.ReadAllAsync(callCts.Token).ConfigureAwait(false))
                 {
                     if (chunk.Length == 0) continue;
-                    var prefix = Encoding.ASCII.GetBytes($"{chunk.Length:x}\r\n");
-                    await clientStream.WriteAsync(prefix, callCts.Token).ConfigureAwait(false);
-                    await clientStream.WriteAsync(chunk, callCts.Token).ConfigureAwait(false);
-                    await clientStream.WriteAsync("\r\n"u8.ToArray(), callCts.Token).ConfigureAwait(false);
-                    await clientStream.FlushAsync(callCts.Token).ConfigureAwait(false);
+                    // Coalesce "<hex-len>\r\n<payload>\r\n" into one pooled buffer + single WriteAsync.
+                    var rented = ArrayPool<byte>.Shared.Rent(12 + chunk.Length);
+                    try
+                    {
+                        if (!Utf8Formatter.TryFormat(chunk.Length, rented, out var hexLength, new StandardFormat('x')))
+                        {
+                            throw new InvalidOperationException("Failed to format HTTP chunk length.");
+                        }
+                        rented[hexLength] = (byte)'\r';
+                        rented[hexLength + 1] = (byte)'\n';
+                        var payloadStart = hexLength + 2;
+                        chunk.AsSpan().CopyTo(rented.AsSpan(payloadStart));
+                        var end = payloadStart + chunk.Length;
+                        rented[end] = (byte)'\r';
+                        rented[end + 1] = (byte)'\n';
+                        await clientStream.WriteAsync(rented.AsMemory(0, end + 2), callCts.Token).ConfigureAwait(false);
+                        await clientStream.FlushAsync(callCts.Token).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(rented);
+                    }
                 }
-                await clientStream.WriteAsync("0\r\n\r\n"u8.ToArray(), callCts.Token).ConfigureAwait(false);
+                await clientStream.WriteAsync(ChunkedTerminator, callCts.Token).ConfigureAwait(false);
                 await clientStream.FlushAsync(callCts.Token).ConfigureAwait(false);
             }
             catch (Exception e) when (e is IOException or SocketException or OperationCanceledException)
@@ -449,7 +476,7 @@ public sealed class RemoteLlmLoopbackProxy : IAsyncDisposable
         var method = requestParts[0].ToUpperInvariant();
         var target = requestParts[1];
 
-        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> headers = [with(StringComparer.OrdinalIgnoreCase)];
         long contentLength = 0;
         var isChunked = false;
         var expectContinue = false;
@@ -639,18 +666,21 @@ public sealed class RemoteLlmLoopbackProxy : IAsyncDisposable
             }
         }
 
-        public void Rebind(RemoteConnection newConnection)
+        public void Rebind(RemoteConnection newConnection) => TryRebind(newConnection);
+
+        public bool TryRebind(RemoteConnection newConnection)
         {
             TaskCompletionSource<RemoteConnection?>? waiter;
             lock (_gate)
             {
-                if (_revoked) return;
+                if (_revoked) return false;
                 _connection = newConnection;
                 _disconnectedAt = null;
                 waiter = _waiter;
                 _waiter = null;
             }
             waiter?.TrySetResult(newConnection);
+            return true;
         }
 
         public void DetachIf(RemoteConnection closed, DateTimeOffset now)

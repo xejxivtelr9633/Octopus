@@ -315,7 +315,7 @@ public sealed class SessionStatsStore : ISessionStatsStore, IDisposable
             .Where(static id => !string.IsNullOrWhiteSpace(id))
             .Distinct(StringComparer.Ordinal)
             .ToList();
-        var result = new Dictionary<string, SessionStatsRecord>(StringComparer.Ordinal);
+        Dictionary<string, SessionStatsRecord> result = [with(StringComparer.Ordinal)];
         if (ids.Count == 0) return result;
 
         lock (_gate)
@@ -462,6 +462,8 @@ public sealed class SessionStatsStore : ISessionStatsStore, IDisposable
                 PRAGMA journal_mode = WAL;
                 PRAGMA synchronous = NORMAL;
                 PRAGMA busy_timeout = 3000;
+                PRAGMA temp_store = MEMORY;
+                PRAGMA journal_size_limit = 8388608;
                 """;
             pragma.ExecuteNonQuery();
 
@@ -501,9 +503,14 @@ public sealed class SessionStatsStore : ISessionStatsStore, IDisposable
         }
         else
         {
-            using var busy = connection.CreateCommand();
-            busy.CommandText = "PRAGMA busy_timeout = 3000;";
-            busy.ExecuteNonQuery();
+            using var pragma = connection.CreateCommand();
+            pragma.CommandText = """
+                PRAGMA synchronous = NORMAL;
+                PRAGMA busy_timeout = 3000;
+                PRAGMA temp_store = MEMORY;
+                PRAGMA journal_size_limit = 8388608;
+                """;
+            pragma.ExecuteNonQuery();
         }
 
         _walPermissionsEnforced = false;

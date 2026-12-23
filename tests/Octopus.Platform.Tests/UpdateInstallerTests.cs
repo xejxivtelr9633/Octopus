@@ -73,8 +73,15 @@ public sealed class UpdateInstallerTests : IDisposable
         Assert.DoesNotContain("/ALLUSERS", script);
         // The quote in the folder name is doubled inside PowerShell's single quotes; the folder itself is in double quotes for setup.
         Assert.Contains($"'/DIR=\"{dir.Replace("'", "''")}\"'", script);
-        Assert.Contains("'/RELAUNCH=1'", script);
+        // Relaunch happens from install.ps1 rather than Inno Setup's /RELAUNCH=1 so Octopus does not inherit RedirectionGuard (#332).
+        Assert.DoesNotContain("/RELAUNCH=1", script);
+        Assert.Contains($"Start-Process -FilePath '{Path.Combine(dir, "Octopus.exe").Replace("'", "''")}' -WorkingDirectory '{dir.Replace("'", "''")}'", script);
+        Assert.Contains("relaunch failed:", script);
         Assert.Contains("result=ok", script);
+
+        var noRelaunchScript = installer.BuildScript(@"C:\cache\Octopus-1.1.0-win-x64-setup.exe", Request(relaunch: false, pid: 4242));
+        Assert.DoesNotContain("relaunching Octopus", noRelaunchScript);
+        Assert.DoesNotContain("Octopus.exe", noRelaunchScript);
     }
 
     [Fact]
@@ -281,7 +288,9 @@ public sealed class UpdateInstallerTests : IDisposable
         var installer = new MacUpdateInstaller(new ProcessRunner(), Path.Combine(app, "Contents", "MacOS"));
         var request = Request();
         var script = Path.Combine(request.WorkDirectory, "install.sh");
-        UpdateHelper.WriteShellScript(script, installer.BuildScript(fresh, request));
+        var scriptText = installer.BuildScript(fresh, request);
+        Assert.Contains("lsregister -f \"$app\"", scriptText, StringComparison.Ordinal);
+        UpdateHelper.WriteShellScript(script, scriptText);
         Assert.Equal(0, await RunShAsync(script));
         Assert.Equal("new", File.ReadAllText(Path.Combine(app, "Contents", "MacOS", "Octopus")));
         Assert.Equal(["Octopus.app"], Directory.EnumerateFileSystemEntries(apps).Select(Path.GetFileName));

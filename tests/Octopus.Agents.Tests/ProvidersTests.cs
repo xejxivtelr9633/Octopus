@@ -212,6 +212,7 @@ public sealed class ProvidersTests : IDisposable
         Assert.Contains("base_url = \"https://proxy.example/v1\"", toml);
         Assert.Contains($"env_key = \"{ProviderMaterializer.ProviderKeyEnvName}\"", toml);
         Assert.Contains("wire_api = \"responses\"", toml);
+        Assert.Contains("requires_openai_auth = false", toml);
 
         var catalogPath = Path.Combine(codexHome, "catalog.json");
         var catalogBytes = File.ReadAllBytes(catalogPath);
@@ -227,6 +228,166 @@ public sealed class ProvidersTests : IDisposable
             Assert.True(model.TryGetProperty(required, out _), $"catalog.json model entry must contain '{required}'.");
         }
         Assert.False(string.IsNullOrWhiteSpace(model.GetProperty("base_instructions").GetString()));
+    }
+
+    [Fact]
+    public void Materialize_codex_advertises_audio_only_for_gpt_6_3_astra_in_a_mixed_catalog()
+    {
+        var provider = new ModelProviderRecord
+        {
+            Id = "audio-gw",
+            Name = "Audio Gateway",
+            Protocol = ProviderProtocol.OpenAIResponses,
+            BaseUrl = "https://gateway.example/v1",
+            Models =
+            [
+                new ManagedModelSpec { Id = "openai/gpt-6.3-astra" },
+                new ManagedModelSpec { Id = "gpt-6.2-astra" },
+                new ManagedModelSpec { Id = "gpt-6.3-astra-custom" },
+            ],
+        };
+
+        // A model selected at launch can also be absent from the provider's saved list.
+        var result = _materializer.Materialize(_catalog.Find("codex")!, provider, apiKey: null, selectedModelId: "gpt-6.3-astra");
+        using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(result.Environment["CODEX_HOME"], "catalog.json")));
+        var models = doc.RootElement.GetProperty("models").EnumerateArray()
+            .ToDictionary(m => m.GetProperty("slug").GetString()!, StringComparer.Ordinal);
+
+        foreach (var id in new[] { "gpt-6.3-astra", "openai/gpt-6.3-astra" })
+        {
+            Assert.Equal(["text", "image", "audio"], models[id].GetProperty("input_modalities").EnumerateArray().Select(x => x.GetString()));
+        }
+        Assert.False(models["gpt-6.2-astra"].TryGetProperty("input_modalities", out _));
+        Assert.False(models["gpt-6.3-astra-custom"].TryGetProperty("input_modalities", out _));
+    }
+
+    [Fact]
+    public void Materialize_codex_openaichat_and_empty_models_avoids_codex_config_rejection()
+    {
+        var codex = _catalog.Find("codex")!;
+        var provider = new ModelProviderRecord
+        {
+            Id = "codex-chat-gw",
+            Name = "Custom Chat Relay",
+            Protocol = ProviderProtocol.OpenAIChat,
+            BaseUrl = "https://relay.example/v1",
+            Models = [],
+        };
+
+        // Seed a stale catalog.json first to ensure it gets cleaned up when no models are configured.
+        var seededDir = Path.Combine(_paths.DataDirectory, "provider-homes", "codex", "codex-chat-gw");
+        Directory.CreateDirectory(seededDir);
+        var staleCatalog = Path.Combine(seededDir, "catalog.json");
+        File.WriteAllText(staleCatalog, """{"models":[]}""");
+
+        var result = _materializer.Materialize(codex, provider, "sk-chat-key", selectedModelId: null);
+
+        var codexHome = result.Environment["CODEX_HOME"];
+        var toml = File.ReadAllText(Path.Combine(codexHome, "config.toml"));
+        Assert.Contains("model_provider = \"octopus\"", toml);
+        Assert.Contains("wire_api = \"responses\"", toml);
+        Assert.DoesNotContain("wire_api = \"chat\"", toml);
+        Assert.Contains("requires_openai_auth = false", toml);
+        Assert.DoesNotContain("model_catalog_json", toml);
+        Assert.False(File.Exists(staleCatalog), "Empty catalog.json causes Codex to reject config.toml and fall back to OpenAI auth.");
+    }
+
+    [Fact]
+    public void Materialize_codex_does_not_leak_commented_native_sections()
+    {
+        var fakeHome = Path.Combine(_tempDir, "fake-home");
+        var nativeCodexDir = Path.Combine(fakeHome, ".codex");
+        Directory.CreateDirectory(nativeCodexDir);
+        File.WriteAllText(Path.Combine(nativeCodexDir, "config.toml"),
+            """
+            [projects."/work/demo"]
+            trust_level = "trusted"
+
+            [model_providers.legacy] # old provider comment
+            wire_api = "chat"
+            base_url = "https://legacy.example/v1"
+            """);
+
+        var materializer = new ProviderMaterializer(_paths, fakeHome);
+        var codex = _catalog.Find("codex")!;
+        var provider = new ModelProviderRecord
+        {
+            Id = "codex-clean",
+            Name = "Clean Proxy",
+            Protocol = ProviderProtocol.OpenAIResponses,
+            BaseUrl = "https://clean.example/v1",
+            Models = [new ManagedModelSpec { Id = "gpt-5.4", Enabled = true }],
+        };
+
+        var result = materializer.Materialize(codex, provider, "sk-clean");
+        var toml = File.ReadAllText(Path.Combine(result.Environment["CODEX_HOME"], "config.toml"));
+
+        Assert.Contains("[projects.\"/work/demo\"]", toml);
+        Assert.DoesNotContain("[model_providers.legacy]", toml);
+        Assert.DoesNotContain("wire_api = \"chat\"", toml);
+        Assert.Contains("web_search = \"disabled\"", toml);
+    }
+
+    [Fact]
+    public void Materialize_codex_honors_native_web_search_and_defaults_disabled_for_third_party()
+    {
+        var codex = _catalog.Find("codex")!;
+        var thirdParty = new ModelProviderRecord
+        {
+            Id = "codex-third-party",
+            Name = "Third Party Relay",
+            Protocol = ProviderProtocol.OpenAIResponses,
+            BaseUrl = "https://relay.example/v1",
+            Models = [new ManagedModelSpec { Id = "gpt-5.4", Enabled = true }],
+        };
+        var official = new ModelProviderRecord
+        {
+            Id = "codex-official",
+            Name = "OpenAI Official",
+            Protocol = ProviderProtocol.OpenAIResponses,
+            BaseUrl = "https://api.openai.com/v1",
+            Models = [new ManagedModelSpec { Id = "gpt-5.4", Enabled = true }],
+        };
+
+        // 1. No native ~/.codex/config.toml: third-party defaults web_search = "disabled"; official leaves it unset.
+        var emptyHome = Path.Combine(_tempDir, "home-empty");
+        var emptyMat = new ProviderMaterializer(_paths, emptyHome);
+
+        var thirdPartyToml = File.ReadAllText(Path.Combine(emptyMat.Materialize(codex, thirdParty, "sk-1").Environment["CODEX_HOME"], "config.toml"));
+        Assert.Contains("web_search = \"disabled\"", thirdPartyToml);
+
+        var officialToml = File.ReadAllText(Path.Combine(emptyMat.Materialize(codex, official, "sk-2").Environment["CODEX_HOME"], "config.toml"));
+        Assert.DoesNotContain("web_search", officialToml);
+
+        // 2. Native config explicitly disables web_search -> preserved even for official endpoint.
+        var disabledHome = Path.Combine(_tempDir, "home-disabled");
+        Directory.CreateDirectory(Path.Combine(disabledHome, ".codex"));
+        File.WriteAllText(Path.Combine(disabledHome, ".codex", "config.toml"), "web_search = \"disabled\"\n");
+        var disabledMat = new ProviderMaterializer(_paths, disabledHome);
+
+        var officialDisabledToml = File.ReadAllText(Path.Combine(disabledMat.Materialize(codex, official, "sk-3").Environment["CODEX_HOME"], "config.toml"));
+        Assert.Contains("web_search = \"disabled\"", officialDisabledToml);
+
+        // 3. Native config explicitly opts into live web_search -> honored for third-party provider too.
+        var liveHome = Path.Combine(_tempDir, "home-live");
+        Directory.CreateDirectory(Path.Combine(liveHome, ".codex"));
+        File.WriteAllText(Path.Combine(liveHome, ".codex", "config.toml"), "web_search = \"live\"\n");
+        var liveMat = new ProviderMaterializer(_paths, liveHome);
+
+        var thirdPartyLiveToml = File.ReadAllText(Path.Combine(liveMat.Materialize(codex, thirdParty, "sk-4").Environment["CODEX_HOME"], "config.toml"));
+        Assert.Contains("web_search = \"live\"", thirdPartyLiveToml);
+        Assert.DoesNotContain("web_search = \"disabled\"", thirdPartyLiveToml);
+
+        // 4. Remote tunnel (cloud host loopback) without native config -> defaults web_search = "disabled".
+        var tunnelSpec = new RemoteTunnelProviderSpec
+        {
+            GrantToken = "grant-web-search",
+            DisplayName = "Tunnel Relay",
+            Protocol = ProviderProtocol.OpenAIResponses,
+            Models = [new ManagedModelSpec { Id = "gpt-5.4", Enabled = true }],
+        };
+        var tunnelToml = File.ReadAllText(Path.Combine(emptyMat.MaterializeTunnel(codex, tunnelSpec, "http://127.0.0.1:43210/t/grant-web-search").Environment["CODEX_HOME"], "config.toml"));
+        Assert.Contains("web_search = \"disabled\"", tunnelToml);
     }
 
     [Fact]
@@ -255,6 +416,35 @@ public sealed class ProvidersTests : IDisposable
         using var doc = JsonDocument.Parse(merged);
         Assert.Equal("/tmp/octopus-signal-plugin.js", doc.RootElement.GetProperty("plugin")[0].GetString());
         Assert.Equal("https://oc.example/v1", doc.RootElement.GetProperty("provider").GetProperty("octopus").GetProperty("options").GetProperty("baseURL").GetString());
+    }
+
+    [Theory]
+    [InlineData("http://127.0.0.1:5103", "http://127.0.0.1:5103/v1")]
+    [InlineData("https://api.deepseek.com/anthropic", "https://api.deepseek.com/anthropic/v1")]
+    [InlineData("https://gw.example/v1", "https://gw.example/v1")]
+    [InlineData("https://gw.example/v1/", "https://gw.example/v1")]
+    public void Materialize_opencode_anthropic_ensures_v1_base_url(string inputBaseUrl, string expectedBaseUrl)
+    {
+        var opencode = _catalog.Find("opencode")!;
+        var provider = new ModelProviderRecord
+        {
+            Id = "oc-anthropic",
+            Name = "OpenCode Anthropic",
+            Protocol = ProviderProtocol.Anthropic,
+            BaseUrl = inputBaseUrl,
+            Models =
+            [
+                new ManagedModelSpec { Id = "claude-sonnet-4-6", DisplayName = "Claude Sonnet", Enabled = true },
+            ],
+        };
+
+        var result = _materializer.Materialize(opencode, provider, "sk-ant-secret");
+        Assert.True(result.Environment.TryGetValue("OPENCODE_CONFIG_CONTENT", out var providerJson));
+
+        using var doc = JsonDocument.Parse(providerJson!);
+        var octopus = doc.RootElement.GetProperty("provider").GetProperty("octopus");
+        Assert.Equal("@ai-sdk/anthropic", octopus.GetProperty("npm").GetString());
+        Assert.Equal(expectedBaseUrl, octopus.GetProperty("options").GetProperty("baseURL").GetString());
     }
 
     [Fact]
@@ -318,6 +508,143 @@ public sealed class ProvidersTests : IDisposable
         _service.SetEnabled(pProfile.Id, false);
         var r4 = await resolver.ResolveAsync(claude, profile, project: null, launch: null);
         Assert.False(r4.IsProvider);
+    }
+
+    [Fact]
+    public async Task Backend_resolver_defaults_to_cowork_when_signed_in_and_a_compatible_provider_is_synced()
+    {
+        await _service.SaveAsync(new ModelProviderRecord
+        {
+            Id = CoWorkProviderIds.Anthropic,
+            Name = "CoWork (Anthropic)",
+            Protocol = ProviderProtocol.Anthropic,
+            BaseUrl = "http://127.0.0.1:50001",
+            Enabled = true,
+        });
+
+        var cowork = new FakeCoWorkBridge(signedIn: true);
+        var resolver = new AgentBackendResolver(_service, _materializer, cowork: cowork);
+        var claude = _catalog.Find("claude")!;
+        var profile = new AgentProfile();
+
+        Assert.Equal(
+            AgentBackendRefs.Provider(CoWorkProviderIds.Anthropic),
+            resolver.ResolvePreferredBackendRef(claude, profile));
+
+        var resolved = await resolver.ResolveAsync(claude, profile);
+        Assert.True(resolved.IsProvider);
+        Assert.Equal(CoWorkProviderIds.Anthropic, resolved.Provider!.Id);
+        Assert.Equal("http://127.0.0.1:50101", resolved.Environment!["ANTHROPIC_BASE_URL"]);
+        Assert.Equal("octopus-local-cowork-key", resolved.Environment["ANTHROPIC_AUTH_TOKEN"]);
+    }
+
+    [Fact]
+    public async Task Backend_resolver_cowork_default_follows_the_agents_protocol_order()
+    {
+        foreach (var (id, protocol) in new[]
+        {
+            (CoWorkProviderIds.OpenAIResponses, ProviderProtocol.OpenAIResponses),
+            (CoWorkProviderIds.OpenAIChat, ProviderProtocol.OpenAIChat),
+        })
+        {
+            await _service.SaveAsync(new ModelProviderRecord
+            {
+                Id = id,
+                Name = id,
+                Protocol = protocol,
+                BaseUrl = "http://127.0.0.1:50001/v1",
+                Enabled = true,
+            });
+        }
+
+        var resolver = new AgentBackendResolver(_service, _materializer, cowork: new FakeCoWorkBridge(signedIn: true));
+        var codex = _catalog.Find("codex")!;
+
+        Assert.Equal(
+            AgentBackendRefs.Provider(CoWorkProviderIds.OpenAIResponses),
+            resolver.ResolvePreferredBackendRef(codex, new AgentProfile()));
+    }
+
+    [Fact]
+    public async Task Backend_resolver_explicit_backend_choices_win_over_cowork_default()
+    {
+        await _service.SaveAsync(new ModelProviderRecord
+        {
+            Id = CoWorkProviderIds.Anthropic,
+            Name = "CoWork (Anthropic)",
+            Protocol = ProviderProtocol.Anthropic,
+            BaseUrl = "http://127.0.0.1:50001",
+            Enabled = true,
+        });
+        var custom = await _service.SaveAsync(new ModelProviderRecord
+        {
+            Name = "Custom Gateway",
+            Protocol = ProviderProtocol.Anthropic,
+            BaseUrl = "https://gateway.example",
+            Enabled = true,
+        }, "sk-custom");
+
+        var resolver = new AgentBackendResolver(_service, _materializer, cowork: new FakeCoWorkBridge(signedIn: true));
+        var claude = _catalog.Find("claude")!;
+        var profile = new AgentProfile { DefaultBackend = AgentBackendRefs.Provider(custom.Id) };
+
+        Assert.Equal(AgentBackendRefs.Provider(custom.Id), resolver.ResolvePreferredBackendRef(claude, profile));
+
+        var resolved = await resolver.ResolveAsync(
+            claude,
+            new AgentProfile(),
+            launch: new AgentLaunchOptions { BackendRef = AgentBackendRefs.Provider(custom.Id) });
+        Assert.Equal(custom.Id, resolved.Provider!.Id);
+        Assert.Equal("https://gateway.example", resolved.Environment!["ANTHROPIC_BASE_URL"]);
+        Assert.Equal("sk-custom", resolved.Environment["ANTHROPIC_AUTH_TOKEN"]);
+    }
+
+    [Fact]
+    public async Task Backend_resolver_empty_launch_backend_choice_opts_out_of_cowork_default()
+    {
+        await _service.SaveAsync(new ModelProviderRecord
+        {
+            Id = CoWorkProviderIds.Anthropic,
+            Name = "CoWork (Anthropic)",
+            Protocol = ProviderProtocol.Anthropic,
+            BaseUrl = "http://127.0.0.1:50001",
+            Enabled = true,
+        });
+
+        var resolver = new AgentBackendResolver(_service, _materializer, cowork: new FakeCoWorkBridge(signedIn: true));
+        var claude = _catalog.Find("claude")!;
+        var resolved = await resolver.ResolveAsync(
+            claude,
+            new AgentProfile(),
+            launch: new AgentLaunchOptions { BackendRef = "" });
+
+        Assert.False(resolved.IsProvider);
+        Assert.Equal(AgentBackendRefs.Account(AgentAccountRecord.DefaultId), resolved.BackendRef);
+    }
+
+    [Fact]
+    public async Task Backend_resolver_does_not_default_to_cowork_when_signed_out_or_unsupported()
+    {
+        await _service.SaveAsync(new ModelProviderRecord
+        {
+            Id = CoWorkProviderIds.Anthropic,
+            Name = "CoWork (Anthropic)",
+            Protocol = ProviderProtocol.Anthropic,
+            BaseUrl = "http://127.0.0.1:50001",
+            Enabled = true,
+        });
+
+        var claude = _catalog.Find("claude")!;
+        var signedOut = new AgentBackendResolver(_service, _materializer, cowork: new FakeCoWorkBridge(signedIn: false));
+        Assert.Equal(
+            AgentBackendRefs.Account(AgentAccountRecord.DefaultId),
+            signedOut.ResolvePreferredBackendRef(claude, new AgentProfile()));
+
+        var signedIn = new AgentBackendResolver(_service, _materializer, cowork: new FakeCoWorkBridge(signedIn: true));
+        var gemini = _catalog.Find("gemini")!;
+        Assert.Equal(
+            AgentBackendRefs.Account(AgentAccountRecord.DefaultId),
+            signedIn.ResolvePreferredBackendRef(gemini, new AgentProfile()));
     }
 
     [Fact]
@@ -573,6 +900,137 @@ public sealed class ProvidersTests : IDisposable
         Assert.DoesNotContain(secret, vtText);
     }
 
+    [Fact]
+    public void Materialize_rpi_uses_rpi_coding_agent_dir_preserves_extensions_and_writes_thinking_levels()
+    {
+        var fakeHome = Path.Combine(_tempDir, "home");
+        Directory.CreateDirectory(fakeHome);
+        var materializer = new ProviderMaterializer(_paths, fakeHome);
+        var rpi = _catalog.Find("rpi")!;
+        var provider = new ModelProviderRecord
+        {
+            Id = "rpi-gw",
+            Name = "rpi gateway",
+            Protocol = ProviderProtocol.OpenAIChat,
+            BaseUrl = "https://gw.example/v1",
+            Models =
+            [
+                new ManagedModelSpec
+                {
+                    Id = "deepseek-v4.1-flash",
+                    DisplayName = "DeepSeek V4.1 Flash",
+                    Enabled = true,
+                    ContextWindow = 1_000_000,
+                    SupportedEfforts = ["low", "medium", "high"],
+                },
+                new ManagedModelSpec
+                {
+                    Id = "qwen4-35b-a3b",
+                    DisplayName = "Qwen4 35B A3B",
+                    Enabled = true,
+                    SupportedEfforts = ["none", "medium", "high", "xhigh", "max"],
+                },
+            ],
+        };
+
+        var result = materializer.Materialize(rpi, provider, "sk-rpi-secret");
+
+        Assert.False(result.Environment.ContainsKey("PI_CODING_AGENT_DIR"));
+        Assert.True(result.Environment.TryGetValue("RPI_CODING_AGENT_DIR", out var agentDir));
+        Assert.Equal(agentDir, result.IsolatedConfigDir);
+        Assert.StartsWith(_tempDir, agentDir);
+        Assert.Equal(Path.Combine(fakeHome, ".rpi", "agent", "extensions"), result.Environment[ProviderMaterializer.RpiExtensionsDirEnv]);
+        Assert.Equal("sk-rpi-secret", result.Environment[ProviderMaterializer.ProviderKeyEnvName]);
+        Assert.Equal("octopus/", result.ModelPrefix);
+        Assert.Contains("OPENAI_API_KEY", result.UnsetEnvironment);
+
+        var modelsPath = Path.Combine(agentDir!, "models.json");
+        var text = File.ReadAllText(modelsPath);
+        Assert.DoesNotContain("sk-rpi-secret", text);
+        using var doc = JsonDocument.Parse(text);
+        var oct = doc.RootElement.GetProperty("providers").GetProperty("octopus");
+        Assert.Equal("openai-completions", oct.GetProperty("api").GetString());
+        Assert.Equal("$OCTOPUS_PROVIDER_KEY", oct.GetProperty("apiKey").GetString());
+        Assert.Equal("https://gw.example/v1", oct.GetProperty("baseUrl").GetString());
+
+        var models = oct.GetProperty("models").EnumerateArray().ToDictionary(m => m.GetProperty("id").GetString()!, StringComparer.Ordinal);
+        var deepseek = models["deepseek-v4.1-flash"];
+        Assert.True(deepseek.GetProperty("reasoning").GetBoolean());
+        Assert.Equal(1_000_000, deepseek.GetProperty("contextWindow").GetInt32());
+        Assert.Equal(
+            ["off", "low", "medium", "high"],
+            deepseek.GetProperty("supportedThinkingLevels").EnumerateArray().Select(v => v.GetString()!).ToArray());
+        var qwen = models["qwen4-35b-a3b"];
+        Assert.True(qwen.GetProperty("reasoning").GetBoolean());
+        Assert.Equal(
+            ["off", "medium", "high", "xhigh", "max"],
+            qwen.GetProperty("supportedThinkingLevels").EnumerateArray().Select(v => v.GetString()!).ToArray());
+    }
+
+    [Fact]
+    public void Materialize_codex_honors_selected_model_and_prefers_openai_model_for_cowork_default()
+    {
+        var codex = _catalog.Find("codex")!;
+        var coworkProvider = new ModelProviderRecord
+        {
+            Id = CoWorkProviderIds.OpenAIResponses,
+            Name = "CoWork (OpenAI Responses)",
+            Protocol = ProviderProtocol.OpenAIResponses,
+            BaseUrl = "http://127.0.0.1:50101/v1",
+            Models =
+            [
+                new ManagedModelSpec { Id = "deepseek-v4.1-flash", DisplayName = "DeepSeek V4.1 Flash", Enabled = true },
+                new ManagedModelSpec { Id = "gpt-5.4", DisplayName = "GPT-5.4", Enabled = true },
+            ],
+        };
+
+        // Without an explicit selection, CoWork Codex defaults to the first native OpenAI model instead of DeepSeek.
+        var defaultResult = _materializer.Materialize(codex, coworkProvider, "oct-cw-secret", selectedModelId: null);
+        var defaultToml = File.ReadAllText(Path.Combine(defaultResult.Environment["CODEX_HOME"], "config.toml"));
+        Assert.Contains("model = \"gpt-5.4\"", defaultToml);
+
+        // With an explicit custom selection, both config.toml and catalog.json include that selected model.
+        var customResult = _materializer.Materialize(codex, coworkProvider, "oct-cw-secret", selectedModelId: "gpt-6.2-sol");
+        var customHome = customResult.Environment["CODEX_HOME"];
+        var customToml = File.ReadAllText(Path.Combine(customHome, "config.toml"));
+        Assert.Contains("model = \"gpt-6.2-sol\"", customToml);
+        using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(customHome, "catalog.json")));
+        var slugs = doc.RootElement.GetProperty("models").EnumerateArray().Select(e => e.GetProperty("slug").GetString()).ToList();
+        Assert.Contains("gpt-6.2-sol", slugs);
+    }
+
+    [Fact]
+    public async Task Backend_resolver_defaults_codex_to_cowork_openai_responses_with_isolated_codex_home()
+    {
+        await _service.SaveAsync(new ModelProviderRecord
+        {
+            Id = CoWorkProviderIds.OpenAIResponses,
+            Name = "CoWork (OpenAI Responses)",
+            Protocol = ProviderProtocol.OpenAIResponses,
+            BaseUrl = "http://127.0.0.1:43117/v1",
+            Enabled = true,
+            Models =
+            [
+                new ManagedModelSpec { Id = "deepseek-v4.1-flash", Enabled = true },
+                new ManagedModelSpec { Id = "gpt-5.4", Enabled = true },
+            ],
+        });
+
+        var resolver = new AgentBackendResolver(_service, _materializer, cowork: new FakeCoWorkBridge(signedIn: true));
+        var codex = _catalog.Find("codex")!;
+
+        var resolved = await resolver.ResolveAsync(codex, new AgentProfile(), new Project(), new AgentLaunchOptions { Surface = AgentSurface.Gui });
+
+        Assert.True(resolved.IsProvider);
+        Assert.Equal(AgentBackendRefs.Provider(CoWorkProviderIds.OpenAIResponses), resolved.BackendRef);
+        Assert.NotNull(resolved.Environment);
+        Assert.True(resolved.Environment!.TryGetValue("CODEX_HOME", out var codexHome));
+        Assert.Equal("octopus-local-cowork-key", resolved.Environment[ProviderMaterializer.ProviderKeyEnvName]);
+        var toml = File.ReadAllText(Path.Combine(codexHome!, "config.toml"));
+        Assert.Contains("base_url = \"http://127.0.0.1:50101\"", toml);
+        Assert.Contains("model = \"gpt-5.4\"", toml);
+    }
+
     [Theory]
     [InlineData(ProviderProtocol.Anthropic, "anthropic-messages")]
     [InlineData(ProviderProtocol.OpenAIChat, "openai-completions")]
@@ -648,6 +1106,564 @@ public sealed class ProvidersTests : IDisposable
         Assert.DoesNotContain("octopus/octopus/", yaml);
         Assert.Contains("baseURL: \"http://127.0.0.1:41999/v1\"", yaml);
         Assert.Equal("oct-tunnel-grant-abc", tunnel.Environment[ProviderMaterializer.ProviderKeyEnvName]);
+    }
+
+    [Fact]
+    public void ParseModels_extracts_explicit_efforts_context_and_infers_when_omitted()
+    {
+        const string gatewayJson = """
+            {
+              "data": [
+                {
+                  "id": "claude-opus-4-6",
+                  "display_name": "Claude Opus 4.6",
+                  "context_window": 200000
+                },
+                {
+                  "id": "anthropic/claude-sonnet-4.6",
+                  "context_length": 200000
+                },
+                {
+                  "id": "claude-haiku-4-5-20251001"
+                },
+                {
+                  "id": "gpt-5.4"
+                },
+                {
+                  "id": "gpt-5.4-mini"
+                },
+                {
+                  "id": "deepseek-chat"
+                },
+                {
+                  "id": "deepseek-reasoner"
+                },
+                {
+                  "id": "custom-model-explicit",
+                  "supported_efforts": ["high", "extra-high", "low"],
+                  "contextWindow": 131072
+                },
+                {
+                  "id": "openrouter/non-reasoning-model",
+                  "supported_parameters": ["temperature", "top_p"]
+                }
+              ]
+            }
+            """;
+
+        var parsed = ModelProviderService.ParseModels(ProviderProtocol.OpenAIChat, gatewayJson)
+            .ToDictionary(m => m.Id, StringComparer.Ordinal);
+
+        Assert.Equal(["low", "medium", "high", "xhigh", "max"], parsed["claude-opus-4-6"].SupportedEfforts);
+        Assert.Equal(200000, parsed["claude-opus-4-6"].ContextWindow);
+        Assert.Equal(["low", "medium", "high", "xhigh"], parsed["anthropic/claude-sonnet-4.6"].SupportedEfforts);
+        Assert.Equal(200000, parsed["anthropic/claude-sonnet-4.6"].ContextWindow);
+        Assert.Equal(["low", "medium", "high"], parsed["claude-haiku-4-5-20251001"].SupportedEfforts);
+        Assert.Equal(["low", "medium", "high", "xhigh"], parsed["gpt-5.4"].SupportedEfforts);
+        Assert.Equal(["low", "medium", "high"], parsed["gpt-5.4-mini"].SupportedEfforts);
+        Assert.Equal(["low", "medium"], parsed["deepseek-chat"].SupportedEfforts);
+        Assert.Equal(["low", "medium", "high"], parsed["deepseek-reasoner"].SupportedEfforts);
+        Assert.Equal(["low", "high", "xhigh"], parsed["custom-model-explicit"].SupportedEfforts);
+        Assert.Equal(131072, parsed["custom-model-explicit"].ContextWindow);
+        Assert.Equal(["low", "medium"], parsed["openrouter/non-reasoning-model"].SupportedEfforts);
+
+        const string codexModelsJson = """
+            {
+              "models": [
+                {
+                  "slug": "gpt-5.6-custom",
+                  "display_name": "GPT-5.6 Custom",
+                  "visibility": "list",
+                  "priority": 1,
+                  "supported_reasoning_levels": [
+                    { "effort": "low", "description": "low" },
+                    { "effort": "medium", "description": "medium" },
+                    { "effort": "high", "description": "high" },
+                    { "effort": "xhigh", "description": "xhigh" }
+                  ]
+                }
+              ]
+            }
+            """;
+        var codexParsed = Assert.Single(ModelProviderService.ParseModels(ProviderProtocol.OpenAIResponses, codexModelsJson));
+        Assert.Equal(["low", "medium", "high", "xhigh"], codexParsed.SupportedEfforts);
+
+        const string geminiJson = """
+            {
+              "models": [
+                {
+                  "name": "models/gemini-2.5-pro",
+                  "displayName": "Gemini 2.5 Pro",
+                  "inputTokenLimit": 1048576,
+                  "thinking": true,
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.0-flash",
+                  "displayName": "Gemini 2.0 Flash",
+                  "thinking": false,
+                  "supportedGenerationMethods": ["generateContent"]
+                }
+              ]
+            }
+            """;
+        var geminiParsed = ModelProviderService.ParseModels(ProviderProtocol.Gemini, geminiJson)
+            .ToDictionary(m => m.Id, StringComparer.Ordinal);
+        Assert.Equal(["low", "medium", "high"], geminiParsed["gemini-2.5-pro"].SupportedEfforts);
+        Assert.Equal(1048576, geminiParsed["gemini-2.5-pro"].ContextWindow);
+        Assert.Equal(["low", "medium"], geminiParsed["gemini-2.0-flash"].SupportedEfforts);
+    }
+
+    [Fact]
+    public void Materialize_infers_efforts_for_legacy_unset_models_in_codex_and_minimax()
+    {
+        var provider = new ModelProviderRecord
+        {
+            Id = "legacy-custom",
+            Name = "Legacy Custom Gateway",
+            Protocol = ProviderProtocol.OpenAIResponses,
+            BaseUrl = "https://legacy-gw.example/v1",
+            Models =
+            [
+                new ManagedModelSpec { Id = "gpt-5.4", Enabled = true, SupportedEfforts = null },
+                new ManagedModelSpec { Id = "gpt-6.2-astra", Enabled = true, SupportedEfforts = null },
+                new ManagedModelSpec { Id = "gpt-6.2-sol", Enabled = true, SupportedEfforts = null },
+                new ManagedModelSpec { Id = "gpt-6.3-astra", Enabled = true, SupportedEfforts = null },
+                new ManagedModelSpec { Id = "custom-large-ctx", Enabled = true, SupportedEfforts = null, ContextWindow = 1_050_000 },
+                new ManagedModelSpec { Id = "deepseek-chat", Enabled = true, SupportedEfforts = null },
+            ],
+        };
+
+        var codex = _catalog.Find("codex")!;
+        var codexResult = _materializer.Materialize(codex, provider, "sk-test", selectedModelId: "gpt-5.4");
+        var catalogJson = File.ReadAllText(Path.Combine(codexResult.Environment["CODEX_HOME"], "catalog.json"));
+        using var doc = JsonDocument.Parse(catalogJson);
+        var modelsBySlug = doc.RootElement.GetProperty("models").EnumerateArray()
+            .ToDictionary(m => m.GetProperty("slug").GetString()!, StringComparer.Ordinal);
+
+        Assert.Equal(
+            ["low", "medium", "high", "xhigh"],
+            modelsBySlug["gpt-5.4"].GetProperty("supported_reasoning_levels").EnumerateArray()
+                .Select(x => x.GetProperty("effort").GetString()).ToList());
+        Assert.Equal("medium", modelsBySlug["gpt-5.4"].GetProperty("default_reasoning_level").GetString());
+        Assert.Equal(
+            ["low", "medium", "high", "xhigh", "max", "ultra"],
+            modelsBySlug["gpt-6.2-astra"].GetProperty("supported_reasoning_levels").EnumerateArray()
+                .Select(x => x.GetProperty("effort").GetString()).ToList());
+        Assert.Equal(
+            ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+            modelsBySlug["gpt-6.3-astra"].GetProperty("supported_reasoning_levels").EnumerateArray()
+                .Select(x => x.GetProperty("effort").GetString()).ToList());
+        Assert.Equal(272_000, modelsBySlug["gpt-6.3-astra"].GetProperty("context_window").GetInt32());
+        Assert.Equal(95, modelsBySlug["gpt-6.3-astra"].GetProperty("effective_context_window_percent").GetInt32());
+        Assert.Equal(500_000, modelsBySlug["gpt-6.2-sol"].GetProperty("context_window").GetInt32());
+        Assert.Equal(1_050_000, modelsBySlug["custom-large-ctx"].GetProperty("context_window").GetInt32());
+        Assert.Equal(128_000, modelsBySlug["deepseek-chat"].GetProperty("context_window").GetInt32());
+        Assert.Equal(
+            ["low", "medium"],
+            modelsBySlug["deepseek-chat"].GetProperty("supported_reasoning_levels").EnumerateArray()
+                .Select(x => x.GetProperty("effort").GetString()).ToList());
+
+        var minimax = _catalog.Find("minimax")!;
+        var minimaxResult = _materializer.Materialize(minimax, provider, "sk-test", selectedModelId: "gpt-5.4");
+        var yaml = File.ReadAllText(Path.Combine(minimaxResult.Environment["MINIMAX_DATA_DIR"], "config.yaml"));
+        Assert.Contains("effortOptions:", yaml);
+        Assert.Contains("- \"xhigh\"", yaml);
+    }
+
+    [Fact]
+    public async Task Import_planner_fills_missing_efforts_and_backfills_unset_models_on_fetch()
+    {
+        Assert.True(ProviderImportLink.TryParseString(
+            "octopus://provider/import?v=1&protocol=anthropic&baseUrl=https://gw.example.com&name=Relay&models=claude-opus-4-6,claude-haiku-4-5,deepseek-chat",
+            out var payload,
+            out var err), err);
+
+        var plan = ProviderImportPlanner.BuildPlan(payload!, _service.ListProviders());
+        var draft = ProviderImportPlanner.BuildEditorDraft(plan[0]);
+        Assert.Equal(["low", "medium", "high", "xhigh", "max"], draft.Models.Single(m => m.Id == "claude-opus-4-6").SupportedEfforts);
+        Assert.Equal(["low", "medium", "high"], draft.Models.Single(m => m.Id == "claude-haiku-4-5").SupportedEfforts);
+        Assert.Equal(["low", "medium"], draft.Models.Single(m => m.Id == "deepseek-chat").SupportedEfforts);
+
+        var commit = await ProviderImportPlanner.CommitAsync(
+            plan,
+            _service,
+            _catalog,
+            fetchRemoteModels: false,
+            pinToLauncher: false);
+        var saved = Assert.Single(commit.Imported).SavedRecord;
+        Assert.Equal(["low", "medium", "high", "xhigh", "max"], saved.Models.Single(m => m.Id == "claude-opus-4-6").SupportedEfforts);
+        Assert.Equal(["low", "medium", "high"], saved.Models.Single(m => m.Id == "claude-haiku-4-5").SupportedEfforts);
+        Assert.Equal(["low", "medium"], saved.Models.Single(m => m.Id == "deepseek-chat").SupportedEfforts);
+    }
+
+    [Fact]
+    public void Materialize_claude_maps_builtin_slot_aliases_to_configured_provider_models_without_leaking_alias()
+    {
+        var claude = _catalog.Find("claude")!;
+        var untieredProvider = new ModelProviderRecord
+        {
+            Id = "routin-gw",
+            Name = "Routin.ai",
+            Protocol = ProviderProtocol.Anthropic,
+            BaseUrl = "https://gw.routin.example/anthropic",
+            Models =
+            [
+                new ManagedModelSpec { Id = "claude-opus-5-5", Tier = ModelSlotTier.None, Enabled = true },
+                new ManagedModelSpec { Id = "claude-fable-5-2", Tier = ModelSlotTier.None, Enabled = true },
+            ],
+        };
+
+        // Built-in Claude alias ("opus") must not leak into ANTHROPIC_MODEL or tier slot env vars.
+        var fromAlias = _materializer.Materialize(claude, untieredProvider, "sk-test", selectedModelId: "opus");
+        Assert.Equal("claude-opus-5-5", fromAlias.Environment["ANTHROPIC_MODEL"]);
+        Assert.Equal("claude-opus-5-5", fromAlias.Environment["ANTHROPIC_DEFAULT_MODEL"]);
+        Assert.Equal("claude-opus-5-5", fromAlias.Environment["ANTHROPIC_DEFAULT_OPUS_MODEL"]);
+        Assert.Equal("claude-opus-5-5", fromAlias.Environment["ANTHROPIC_DEFAULT_SONNET_MODEL"]);
+        Assert.Equal("claude-opus-5-5", fromAlias.Environment["ANTHROPIC_DEFAULT_HAIKU_MODEL"]);
+
+        // Explicit third-party model selection overrides ANTHROPIC_MODEL and untiered slot fallbacks.
+        var fromExplicit = _materializer.Materialize(claude, untieredProvider, "sk-test", selectedModelId: "claude-fable-5-2");
+        Assert.Equal("claude-fable-5-2", fromExplicit.Environment["ANTHROPIC_MODEL"]);
+        Assert.Equal("claude-fable-5-2", fromExplicit.Environment["ANTHROPIC_DEFAULT_MODEL"]);
+        Assert.Equal("claude-fable-5-2", fromExplicit.Environment["ANTHROPIC_DEFAULT_OPUS_MODEL"]);
+
+        // Tiered provider maps sonnet/opus aliases to their configured tier models.
+        var tieredProvider = new ModelProviderRecord
+        {
+            Id = "routin-tiered",
+            Name = "Routin Tiered",
+            Protocol = ProviderProtocol.Anthropic,
+            BaseUrl = "https://gw.routin.example/anthropic",
+            Models =
+            [
+                new ManagedModelSpec { Id = "claude-opus-5-5", Tier = ModelSlotTier.Flagship, Enabled = true },
+                new ManagedModelSpec { Id = "claude-fable-5-2", Tier = ModelSlotTier.Balanced, Enabled = true },
+            ],
+        };
+        var fromSonnetAlias = _materializer.Materialize(claude, tieredProvider, "sk-test", selectedModelId: "sonnet");
+        Assert.Equal("claude-fable-5-2", fromSonnetAlias.Environment["ANTHROPIC_MODEL"]);
+        Assert.Equal("claude-fable-5-2", fromSonnetAlias.Environment["ANTHROPIC_DEFAULT_MODEL"]);
+        Assert.Equal("claude-opus-5-5", fromSonnetAlias.Environment["ANTHROPIC_DEFAULT_OPUS_MODEL"]);
+        Assert.Equal("claude-fable-5-2", fromSonnetAlias.Environment["ANTHROPIC_DEFAULT_SONNET_MODEL"]);
+    }
+
+    [Fact]
+    public void InferEfforts_covers_gpt63_persistent_and_gpt56_to_62_ultra_tiers()
+    {
+        Assert.Equal(
+            ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+            ModelEffortInference.InferEfforts("gpt-6.3-astra", ProviderProtocol.OpenAIResponses));
+        Assert.Equal(
+            ["low", "medium", "high", "xhigh", "max", "ultra"],
+            ModelEffortInference.InferEfforts("gpt-6.2-astra", ProviderProtocol.OpenAIResponses));
+        Assert.Equal(
+            ["low", "medium", "high", "xhigh", "max", "ultra"],
+            ModelEffortInference.InferEfforts("gpt-6.2-sol", ProviderProtocol.OpenAIResponses));
+        Assert.Equal(
+            ["low", "medium", "high", "xhigh", "max", "ultra"],
+            ModelEffortInference.InferEfforts("gpt-6.1-terra", ProviderProtocol.OpenAIResponses));
+        Assert.Equal(
+            ["low", "medium", "high", "xhigh", "max", "ultra"],
+            ModelEffortInference.InferEfforts("gpt-6-astra", ProviderProtocol.OpenAIResponses));
+        Assert.Equal(
+            ["low", "medium", "high", "xhigh", "max", "ultra"],
+            ModelEffortInference.InferEfforts("gpt-5.6-terra", ProviderProtocol.OpenAIResponses));
+        Assert.Equal(
+            ["low", "medium", "high", "xhigh", "max"],
+            ModelEffortInference.InferEfforts("gpt-6-luna", ProviderProtocol.OpenAIResponses));
+        Assert.Equal(
+            ["low", "medium", "high", "xhigh", "max"],
+            ModelEffortInference.InferEfforts("gpt-5.6-luna", ProviderProtocol.OpenAIResponses));
+        Assert.Equal(
+            ["low", "medium", "high", "xhigh"],
+            ModelEffortInference.InferEfforts("gpt-5.5", ProviderProtocol.OpenAIResponses));
+        Assert.Equal(
+            ["low", "medium", "high"],
+            ModelEffortInference.InferEfforts("gpt-6.3-mini", ProviderProtocol.OpenAIResponses));
+    }
+
+    [Fact]
+    public void Claude_5_6_presets_and_inference_use_1m_context_and_adaptive_thinking()
+    {
+        foreach (var presetId in new[] { "anthropic-official", "custom-anthropic" })
+        {
+            var preset = Assert.Single(ProviderPresets.All, p => p.Id == presetId);
+            var opus = Assert.Single(preset.DefaultModels, m => m.Id == "claude-opus-5-6");
+            var sonnet = Assert.Single(preset.DefaultModels, m => m.Id == "claude-sonnet-5-6");
+            var haiku = Assert.Single(preset.DefaultModels, m => m.Id == "claude-haiku-5-5");
+
+            Assert.Equal(ModelSlotTier.Flagship, opus.Tier);
+            Assert.Equal(1_000_000, opus.ContextWindow);
+            Assert.NotNull(opus.SupportedEfforts);
+            Assert.Equal(["low", "medium", "high", "xhigh", "max"], opus.SupportedEfforts);
+            Assert.DoesNotContain("off", opus.SupportedEfforts);
+            Assert.DoesNotContain("none", opus.SupportedEfforts);
+
+            Assert.Equal(ModelSlotTier.Balanced, sonnet.Tier);
+            Assert.Equal(1_000_000, sonnet.ContextWindow);
+            Assert.NotNull(sonnet.SupportedEfforts);
+            Assert.Equal(["low", "medium", "high", "xhigh"], sonnet.SupportedEfforts);
+            Assert.DoesNotContain("off", sonnet.SupportedEfforts);
+            Assert.DoesNotContain("none", sonnet.SupportedEfforts);
+
+            Assert.Equal(ModelSlotTier.Fast, haiku.Tier);
+        }
+
+        var openRouter = Assert.Single(ProviderPresets.All, p => p.Id == "openrouter");
+        Assert.Equal(1_000_000, Assert.Single(openRouter.DefaultModels, m => m.Id == "anthropic/claude-opus-5.6").ContextWindow);
+        Assert.Equal(1_000_000, Assert.Single(openRouter.DefaultModels, m => m.Id == "anthropic/claude-sonnet-5.6").ContextWindow);
+
+        foreach (var gatewayId in new[] { "nextco-work", "routin-ai" })
+        {
+            var gateway = Assert.Single(ProviderPresets.All, p => p.Id == gatewayId);
+            Assert.Equal(1_000_000, Assert.Single(gateway.DefaultModels, m => m.Id == "claude-opus-5-6").ContextWindow);
+            Assert.Equal(1_000_000, Assert.Single(gateway.DefaultModels, m => m.Id == "claude-sonnet-5-6").ContextWindow);
+        }
+
+        foreach (var opusId in new[]
+        {
+            "claude-opus-5-6",
+            "global.anthropic.claude-opus-5-6",
+            "us.anthropic.claude-opus-5-6-v1:0",
+            "anthropic/claude-opus-5.6",
+            "claude-opus-5-6-20261201",
+        })
+        {
+            var efforts = ModelEffortInference.InferEfforts(opusId, ProviderProtocol.Anthropic);
+            Assert.Equal(["low", "medium", "high", "xhigh", "max"], efforts);
+            Assert.Equal("medium", ModelEffortInference.InferDefaultEffort(opusId, efforts));
+            Assert.Equal(1_000_000, ModelEffortInference.InferContextWindow(opusId, ProviderProtocol.Anthropic));
+        }
+
+        foreach (var sonnetId in new[]
+        {
+            "claude-sonnet-5-6",
+            "global.anthropic.claude-sonnet-5-6",
+            "anthropic/claude-sonnet-5.6",
+        })
+        {
+            var efforts = ModelEffortInference.InferEfforts(sonnetId, ProviderProtocol.Anthropic);
+            Assert.Equal(["low", "medium", "high", "xhigh"], efforts);
+            Assert.Equal("medium", ModelEffortInference.InferDefaultEffort(sonnetId, efforts));
+            Assert.Equal(1_000_000, ModelEffortInference.InferContextWindow(sonnetId, ProviderProtocol.Anthropic));
+        }
+
+        Assert.Equal(200_000, ModelEffortInference.InferContextWindow("claude-opus-5-5", ProviderProtocol.Anthropic));
+        Assert.Equal(200_000, ModelEffortInference.InferContextWindow("claude-sonnet-5-5", ProviderProtocol.Anthropic));
+        Assert.Equal(200_000, ModelEffortInference.InferContextWindow("claude-haiku-5-5", ProviderProtocol.Anthropic));
+        Assert.Equal(1_000_000, ModelEffortInference.InferContextWindow("claude-opus-5-5[1m]", ProviderProtocol.Anthropic));
+        Assert.Equal(["low", "medium", "high", "xhigh", "max"], ModelEffortInference.InferEfforts("claude-opus-5-5[1m]", ProviderProtocol.Anthropic));
+    }
+
+    [Fact]
+    public async Task Legacy_v1_providers_json_migrates_existing_gpt_model_efforts_once_without_clobbering_custom_edits()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dir = Path.Combine(Path.GetTempPath(), "octopus-provider-migrate-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            const string legacyJson = """
+                {
+                  "version": 1,
+                  "providers": [
+                    {
+                      "id": "cowork-openai-responses",
+                      "name": "CoWork (OpenAI Responses)",
+                      "protocol": "openAIResponses",
+                      "baseUrl": "https://api.example.com/v1",
+                      "enabled": true,
+                      "models": [
+                        { "id": "gpt-6.3-astra", "enabled": true, "supportedEfforts": ["low", "medium", "high", "xhigh", "max"] },
+                        { "id": "gpt-6.2-sol", "enabled": true, "supportedEfforts": ["low", "medium", "high", "xhigh", "max"] },
+                        { "id": "gpt-6-luna", "enabled": true, "supportedEfforts": ["low", "medium", "high", "xhigh", "max"] },
+                        { "id": "gpt-5.6-terra", "enabled": true, "supportedEfforts": ["low", "medium", "high", "xhigh", "max"] },
+                        { "id": "gpt-6.3-astra-custom-cap", "enabled": true, "supportedEfforts": ["low", "medium"] }
+                      ]
+                    }
+                  ],
+                  "pinnedPresets": []
+                }
+                """;
+            await File.WriteAllTextAsync(Path.Combine(dir, "providers.json"), legacyJson, ct);
+
+            var paths = new TestAppPaths(dir);
+            var store = new JsonProviderStore(paths);
+            var service = new ModelProviderService(store, new InMemorySecretStore());
+
+            Assert.Equal(ProvidersDocument.CurrentVersion, store.Current.Version);
+            var migrated = service.Find("cowork-openai-responses")!;
+            var byId = migrated.Models.ToDictionary(m => m.Id, StringComparer.Ordinal);
+
+            Assert.Equal(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"], byId["gpt-6.3-astra"].SupportedEfforts);
+            Assert.Equal(["low", "medium", "high", "xhigh", "max", "ultra"], byId["gpt-6.2-sol"].SupportedEfforts);
+            Assert.Equal(["low", "medium", "high", "xhigh", "max"], byId["gpt-6-luna"].SupportedEfforts);
+            Assert.Equal(["low", "medium", "high", "xhigh", "max", "ultra"], byId["gpt-5.6-terra"].SupportedEfforts);
+            // Deliberate user restriction must never be overwritten by migration.
+            Assert.Equal(["low", "medium"], byId["gpt-6.3-astra-custom-cap"].SupportedEfforts);
+
+            // Simulate user deliberately unchecking persistent after migration; reload must respect it.
+            byId["gpt-6.3-astra"].SupportedEfforts = ["low", "medium", "high", "xhigh", "max", "ultra"];
+            await service.SaveAsync(migrated, cancellationToken: ct);
+
+            var reloadedStore = new JsonProviderStore(paths);
+            var reloadedService = new ModelProviderService(reloadedStore, new InMemorySecretStore());
+            var afterReload = reloadedService.Find("cowork-openai-responses")!;
+            Assert.Equal(
+                ["low", "medium", "high", "xhigh", "max", "ultra"],
+                afterReload.Models.Single(m => m.Id == "gpt-6.3-astra").SupportedEfforts);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public async Task DeepSeekHarness_defaults_to_CoWork_and_materializes_isolated_dsh_home_patches()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dir = Path.Combine(Path.GetTempPath(), "octopus-dsh-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var paths = new TestAppPaths(dir);
+            var store = new JsonProviderStore(paths);
+            var secrets = new InMemorySecretStore();
+            var providers = new ModelProviderService(store, secrets);
+            var materializer = new ProviderMaterializer(paths, dir);
+            var cowork = new FakeCoWorkBridge(signedIn: true);
+
+            await providers.SaveAsync(new ModelProviderRecord
+            {
+                Id = CoWorkProviderIds.OpenAIChat,
+                Name = "CoWork (OpenAI Chat)",
+                Protocol = ProviderProtocol.OpenAIChat,
+                BaseUrl = "http://127.0.0.1:50101/v1",
+                Enabled = true,
+                Models =
+                [
+                    new ManagedModelSpec { Id = "deepseek-v4.1-flash", DisplayName = "DeepSeek V4.1 Flash", Enabled = true, ContextWindow = 131072 },
+                    new ManagedModelSpec { Id = "glm-5.4", DisplayName = "GLM-5.4", Enabled = true, ContextWindow = 131072 },
+                ],
+            }, newApiKey: null, cancellationToken: ct);
+
+            var resolver = new AgentBackendResolver(providers, materializer, cowork: cowork);
+            var def = Builtins.Get("deepseek-harness");
+            var profile = new AgentProfile();
+
+            var preferred = resolver.ResolvePreferredBackendRef(def, profile);
+            Assert.Equal(AgentBackendRefs.Provider(CoWorkProviderIds.OpenAIChat), preferred);
+
+            var resolved = await resolver.ResolveAsync(def, profile, cancellationToken: ct);
+            Assert.True(resolved.IsProvider);
+            Assert.Equal(AgentBackendRefs.Provider(CoWorkProviderIds.OpenAIChat), resolved.BackendRef);
+            Assert.NotNull(resolved.Environment);
+            var env = resolved.Environment;
+            Assert.Equal("octopus-local-cowork-key", env[ProviderMaterializer.ProviderKeyEnvName]);
+            Assert.Equal("octopus-local-cowork-key", env["DEEPSEEK_API_KEY"]);
+            Assert.True(env.TryGetValue("DSH_HOME", out var dshHome));
+            Assert.False(string.IsNullOrWhiteSpace(dshHome));
+
+            var homePatch = await File.ReadAllTextAsync(Path.Combine(dshHome!, "cordis.patch.yml"), ct);
+            Assert.Contains("- id: llm-pi-ai", homePatch);
+            Assert.Contains("api: \"openai-completions\"", homePatch);
+            Assert.Contains("baseURL: \"http://127.0.0.1:50101\"", homePatch);
+            Assert.Contains("id: \"deepseek-v4.1-flash\"", homePatch);
+            Assert.Contains("id: \"glm-5.4\"", homePatch);
+            Assert.Contains("- id: agent-default-model", homePatch);
+            Assert.Contains("provider: \"octopus\"", homePatch);
+            Assert.Contains("model: \"deepseek-v4.1-flash\"", homePatch);
+
+            var acpPatch = await File.ReadAllTextAsync(Path.Combine(dshHome!, "profiles", "acp", "cordis.patch.yml"), ct);
+            Assert.Contains("- id: acp", acpPatch);
+            Assert.Contains("provider: \"octopus\"", acpPatch);
+            Assert.Contains("model: \"deepseek-v4.1-flash\"", acpPatch);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void Materialize_codex_promotes_selected_model_to_first_catalog_priority()
+    {
+        var provider = new ModelProviderRecord
+        {
+            Id = "hd2y-sub2api",
+            Name = "hd2y-sub2api",
+            Protocol = ProviderProtocol.OpenAIResponses,
+            BaseUrl = "https://hd2y.example/v1",
+            Models =
+            [
+                new ManagedModelSpec { Id = "gpt-5.4-mini", DisplayName = "5.4 mini", Enabled = true },
+                new ManagedModelSpec { Id = "gpt-5.6-luna", DisplayName = "5.6 Luna", Enabled = true },
+                new ManagedModelSpec { Id = "gpt-5.6-sol", DisplayName = "5.6 Sol", Enabled = true },
+            ],
+        };
+
+        var result = _materializer.Materialize(
+            _catalog.Find("codex")!,
+            provider,
+            "sk-hd2y-secret",
+            selectedModelId: "gpt-5.6-sol");
+
+        var codexHome = result.Environment["CODEX_HOME"];
+        var configToml = File.ReadAllText(Path.Combine(codexHome, "config.toml"));
+        Assert.Contains("model = \"gpt-5.6-sol\"", configToml);
+
+        using var catalogDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(codexHome, "catalog.json")));
+        var models = catalogDoc.RootElement.GetProperty("models");
+        Assert.Equal(3, models.GetArrayLength());
+        Assert.Equal("gpt-5.6-sol", models[0].GetProperty("slug").GetString());
+        Assert.Equal(1, models[0].GetProperty("priority").GetInt32());
+        Assert.Equal("gpt-5.4-mini", models[1].GetProperty("slug").GetString());
+        Assert.Equal(2, models[1].GetProperty("priority").GetInt32());
+    }
+
+    [Fact]
+    public async Task ModelProviderService_Find_matches_case_insensitively_when_exact_case_differs()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dir = Path.Combine(Path.GetTempPath(), "octopus-provider-find-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var paths = new TestAppPaths(dir);
+            var store = new JsonProviderStore(paths);
+            var secrets = new InMemorySecretStore();
+            var service = new ModelProviderService(store, secrets);
+
+            await service.SaveAsync(new ModelProviderRecord
+            {
+                Id = "Hd2y-Sub2Api",
+                Name = "hd2y-sub2api",
+                Protocol = ProviderProtocol.OpenAIResponses,
+                BaseUrl = "https://hd2y.example/v1",
+                Enabled = true,
+            }, newApiKey: "sk-hd2y", cancellationToken: ct);
+
+            var exact = service.Find("Hd2y-Sub2Api");
+            var caseInsensitive = service.Find("hd2y-sub2api");
+            Assert.NotNull(exact);
+            Assert.NotNull(caseInsensitive);
+            Assert.Equal("Hd2y-Sub2Api", caseInsensitive!.Id);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    private sealed class FakeCoWorkBridge(bool signedIn) : ICoWorkProviderBridge
+    {
+        public bool IsSignedIn => signedIn;
+
+        public Task<CoWorkRuntimeEndpoint?> ResolveRuntimeEndpointAsync(ProviderProtocol protocol, CancellationToken cancellationToken = default) =>
+            Task.FromResult<CoWorkRuntimeEndpoint?>(signedIn
+                ? new CoWorkRuntimeEndpoint("http://127.0.0.1:50101", "octopus-local-cowork-key")
+                : null);
     }
 
     private sealed class TestAppPaths(string dir) : IAppPaths

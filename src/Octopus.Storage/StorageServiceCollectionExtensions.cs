@@ -1,4 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
+using Octopus.Core.Agents;
+using Octopus.Core.Projects;
 
 namespace Octopus.Storage;
 
@@ -9,15 +11,20 @@ public static class StorageServiceCollectionExtensions
     public static IServiceCollection AddOctopusStorage(this IServiceCollection services)
     {
         services.AddSingleton<IProjectStore, JsonProjectStore>();
+        services.AddSingleton<IProjectScheduleStore, JsonProjectScheduleStore>();
         services.AddSingleton<ISettingsStore, JsonSettingsStore>();
         services.AddSingleton<IAccountStore, JsonAccountStore>();
         services.AddSingleton<IProviderStore, JsonProviderStore>();
         services.AddSingleton<ISandboxStore, JsonSandboxStore>();
         services.AddSingleton<IBotStore, JsonBotStore>();
         services.AddSingleton<IBotGroupStore, JsonBotGroupStore>();
+        services.AddSingleton<IBotChannelStore, JsonBotChannelStore>();
         services.AddSingleton<ISessionStatsStore, SessionStatsStore>();
+        services.AddSingleton<ILifecycleEventStore, LifecycleEventStore>();
         services.AddSingleton<IConfigBackupService, ConfigBackupService>();
         services.AddSingleton(p => (ConfigBackupService)p.GetRequiredService<IConfigBackupService>());
+        services.AddSingleton<ITeamConfigService, TeamConfigService>();
+        services.AddSingleton(p => (TeamConfigService)p.GetRequiredService<ITeamConfigService>());
         return services;
     }
 }

@@ -4,6 +4,7 @@
   "name": "Claude Code",
   "icon": "claude",
   "homepage": "https://claude.com/claude-code",
+  "modelVendor": "anthropic",
   "verified": true,
   "detect": {
     "executables": ["claude"],
@@ -21,8 +22,8 @@
       "allowCustom": true,
       "options": [
         { "id": "fable", "label": "Claude Fable 5.2", "note": "claude-fable-5-2" },
-        { "id": "opus", "label": "Claude Opus 5.5", "note": "claude-opus-5-5" },
-        { "id": "sonnet", "label": "Claude Sonnet 5.5", "note": "claude-sonnet-5-5" },
+        { "id": "opus", "label": "Claude Opus 5.6", "note": "claude-opus-5-6" },
+        { "id": "sonnet", "label": "Claude Sonnet 5.6", "note": "claude-sonnet-5-6" },
         { "id": "haiku", "label": "Claude Haiku 5.5", "note": "claude-haiku-5-5" }
       ],
       "discover": { "kind": "anthropic" }

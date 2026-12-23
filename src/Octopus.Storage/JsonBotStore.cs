@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using Octopus.Core.Bots;
+using Octopus.Core.Bots.Channels;
 using Octopus.Platform;
 
 namespace Octopus.Storage;
@@ -211,6 +212,7 @@ public sealed class JsonBotStore(IAppPaths paths) : IBotStore, IDisposable
             bot.Color = string.IsNullOrWhiteSpace(bot.Color) ? BotCatalog.AvatarPalette[0] : TrimIfNeeded(bot.Color);
             bot.Chats ??= [];
             bot.Connectors ??= [];
+            bot.Channels ??= [];
             bot.Items ??= [];
 
             if (allSlugsAlreadyValidAndUnique)
@@ -281,6 +283,47 @@ public sealed class JsonBotStore(IAppPaths paths) : IBotStore, IDisposable
                     kw++;
                 }
                 if (kw < conns.Count) conns.RemoveRange(kw, conns.Count - kw);
+            }
+
+            var channels = bot.Channels;
+            if (channels.Count > 0)
+            {
+                seenIds.Clear();
+                var chw = 0;
+                for (var i = 0; i < channels.Count; i++)
+                {
+                    var ch = channels[i];
+                    if (ch is null || string.IsNullOrWhiteSpace(ch.Id)) continue;
+                    var chId = TrimIfNeeded(ch.Id);
+                    if (!seenIds.Add(chId)) continue;
+                    ch.Id = chId;
+                    ch.ProviderId = TrimIfNeeded(ch.ProviderId ?? "");
+                    ch.DisplayName = string.IsNullOrWhiteSpace(ch.DisplayName) ? ch.ProviderId : TrimIfNeeded(ch.DisplayName);
+                    ch.Permission = ChannelPermissions.Normalize(ch.Permission);
+                    ch.Access ??= new ChannelAccess();
+                    ch.Access.Owners ??= [];
+                    ch.Access.Allowed ??= [];
+                    ch.Access.AllowedGroups ??= [];
+                    ch.Access.PendingRequests ??= [];
+                    ch.Access.GroupPolicy = ChannelGroupPolicies.Normalize(ch.Access.GroupPolicy);
+                    if (ch.Access.PendingRequests.Count > ChannelAccess.MaxPendingRequests)
+                    {
+                        ch.Access.PendingRequests.RemoveRange(0, ch.Access.PendingRequests.Count - ChannelAccess.MaxPendingRequests);
+                    }
+                    ch.Routing ??= new ChannelRouting();
+                    ch.Routing.ThreadScope = ChannelThreadScopes.Normalize(ch.Routing.ThreadScope);
+                    ch.Routing.OfflineCatchUpHours = Math.Clamp(ch.Routing.OfflineCatchUpHours, 0, 168);
+                    ch.Delivery ??= new ChannelDelivery();
+                    ch.Delivery.StreamMode = ChannelStreamModes.Normalize(ch.Delivery.StreamMode);
+                    ch.Delivery.GroupStreamMode = ChannelStreamModes.Normalize(ch.Delivery.GroupStreamMode);
+                    ch.Delivery.Progress = ChannelProgressModes.Normalize(ch.Delivery.Progress);
+                    ch.Delivery.MergeWindowMs = Math.Clamp(ch.Delivery.MergeWindowMs, 0, 10_000);
+                    ch.Settings ??= [with(StringComparer.Ordinal)];
+                    ch.DailyTurnLimit = Math.Clamp(ch.DailyTurnLimit <= 0 ? 200 : ch.DailyTurnLimit, 1, 100_000);
+                    if (chw != i) channels[chw] = ch;
+                    chw++;
+                }
+                if (chw < channels.Count) channels.RemoveRange(chw, channels.Count - chw);
             }
 
             var items = bot.Items;
@@ -394,7 +437,7 @@ public sealed class JsonBotStore(IAppPaths paths) : IBotStore, IDisposable
     /// <summary>Allocates a unique slug against <paramref name="existingSlugs"/> (case-insensitive) without modifying any existing slug.</summary>
     public static string AllocateUniqueSlug(string? raw, string fallbackName, IEnumerable<string> existingSlugs)
     {
-        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> used = [with(StringComparer.OrdinalIgnoreCase)];
         if (existingSlugs is not null)
         {
             foreach (var slug in existingSlugs)

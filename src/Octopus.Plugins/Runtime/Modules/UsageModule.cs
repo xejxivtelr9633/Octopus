@@ -91,7 +91,7 @@ public sealed class UsageModule : IPluginApiModule
             Dictionary<string, double>? perAgent = null;
             if (call["perAgentToday"] is JsonObject agentObj)
             {
-                perAgent = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                perAgent = [with(StringComparer.OrdinalIgnoreCase)];
                 foreach (var (k, v) in agentObj)
                 {
                     if (!string.IsNullOrWhiteSpace(k)) perAgent[k] = ReadDouble(v);
@@ -102,7 +102,7 @@ public sealed class UsageModule : IPluginApiModule
             Dictionary<string, double>? perProject = null;
             if (call["perProjectToday"] is JsonObject projectObj)
             {
-                perProject = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                perProject = [with(StringComparer.OrdinalIgnoreCase)];
                 foreach (var (k, v) in projectObj)
                 {
                     if (!string.IsNullOrWhiteSpace(k)) perProject[k] = ReadDouble(v);

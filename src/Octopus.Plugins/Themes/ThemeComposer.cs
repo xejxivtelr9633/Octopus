@@ -41,8 +41,8 @@ public sealed record ComposedTheme(
 
 public static class ThemeComposer
 {
-    /// <summary>Octopus's own corner scale when nothing else is said (ThemeService uses <c>ArcCornerStyle.Scale(0.4)</c>).</summary>
-    public const double DefaultCorners = 0.4;
+    /// <summary>Octopus's own corner scale when nothing else is said (ThemeService uses <c>ArcCornerStyle.Half</c>).</summary>
+    public const double DefaultCorners = 0.5;
     public const double BlockingContrast = 3.0;
     public const double RecommendedContrast = 4.5;
 
@@ -64,11 +64,11 @@ public static class ThemeComposer
         string? accent = null, uiFont = null, monoFont = null;
         double? corners = null, fontScale = null;
         ThemeDensity? density = null;
-        var colors = new Dictionary<string, string>(StringComparer.Ordinal);
-        var workbench = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> colors = [with(StringComparer.Ordinal)];
+        Dictionary<string, string> workbench = [with(StringComparer.Ordinal)];
         var controls = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
-        var syntax = new Dictionary<string, string>(StringComparer.Ordinal);
-        var app = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> syntax = [with(StringComparer.Ordinal)];
+        Dictionary<string, string> app = [with(StringComparer.Ordinal)];
         TerminalColors? terminal = null;
         ThemeChrome? chrome = null;
         ThemeEffects? effects = null;
@@ -121,7 +121,8 @@ public static class ThemeComposer
                         e.AmbientGrid ?? effects.AmbientGrid,
                         e.HudCorners || effects.HudCorners,
                         e.Glass ?? effects.Glass,
-                        e.Mascot ?? effects.Mascot);
+                        e.Mascot ?? effects.Mascot,
+                        e.ComposerSnow ?? effects.ComposerSnow);
             }
         }
 

@@ -44,7 +44,7 @@ public static class AgentProxyEnvironment
     /// </summary>
     public static IReadOnlyDictionary<string, string> Compute(Uri? proxy, IReadOnlyDictionary<string, string> environment)
     {
-        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> result = [with(StringComparer.Ordinal)];
         if (proxy is null || IsConfigured(environment))
         {
             return result;

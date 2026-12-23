@@ -1,0 +1,641 @@
+@using System.Collections.Specialized
+@using System.ComponentModel
+@using System.Globalization
+@using ArcButton = global::AwA.Arc.Button
+@using Octopus.App.Common
+@using Octopus.App.Localization
+
+@if (State.HasAny)
+{
+    <div class="@TrayClass"
+         data-slot="activity-tray"
+         data-running="@(State.HasRunning ? "true" : "false")"
+         data-paused="@(State.HasPaused ? "true" : "false")"
+         data-muted="@(State.IsMuted ? "true" : "false")"
+         data-failed="@(State.HasFailed ? "true" : "false")"
+         data-expanded="@(State.IsExpanded ? "true" : "false")">
+
+        <!-- Compact 1-line docked summary header above Composer -->
+        <div class="aw-activity-tray-header" data-slot="activity-tray-header">
+            <div style="display: flex; flex-direction: row; align-items: center; gap: 6px; flex: 1; min-width: 0; overflow: hidden; cursor: pointer;"
+                 @onclick="HandleToggleExpanded">
+                @if (State.HasRunning)
+                {
+                    <span class="aw-activity-spinner" data-slot="activity-tray-spinner">
+                        @if (EffectiveHostVisible)
+                        {
+                            <ProgressRing Indeterminate="true" Size="11f" />
+                        }
+                    </span>
+                }
+                else if (State.HasFailed)
+                {
+                    <span style="display: inline-flex; color: var(--arc-danger);">
+                        <Icon Document="@ArcIcons.CircleAlert" Size="12px" />
+                    </span>
+                }
+                else if (State.HasPaused)
+                {
+                    <span style="display: inline-flex; color: var(--arc-warning);" data-slot="activity-tray-paused">
+                        <Icon Document="@ArcIcons.Pause" Size="12px" />
+                    </span>
+                }
+                else
+                {
+                    <span style="display: inline-flex; color: var(--arc-success);">
+                        <Icon Document="@ArcIcons.CircleCheck" Size="12px" />
+                    </span>
+                }
+
+                <text style="font-size: var(--arc-type-xs); font-weight: 600; white-space: nowrap; flex-shrink: 0;" data-slot="activity-tray-title">
+                    @State.Title
+                </text>
+
+                @if (State.ShowCollapsedActiveTaskPreview)
+                {
+                    <text style="font-size: var(--arc-type-xs); color: var(--arc-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0;" data-slot="activity-tray-active-task">
+                        @State.ActiveWorkflowTaskTitle
+                    </text>
+                }
+                else if (State.ShowHeaderSummary)
+                {
+                    <text style="font-size: var(--arc-type-xs); color: var(--arc-text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0;" data-slot="activity-tray-summary">
+                        · @State.SummaryText
+                    </text>
+                }
+            </div>
+
+            <div style="display: flex; flex-direction: row; align-items: center; gap: 6px; flex-shrink: 0;">
+                @if (State.HasWorkflowTasks)
+                {
+                    <div class="aw-activity-mini-progress" data-slot="activity-tray-mini-progress">
+                        <div class="@(State.HasFailed ? "aw-activity-mini-progress-fill failed" : State.IsAllWorkflowTasksCompleted ? "aw-activity-mini-progress-fill done" : "aw-activity-mini-progress-fill")"
+                             data-slot="activity-tray-mini-progress-fill"
+                             data-done="@(State.IsAllWorkflowTasksCompleted ? "true" : "false")"
+                             style="@($"width: {WorkflowProgressPercentStyle};")"></div>
+                    </div>
+                    <span class="@(State.IsAllWorkflowTasksCompleted ? "aw-activity-ratio-badge done" : "aw-activity-ratio-badge")"
+                          data-slot="activity-tray-progress-badge"
+                          data-done="@(State.IsAllWorkflowTasksCompleted ? "true" : "false")">
+                        <text>@State.WorkflowProgressBadgeText</text>
+                    </span>
+                }
+                @if (State.HasBackgroundActivities)
+                {
+                    <div data-slot="activity-tray-clear-all">
+                        <ArcButton Variant="ButtonVariant.Ghost"
+                                   Size="ControlSize.Small"
+                                   OnClick="HandleClearAllBackgroundActivities">
+                            <Icon Document="@ArcIcons.Trash2" Size="11px" />
+                            <text style="margin-left: 3px; font-size: 11px;">
+                                @AppLangResources.Get(AppLangResourceKind.AgentGuiActivityTrayBgTasksClear)
+                            </text>
+                        </ArcButton>
+                    </div>
+                }
+
+                <div data-slot="activity-tray-toggle">
+                    <span class="aw-header-icon-btn icon-only" @onclick="HandleToggleExpanded">
+                        <span class="@(State.IsExpanded ? "aw-disclosure-chevron expanded" : "aw-disclosure-chevron")">
+                            <Icon Document="@ArcIcons.ChevronDown" Size="12px" />
+                        </span>
+                    </span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Expanded unified list (smoothly glides open/closed and stays bounded above Composer) -->
+        <AwCollapsibleSection IsExpanded="@State.IsExpanded"
+                              LazyMount="true"
+                              DataSlot="activity-tray-collapse">
+            <div class="aw-activity-tray-body" data-slot="activity-tray-body">
+                @if (State.HasBackgroundActivities)
+                {
+                    <div data-slot="activity-tray-bg-section">
+                        @foreach (var item in State.BackgroundActivities)
+                        {
+                            <div @key="@item.Id"
+                                 class="@BackgroundRowClass(item)"
+                                 data-slot="activity-bg-row"
+                                 data-activity-id="@item.Id"
+                                 data-state="@(item.State ?? "running")"
+                                 data-muted="@(item.IsMuted ? "true" : "false")"
+                                 data-failed="@(item.IsFailed ? "true" : "false")">
+
+                                <div style="display: flex; flex-direction: row; align-items: flex-start; gap: 7px; flex: 1; min-width: 0;">
+                                    <div style="margin-top: 2px; flex-shrink: 0;">
+                                        @if (item.IsRunning)
+                                        {
+                                            @if (EffectiveHostVisible)
+                                            {
+                                                <ProgressRing Indeterminate="true" Size="11f" />
+                                            }
+                                        }
+                                        else if (item.IsFailed)
+                                        {
+                                            <Icon Document="@ArcIcons.CircleAlert" Size="12px" />
+                                        }
+                                        else if (item.IsCompleted)
+                                        {
+                                            <Icon Document="@ArcIcons.CircleCheck" Size="12px" />
+                                        }
+                                        else
+                                        {
+                                            <Icon Document="@ArcIcons.Circle" Size="11px" />
+                                        }
+                                    </div>
+
+                                    <span class="@BackgroundBadgeClass(item)" data-slot="activity-bg-badge">
+                                        @item.Label
+                                    </span>
+
+                                    <div style="display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0;">
+                                        @if (item.HasTitleAndDetail)
+                                        {
+                                            <text style="font-size: 11px; font-weight: 600; color: var(--arc-text-secondary);">
+                                                @item.Name
+                                            </text>
+                                        }
+                                        <text style="@BackgroundDetailStyle(item)" data-slot="activity-bg-detail">
+                                            @item.Detail
+                                        </text>
+                                    </div>
+                                </div>
+
+                                <div style="display: flex; flex-direction: row; align-items: center; gap: 2px; flex-shrink: 0;">
+                                    <CopyButton Text="@item.Detail"
+                                                Variant="ButtonVariant.Ghost"
+                                                Size="ControlSize.Small"
+                                                OnCopy="@(text => OnCopyDetail?.Invoke(text))" />
+                                    <div data-slot="activity-bg-dismiss" data-activity-id="@item.Id">
+                                        <ArcButton Variant="ButtonVariant.Ghost"
+                                                   Size="ControlSize.Small"
+                                                   OnClick="@(_ => HandleDismissItem(item.Id))">
+                                            <Icon Document="@ArcIcons.X" Size="11px" />
+                                        </ArcButton>
+                                    </div>
+                                </div>
+                            </div>
+                        }
+                    </div>
+                }
+
+                @if (State.HasSubagents)
+                {
+                    <div data-slot="activity-tray-subagents">
+                        @foreach (var sub in State.Subagents)
+                        {
+                            var capturedSub = sub;
+                            <div @key="@capturedSub.Id"
+                                 class="@(OnSelectSubagent is null ? "aw-activity-row aw-subagent-row" : "aw-activity-row aw-subagent-row clickable")"
+                                 data-slot="activity-subagent-row"
+                                 data-subagent-id="@capturedSub.Id"
+                                 data-state="@capturedSub.State.ToString().ToLowerInvariant()"
+                                 @onclick="@(ev => HandleSelectSubagent(ev, capturedSub))">
+                                <span class="@SubagentIconClass(capturedSub)">
+                                    @if (!capturedSub.IsRunning)
+                                    {
+                                        <Icon Document="@SubagentIcon(capturedSub)" Size="11px" />
+                                    }
+                                    else if (EffectiveHostVisible)
+                                    {
+                                        <AwArcSpinner Size="10f" />
+                                    }
+                                </span>
+                                <text class="aw-subagent-type">@capturedSub.AgentType</text>
+                                <div class="aw-subagent-texts">
+                                    <text class="aw-subagent-title" data-slot="activity-subagent-title">@capturedSub.DisplayTitle</text>
+                                    @if (!string.IsNullOrWhiteSpace(capturedSub.SubtitleText))
+                                    {
+                                        <text class="aw-subagent-subtitle" data-slot="activity-subagent-subtitle">@capturedSub.SubtitleText</text>
+                                    }
+                                </div>
+                                <text class="aw-subagent-meta" data-slot="activity-subagent-meta">@capturedSub.MetaText(DateTimeOffset.UtcNow)</text>
+                                @if (OnSelectSubagent is not null)
+                                {
+                                    <div class="aw-activity-chip accent"
+                                         data-slot="activity-subagent-details"
+                                         data-subagent-id="@capturedSub.Id"
+                                         @onclick="@(ev => HandleSelectSubagent(ev, capturedSub))">
+                                        <text>@AppLangResources.Get(AppLangResourceKind.AgentGuiActivityTrayDetails)</text>
+                                    </div>
+                                }
+                                @if (capturedSub.IsRunning && OnStopSubagent is not null)
+                                {
+                                    <div class="aw-activity-chip danger"
+                                         data-slot="activity-subagent-stop"
+                                         data-subagent-id="@capturedSub.Id"
+                                         @onclick="@(ev => HandleStopSubagent(ev, capturedSub))">
+                                        <text>@AppLangResources.Get(AppLangResourceKind.AgentGuiSubagentStop)</text>
+                                    </div>
+                                }
+                            </div>
+                        }
+                    </div>
+                }
+
+                @if (State.HasBackgroundShells)
+                {
+                    <div data-slot="activity-tray-shells">
+                        @foreach (var shell in State.BackgroundShells)
+                        {
+                            var capturedShell = shell;
+                            var isShellExpanded = _expandedShellIds.Contains(capturedShell.Id);
+                            <div @key="@capturedShell.Id"
+                                 style="display: flex; flex-direction: column;"
+                                 data-slot="activity-shell-row"
+                                 data-shell-id="@capturedShell.Id">
+                                <div class="@(capturedShell.IsFailed ? "aw-activity-row failed clickable" : "aw-activity-row clickable")"
+                                     @onclick="@(_ => ToggleShellExpanded(capturedShell.Id))">
+                                    <div style="display: flex; flex-direction: row; align-items: center; gap: 6px; flex: 1; min-width: 0;">
+                                        <Icon Document="@ArcIcons.Terminal" Size="12px" />
+                                        <text style="font-family: var(--arc-font-mono); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0;">@capturedShell.Command</text>
+                                        @if (capturedShell.HasPort)
+                                        {
+                                            <Badge Variant="BadgeVariant.Secondary">@($":{capturedShell.Port}")</Badge>
+                                        }
+                                        @if (capturedShell.HasUnread)
+                                        {
+                                            <Badge Variant="BadgeVariant.Accent">@capturedShell.UnreadCount</Badge>
+                                        }
+                                    </div>
+                                    <div style="display: flex; flex-direction: row; align-items: center; gap: 4px; flex-shrink: 0;">
+                                        <Badge Variant="@(capturedShell.IsFailed ? BadgeVariant.Danger : (capturedShell.IsRunning ? BadgeVariant.Accent : BadgeVariant.Secondary))">
+                                            @capturedShell.StatusText
+                                        </Badge>
+                                        @if (capturedShell.HasLogs)
+                                        {
+                                            <CopyButton Text="@FormatShellLogs(capturedShell)"
+                                                        Variant="ButtonVariant.Ghost"
+                                                        Size="ControlSize.Small"
+                                                        OnCopy="@(text => OnCopyDetail?.Invoke(text))" />
+                                        }
+                                        @if (OnDismissShell is not null)
+                                        {
+                                            <ArcButton Variant="ButtonVariant.Ghost"
+                                                       Size="ControlSize.Small"
+                                                       OnClick="@(ev => { ev.StopPropagation(); OnDismissShell?.Invoke(capturedShell.Id); })">
+                                                <Icon Document="@ArcIcons.X" Size="11px" />
+                                            </ArcButton>
+                                        }
+                                    </div>
+                                </div>
+                                @if (isShellExpanded && capturedShell.HasLogs)
+                                {
+                                    <div class="aw-shell-log-viewer" data-slot="activity-shell-logs">
+                                        @for (var li = 0; li < capturedShell.Logs!.Count; li++)
+                                        {
+                                            var logLine = capturedShell.Logs[li];
+                                            <div @key="@($"sl-{capturedShell.Id}-{li}")" class="@ShellLogLineClass(logLine)">
+                                                @if (!string.IsNullOrWhiteSpace(logLine.Timestamp))
+                                                {
+                                                    <text class="aw-shell-log-ts">@logLine.Timestamp</text>
+                                                }
+                                                <text class="aw-shell-log-text">@logLine.Text</text>
+                                            </div>
+                                        }
+                                    </div>
+                                }
+                            </div>
+                        }
+                    </div>
+                }
+
+                @if (State.HasCollabSessions)
+                {
+                    <div data-slot="activity-tray-collab">
+                        @foreach (var collab in State.CollabSessions)
+                        {
+                            var capturedCollab = collab;
+                            <div @key="@capturedCollab.Id"
+                                 class="@(OnFocusCollab is not null ? "aw-activity-row clickable" : "aw-activity-row")"
+                                 data-slot="activity-collab-row"
+                                 @onclick="@(_ => OnFocusCollab?.Invoke(capturedCollab.Id))">
+                                <div style="display: flex; flex-direction: row; align-items: center; gap: 6px; flex: 1; min-width: 0;">
+                                    <span class="@CollabDotClass(capturedCollab)"></span>
+                                    <AgentIcon AgentId="@capturedCollab.AgentId" AgentName="@capturedCollab.Label" Size="14" />
+                                    <text style="font-size: var(--arc-type-xs); font-weight: 500;">@capturedCollab.Label</text>
+                                    <text style="font-size: var(--arc-type-xs); color: var(--arc-text-muted);">@capturedCollab.StatusText</text>
+                                </div>
+                                <div style="display: flex; flex-direction: row; align-items: center; gap: 4px; flex-shrink: 0;">
+                                    @if (capturedCollab.HasMeta)
+                                    {
+                                        <Badge Variant="BadgeVariant.Secondary">@capturedCollab.MetaText</Badge>
+                                    }
+                                    @if (capturedCollab.IsWaiting)
+                                    {
+                                        <Badge Variant="BadgeVariant.Warning">@AppLangResources.Get(AppLangResourceKind.AgentGuiStatusWaiting)</Badge>
+                                    }
+                                </div>
+                            </div>
+                        }
+                    </div>
+                }
+
+                @if (State.HasWorkflowTasks)
+                {
+                    <div style="border-top: 1px solid var(--arc-border-subtle);" data-slot="activity-tray-tasks">
+                        <AwAgentTaskListView Tasks="@State.WorkflowTasks" OnFocusOwner="@OnFocusTaskOwner" />
+                    </div>
+                }
+            </div>
+        </AwCollapsibleSection>
+    </div>
+}
+
+@code {
+    public AwActivityTrayState State { get; set; } = new();
+
+    public bool IsHostVisible { get; set; } = true;
+
+    public Action<string>? OnDismissBackgroundActivity { get; set; }
+
+    public Action? OnClearBackgroundActivities { get; set; }
+
+    public Action<string>? OnCopyDetail { get; set; }
+
+    public Action<string>? OnFocusTaskOwner { get; set; }
+
+    public Action<AwSubagentActivityItem>? OnSelectSubagent { get; set; }
+
+    public Action<AwSubagentActivityItem>? OnStopSubagent { get; set; }
+
+    public Action<string>? OnDismissShell { get; set; }
+
+    public Action<string>? OnFocusCollab { get; set; }
+
+    private readonly HashSet<string> _expandedShellIds = new(StringComparer.Ordinal);
+
+    private string WorkflowProgressPercentStyle =>
+        (State.WorkflowProgressFraction * 100.0).ToString("0.#", CultureInfo.InvariantCulture) + "%";
+
+    private string TrayClass
+    {
+        get
+        {
+            if (State.HasFailed)
+            {
+                return "aw-activity-tray failed";
+            }
+
+            return State.IsMuted ? "aw-activity-tray muted" : "aw-activity-tray";
+        }
+    }
+
+    private AwActivityTrayState? _subscribedState;
+    private bool _dirtyWhileHidden;
+
+    private bool EffectiveHostVisible => IsHostVisible && State.IsHostVisible;
+
+    protected override void OnMount()
+    {
+        AwAgentGuiStyles.EnsureRegistered();
+        SyncStateSubscription();
+    }
+
+    protected override void OnUnmount()
+    {
+        UnsubscribeState();
+    }
+
+    protected override bool PropsEqual(global::AwAUI.UI.Component other) =>
+        other is AwActivityTrayView next
+        && ReferenceEquals(State, next.State)
+        && IsHostVisible == next.IsHostVisible
+        && (OnDismissBackgroundActivity is not null) == (next.OnDismissBackgroundActivity is not null)
+        && (OnClearBackgroundActivities is not null) == (next.OnClearBackgroundActivities is not null)
+        && (OnCopyDetail is not null) == (next.OnCopyDetail is not null)
+        && (OnFocusTaskOwner is not null) == (next.OnFocusTaskOwner is not null)
+        && (OnSelectSubagent is not null) == (next.OnSelectSubagent is not null)
+        && (OnStopSubagent is not null) == (next.OnStopSubagent is not null)
+        && (OnDismissShell is not null) == (next.OnDismissShell is not null)
+        && (OnFocusCollab is not null) == (next.OnFocusCollab is not null);
+
+    protected override void AdoptProps(global::AwAUI.UI.Component other)
+    {
+        var next = (AwActivityTrayView)other;
+        var wasEffectiveVisible = EffectiveHostVisible;
+        State = next.State;
+        IsHostVisible = next.IsHostVisible;
+        OnDismissBackgroundActivity = next.OnDismissBackgroundActivity;
+        OnClearBackgroundActivities = next.OnClearBackgroundActivities;
+        OnCopyDetail = next.OnCopyDetail;
+        OnFocusTaskOwner = next.OnFocusTaskOwner;
+        OnSelectSubagent = next.OnSelectSubagent;
+        OnStopSubagent = next.OnStopSubagent;
+        OnDismissShell = next.OnDismissShell;
+        OnFocusCollab = next.OnFocusCollab;
+        if (IsMounted)
+        {
+            SyncStateSubscription();
+            var nowEffectiveVisible = EffectiveHostVisible;
+            if (!wasEffectiveVisible && nowEffectiveVisible && (_dirtyWhileHidden || State.HasRunning))
+            {
+                _dirtyWhileHidden = false;
+                Invalidate();
+            }
+            else if (wasEffectiveVisible && !nowEffectiveVisible && State.HasRunning)
+            {
+                Invalidate();
+            }
+        }
+    }
+
+    private void SyncStateSubscription()
+    {
+        if (ReferenceEquals(_subscribedState, State))
+        {
+            return;
+        }
+
+        UnsubscribeState();
+        _subscribedState = State;
+        _subscribedState.PropertyChanged += HandleStateChanged;
+        _subscribedState.ElapsedChanged += HandleElapsedChanged;
+        _subscribedState.HostVisibilityChanged += HandleHostVisibilityChanged;
+        _subscribedState.BackgroundActivities.CollectionChanged += HandleCollectionChanged;
+        _subscribedState.Subagents.CollectionChanged += HandleCollectionChanged;
+        _subscribedState.BackgroundShells.CollectionChanged += HandleCollectionChanged;
+        _subscribedState.CollabSessions.CollectionChanged += HandleCollectionChanged;
+        _subscribedState.WorkflowTasks.CollectionChanged += HandleCollectionChanged;
+    }
+
+    private void UnsubscribeState()
+    {
+        if (_subscribedState is null)
+        {
+            return;
+        }
+
+        _subscribedState.PropertyChanged -= HandleStateChanged;
+        _subscribedState.ElapsedChanged -= HandleElapsedChanged;
+        _subscribedState.HostVisibilityChanged -= HandleHostVisibilityChanged;
+        _subscribedState.BackgroundActivities.CollectionChanged -= HandleCollectionChanged;
+        _subscribedState.Subagents.CollectionChanged -= HandleCollectionChanged;
+        _subscribedState.BackgroundShells.CollectionChanged -= HandleCollectionChanged;
+        _subscribedState.CollabSessions.CollectionChanged -= HandleCollectionChanged;
+        _subscribedState.WorkflowTasks.CollectionChanged -= HandleCollectionChanged;
+        _subscribedState = null;
+    }
+
+    private void HandleHostVisibilityChanged(object? sender, bool visible)
+    {
+        if (!IsMounted)
+        {
+            return;
+        }
+
+        if (!EffectiveHostVisible)
+        {
+            if (State.HasRunning)
+            {
+                Invalidate();
+            }
+
+            return;
+        }
+
+        if (_dirtyWhileHidden || State.HasRunning)
+        {
+            _dirtyWhileHidden = false;
+            Invalidate();
+        }
+    }
+
+    private void HandleStateChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (string.Equals(e.PropertyName, nameof(AwActivityTrayState.IsHostVisible), StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (!EffectiveHostVisible)
+        {
+            _dirtyWhileHidden = true;
+            return;
+        }
+
+        Invalidate();
+    }
+
+    private void HandleElapsedChanged(object? sender, EventArgs e)
+    {
+        // Only the open list shows running times, so a collapsed or hidden tray costs no render.
+        if (EffectiveHostVisible && State.IsExpanded)
+        {
+            Invalidate();
+        }
+    }
+
+    private void HandleCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (!EffectiveHostVisible)
+        {
+            _dirtyWhileHidden = true;
+            return;
+        }
+
+        Invalidate();
+    }
+
+    private void HandleToggleExpanded(global::AwAUI.UI.PointerEvent e)
+    {
+        State.IsExpanded = !State.IsExpanded;
+        Invalidate();
+    }
+
+    private void HandleDismissItem(string id)
+    {
+        State.DismissBackgroundActivity(id);
+        OnDismissBackgroundActivity?.Invoke(id);
+        Invalidate();
+    }
+
+    private void HandleClearAllBackgroundActivities(global::AwAUI.UI.PointerEvent e)
+    {
+        State.ClearBackgroundActivities();
+        OnClearBackgroundActivities?.Invoke();
+        Invalidate();
+    }
+
+    private void HandleSelectSubagent(global::AwAUI.UI.PointerEvent e, AwSubagentActivityItem sub)
+    {
+        e.StopPropagation();
+        if (OnSelectSubagent is not null)
+        {
+            State.SelectedSubagentId = sub.Id;
+            OnSelectSubagent(sub);
+        }
+    }
+
+    private static string SubagentIconClass(AwSubagentActivityItem sub) =>
+        sub.IsDone ? "aw-subagent-state done"
+        : sub.IsFailed ? "aw-subagent-state failed"
+        : sub.IsInterrupted ? "aw-subagent-state interrupted"
+        : "aw-subagent-state";
+
+    private static SvgDocument SubagentIcon(AwSubagentActivityItem sub) =>
+        sub.IsDone ? ArcIcons.Check : sub.IsFailed ? ArcIcons.X : ArcIcons.Minus;
+
+    private void HandleStopSubagent(global::AwAUI.UI.PointerEvent e, AwSubagentActivityItem sub)
+    {
+        e.StopPropagation();
+        OnStopSubagent?.Invoke(sub);
+        Invalidate();
+    }
+
+    private void ToggleShellExpanded(string id)
+    {
+        if (!_expandedShellIds.Add(id))
+        {
+            _expandedShellIds.Remove(id);
+        }
+
+        Invalidate();
+    }
+
+    private static string FormatShellLogs(AwBackgroundShellItem shell) =>
+        shell.Logs is null ? string.Empty : string.Join('\n', shell.Logs.Select(static l => string.IsNullOrWhiteSpace(l.Timestamp) ? l.Text : $"{l.Timestamp} {l.Text}"));
+
+    private static string ShellLogLineClass(AwBackgroundShellLogLine line)
+    {
+        if (line.IsError) return "aw-shell-log-line error";
+        if (line.IsSuccess) return "aw-shell-log-line success";
+        if (line.IsInfo) return "aw-shell-log-line info";
+        return "aw-shell-log-line";
+    }
+
+    private static string CollabDotClass(AwCollabActivityItem collab)
+    {
+        if (collab.IsWaiting) return "aw-collab-dot waiting";
+        if (collab.IsRunning) return "aw-collab-dot running";
+        return "aw-collab-dot done";
+    }
+
+    private static string BackgroundRowClass(AwBackgroundActivityItem item)
+    {
+        if (item.IsFailed) return "aw-activity-row failed";
+        if (item.IsMuted) return "aw-activity-row muted";
+        return "aw-activity-row";
+    }
+
+    private static string BackgroundBadgeClass(AwBackgroundActivityItem item)
+    {
+        if (item.IsFailed) return "aw-bg-activity-badge failed";
+        if (item.IsCompleted) return "aw-bg-activity-badge completed";
+        if (item.IsStopped) return "aw-bg-activity-badge stopped";
+        return "aw-bg-activity-badge";
+    }
+
+    private static string BackgroundDetailStyle(AwBackgroundActivityItem item)
+    {
+        if (item.IsFailed)
+        {
+            return "font-size: 11.5px; color: var(--arc-danger);";
+        }
+
+        return item.IsMuted
+            ? "font-size: 11.5px; color: var(--arc-text-muted);"
+            : "font-size: 11.5px; color: var(--arc-foreground);";
+    }
+}

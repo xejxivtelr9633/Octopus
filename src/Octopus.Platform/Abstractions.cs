@@ -7,6 +7,8 @@ public interface IAppPaths
     string DataDirectory { get; }
     /// <summary>Files that can be deleted at any time (agent-scan.json).</summary>
     string CacheDirectory { get; }
+    /// <summary>Device key, relay session, and paired-peer metadata. Defaults to <c>&lt;DataDirectory&gt;/remote</c>.</summary>
+    string RemoteDirectory => Path.Combine(DataDirectory, "remote");
 }
 
 /// <summary>The dialect a command line must be quoted for. Chosen by shell, not by operating system.</summary>
@@ -145,6 +147,43 @@ public interface IProcessRunner
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("This process runner cannot write to the standard input of a process.");
+
+    /// <summary>
+    /// Runs the program while streaming <paramref name="input"/> into its standard input without buffering the entire
+    /// payload in memory. <paramref name="bytesWritten"/> receives cumulative bytes piped to stdin.
+    /// </summary>
+    Task<ProcessResult> RunWithInputStreamAsync(
+        string fileName,
+        IEnumerable<string> arguments,
+        Stream input,
+        IProgress<long>? bytesWritten = null,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("This process runner cannot stream to the standard input of a process.");
+
+    /// <summary>
+    /// Runs the program and reports its output line by line while it runs (stdout and stderr interleaved as they arrive).
+    /// The result still carries the complete output. <paramref name="onLine"/> is called on a thread pool thread, one
+    /// call at a time, and must not throw. A runner that cannot stream reports the lines when the program has ended.
+    /// </summary>
+    async Task<ProcessResult> RunWithOutputAsync(
+        string fileName,
+        IEnumerable<string> arguments,
+        Action<ProcessOutputLine> onLine,
+        IReadOnlyDictionary<string, string>? environment = null,
+        string? workingDirectory = null,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await RunAsync(fileName, arguments, environment, workingDirectory, timeout, cancellationToken).ConfigureAwait(false);
+        foreach (var text in new[] { result.StandardOutput, result.StandardError })
+        {
+            var splitter = new OutputLineSplitter(onLine);
+            splitter.Write(text);
+            splitter.Complete();
+        }
+        return result;
+    }
 }
 
 /// <summary>Hands a file or folder to the operating system.</summary>
@@ -159,4 +198,34 @@ public interface IFileOpener
     /// is refused and false is returned.
     /// </summary>
     bool OpenUrl(string url);
+}
+
+/// <summary>Sends OS-level desktop notifications (for example macOS Notification Center) when agents finish or need input (#349).</summary>
+public interface ISystemNotificationService
+{
+    /// <summary>Raised when the user clicks a delivered OS notification. Payload is the optional <c>actionId</c> passed to <see cref="Send"/>.</summary>
+    event EventHandler<string?>? Activated;
+
+    /// <summary>Initializes any OS notification delegate needed to receive click activations.</summary>
+    void Initialize();
+
+    void Send(string title, string body, bool playSound = true, string? actionId = null);
+}
+
+/// <summary>No-op fallback for headless hosts and platforms without an OS notification backend wired yet.</summary>
+public sealed class NoSystemNotificationService : ISystemNotificationService
+{
+    public event EventHandler<string?>? Activated
+    {
+        add { }
+        remove { }
+    }
+
+    public void Initialize()
+    {
+    }
+
+    public void Send(string title, string body, bool playSound = true, string? actionId = null)
+    {
+    }
 }

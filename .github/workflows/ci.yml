@@ -37,6 +37,9 @@ jobs:
       - name: Check formatting
         run: dotnet format whitespace Octopus.slnx --verify-no-changes --no-restore
 
+      - name: Verify update manifest public keys
+        run: python3 tools/verify-install-keys.py
+
   build-test:
     name: build & test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

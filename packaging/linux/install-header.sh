@@ -1,8 +1,8 @@
 #!/bin/sh
-# Octopus @VERSION@ installer (linux-x64). The program archive is appended after the __ARCHIVE_BELOW__ line.
+# Octopus @VERSION@ installer (@RID@). The program archive is appended after the __ARCHIVE_BELOW__ line.
 #
-#   ./Octopus-@VERSION@-linux-x64.run                 ask where to install (Enter = default)
-#   ./Octopus-@VERSION@-linux-x64.run --prefix DIR    install into DIR without asking
+#   ./Octopus-@VERSION@-@RID@.run                 ask where to install (Enter = default)
+#   ./Octopus-@VERSION@-@RID@.run --prefix DIR    install into DIR without asking
 #   options: --yes  accept the default without asking     --no-desktop  skip the launcher entry and the PATH link
 #
 # Default directory: /opt/octopus when run as root, otherwise ~/.local/share/octopus.

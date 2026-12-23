@@ -22,6 +22,20 @@ public class ScannerTests
     private static AgentScanner Make(TempDir dir, IAgentCatalog catalog, FakeLocator locator, FakeRunner runner) =>
         new(catalog, locator, runner, new FakeLoginEnvironment($"/x{Path.PathSeparator}/y"), new TestPaths(dir.Path), () => []);
 
+    [Theory]
+    [InlineData("2.0.0-beta.1")]
+    [InlineData("2.0.0.1")]
+    public async Task A_version_suffix_is_kept_even_when_the_catalog_regex_matches_only_the_triple(string version)
+    {
+        using var dir = new TempDir();
+        var runner = new FakeRunner((_, _, _) => new ProcessResult(0, "agent " + version, "", false));
+        var scanner = Make(dir, new FixedCatalog(Def("demo", ["demo"])), new FakeLocator(new() { ["demo"] = ["/x/demo"] }), runner);
+
+        var result = await scanner.ScanAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(version, Assert.Single(result.Installations).Version);
+    }
+
     [Fact]
     public async Task First_candidate_broken_second_good()
     {

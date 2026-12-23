@@ -14,7 +14,8 @@
       { "kind": "script", "command": "curl -LsSf https://mistral.ai/vibe/install.sh | bash" },
       { "kind": "uv", "command": "uv tool install mistral-vibe" },
       { "kind": "pip", "command": "pip install mistral-vibe" }
-    ]
+    ],
+    "latest": { "kind": "pypi", "package": "mistral-vibe" }
   },
   "capabilities": {
     "permission": {

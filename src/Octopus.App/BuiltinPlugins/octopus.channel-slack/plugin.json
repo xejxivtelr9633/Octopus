@@ -1,0 +1,120 @@
+{
+  "schema": 1,
+  "id": "octopus.channel-slack",
+  "name": "Slack Channel",
+  "version": "1.0.0",
+  "description": "Official Slack channel using Socket Mode WebSocket, native thread delta streaming (chat.*Stream), Block Kit approvals, and external file uploads.",
+  "publisher": "Octopus",
+  "icon": "lucide:hash",
+  "engines": {
+    "api": 0,
+    "engine": ">=2.0.0"
+  },
+  "main": "main.js",
+  "builtin": true,
+  "activation": [
+    "onChannel:slack"
+  ],
+  "permissions": {
+    "channels": true,
+    "net": {
+      "hosts": [
+        "slack.com",
+        "files.slack.com",
+        "*.slack.com"
+      ],
+      "sockets": [
+        "*.slack.com"
+      ],
+      "requestsPerMinute": 300
+    }
+  },
+  "contributes": {
+    "channels": [
+      {
+        "id": "slack",
+        "title": "Slack",
+        "icon": "lucide:hash",
+        "description": "Connect your Bot to Slack via Socket Mode (App Token + Bot Token) with native thread streaming.",
+        "auth": {
+          "kind": "form",
+          "fields": [
+            {
+              "key": "appToken",
+              "type": "secret",
+              "label": "App-Level Token (xapp-…)",
+              "placeholder": "xapp-1-...",
+              "help": "Enable Socket Mode in your Slack App settings and generate an App-Level Token with connections:write scope.",
+              "helpUrl": "https://api.slack.com/apps",
+              "localized": {
+                "zh-CN": {
+                  "label": "App-Level Token（xapp-…）",
+                  "help": "在 Slack 应用设置中开启 Socket Mode，生成具备 connections:write 权限的 App-Level Token。"
+                }
+              }
+            },
+            {
+              "key": "botToken",
+              "type": "secret",
+              "label": "Bot User OAuth Token (xoxb-…)",
+              "placeholder": "xoxb-...",
+              "help": "Install the app to your workspace and copy the Bot User OAuth Token (chat:write, app_mentions:read, im:history, files:write).",
+              "helpUrl": "https://api.slack.com/apps",
+              "localized": {
+                "zh-CN": {
+                  "label": "Bot User OAuth Token（xoxb-…）",
+                  "help": "将应用安装到工作区并复制 Bot User OAuth Token（需 chat:write、app_mentions:read、im:history、files:write）。"
+                }
+              }
+            }
+          ]
+        },
+        "settings": [],
+        "capabilities": {
+          "conversations": ["dm", "group", "thread"],
+          "ingress": "socket",
+          "text": {
+            "format": "slack-mrkdwn",
+            "maxLength": 4000
+          },
+          "streaming": {
+            "mode": "native",
+            "update": "delta",
+            "minIntervalMs": 600,
+            "groupMinIntervalMs": 1000,
+            "maxUpdates": 200,
+            "maxDurationSec": 540,
+            "idleExpireSec": 0
+          },
+          "deliveryReceipts": "confirmed",
+          "ackDeadlineMs": 3000,
+          "typing": false,
+          "edit": true,
+          "delete": true,
+          "replyTo": true,
+          "reactions": true,
+          "buttons": {
+            "callback": true,
+            "maxPerRow": 3
+          },
+          "media": {
+            "inbound": ["image", "file", "audio", "video"],
+            "outbound": ["image", "file"],
+            "maxUploadBytes": 52428800,
+            "maxDownloadBytes": 52428800
+          },
+          "voice": "audio",
+          "mentions": true,
+          "proactive": "any",
+          "replyWindowSec": 0
+        },
+        "localized": {
+          "zh-CN": {
+            "title": "Slack",
+            "description": "通过 Socket Mode 接入 Slack，支持话题原生增量流式回复、Block Kit 审批按钮与文件收发。"
+          }
+        }
+      }
+    ]
+  }
+}

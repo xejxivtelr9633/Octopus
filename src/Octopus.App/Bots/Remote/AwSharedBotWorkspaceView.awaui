@@ -1,0 +1,152 @@
+@using global::AwA.Arc
+@using global::AwAUI.Platform
+@using global::Octopus.App.Bots.Live
+@using global::Octopus.App.Composition
+@using global::Octopus.App.Platform
+@using global::Octopus.Core.Bots
+@using global::Octopus.Remote.Client
+
+@{
+    var cloudTarget = EffectiveCloudTarget;
+    var showDesktopPane = cloudTarget.IsCloud && ShowDesktop;
+    var showConversation = !showDesktopPane || !DesktopMaximized;
+}
+
+<div class="octo-bots-workspace"
+     data-slot="shared-bot-workspace"
+     data-cloud="@(cloudTarget.IsCloud ? "true" : "false")"
+     data-desktop-open="@(showDesktopPane ? "true" : "false")">
+    @if (showConversation)
+    {
+        <div style="@(showDesktopPane ? $"display: flex; flex-direction: column; flex: 1; min-width: 320px; min-height: 0;" : "display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0;")">
+            <AwRemoteBotConversationView Bot="@Bot"
+                                         Client="@EffectiveClient"
+                                         ShowCloudDesktopToggle="@cloudTarget.IsCloud"
+                                         IsCloudDesktopOpen="@showDesktopPane"
+                                         OnToggleCloudDesktop="@ToggleDesktop"
+                                         OnConfigureRemoteChannel="@OnConfigureRemoteChannel"
+                                         OnLinkClicked="@HandleLinkClicked" />
+        </div>
+    }
+
+    @if (showDesktopPane && !DesktopMaximized)
+    {
+        <div data-slot="cloud-desktop-splitter"
+             style="width: 5px; flex-shrink: 0; cursor: col-resize; background: transparent;"
+             @onpointerdown="HandleSplitterPointerDown"
+             @onpointermove="HandleSplitterPointerMove"
+             @onpointerup="HandleSplitterPointerUp" />
+    }
+
+    @if (showDesktopPane)
+    {
+        <div style="@(DesktopMaximized
+                ? "display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0;"
+                : $"display: flex; flex-direction: column; width: {DesktopWidthPx}px; min-width: 380px; max-width: 75%; flex-shrink: 0; min-height: 0;")">
+            <AwCloudDesktopPaneView Target="@cloudTarget"
+                                    Client="@EffectiveClient"
+                                    ClientResolver="@Bridge?.RemoteHostClientResolver"
+                                    IsMaximized="@DesktopMaximized"
+                                    OnToggleMaximize="@ToggleMaximize"
+                                    OnClose="@(() => { ShowDesktop = false; DesktopMaximized = false; })" />
+        </div>
+    }
+</div>
+
+@code {
+    public AwBotRuntimeBridge? Bridge { get; set; }
+    public BotDefinition? Bot { get; set; }
+    public CloudBotTarget? CloudTargetOverride { get; set; }
+    public RemoteHostClient? ClientOverride { get; set; }
+    public Action? OnConfigureRemoteChannel { get; set; }
+    public Action<string>? OnLinkClicked { get; set; }
+
+    [State]
+    private bool _showDesktop = true;
+
+    [State]
+    private bool _desktopMaximized;
+
+    [State]
+    private int _desktopWidthPx = 640;
+
+    private bool _draggingSplitter;
+    private float _dragStartX;
+    private int _dragStartWidth;
+
+    private CloudBotTarget EffectiveCloudTarget =>
+        CloudTargetOverride ?? CloudBotTargetResolver.Resolve(Bot);
+
+    private RemoteHostClient? EffectiveClient =>
+        ClientOverride ?? CloudBotTargetResolver.ResolveClient(EffectiveCloudTarget.HostDeviceId, Bridge?.RemoteHostClientResolver);
+
+    protected override void OnMount() => AwBotsStyles.EnsureRegistered();
+
+    private void ToggleDesktop()
+    {
+        ShowDesktop = !ShowDesktop;
+        if (!ShowDesktop)
+        {
+            DesktopMaximized = false;
+        }
+    }
+
+    private void ToggleMaximize() => DesktopMaximized = !DesktopMaximized;
+
+    private void HandleSplitterPointerDown(global::AwAUI.UI.PointerEvent e)
+    {
+        if (e.Button != PointerButtons.Left) return;
+        _draggingSplitter = true;
+        _dragStartX = e.Position.X;
+        _dragStartWidth = DesktopWidthPx;
+        e.CurrentTarget?.SetPointerCapture(e.PointerId);
+        e.PreventDefault();
+        e.StopPropagation();
+    }
+
+    private void HandleSplitterPointerMove(global::AwAUI.UI.PointerEvent e)
+    {
+        if (!_draggingSplitter) return;
+        var delta = (int)MathF.Round(_dragStartX - e.Position.X);
+        DesktopWidthPx = Math.Clamp(_dragStartWidth + delta, 380, 1400);
+        e.PreventDefault();
+        e.StopPropagation();
+    }
+
+    private void HandleSplitterPointerUp(global::AwAUI.UI.PointerEvent e)
+    {
+        if (!_draggingSplitter) return;
+        _draggingSplitter = false;
+        e.CurrentTarget?.ReleasePointerCapture(e.PointerId);
+        e.PreventDefault();
+        e.StopPropagation();
+    }
+
+    private void HandleLinkClicked(string target)
+    {
+        if (OnLinkClicked is not null)
+        {
+            OnLinkClicked.Invoke(target);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            return;
+        }
+
+        var trimmed = target.Trim();
+        var candidate = trimmed.StartsWith("www.", StringComparison.OrdinalIgnoreCase)
+            ? $"https://{trimmed}"
+            : trimmed;
+        if (Uri.TryCreate(candidate, UriKind.Absolute, out var uri)
+            && (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(uri.Scheme, Uri.UriSchemeMailto, StringComparison.OrdinalIgnoreCase))
+            && AwAppHost.IsInitialized
+            && AwAppHost.TryGetExisting<AwPlatformServices>() is { } platform)
+        {
+            _ = platform.Launcher.LaunchUriAsync(uri);
+        }
+    }
+}

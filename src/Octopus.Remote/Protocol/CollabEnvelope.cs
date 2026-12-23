@@ -29,8 +29,15 @@ public sealed record CollabEnvelope(string RawHeader, string Header, string Body
     private const string ReplyFooter = "(Reply via `reply_thread(";
     private const string InterjectionFooter = "(Please follow the user's guidance and continue or conclude the thread";
     private const string RemoteMessageFooter = "(This message comes from another computer:";
+    private const string SignalFooter = "(Use octopus-collab MCP tools";
 
-    private static readonly string[] FooterPrefixes = [DelegationFooter, AgreedFooter, ReplyFooter, InterjectionFooter, RemoteMessageFooter];
+    private static readonly string[] FooterPrefixes = [DelegationFooter, AgreedFooter, ReplyFooter, InterjectionFooter, RemoteMessageFooter, SignalFooter];
+
+    /// <summary>True when this envelope is an internal agent-to-agent wakeup signal (reply, batch settlement, or coalesced signal) rather than an incoming task assignment.</summary>
+    public bool IsInternalSignal =>
+        RawHeader.StartsWith("Collab Reply", StringComparison.Ordinal)
+        || RawHeader.StartsWith("Collab Batch", StringComparison.Ordinal)
+        || RawHeader.StartsWith("Collab Signal", StringComparison.Ordinal);
 
     /* ==================== building ==================== */
 
@@ -112,7 +119,8 @@ public sealed record CollabEnvelope(string RawHeader, string Header, string Body
         int maxHops,
         string status,
         string message,
-        string? autoReportedFromSessionId = null)
+        string? autoReportedFromSessionId = null,
+        string? workspaceNotice = null)
     {
         var sb = new StringBuilder();
         sb.Append("[Octopus Collab Reply · From @").Append(fromLabel)
@@ -120,6 +128,11 @@ public sealed record CollabEnvelope(string RawHeader, string Header, string Body
           .Append(" · Round ").Append(round).Append('/').Append(maxHops)
           .Append(" · Status: ").Append(status).AppendLine("]");
         sb.AppendLine(message);
+        if (!string.IsNullOrWhiteSpace(workspaceNotice))
+        {
+            sb.AppendLine();
+            sb.AppendLine(workspaceNotice.Trim());
+        }
         if (status == "agreed" && autoReportedFromSessionId is not null)
         {
             sb.AppendLine();
@@ -132,6 +145,22 @@ public sealed record CollabEnvelope(string RawHeader, string Header, string Body
             sb.AppendLine();
             sb.Append(AgreedFooter).Append(" summarize or integrate the result for the user unless further work is needed.)");
         }
+        return sb.ToString();
+    }
+
+    /// <summary>A coalesced internal wakeup signal combining multiple collaboration updates so the parent pulls full details via MCP in one turn.</summary>
+    public static string Signal(IReadOnlyList<string> updateSummaries)
+    {
+        var count = updateSummaries.Count;
+        var sb = new StringBuilder();
+        sb.Append("[Octopus Collab Signal · ").Append(count).Append(count == 1 ? " update]" : " updates]").AppendLine();
+        foreach (var line in updateSummaries)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            sb.Append("- ").AppendLine(line.Trim());
+        }
+        sb.AppendLine();
+        sb.Append(SignalFooter).Append(" `await_events(timeout_seconds=0)`, `read_session`, `workspace_status`, `fetch_workspace`, or `remove_workspace` to inspect full details and continue.)");
         return sb.ToString();
     }
 

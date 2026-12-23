@@ -1,0 +1,54 @@
+name: Sync and Sign Release Manifest
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (e.g. v1.1.1000-preview.13)
+        required: true
+      asset_pattern:
+        description: Glob pattern of release assets to merge into update.json and sync to Octopus Server
+        default: '*-osx-arm64.*'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  resign:
+    name: Sync & Sign (${{ inputs.tag }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate tag format
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-preview\.[0-9]+)?$ ]]; then
+            echo "::error::$TAG is not a valid release tag"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download matching assets from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          PATTERN: ${{ inputs.asset_pattern }}
+        run: |
+          rm -rf dist
+          mkdir -p dist
+          gh release download "$TAG" --repo "${{ github.repository }}" --pattern "$PATTERN" --dir dist
+          ls -lh dist
+          [ "$(find dist -maxdepth 1 -type f | wc -l)" -gt 0 ] || { echo "::error::No release assets matched $PATTERN" >&2; exit 1; }
+
+      - name: Merge, sign update.json, and sync to Octopus Server
+        uses: ./.github/actions/publish-release
+        with:
+          tag: ${{ inputs.tag }}
+          github-token: ${{ github.token }}
+          update-signing-key: ${{ secrets.UPDATE_SIGNING_KEY }}
+          octopus-release-token: ${{ secrets.OCTOPUS_RELEASE_TOKEN }}
+          octopus-release-server: ${{ vars.OCTOPUS_RELEASE_SERVER || 'https://octoterm.si' }}

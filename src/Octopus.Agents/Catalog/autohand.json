@@ -11,7 +11,8 @@
     "versionRegex": "(\\d+\\.\\d+\\.\\d+)",
     "installHints": [
       { "kind": "script", "command": "curl -fsSL https://autohand.ai/install.sh | bash" }
-    ]
+    ],
+    "latest": { "kind": "github", "package": "autohandai/code-cli" }
   },
   "capabilities": {
     "permission": {

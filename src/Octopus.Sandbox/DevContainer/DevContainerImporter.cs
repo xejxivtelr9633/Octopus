@@ -95,7 +95,7 @@ public static class DevContainerImporter
         // Parse build.dockerfile / legacy dockerFile, build.context / context, and build.args.
         var rawDockerfile = TryGetString(root, "dockerFile");
         var rawContext = TryGetString(root, "context");
-        var buildArgs = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> buildArgs = [with(StringComparer.Ordinal)];
         if (root.TryGetProperty("build", out var buildEl) && buildEl.ValueKind == JsonValueKind.Object)
         {
             rawDockerfile = TryGetString(buildEl, "dockerfile") ?? rawDockerfile;
@@ -159,7 +159,7 @@ public static class DevContainerImporter
             }
         }
 
-        var env = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> env = [with(StringComparer.Ordinal)];
         MergeEnvObject(root, "containerEnv", env);
         MergeEnvObject(root, "remoteEnv", env);
 

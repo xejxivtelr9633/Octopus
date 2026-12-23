@@ -4,6 +4,7 @@
   "name": "Devin CLI",
   "icon": "devin",
   "homepage": "https://github.com/CognitionAI/devin-cli",
+  "modelVendor": "cognition",
   "verified": false,
   "detect": {
     "executables": ["devin"],

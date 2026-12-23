@@ -74,7 +74,7 @@ internal sealed class AccountDeviceTrust(RelayAccess relay) : IDisposable
             return;
         }
 
-        var keys = new List<byte[]>(devices.Count);
+        List<byte[]> keys = [with(capacity: devices.Count)];
         foreach (var device in devices)
         {
             if (device.Current || string.IsNullOrWhiteSpace(device.PublicKey)) continue;

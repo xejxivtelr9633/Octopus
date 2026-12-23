@@ -16,14 +16,16 @@ internal sealed class CloudActivityReporter : IDisposable
 
     private readonly RemoteHostRuntime _hostRuntime;
     private readonly RemoteHostService _service;
+    private readonly CloudHostUpdater? _updater;
     private long _lastInputUnixSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     private volatile bool _forceReport = true;
     private bool _disposed;
 
-    public CloudActivityReporter(RemoteHostRuntime hostRuntime, RemoteHostService service)
+    public CloudActivityReporter(RemoteHostRuntime hostRuntime, RemoteHostService service, CloudHostUpdater? updater = null)
     {
         _hostRuntime = hostRuntime;
         _service = service;
+        _updater = updater;
         _service.UserInputRecorded += OnUserInput;
         _hostRuntime.Changed += OnHostRuntimeChanged;
     }
@@ -49,7 +51,14 @@ internal sealed class CloudActivityReporter : IDisposable
                 if (stateChanged || heartbeatDue || freshInputDue)
                 {
                     _forceReport = false;
-                    await _hostRuntime.ReportRelayActivityAsync(busy, DateTimeOffset.FromUnixTimeSeconds(inputUnix), cancellationToken).ConfigureAwait(false);
+                    await _hostRuntime.ReportRelayActivityAsync(
+                        busy,
+                        DateTimeOffset.FromUnixTimeSeconds(inputUnix),
+                        cancellationToken,
+                        hostVersion: _updater?.CurrentVersion,
+                        hotUpdateSupported: _updater?.HotUpdateSupported,
+                        baseImageVersion: _updater?.BaseImageVersion,
+                        hostArch: _updater?.HostArch).ConfigureAwait(false);
                     lastBusy = busy;
                     lastReportedInput = inputUnix;
                     lastSentAt = now;

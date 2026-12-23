@@ -1,0 +1,318 @@
+@using System.Collections.Specialized
+@using System.ComponentModel
+@using ArcButton = global::AwA.Arc.Button
+@using Octopus.App.Localization
+
+@if (State.HasQueuedPrompts)
+{
+    <div class="@TrayClass" data-slot="agent-queued-prompts-tray" data-paused="@(State.IsQueuePaused ? "true" : "false")">
+        <div class="aw-activity-tray-header">
+            <div style="display: flex; flex-direction: row; align-items: center; gap: 6px; flex: 1; min-width: 0; cursor: pointer;"
+                 @onclick="HandleToggleExpanded">
+                <Icon Document="@(State.IsQueuePaused ? ArcIcons.Pause : ArcIcons.Clock)" Size="12px" />
+                <text style="font-size: var(--arc-type-xs); font-weight: 600;">@State.QueuedBadgeText</text>
+                @if (State.IsQueuePaused && CanResume)
+                {
+                    <Badge Variant="BadgeVariant.Warning">@AppLangResources.Get(AppLangResourceKind.AgentGuiQueuePaused)</Badge>
+                }
+                @if (!State.IsQueueExpanded && !string.IsNullOrEmpty(State.FirstQueuedPreview))
+                {
+                    <text style="font-size: var(--arc-type-xs); color: var(--arc-text-muted);">@State.FirstQueuedPreview</text>
+                }
+            </div>
+
+            <div style="display: flex; flex-direction: row; align-items: center; gap: 4px;">
+                @if (State.IsQueuePaused && CanResume)
+                {
+                    <div data-slot="queue-resume-btn">
+                        <ArcButton Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="HandleResume">
+                            <Icon Document="@ArcIcons.Play" Size="10px" />
+                            <text style="margin-left: 4px; font-size: 11px;">
+                                @AppLangResources.Get(AppLangResourceKind.AgentGuiQueueResume)
+                            </text>
+                        </ArcButton>
+                    </div>
+                }
+                <div data-slot="queue-clear-btn">
+                    <ArcButton Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="HandleClear">
+                        <Icon Document="@ArcIcons.Trash2" Size="11px" />
+                        <text style="margin-left: 3px; font-size: 11px;">
+                            @AppLangResources.Get(AppLangResourceKind.AgentGuiQueueClear)
+                        </text>
+                    </ArcButton>
+                </div>
+                <div data-slot="queue-tray-toggle">
+                    <span class="aw-header-icon-btn icon-only" @onclick="HandleToggleExpanded">
+                        <span class="@(State.IsQueueExpanded ? "aw-disclosure-chevron expanded" : "aw-disclosure-chevron")">
+                            <Icon Document="@ArcIcons.ChevronDown" Size="12px" />
+                        </span>
+                    </span>
+                </div>
+            </div>
+        </div>
+
+        <AwCollapsibleSection IsExpanded="@State.IsQueueExpanded"
+                              LazyMount="true"
+                              DataSlot="queue-tray-collapse">
+            <div class="aw-queue-items-list" data-slot="queue-items-list">
+                <div class="aw-queue-items-scroll">
+                    @for (var i = 0; i < State.QueuedPrompts.Count; i++)
+                    {
+                        var item = State.QueuedPrompts[i];
+                        var index = i;
+                        var canMoveUp = index > 0;
+                        var canMoveDown = index < State.QueuedPrompts.Count - 1;
+                        <div @key="@item.Id" class="aw-queue-item" data-slot="queue-item-row">
+                            <span class="@(index == 0 ? "aw-queue-index next" : "aw-queue-index")">
+                                @(index + 1)
+                            </span>
+
+                            <text class="aw-queue-item-preview">
+                                @item.PreviewText
+                            </text>
+
+                                @if (item.HasQuotes)
+                                {
+                                    <span title="@AppLangResources.Format(AppLangResourceKind.AgentGuiQuoteCountHeader, item.QuoteCount)">
+                                        <Badge Variant="BadgeVariant.Secondary">
+                                            <Icon Document="@ArcIcons.Quote" Size="10px" />
+                                            <text style="margin-left: 3px;">@item.QuoteCount</text>
+                                        </Badge>
+                                    </span>
+                                }
+                                @if (item.HasAttachments)
+                                {
+                                    <span title="@($"{item.AttachmentCount}")">
+                                        <Badge Variant="BadgeVariant.Secondary">
+                                            <Icon Document="@ArcIcons.Paperclip" Size="10px" />
+                                            <text style="margin-left: 3px;">@item.AttachmentCount</text>
+                                        </Badge>
+                                    </span>
+                                }
+
+                                <div class="aw-queue-actions">
+                                    <span class="aw-queue-send-now-chip"
+                                          title="@AppLangResources.Get(AppLangResourceKind.AgentGuiQueueSendNowItemTip)"
+                                          @onclick="@(_ => OnSendNow?.Invoke(item))">
+                                        <Icon Document="@ArcIcons.Zap" Size="11px" />
+                                        <text>@AppLangResources.Get(AppLangResourceKind.AgentGuiSendNow)</text>
+                                    </span>
+                                    @if (canMoveUp)
+                                    {
+                                        <span title="@AppLangResources.Get(AppLangResourceKind.AgentGuiQueueMoveUpTip)">
+                                            <ArcButton Variant="ButtonVariant.Ghost"
+                                                       Size="ControlSize.Small"
+                                                       OnClick="@(_ => HandleMoveUp(item.Id))">
+                                                <Icon Document="@ArcIcons.ArrowUp" Size="11px" />
+                                            </ArcButton>
+                                        </span>
+                                    }
+                                    @if (canMoveDown)
+                                    {
+                                        <span title="@AppLangResources.Get(AppLangResourceKind.AgentGuiQueueMoveDownTip)">
+                                            <ArcButton Variant="ButtonVariant.Ghost"
+                                                       Size="ControlSize.Small"
+                                                       OnClick="@(_ => HandleMoveDown(item.Id))">
+                                                <Icon Document="@ArcIcons.ArrowDown" Size="11px" />
+                                            </ArcButton>
+                                        </span>
+                                    }
+                                    <span title="@AppLangResources.Get(AppLangResourceKind.AgentGuiQueueEditItemTip)">
+                                        <ArcButton Variant="ButtonVariant.Ghost"
+                                                   Size="ControlSize.Small"
+                                                   OnClick="@(_ => OnEditItem?.Invoke(item))">
+                                            <Icon Document="@ArcIcons.Pencil" Size="11px" />
+                                        </ArcButton>
+                                    </span>
+                                    <span title="@AppLangResources.Get(AppLangResourceKind.AgentGuiQueueRemoveItemTip)">
+                                        <ArcButton Variant="ButtonVariant.Ghost"
+                                                   Size="ControlSize.Small"
+                                                   OnClick="@(_ => HandleRemove(item.Id))">
+                                            <Icon Document="@ArcIcons.X" Size="11px" />
+                                        </ArcButton>
+                                    </span>
+                                </div>
+                            </div>
+                    }
+                </div>
+            </div>
+        </AwCollapsibleSection>
+    </div>
+}
+
+@code {
+    public AwQueuedPromptsState State { get; set; } = new();
+
+    public bool CanResume { get; set; } = true;
+
+    public bool IsHostVisible { get; set; } = true;
+
+    public Action? OnResume { get; set; }
+
+    public Action? OnClear { get; set; }
+
+    public Action<AwQueuedPromptItem>? OnSendNow { get; set; }
+
+    public Action<AwQueuedPromptItem>? OnEditItem { get; set; }
+
+    public Action<string>? OnRemoveItem { get; set; }
+
+    private AwQueuedPromptsState? _subscribedState;
+    private bool _dirtyWhileHidden;
+
+    private bool EffectiveHostVisible => IsHostVisible && State.IsHostVisible;
+
+    private string TrayClass => State.IsQueuePaused ? "aw-queue-tray paused" : "aw-queue-tray";
+
+    protected override void OnMount()
+    {
+        AwAgentGuiStyles.EnsureRegistered();
+        SyncStateSubscription();
+    }
+
+    protected override void OnUnmount()
+    {
+        UnsubscribeState();
+    }
+
+    protected override bool PropsEqual(global::AwAUI.UI.Component other) =>
+        other is AwAgentQueuedPromptsTrayView next
+        && ReferenceEquals(State, next.State)
+        && CanResume == next.CanResume
+        && IsHostVisible == next.IsHostVisible
+        && (OnResume is not null) == (next.OnResume is not null)
+        && (OnClear is not null) == (next.OnClear is not null)
+        && (OnSendNow is not null) == (next.OnSendNow is not null)
+        && (OnEditItem is not null) == (next.OnEditItem is not null)
+        && (OnRemoveItem is not null) == (next.OnRemoveItem is not null);
+
+    protected override void AdoptProps(global::AwAUI.UI.Component other)
+    {
+        var next = (AwAgentQueuedPromptsTrayView)other;
+        var wasEffectiveVisible = EffectiveHostVisible;
+        State = next.State;
+        CanResume = next.CanResume;
+        IsHostVisible = next.IsHostVisible;
+        OnResume = next.OnResume;
+        OnClear = next.OnClear;
+        OnSendNow = next.OnSendNow;
+        OnEditItem = next.OnEditItem;
+        OnRemoveItem = next.OnRemoveItem;
+        if (IsMounted)
+        {
+            SyncStateSubscription();
+            if (!wasEffectiveVisible && EffectiveHostVisible && _dirtyWhileHidden)
+            {
+                _dirtyWhileHidden = false;
+                Invalidate();
+            }
+        }
+    }
+
+    private void SyncStateSubscription()
+    {
+        if (ReferenceEquals(_subscribedState, State))
+        {
+            return;
+        }
+
+        UnsubscribeState();
+        _subscribedState = State;
+        _subscribedState.PropertyChanged += HandleStateChanged;
+        _subscribedState.HostVisibilityChanged += HandleHostVisibilityChanged;
+        _subscribedState.QueuedPrompts.CollectionChanged += HandleCollectionChanged;
+    }
+
+    private void UnsubscribeState()
+    {
+        if (_subscribedState is null)
+        {
+            return;
+        }
+
+        _subscribedState.PropertyChanged -= HandleStateChanged;
+        _subscribedState.HostVisibilityChanged -= HandleHostVisibilityChanged;
+        _subscribedState.QueuedPrompts.CollectionChanged -= HandleCollectionChanged;
+        _subscribedState = null;
+    }
+
+    private void HandleHostVisibilityChanged(object? sender, bool visible)
+    {
+        if (!IsMounted || !EffectiveHostVisible)
+        {
+            return;
+        }
+
+        if (_dirtyWhileHidden)
+        {
+            _dirtyWhileHidden = false;
+            Invalidate();
+        }
+    }
+
+    private void HandleStateChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (string.Equals(e.PropertyName, nameof(AwQueuedPromptsState.IsHostVisible), StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (!EffectiveHostVisible)
+        {
+            _dirtyWhileHidden = true;
+            return;
+        }
+
+        Invalidate();
+    }
+
+    private void HandleCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (!EffectiveHostVisible)
+        {
+            _dirtyWhileHidden = true;
+            return;
+        }
+
+        Invalidate();
+    }
+
+    private void HandleToggleExpanded(global::AwAUI.UI.PointerEvent e)
+    {
+        State.IsQueueExpanded = !State.IsQueueExpanded;
+        Invalidate();
+    }
+
+    private void HandleResume(global::AwAUI.UI.PointerEvent e)
+    {
+        State.IsQueuePaused = false;
+        OnResume?.Invoke();
+        Invalidate();
+    }
+
+    private void HandleClear(global::AwAUI.UI.PointerEvent e)
+    {
+        State.Clear();
+        OnClear?.Invoke();
+        Invalidate();
+    }
+
+    private void HandleMoveUp(string id)
+    {
+        State.MoveUp(id);
+        Invalidate();
+    }
+
+    private void HandleMoveDown(string id)
+    {
+        State.MoveDown(id);
+        Invalidate();
+    }
+
+    private void HandleRemove(string id)
+    {
+        State.Remove(id);
+        OnRemoveItem?.Invoke(id);
+        Invalidate();
+    }
+}

@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "id": "rpi",
+  "name": "rpi",
+  "icon": "rpi",
+  "homepage": "https://github.com/bigfish1913/pi-rust",
+  "verified": false,
+  "detect": {
+    "executables": ["rpi"],
+    "versionArgs": ["--version"],
+    "versionRegex": "rpi\\s+(\\d+\\.\\d+\\.\\d+)",
+    "extraDirs": ["%LOCALAPPDATA%/Programs/rpi", "~/.local/bin"],
+    "installHints": [
+      { "kind": "npm", "command": "npm install -g --foreground-scripts @bigfishnpm/rpi" },
+      { "kind": "script", "command": "curl -fsSL https://raw.githubusercontent.com/bigfish1913/pi-rust/main/scripts/install.sh | sh" },
+      { "kind": "script", "command": "irm https://raw.githubusercontent.com/bigfish1913/pi-rust/main/scripts/install.ps1 | iex" }
+    ]
+  },
+  "capabilities": {
+    "model": {
+      "args": ["--model", "{value}"],
+      "allowCustom": true,
+      "options": []
+    },
+    "effort": {
+      "label": "Thinking",
+      "args": ["--thinking", "{value}"],
+      "options": [
+        { "id": "off" },
+        { "id": "minimal" },
+        { "id": "low" },
+        { "id": "medium" },
+        { "id": "high" },
+        { "id": "xhigh" },
+        { "id": "max" }
+      ]
+    },
+    "prompt": {
+      "mode": "positional"
+    },
+    "resume": {
+      "byId": ["--session", "{id}"],
+      "continueLatest": ["--continue"]
+    },
+    "env": {
+      "known": [
+        {
+          "name": "RPI_CODING_AGENT_DIR",
+          "label": "Config directory",
+          "localized": { "zh-CN": { "label": "配置目录" } }
+        }
+      ],
+      "allowCustom": true
+    },
+    "extraArgs": true
+  },
+  "acp": {
+    "mode": "native",
+    "args": ["--acp"],
+    "env": {
+      "RPI_ACP_NO_AUTO_REGISTER_ZED": "1"
+    },
+    "dialect": "generic",
+    "minVersion": "1.4.0"
+  },
+  "providerSupport": {
+    "protocols": [
+      "openaiChat",
+      "openaiResponses",
+      "anthropic",
+      "gemini",
+      "geminiOfficialKey"
+    ],
+    "strategy": "piAgentDirOverlay",
+    "isolateConfigDirEnv": "RPI_CODING_AGENT_DIR",
+    "modelPrefix": "octopus/",
+    "unsetEnv": [
+      "OPENAI_API_KEY",
+      "ANTHROPIC_API_KEY",
+      "GEMINI_API_KEY"
+    ]
+  }
+}

@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Octopus.Agents.Signals;
 using Octopus.Core.Agents;
 using Octopus.Platform;
 
@@ -16,6 +17,7 @@ public sealed class ProviderMaterializer
     public const string ProviderKeyEnvName = "OCTOPUS_PROVIDER_KEY";
     public const string OpenCodeConfigContentEnv = "OPENCODE_CONFIG_CONTENT";
     public const string OpenCodeProviderId = "octopus";
+    public const string RpiExtensionsDirEnv = "RPI_EXTENSIONS_DIR";
     public const string ClaudeAutoModeServerEnvName = "CLAUDE_CODE_AUTO_MODE_SERVER";
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
@@ -47,7 +49,7 @@ public sealed class ProviderMaterializer
         return cap.Strategy switch
         {
             ProviderMaterializeStrategies.CodexHomeOverlay =>
-                MaterializeCodexHome(definition, cap, provider, apiKey, effectiveBaseUrl, dirKey),
+                MaterializeCodexHome(definition, cap, provider, apiKey, selectedModelId, effectiveBaseUrl, dirKey),
             ProviderMaterializeStrategies.OpenCodeConfigOverlay =>
                 MaterializeOpenCodeOverlay(cap, provider, apiKey, effectiveBaseUrl),
             ProviderMaterializeStrategies.KimiHomeOverlay =>
@@ -68,6 +70,8 @@ public sealed class ProviderMaterializer
                 MaterializeVtCodeConfig(definition, cap, provider, apiKey, selectedModelId, effectiveBaseUrl, dirKey),
             ProviderMaterializeStrategies.MinimaxDataDirOverlay =>
                 MaterializeMinimaxDataDir(definition, cap, provider, apiKey, selectedModelId, effectiveBaseUrl, dirKey),
+            ProviderMaterializeStrategies.DeepSeekHarnessHomeOverlay =>
+                MaterializeDeepSeekHarnessHome(definition, cap, provider, apiKey, selectedModelId, effectiveBaseUrl, dirKey),
             _ =>
                 MaterializeEnv(definition, cap, provider, apiKey, selectedModelId, effectiveBaseUrl, dirKey),
         };
@@ -104,7 +108,7 @@ public sealed class ProviderMaterializer
         string effectiveBaseUrl,
         string dirKey)
     {
-        var env = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> env = [with(StringComparer.Ordinal)];
         var unsets = new List<string>(cap.UnsetEnv);
         var protoKey = ProviderProtocolNames.ToConfigName(provider.Protocol);
 
@@ -145,25 +149,27 @@ public sealed class ProviderMaterializer
         // Model env & tier slot mappings (e.g. Claude ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL).
         var modelPrefix = LookupProtocolMap(cap.ProtocolModelPrefixes, protoKey) ?? cap.ModelPrefix;
         var enabledModels = provider.Models.Where(m => m.Enabled && !string.IsNullOrWhiteSpace(m.Id)).ToList();
-        var fallbackModel = !string.IsNullOrWhiteSpace(selectedModelId)
-            ? selectedModelId.Trim()
-            : enabledModels.FirstOrDefault()?.Id;
+        var trimmedSelected = string.IsNullOrWhiteSpace(selectedModelId) ? null : selectedModelId.Trim();
+        var selectedMatchesConfigured = trimmedSelected is not null
+            && enabledModels.Any(m => string.Equals(m.Id, trimmedSelected, StringComparison.OrdinalIgnoreCase));
+        var selectedSlotAlias = !selectedMatchesConfigured && cap.TierModelEnvs is { Count: > 0 }
+            ? NormalizeBuiltInSlotAlias(trimmedSelected)
+            : null;
 
-        if (!string.IsNullOrWhiteSpace(cap.ModelEnv) && !string.IsNullOrWhiteSpace(fallbackModel))
-        {
-            var envModel = cap.ApplyModelPrefixToModelEnv
-                && !string.IsNullOrWhiteSpace(modelPrefix)
-                && !fallbackModel.StartsWith(modelPrefix, StringComparison.OrdinalIgnoreCase)
-                    ? modelPrefix + fallbackModel
-                    : fallbackModel;
-            env[cap.ModelEnv] = envModel;
-        }
-
+        string? flagship = null;
+        string? balanced = null;
+        string? fast = null;
         if (cap.TierModelEnvs is { Count: > 0 } && enabledModels.Count > 0)
         {
-            var flagship = enabledModels.FirstOrDefault(m => m.Tier == ModelSlotTier.Flagship)?.Id ?? fallbackModel;
-            var balanced = enabledModels.FirstOrDefault(m => m.Tier == ModelSlotTier.Balanced)?.Id ?? flagship;
-            var fast = enabledModels.FirstOrDefault(m => m.Tier == ModelSlotTier.Fast)?.Id ?? balanced;
+            // Never leak a built-in Claude slot alias (e.g. "opus"/"sonnet"/"haiku"/"default") into tier env vars
+            // when the managed provider declares concrete model ids.
+            var tierFallback = trimmedSelected is not null && selectedSlotAlias is null
+                ? trimmedSelected
+                : enabledModels[0].Id;
+
+            flagship = enabledModels.FirstOrDefault(m => m.Tier == ModelSlotTier.Flagship)?.Id ?? tierFallback;
+            balanced = enabledModels.FirstOrDefault(m => m.Tier == ModelSlotTier.Balanced)?.Id ?? flagship;
+            fast = enabledModels.FirstOrDefault(m => m.Tier == ModelSlotTier.Fast)?.Id ?? balanced;
 
             foreach (var (tierKey, envName) in cap.TierModelEnvs)
             {
@@ -179,6 +185,44 @@ public sealed class ProviderMaterializer
                 {
                     env[envName] = modelForTier;
                 }
+            }
+        }
+
+        string? fallbackModel;
+        if (selectedSlotAlias is not null && enabledModels.Count > 0)
+        {
+            fallbackModel = selectedSlotAlias switch
+            {
+                "opus" => flagship,
+                "sonnet" => balanced,
+                "haiku" => fast,
+                "fable" => enabledModels.FirstOrDefault(m => m.Id.Contains("fable", StringComparison.OrdinalIgnoreCase))?.Id ?? flagship,
+                _ => flagship ?? enabledModels[0].Id,
+            };
+        }
+        else if (trimmedSelected is not null && !string.Equals(trimmedSelected, "default", StringComparison.OrdinalIgnoreCase))
+        {
+            fallbackModel = trimmedSelected;
+        }
+        else
+        {
+            fallbackModel = flagship ?? enabledModels.FirstOrDefault()?.Id;
+        }
+
+        if (!string.IsNullOrWhiteSpace(cap.ModelEnv) && !string.IsNullOrWhiteSpace(fallbackModel))
+        {
+            var envModel = cap.ApplyModelPrefixToModelEnv
+                && !string.IsNullOrWhiteSpace(modelPrefix)
+                && !fallbackModel.StartsWith(modelPrefix, StringComparison.OrdinalIgnoreCase)
+                    ? modelPrefix + fallbackModel
+                    : fallbackModel;
+            env[cap.ModelEnv] = envModel;
+            if (string.Equals(definition.Id, "claude", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(cap.ModelEnv, "ANTHROPIC_MODEL", StringComparison.OrdinalIgnoreCase))
+            {
+                // Newer Claude Code builds consult ANTHROPIC_DEFAULT_MODEL when resolving "/model default"
+                // rather than ANTHROPIC_MODEL; keep both aligned so default never falls back to Opus (#403).
+                env["ANTHROPIC_DEFAULT_MODEL"] = envModel;
             }
         }
 
@@ -212,6 +256,7 @@ public sealed class ProviderMaterializer
         AgentProviderCapability cap,
         ModelProviderRecord provider,
         string? apiKey,
+        string? selectedModelId,
         string effectiveBaseUrl,
         string dirKey)
     {
@@ -221,8 +266,20 @@ public sealed class ProviderMaterializer
         var catalogPath = Path.Combine(isolatedDir, "catalog.json");
         var configPath = Path.Combine(isolatedDir, "config.toml");
 
-        WriteCodexCatalog(catalogPath, provider);
-        WriteCodexConfig(configPath, provider, effectiveBaseUrl, catalogPath);
+        var effectiveModels = ResolveEffectiveModels(provider, selectedModelId);
+        string? effectiveCatalogPath = null;
+        if (effectiveModels.Count > 0)
+        {
+            WriteCodexCatalog(catalogPath, effectiveModels);
+            effectiveCatalogPath = catalogPath;
+        }
+        else if (File.Exists(catalogPath))
+        {
+            try { File.Delete(catalogPath); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+
+        WriteCodexConfig(configPath, provider, selectedModelId, effectiveBaseUrl, effectiveCatalogPath);
 
         var env = new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -256,7 +313,8 @@ public sealed class ProviderMaterializer
         };
         if (!string.IsNullOrWhiteSpace(effectiveBaseUrl))
         {
-            optionsObj["baseURL"] = effectiveBaseUrl;
+            // @ai-sdk/anthropic appends /messages directly to baseURL instead of /v1/messages.
+            optionsObj["baseURL"] = NormalizeOpenCodeBaseUrl(provider.Protocol, effectiveBaseUrl);
         }
         if (provider.Headers.Count > 0)
         {
@@ -305,6 +363,20 @@ public sealed class ProviderMaterializer
         var unsets = cap.UnsetEnv.Where(k => !env.ContainsKey(k)).ToList();
         var prefix = string.IsNullOrWhiteSpace(cap.ModelPrefix) ? $"{OpenCodeProviderId}/" : cap.ModelPrefix;
         return new ProviderMaterialization(env, unsets, prefix, null);
+    }
+
+    private static string NormalizeOpenCodeBaseUrl(ProviderProtocol protocol, string baseUrl)
+    {
+        var trimmed = baseUrl.Trim().TrimEnd('/');
+        if (protocol != ProviderProtocol.Anthropic || string.IsNullOrWhiteSpace(trimmed))
+        {
+            return trimmed;
+        }
+
+        return trimmed.EndsWith("/v1", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("/messages", StringComparison.OrdinalIgnoreCase)
+                ? trimmed
+                : trimmed + "/v1";
     }
 
     private ProviderMaterialization MaterializeKimiHome(
@@ -379,7 +451,8 @@ public sealed class ProviderMaterializer
         string effectiveBaseUrl,
         string dirKey)
     {
-        // PI_CODING_AGENT_DIR points directly to the leaf agent directory (contains models.json directly).
+        var isRpi = string.Equals(definition.Id, "rpi", StringComparison.OrdinalIgnoreCase);
+        // The config-directory env var points directly to the leaf agent directory (contains models.json directly).
         var isolatedDir = Path.Combine(_paths.DataDirectory, "provider-homes", definition.Id, dirKey);
         EnsurePrivateDirectory(isolatedDir);
 
@@ -402,6 +475,10 @@ public sealed class ProviderMaterializer
             if (model.ContextWindow is > 0)
             {
                 mObj["contextWindow"] = model.ContextWindow.Value;
+            }
+            if (isRpi)
+            {
+                AddRpiThinkingMetadata(mObj, model, provider.Protocol);
             }
             modelsArr.Add((JsonNode)mObj);
         }
@@ -435,10 +512,20 @@ public sealed class ProviderMaterializer
             root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }),
             Utf8NoBom);
 
+        var configDirEnv = "PI_CODING_AGENT_DIR";
+        if (!string.IsNullOrWhiteSpace(cap.IsolateConfigDirEnv))
+        {
+            configDirEnv = cap.IsolateConfigDirEnv;
+        }
         var env = new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            ["PI_CODING_AGENT_DIR"] = isolatedDir,
+            [configDirEnv] = isolatedDir,
         };
+        if (isRpi)
+        {
+            // Overriding the agent home would otherwise hide the user's global rpi-acp and other installed extensions.
+            env[RpiExtensionsDirEnv] = Path.Combine(_home, ".rpi", "agent", "extensions");
+        }
         if (!string.IsNullOrEmpty(apiKey))
         {
             env[ProviderKeyEnvName] = apiKey;
@@ -447,6 +534,29 @@ public sealed class ProviderMaterializer
         var unsets = cap.UnsetEnv.Where(k => !env.ContainsKey(k)).ToList();
         var prefix = string.IsNullOrWhiteSpace(cap.ModelPrefix) ? $"{OpenCodeProviderId}/" : cap.ModelPrefix;
         return new ProviderMaterialization(env, unsets, prefix, isolatedDir);
+    }
+
+    private static void AddRpiThinkingMetadata(JsonObject modelObj, ManagedModelSpec model, ProviderProtocol protocol)
+    {
+        var efforts = ModelEffortInference.ResolveEffectiveEfforts(model.Id, model.SupportedEfforts, protocol);
+        if (efforts.Count == 0) return;
+
+        modelObj["reasoning"] = true;
+        var levels = new JsonArray();
+        HashSet<string> seen = [with(StringComparer.OrdinalIgnoreCase)];
+        if (seen.Add("off"))
+        {
+            levels.Add((JsonNode)"off");
+        }
+        foreach (var effort in efforts)
+        {
+            var mapped = string.Equals(effort, "none", StringComparison.OrdinalIgnoreCase) ? "off" : effort;
+            if (seen.Add(mapped))
+            {
+                levels.Add((JsonNode)mapped);
+            }
+        }
+        modelObj["supportedThinkingLevels"] = levels;
     }
 
     private ProviderMaterialization MaterializeVibeHome(
@@ -721,7 +831,7 @@ public sealed class ProviderMaterializer
         var configPath = Path.Combine(isolatedDir, "config.yaml");
         File.WriteAllText(configPath, sb.ToString(), Utf8NoBom);
 
-        var env = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> env = [with(StringComparer.Ordinal)];
         if (!string.IsNullOrEmpty(apiKey))
         {
             env[ProviderKeyEnvName] = apiKey;
@@ -786,7 +896,7 @@ public sealed class ProviderMaterializer
         var configPath = Path.Combine(isolatedDir, "vtcode.toml");
         File.WriteAllText(configPath, sb.ToString(), Utf8NoBom);
 
-        var env = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> env = [with(StringComparer.Ordinal)];
         if (!string.IsNullOrEmpty(apiKey))
         {
             env[ProviderKeyEnvName] = apiKey;
@@ -863,17 +973,14 @@ public sealed class ProviderMaterializer
                 sb.AppendLine("        limit:");
                 sb.AppendLine($"          context: {model.ContextWindow.Value}");
             }
-            if (model.SupportedEfforts is { Count: > 0 })
+            var efforts = ModelEffortInference.ResolveEffectiveEfforts(model.Id, model.SupportedEfforts, provider.Protocol);
+            if (efforts.Count > 0)
             {
-                var efforts = model.SupportedEfforts.Where(e => !string.IsNullOrWhiteSpace(e)).ToList();
-                if (efforts.Count > 0)
+                sb.AppendLine("        thinking:");
+                sb.AppendLine("          effortOptions:");
+                foreach (var effort in efforts)
                 {
-                    sb.AppendLine("        thinking:");
-                    sb.AppendLine("          effortOptions:");
-                    foreach (var effort in efforts)
-                    {
-                        sb.AppendLine($"            - \"{EscapeYamlDoubleQuoted(effort.Trim())}\"");
-                    }
+                    sb.AppendLine($"            - \"{EscapeYamlDoubleQuoted(effort)}\"");
                 }
             }
         }
@@ -958,9 +1065,18 @@ public sealed class ProviderMaterializer
         if (!string.IsNullOrWhiteSpace(selectedModelId))
         {
             var trimmed = selectedModelId.Trim();
-            if (!enabled.Any(m => string.Equals(m.Id, trimmed, StringComparison.Ordinal)))
+            var existingIdx = enabled.FindIndex(m => string.Equals(m.Id, trimmed, StringComparison.Ordinal));
+            if (existingIdx < 0)
             {
                 enabled.Insert(0, new ManagedModelSpec { Id = trimmed, DisplayName = trimmed, Enabled = true });
+            }
+            else if (existingIdx > 0)
+            {
+                // Promote the explicitly selected model to index 0 so generated catalogs (such as Codex
+                // catalog.json) assign it priority 1 instead of defaulting to the first configured model.
+                var selected = enabled[existingIdx];
+                enabled.RemoveAt(existingIdx);
+                enabled.Insert(0, selected);
             }
         }
         return enabled;
@@ -1047,11 +1163,10 @@ public sealed class ProviderMaterializer
         }
         else if (provider.Protocol is ProviderProtocol.OpenAIResponses or ProviderProtocol.OpenAIChat)
         {
-            var wire = provider.Protocol == ProviderProtocol.OpenAIResponses ? "responses" : "chat";
             sb.AppendLine("# 1) Codex CLI (Isolated CODEX_HOME, does not modify ~/.codex)");
             sb.AppendLine($"CODEX_HOME=\"<DataDirectory>/provider-homes/codex/{provider.Id}\"");
             sb.AppendLine($"{ProviderKeyEnvName}=\"<injected from ISecretStore at launch>\"");
-            sb.AppendLine($"# config.toml -> model_provider = \"octopus\", wire_api = \"{wire}\", base_url = \"{baseUrl}\"");
+            sb.AppendLine($"# config.toml -> model_provider = \"octopus\", wire_api = \"responses\", base_url = \"{baseUrl}\"");
             sb.AppendLine();
             sb.AppendLine("# 2) OpenCode (Deep-merged into OPENCODE_CONFIG_CONTENT)");
             sb.AppendLine($"# provider.octopus.options.baseURL = \"{baseUrl}\", model = \"octopus/<modelId>\"");
@@ -1081,27 +1196,31 @@ public sealed class ProviderMaterializer
     private const string CodexCatalogBaseInstructions =
         "You are Codex, a coding agent running in the Codex CLI. Work in the user's workspace, use the available tools to read, edit and run code, and report results concisely.";
 
-    private void WriteCodexCatalog(string catalogPath, ModelProviderRecord provider)
+    private void WriteCodexCatalog(string catalogPath, IReadOnlyList<ManagedModelSpec> effectiveModels)
     {
         var modelsArr = new JsonArray();
         var priority = 1;
-        foreach (var m in provider.Models.Where(m => m.Enabled && !string.IsNullOrWhiteSpace(m.Id)))
+        foreach (var m in effectiveModels)
         {
             var levels = new JsonArray();
-            var efforts = m.SupportedEfforts is { Count: > 0 } ? m.SupportedEfforts : ["low", "medium", "high"];
+            var efforts = ModelEffortInference.ResolveEffectiveEfforts(m.Id, m.SupportedEfforts, ProviderProtocol.OpenAIResponses);
+            var contextWindow = ModelEffortInference.ResolveEffectiveContextWindow(m.Id, m.ContextWindow, ProviderProtocol.OpenAIResponses);
             foreach (var ef in efforts)
             {
                 levels.Add((JsonNode)new JsonObject { ["effort"] = ef, ["description"] = ef });
             }
 
-            modelsArr.Add((JsonNode)new JsonObject
+            var entry = new JsonObject
             {
                 ["slug"] = m.Id,
                 ["display_name"] = m.EffectiveLabel,
                 ["visibility"] = "list",
                 ["priority"] = priority++,
-                ["default_reasoning_level"] = efforts.Contains("high", StringComparer.OrdinalIgnoreCase) ? "high" : efforts[0],
+                ["default_reasoning_level"] = ModelEffortInference.InferDefaultEffort(m.Id, efforts),
                 ["supported_reasoning_levels"] = levels,
+                // Always emit context_window so Codex populates model_context_window and codex-acp emits live usage_update events.
+                ["context_window"] = contextWindow,
+                ["effective_context_window_percent"] = 95,
                 // Codex >= 0.1xx deserializes ModelInfo strictly: these fields have no serde default, and a missing
                 // one fails startup with "failed to parse model_catalog_json ... missing field `shell_type`".
                 // Older Codex builds ignore unknown fields, so writing them is safe for every version.
@@ -1112,25 +1231,46 @@ public sealed class ProviderMaterializer
                 ["experimental_supported_tools"] = new JsonArray(),
                 // Must be non-empty: Codex rejects a model with neither base_instructions nor model_messages.
                 ["base_instructions"] = CodexCatalogBaseInstructions,
-            });
+            };
+
+            // Codex defaults an omitted input_modalities to text and image, dropping audio before it reaches the provider.
+            // Match the full model name after any gateway prefix and preserve the original routing slug.
+            var modelName = m.Id.AsSpan(m.Id.LastIndexOf('/') + 1);
+            if (modelName.Equals("gpt-6.3-astra", StringComparison.OrdinalIgnoreCase))
+            {
+                entry["input_modalities"] = new JsonArray("text", "image", "audio");
+            }
+            modelsArr.Add((JsonNode)entry);
         }
 
         var root = new JsonObject { ["models"] = modelsArr };
         File.WriteAllText(catalogPath, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), Utf8NoBom);
     }
 
-    private void WriteCodexConfig(string configPath, ModelProviderRecord provider, string baseUrl, string catalogPath)
+    private void WriteCodexConfig(string configPath, ModelProviderRecord provider, string? selectedModelId, string baseUrl, string? catalogPath)
     {
-        var wireApi = provider.Protocol == ProviderProtocol.OpenAIResponses ? "responses" : "chat";
+        // Current Codex CLI removed `wire_api = "chat"` and rejects the entire config.toml with
+        // "Invalid configuration; using defaults.", silently falling back to the built-in OpenAI provider
+        // (which forces interactive OpenAI/ChatGPT login in codex-acp). Always emit `wire_api = "responses"`.
+        const string wireApi = "responses";
         var sb = new StringBuilder();
         sb.AppendLine("# Managed by Octopus (provider overlay — native ~/.codex/config.toml is untouched)");
         sb.AppendLine("cli_auth_credentials_store = \"file\"");
         sb.AppendLine("model_provider = \"octopus\"");
-        sb.AppendLine($"model_catalog_json = \"{EscapeToml(catalogPath)}\"");
-        var firstModel = provider.Models.FirstOrDefault(m => m.Enabled)?.Id;
-        if (!string.IsNullOrWhiteSpace(firstModel))
+        if (!string.IsNullOrWhiteSpace(catalogPath))
         {
-            sb.AppendLine($"model = \"{EscapeToml(firstModel)}\"");
+            sb.AppendLine($"model_catalog_json = \"{EscapeToml(catalogPath)}\"");
+        }
+        var defaultModel = ResolveCodexDefaultModel(provider, selectedModelId);
+        if (!string.IsNullOrWhiteSpace(defaultModel))
+        {
+            sb.AppendLine($"model = \"{EscapeToml(defaultModel)}\"");
+        }
+        var nativeConfig = Path.Combine(_home, ".codex", "config.toml");
+        var webSearchMode = ResolveCodexWebSearchMode(nativeConfig, baseUrl);
+        if (!string.IsNullOrWhiteSpace(webSearchMode))
+        {
+            sb.AppendLine($"web_search = \"{EscapeToml(webSearchMode)}\"");
         }
         sb.AppendLine();
         sb.AppendLine("[model_providers.octopus]");
@@ -1138,6 +1278,7 @@ public sealed class ProviderMaterializer
         sb.AppendLine($"base_url = \"{EscapeToml(baseUrl)}\"");
         sb.AppendLine($"env_key = \"{ProviderKeyEnvName}\"");
         sb.AppendLine($"wire_api = \"{wireApi}\"");
+        sb.AppendLine("requires_openai_auth = false");
         if (provider.Headers.Count > 0)
         {
             sb.AppendLine();
@@ -1152,7 +1293,6 @@ public sealed class ProviderMaterializer
         }
 
         // Preserve non-credential sections ([mcp_servers.*], [projects.*]) from the user's native ~/.codex/config.toml.
-        var nativeConfig = Path.Combine(_home, ".codex", "config.toml");
         var preserved = ExtractCodexSafeSections(nativeConfig);
         if (!string.IsNullOrWhiteSpace(preserved))
         {
@@ -1163,6 +1303,121 @@ public sealed class ProviderMaterializer
         File.WriteAllText(configPath, sb.ToString(), Utf8NoBom);
     }
 
+    private static string? ResolveCodexWebSearchMode(string nativeConfigPath, string baseUrl)
+    {
+        // Honor an explicit web_search setting in the user's native ~/.codex/config.toml first.
+        var explicitMode = TryReadNativeCodexWebSearchMode(nativeConfigPath);
+        if (explicitMode is not null)
+        {
+            return explicitMode;
+        }
+
+        // Most third-party OpenAI-compatible relays reject Codex's built-in Responses `web_search` tool
+        // (or fail with missing search pricing), so default it to "disabled" unless talking directly to
+        // official OpenAI endpoints (#336).
+        return IsOfficialOpenAiEndpoint(baseUrl) ? null : "disabled";
+    }
+
+    private static string? TryReadNativeCodexWebSearchMode(string nativeConfigPath)
+    {
+        if (!File.Exists(nativeConfigPath)) return null;
+        try
+        {
+            var values = MiniToml.Parse(File.ReadAllText(nativeConfigPath));
+            if (values.TryGetValue("web_search", out var topLevel)
+                && TryNormalizeCodexWebSearchValue(topLevel, out var mode))
+            {
+                return mode;
+            }
+            if (values.TryGetValue("features.web_search", out var featureMode)
+                && TryNormalizeCodexWebSearchValue(featureMode, out mode))
+            {
+                return mode;
+            }
+            if (values.TryGetValue("features.web_search_request", out var legacyFlag)
+                && TryNormalizeCodexWebSearchValue(legacyFlag, out mode))
+            {
+                return mode;
+            }
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static bool TryNormalizeCodexWebSearchValue(object? raw, out string mode)
+    {
+        if (raw is string str)
+        {
+            var normalized = str.Trim().ToLowerInvariant();
+            if (normalized is "disabled" or "cached" or "live")
+            {
+                mode = normalized;
+                return true;
+            }
+        }
+        else if (raw is MiniToml.Raw scalar)
+        {
+            if (string.Equals(scalar.Text, "false", StringComparison.OrdinalIgnoreCase))
+            {
+                mode = "disabled";
+                return true;
+            }
+            if (string.Equals(scalar.Text, "true", StringComparison.OrdinalIgnoreCase))
+            {
+                mode = "live";
+                return true;
+            }
+        }
+
+        mode = "";
+        return false;
+    }
+
+    private static bool IsOfficialOpenAiEndpoint(string baseUrl)
+    {
+        if (!Uri.TryCreate(baseUrl?.Trim(), UriKind.Absolute, out var uri))
+        {
+            return false;
+        }
+        return string.Equals(uri.Host, "api.openai.com", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(uri.Host, "chatgpt.com", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? ResolveCodexDefaultModel(ModelProviderRecord provider, string? selectedModelId)
+    {
+        if (!string.IsNullOrWhiteSpace(selectedModelId))
+        {
+            return selectedModelId.Trim();
+        }
+
+        var enabled = provider.Models.Where(m => m.Enabled && !string.IsNullOrWhiteSpace(m.Id)).ToList();
+        if (enabled.Count == 0)
+        {
+            return null;
+        }
+
+        if (CoWorkProviderIds.IsCoWorkProvider(provider.Id))
+        {
+            var nativeOpenAi = enabled.FirstOrDefault(m => IsNativeOpenAiModel(m.Id));
+            if (nativeOpenAi is not null)
+            {
+                return nativeOpenAi.Id;
+            }
+        }
+
+        return enabled[0].Id;
+    }
+
+    private static bool IsNativeOpenAiModel(string id) =>
+        id.StartsWith("gpt", StringComparison.OrdinalIgnoreCase)
+        || id.StartsWith("o1", StringComparison.OrdinalIgnoreCase)
+        || id.StartsWith("o3", StringComparison.OrdinalIgnoreCase)
+        || id.StartsWith("o4", StringComparison.OrdinalIgnoreCase)
+        || id.Contains("codex", StringComparison.OrdinalIgnoreCase);
+
     private static string ExtractCodexSafeSections(string nativeConfigPath)
     {
         if (!File.Exists(nativeConfigPath)) return "";
@@ -1172,11 +1427,11 @@ public sealed class ProviderMaterializer
             var keep = false;
             foreach (var rawLine in File.ReadLines(nativeConfigPath))
             {
-                var trimmed = rawLine.Trim();
-                if (trimmed.StartsWith('[') && trimmed.EndsWith(']'))
+                var header = StripTomlComment(rawLine).Trim();
+                if (header.StartsWith('[') && header.EndsWith(']'))
                 {
-                    keep = trimmed.StartsWith("[mcp_servers", StringComparison.Ordinal)
-                        || trimmed.StartsWith("[projects", StringComparison.Ordinal);
+                    keep = header.StartsWith("[mcp_servers", StringComparison.Ordinal)
+                        || header.StartsWith("[projects", StringComparison.Ordinal);
                 }
                 if (keep)
                 {
@@ -1189,6 +1444,126 @@ public sealed class ProviderMaterializer
         {
             return "";
         }
+    }
+
+    private ProviderMaterialization MaterializeDeepSeekHarnessHome(
+        AgentDefinition definition,
+        AgentProviderCapability cap,
+        ModelProviderRecord provider,
+        string? apiKey,
+        string? selectedModelId,
+        string effectiveBaseUrl,
+        string dirKey)
+    {
+        // DSH_HOME isolates DeepSeek Harness's config, profiles, credentials, and sessions from ~/.dsh.
+        var isolatedDir = Path.Combine(_paths.DataDirectory, "provider-homes", definition.Id, dirKey);
+        var acpProfileDir = Path.Combine(isolatedDir, "profiles", "acp");
+        EnsurePrivateDirectory(isolatedDir);
+        EnsurePrivateDirectory(acpProfileDir);
+
+        var api = provider.Protocol switch
+        {
+            ProviderProtocol.Anthropic => "anthropic-messages",
+            ProviderProtocol.OpenAIResponses => "openai-responses",
+            ProviderProtocol.Gemini or ProviderProtocol.GeminiOfficialKey => "google-generative-ai",
+            _ => "openai-completions",
+        };
+
+        var enabledModels = provider.Models
+            .Where(m => m.Enabled && !string.IsNullOrWhiteSpace(m.Id))
+            .ToList();
+
+        var chosenModel = !string.IsNullOrWhiteSpace(selectedModelId)
+            ? selectedModelId.Trim()
+            : enabledModels.FirstOrDefault(m => string.Equals(m.Id, "deepseek-v4.1-flash", StringComparison.OrdinalIgnoreCase))?.Id
+              ?? enabledModels.FirstOrDefault(m => m.Id.Contains("deepseek", StringComparison.OrdinalIgnoreCase))?.Id
+              ?? enabledModels.FirstOrDefault()?.Id
+              ?? "deepseek-v4.1-flash";
+
+        // Build $DSH_HOME/cordis.patch.yml (home-level patch stacked over every dsh profile: ACP, CLI, Web).
+        var homeYaml = new StringBuilder();
+        homeYaml.AppendLine("# Managed by Octopus — do not edit manually.");
+        homeYaml.AppendLine("- id: llm-pi-ai");
+        homeYaml.AppendLine("  config:");
+        homeYaml.AppendLine("    providers:");
+        homeYaml.AppendLine($"      {OpenCodeProviderId}:");
+        homeYaml.AppendLine($"        displayName: \"{EscapeYamlDoubleQuoted(string.IsNullOrWhiteSpace(provider.Name) ? "Octopus" : provider.Name)}\"");
+        homeYaml.AppendLine($"        apiKeyEnv: \"{ProviderKeyEnvName}\"");
+        homeYaml.AppendLine($"        api: \"{api}\"");
+        if (!string.IsNullOrWhiteSpace(effectiveBaseUrl)
+            && (provider.Protocol != ProviderProtocol.GeminiOfficialKey
+                || effectiveBaseUrl.StartsWith("http://127.0.0.1", StringComparison.OrdinalIgnoreCase)))
+        {
+            homeYaml.AppendLine($"        baseURL: \"{EscapeYamlDoubleQuoted(effectiveBaseUrl)}\"");
+        }
+
+        if (provider.Headers.Count > 0)
+        {
+            homeYaml.AppendLine("        headers:");
+            foreach (var (hk, hv) in provider.Headers)
+            {
+                if (!string.IsNullOrWhiteSpace(hk))
+                {
+                    homeYaml.AppendLine($"          \"{EscapeYamlDoubleQuoted(hk)}\": \"{EscapeYamlDoubleQuoted(hv)}\"");
+                }
+            }
+        }
+
+        homeYaml.AppendLine("        models:");
+        var writtenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void WriteModelEntry(string id, string label, int? contextWindow)
+        {
+            if (!writtenIds.Add(id)) return;
+            homeYaml.AppendLine($"          - id: \"{EscapeYamlDoubleQuoted(id)}\"");
+            homeYaml.AppendLine($"            name: \"{EscapeYamlDoubleQuoted(label)}\"");
+            homeYaml.AppendLine($"            contextWindow: {(contextWindow is > 0 ? contextWindow.Value : 131072)}");
+            homeYaml.AppendLine("            maxTokens: 32768");
+        }
+
+        foreach (var model in enabledModels)
+        {
+            WriteModelEntry(model.Id, model.EffectiveLabel, model.ContextWindow);
+        }
+        WriteModelEntry(chosenModel, chosenModel, null);
+
+        homeYaml.AppendLine();
+        homeYaml.AppendLine("- id: agent-default-model");
+        homeYaml.AppendLine("  config:");
+        homeYaml.AppendLine($"    provider: \"{OpenCodeProviderId}\"");
+        homeYaml.AppendLine($"    model: \"{EscapeYamlDoubleQuoted(chosenModel)}\"");
+
+        var homePatchPath = Path.Combine(isolatedDir, "cordis.patch.yml");
+        File.WriteAllText(homePatchPath, homeYaml.ToString(), Utf8NoBom);
+        EnsurePrivateFile(homePatchPath);
+
+        // Build $DSH_HOME/profiles/acp/cordis.patch.yml so `dsh --profile acp` routes ACP sessions through `octopus`.
+        var acpYaml = new StringBuilder();
+        acpYaml.AppendLine("# Managed by Octopus — ACP profile model route override.");
+        acpYaml.AppendLine("- id: acp");
+        acpYaml.AppendLine("  config:");
+        acpYaml.AppendLine($"    provider: \"{OpenCodeProviderId}\"");
+        acpYaml.AppendLine($"    model: \"{EscapeYamlDoubleQuoted(chosenModel)}\"");
+
+        var acpPatchPath = Path.Combine(acpProfileDir, "cordis.patch.yml");
+        File.WriteAllText(acpPatchPath, acpYaml.ToString(), Utf8NoBom);
+        EnsurePrivateFile(acpPatchPath);
+
+        var env = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["DSH_HOME"] = isolatedDir,
+        };
+        if (!string.IsNullOrEmpty(apiKey))
+        {
+            env[ProviderKeyEnvName] = apiKey;
+            env["DEEPSEEK_API_KEY"] = apiKey;
+        }
+        if (provider.Protocol == ProviderProtocol.Anthropic && !string.IsNullOrWhiteSpace(effectiveBaseUrl))
+        {
+            env["DEEPSEEK_BASE_URL"] = effectiveBaseUrl;
+        }
+
+        var unsets = cap.UnsetEnv.Where(k => !env.ContainsKey(k)).ToList();
+        return new ProviderMaterialization(env, unsets, cap.ModelPrefix, isolatedDir);
     }
 
     private void SyncClaudeNonSecretFiles(string targetDir)
@@ -1264,6 +1639,19 @@ public sealed class ProviderMaterializer
             .Replace("\r", "\\r", StringComparison.Ordinal)
             .Replace("\n", "\\n", StringComparison.Ordinal);
 
+    private static string? NormalizeBuiltInSlotAlias(string? modelId)
+    {
+        if (string.IsNullOrWhiteSpace(modelId)) return null;
+        var trimmed = modelId.Trim();
+        var baseAlias = trimmed.IndexOf('[') is var idx and > 0 ? trimmed[..idx] : trimmed;
+        if (baseAlias.Equals("default", StringComparison.OrdinalIgnoreCase)) return "default";
+        if (baseAlias.Equals("opus", StringComparison.OrdinalIgnoreCase)) return "opus";
+        if (baseAlias.Equals("sonnet", StringComparison.OrdinalIgnoreCase)) return "sonnet";
+        if (baseAlias.Equals("haiku", StringComparison.OrdinalIgnoreCase)) return "haiku";
+        if (baseAlias.Equals("fable", StringComparison.OrdinalIgnoreCase)) return "fable";
+        return null;
+    }
+
     private static string? LookupProtocolMap(Dictionary<string, string>? map, string protocolKey)
     {
         if (map is null || map.Count == 0) return null;
@@ -1277,8 +1665,40 @@ public sealed class ProviderMaterializer
         return null;
     }
 
+    private static string StripTomlComment(string line)
+    {
+        var inDouble = false;
+        var inSingle = false;
+        var escaped = false;
+        for (var i = 0; i < line.Length; i++)
+        {
+            var ch = line[i];
+            if (inDouble)
+            {
+                if (escaped) { escaped = false; continue; }
+                if (ch == '\\') { escaped = true; continue; }
+                if (ch == '"') inDouble = false;
+            }
+            else if (inSingle)
+            {
+                if (ch == '\'') inSingle = false;
+            }
+            else
+            {
+                if (ch == '"') inDouble = true;
+                else if (ch == '\'') inSingle = true;
+                else if (ch == '#') return line[..i];
+            }
+        }
+        return line;
+    }
+
     private static string EscapeToml(string value) =>
-        value.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal);
+        value
+            .Replace("\\", "\\\\", StringComparison.Ordinal)
+            .Replace("\"", "\\\"", StringComparison.Ordinal)
+            .Replace("\r", "\\r", StringComparison.Ordinal)
+            .Replace("\n", "\\n", StringComparison.Ordinal);
 
     private static string SanitizeKey(string raw)
     {

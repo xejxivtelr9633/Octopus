@@ -94,17 +94,41 @@ public static class RemoteMarkdownImageUri
             return null;
         }
 
+        if (target.StartsWith(Scheme + "://", StringComparison.OrdinalIgnoreCase))
+        {
+            if (Uri.TryCreate(target, UriKind.Absolute, out var hostUri)
+                && TryParseHostPath(hostUri, out _, out var parsedHostPath))
+            {
+                var cleanedHost = StripLocationSuffix(parsedHostPath).Trim();
+                return cleanedHost.Length == 0
+                    ? null
+                    : NormalizeHostPath(cleanedHost, preferWindows: IsWindowsPath(cleanedHost) || IsWindowsPath(baseDirectory));
+            }
+            return null;
+        }
+
         if (target.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
         {
             if (!Uri.TryCreate(target, UriKind.Absolute, out var uri) || !uri.IsFile) return null;
             if (uri.Host.Length > 0 && !string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase)) return null;
-            var local = StripLineSuffix(uri.LocalPath);
+            var local = StripLeadingSlashBeforeDrive(StripLineSuffix(uri.LocalPath));
             return local.Length == 0 ? null : NormalizeHostPath(local, preferWindows: IsWindowsPath(local) || IsWindowsPath(baseDirectory));
         }
 
-        if (!IsDrivePath(target) && HasNonPathScheme(target)) return null;
+        if (!IsDrivePath(target) && !IsLeadingSlashDrivePath(target) && HasNonPathScheme(target)) return null;
 
-        var cleaned = Unescape(StripLocationSuffix(target)).Trim();
+        var cleaned = StripLeadingSlashBeforeDrive(Unescape(StripLocationSuffix(target)).Trim());
+        return ResolveDecodedRemotePath(cleaned, baseDirectory);
+    }
+
+    /// <summary>
+    /// Normalizes an already percent-decoded remote path (without stripping <c>#</c>/<c>?</c> or re-decoding <c>%XX</c>,
+    /// so filenames containing literal <c>#</c>, <c>?</c>, or <c>%</c> stay intact) against <paramref name="baseDirectory"/>.
+    /// </summary>
+    public static string? ResolveDecodedRemotePath(string? decodedPath, string? baseDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(decodedPath)) return null;
+        var cleaned = StripLeadingSlashBeforeDrive(decodedPath.Trim());
         if (cleaned.Length == 0) return null;
 
         var isWindows = IsWindowsPath(cleaned) || IsWindowsPath(baseDirectory);
@@ -265,11 +289,7 @@ public static class RemoteMarkdownImageUri
     /// <summary>Sniffs an HTTP content type from image header bytes or file extension.</summary>
     public static string? GuessContentType(ReadOnlySpan<byte> h, string path)
     {
-        if (h.Length >= 8 && h[0] == 0x89 && h[1] == 'P' && h[2] == 'N' && h[3] == 'G' && h[4] == 0x0D && h[5] == 0x0A && h[6] == 0x1A && h[7] == 0x0A) return "image/png";
-        if (h.Length >= 3 && h[0] == 0xFF && h[1] == 0xD8 && h[2] == 0xFF) return "image/jpeg";
-        if (h.Length >= 6 && h[0] == 'G' && h[1] == 'I' && h[2] == 'F' && h[3] == '8' && (h[4] == '7' || h[4] == '9') && h[5] == 'a') return "image/gif";
-        if (h.Length >= 12 && h[0] == 'R' && h[1] == 'I' && h[2] == 'F' && h[3] == 'F' && h[8] == 'W' && h[9] == 'E' && h[10] == 'B' && h[11] == 'P') return "image/webp";
-        if (h.Length >= 2 && h[0] == 'B' && h[1] == 'M') return "image/bmp";
+        if (ImageMimeSniffer.Sniff(h) is { } sniffed) return sniffed;
         if (h.Length >= 6 && h[0] == 0 && h[1] == 0 && h[2] == 1 && h[3] == 0 && h[5] == 0 && h[4] is >= 1 and <= 64) return "image/x-icon";
 
         return Path.GetExtension(path).ToLowerInvariant() switch
@@ -531,12 +551,19 @@ public static class RemoteMarkdownImageUri
     private static bool IsDrivePath(string value) =>
         value.Length > 2 && char.IsAsciiLetter(value[0]) && value[1] == ':' && value[2] is '\\' or '/';
 
+    private static bool IsLeadingSlashDrivePath(string value) =>
+        value.Length > 3 && value[0] is '/' or '\\' && char.IsAsciiLetter(value[1]) && value[2] == ':' && value[3] is '\\' or '/';
+
+    private static string StripLeadingSlashBeforeDrive(string value) =>
+        IsLeadingSlashDrivePath(value) ? value[1..] : value;
+
     private static bool IsWindowsPath(string? value) =>
-        !string.IsNullOrEmpty(value) && (IsDrivePath(value) || value.StartsWith(@"\\", StringComparison.Ordinal));
+        !string.IsNullOrEmpty(value)
+        && (IsDrivePath(value) || IsLeadingSlashDrivePath(value) || value.StartsWith(@"\\", StringComparison.Ordinal));
 
     private static bool IsAbsoluteHostPath(string value) =>
         value.StartsWith('/') || value.StartsWith("~/", StringComparison.Ordinal) || value.StartsWith("~\\", StringComparison.Ordinal)
-        || IsDrivePath(value) || value.StartsWith(@"\\", StringComparison.Ordinal);
+        || IsDrivePath(value) || IsLeadingSlashDrivePath(value) || value.StartsWith(@"\\", StringComparison.Ordinal);
 
     private static bool HasNonPathScheme(string url)
     {

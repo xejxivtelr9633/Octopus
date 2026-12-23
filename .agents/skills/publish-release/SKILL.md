@@ -78,7 +78,7 @@ gh run watch <id> --exit-status                       # 要等一阵，macOS 公
 
 构建期间可以去做别的，结束后再看。
 
-每个平台任务（macOS arm64、macOS x64、Windows、Linux、Android）各自打包、各自发布：做完就把自己的包传到 GitHub Release 和 octoterm.si，
+每个平台任务（macOS arm64、macOS x64、Windows、Linux x64/arm64、Android）各自打包、各自发布：做完就把自己的包传到 GitHub Release 和 octoterm.si，
 并把自己的包合并进已签名的 `update.json`，不等别的平台，也不受别的平台失败影响。第一个做完的任务建出 Release，其余的往里追加。
 所以构建中途 Release 里只有部分产物是正常的；全部任务结束后才算发完。
 
@@ -101,8 +101,8 @@ python3 -I .agents/skills/publish-release/scripts/release_version.py verify v<�
 等所有平台任务都结束后再核对。它会检查：
 
 - 是不是草稿、"预发布"标记和版本类型对不对；
-- 11 个产物都在：两个 dmg、两个 macOS zip、Windows 安装包和 zip、Linux `.run` 和 tar.gz、手机端的 Android `.apk`、`update.json`、`update.json.sig`；
-- `update.json` 由 `src/Octopus.Updates/UpdateEndpoints.cs` 里的公钥签名，版本号与标签一致，五个目标（四个桌面加 `android`）都有包，大小与 Release 上的文件一致。
+- 13 个产物都在：两个 dmg、两个 macOS zip、Windows 安装包和 zip、两个 Linux 架构各自的 `.run` 和 tar.gz、手机端的 Android `.apk`、`update.json`、`update.json.sig`；
+- `update.json` 由 `src/Octopus.Updates/UpdateEndpoints.cs` 里的公钥签名，版本号与标签一致，六个目标（五个桌面加 `android`）都有包，大小与 Release 上的文件一致。
 
 全部通过后，把 Release 链接和结果告诉用户。有问题按第 4 步的办法处理。
 

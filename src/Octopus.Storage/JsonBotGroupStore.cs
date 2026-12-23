@@ -411,7 +411,7 @@ public sealed class JsonBotGroupStore(IAppPaths paths) : IBotGroupStore, IDispos
         document.Version = Math.Max(1, document.Version);
         document.Groups ??= [];
 
-        var seenGroups = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seenGroups = [with(StringComparer.Ordinal)];
         document.Groups.RemoveAll(g => g is null || string.IsNullOrWhiteSpace(g.Id) || !seenGroups.Add(g.Id.Trim()));
 
         foreach (var group in document.Groups)
@@ -434,7 +434,7 @@ public sealed class JsonBotGroupStore(IAppPaths paths) : IBotGroupStore, IDispos
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
 
-            var seenThreads = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> seenThreads = [with(StringComparer.Ordinal)];
             group.Threads.RemoveAll(t => t is null || string.IsNullOrWhiteSpace(t.Id) || !seenThreads.Add(t.Id.Trim()));
             foreach (var thread in group.Threads)
             {
@@ -505,7 +505,7 @@ public sealed class JsonBotGroupStore(IAppPaths paths) : IBotGroupStore, IDispos
             if (msg.Turns.Any(t => t?.Source?.HostId is { Length: > 0 })) room.Version = Math.Max(2, room.Version);
             if (msg.Turns.Count > 0 && !TurnsAreDistinct(msg.Turns, ref seenOps))
             {
-                seenOps ??= new HashSet<string>(StringComparer.Ordinal);
+                seenOps ??= [with(StringComparer.Ordinal)];
                 seenOps.Clear();
                 msg.Turns.RemoveAll(t => t is null || string.IsNullOrWhiteSpace(t.OperationId) || !seenOps.Add(t.OperationId.Trim()));
             }
@@ -551,7 +551,7 @@ public sealed class JsonBotGroupStore(IAppPaths paths) : IBotGroupStore, IDispos
             }
             return true;
         }
-        scratch ??= new HashSet<string>(StringComparer.Ordinal);
+        scratch ??= [with(StringComparer.Ordinal)];
         scratch.Clear();
         foreach (var turn in turns)
         {
@@ -569,7 +569,7 @@ public sealed class JsonBotGroupStore(IAppPaths paths) : IBotGroupStore, IDispos
             source.BotId = source.BotId.Trim();
             member.BotId = source.MemberId;
         }
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seen = [with(StringComparer.Ordinal)];
         members.RemoveAll(m =>
             m is null
             || string.IsNullOrWhiteSpace(m.BotId)

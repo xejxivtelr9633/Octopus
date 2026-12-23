@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Chrome (Octopus Cloud)
+Comment=Built-in Chromium browser with persistent profile and local CDP
+Exec=/usr/local/bin/octopus-chrome %U
+Icon=web-browser
+Terminal=false
+Categories=Network;WebBrowser;
+StartupNotify=true

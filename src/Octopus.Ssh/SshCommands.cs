@@ -37,6 +37,53 @@ public static class SshCommands
     /// <summary>Options for a run where nobody can answer a prompt: a request for a password or passphrase fails at once.</summary>
     public static IReadOnlyList<string> Unattended => ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", .. KeepAlive];
 
+    /// <summary>
+    /// Options for a run where <c>SSH_ASKPASS</c> supplies a password or keyboard-interactive response after
+    /// public-key / SSH-agent methods have been attempted (#437).
+    /// </summary>
+    public static IReadOnlyList<string> InteractiveAuth =>
+        ["-o", "BatchMode=no", "-o", "NumberOfPasswordPrompts=1", "-o", "ConnectTimeout=10", .. KeepAlive];
+
+    /// <summary>
+    /// Clones <paramref name="options"/> replacing <c>BatchMode=yes</c> with <c>BatchMode=no</c> and adding
+    /// <c>NumberOfPasswordPrompts=1</c> so OpenSSH can invoke <c>SSH_ASKPASS</c> (#437).
+    /// </summary>
+    public static IReadOnlyList<string> WithInteractiveAuth(IEnumerable<string> options)
+    {
+        var list = new List<string>();
+        var sawBatchMode = false;
+        var sawPromptCount = false;
+
+        foreach (var opt in options)
+        {
+            if (string.Equals(opt, "BatchMode=yes", StringComparison.OrdinalIgnoreCase))
+            {
+                list.Add("BatchMode=no");
+                sawBatchMode = true;
+                continue;
+            }
+
+            if (opt.StartsWith("NumberOfPasswordPrompts=", StringComparison.OrdinalIgnoreCase))
+            {
+                sawPromptCount = true;
+            }
+
+            list.Add(opt);
+        }
+
+        if (!sawBatchMode)
+        {
+            list.AddRange(["-o", "BatchMode=no"]);
+        }
+
+        if (!sawPromptCount)
+        {
+            list.AddRange(["-o", "NumberOfPasswordPrompts=1"]);
+        }
+
+        return list;
+    }
+
     /// <summary>The argument list of one run.</summary>
     public static IReadOnlyList<string> Arguments(string host, string remoteCommand, IEnumerable<string> options) =>
         SshAlias.Prepare([.. options, "--", host, remoteCommand]);

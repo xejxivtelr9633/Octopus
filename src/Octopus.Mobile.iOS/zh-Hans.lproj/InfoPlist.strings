@@ -1,0 +1,5 @@
+"NSLocalNetworkUsageDescription" = "Octopus 需要访问本地网络以发现并连接同一网络下的电脑终端与智能体。";
+"NSBluetoothAlwaysUsageDescription" = "Octopus 可能需要蓝牙权限以发现附近的电脑设备。";
+"NSCameraUsageDescription" = "Octopus 需要使用相机扫描电脑上的配对或中转配置二维码。";
+"NSMicrophoneUsageDescription" = "Octopus 仅在您按住“按住说话”时录制语音，并将其转为消息发送给智能体。";
+"NSSpeechRecognitionUsageDescription" = "Octopus 使用语音识别将您的语音转为文字消息发送给智能体。";

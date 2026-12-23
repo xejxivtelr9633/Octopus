@@ -228,7 +228,7 @@ public sealed partial class ModelDiscovery : IModelDiscovery
         }
 
         var options = new List<AgentOption>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seen = [with(StringComparer.Ordinal)];
         var separator = string.Equals(parser, "idDashLabel", StringComparison.OrdinalIgnoreCase) ? " - "
             : string.Equals(parser, "idTabLabel", StringComparison.OrdinalIgnoreCase) ? "\t"
             : null;
@@ -283,7 +283,7 @@ public sealed partial class ModelDiscovery : IModelDiscovery
                 return [];
             }
             var options = new List<AgentOption>();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> seen = [with(StringComparer.Ordinal)];
             foreach (var item in document.RootElement.EnumerateArray())
             {
                 if (item.ValueKind != JsonValueKind.Object)

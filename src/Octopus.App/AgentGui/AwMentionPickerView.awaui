@@ -1,0 +1,495 @@
+@using System.Collections.Specialized
+@using System.ComponentModel
+@using ArcButton = global::AwA.Arc.Button
+@using Octopus.App.Common.Icons
+@using Octopus.App.Localization
+@using Octopus.App.Sidebar
+
+@if (State.IsOpen)
+{
+    var displayRows = State.DisplayRows;
+    var selectableCount = CountSelectable(displayRows);
+    var clampedSelected = selectableCount > 0 ? Math.Clamp(State.SelectedIndex, 0, selectableCount - 1) : -1;
+    var isSlash = State.Mode == AwMentionPickerMode.SlashCommand;
+
+    <div class="aw-mention-card"
+         data-slot="mention-picker-view"
+         data-mode="@State.Mode"
+         data-root="@(State.IsRootMode ? "true" : "false")"
+         data-search="@(State.IsSearchMode ? "true" : "false")"
+         data-category="@State.ActiveCategory">
+        <!-- Compact Header: Root title / Search query / Level-2 category with Back button -->
+        <div class="aw-mention-header" data-slot="mention-picker-header">
+            @if (State.IsInCategory && !isSlash)
+            {
+                <span class="aw-mention-back-btn"
+                      data-slot="mention-picker-back"
+                      title="@AppLangResources.Get(AppLangResourceKind.MentionPickerBackTip)"
+                      @onclick="HandleGoBack">
+                    <Icon Document="@ArcIcons.ChevronLeft" Size="13px" />
+                </span>
+            }
+            <span class="aw-mention-header-icon">
+                <Icon Document="@HeaderIcon" Size="12px" />
+            </span>
+            <text class="aw-mention-header-title" data-slot="mention-picker-title">@State.HeaderTitle</text>
+            @if (State.HasHeaderSummary)
+            {
+                <span class="aw-mention-header-summary" data-slot="mention-picker-summary">
+                    <text>@State.HeaderSummary</text>
+                </span>
+            }
+        </div>
+
+        <!-- Body: Scrollable rows or Empty state -->
+        @if (State.ShowEmptyCategoryState)
+        {
+            <div class="aw-mention-empty" data-slot="mention-picker-empty">
+                <text class="aw-mention-empty-text">
+                    @AppLangResources.Get(AppLangResourceKind.MentionPickerEmptyCategory)
+                </text>
+                <div data-slot="mention-picker-search-all">
+                    <ArcButton Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="HandleSearchAll">
+                        <text style="font-size: 11px;">@AppLangResources.Get(AppLangResourceKind.MentionPickerSearchAllAction)</text>
+                    </ArcButton>
+                </div>
+            </div>
+        }
+        else if (displayRows.Count == 0)
+        {
+            <div class="aw-mention-empty" data-slot="mention-picker-empty">
+                <text class="aw-mention-empty-text">
+                    @AppLangResources.Get(isSlash
+                        ? AppLangResourceKind.AgentGuiNoCommands
+                        : AppLangResourceKind.AgentGuiNoFiles)
+                </text>
+            </div>
+        }
+        else
+        {
+            var selectableCursor = 0;
+            <div class="@(isSlash ? "aw-mention-scroll slash" : "aw-mention-scroll")"
+                 data-slot="mention-picker-list-host">
+                @for (var i = 0; i < displayRows.Count; i++)
+                {
+                    var row = displayRows[i];
+                    if (row.IsSectionHeader)
+                    {
+                        var sectionIcon = SectionIcon(row);
+                        <div @key="@row.Key"
+                             class="@(row.IsFirstSection ? "aw-mention-section first" : "aw-mention-section")"
+                             data-slot="mention-picker-section"
+                             data-category="@row.Category">
+                            <span class="aw-mention-section-icon">
+                                <Icon Document="@sectionIcon" Size="10.5px" />
+                            </span>
+                            <text class="aw-mention-section-title">@row.Title</text>
+                            @if (row.HasCountText)
+                            {
+                                <text class="aw-mention-section-count">@row.CountText</text>
+                            }
+                        </div>
+                    }
+                    else if (row.IsCategoryEntry)
+                    {
+                        var rowSelectableIndex = selectableCursor++;
+                        var isSelected = rowSelectableIndex == clampedSelected;
+                        var capturedRow = row;
+                        var catClass = CategoryCssClass(row.Category);
+                        <div @key="@row.Key"
+                             class="@(isSelected ? "aw-mention-row category selected" : "aw-mention-row category")"
+                             data-slot="mention-picker-row"
+                             data-row-kind="category"
+                             data-category="@row.Category"
+                             data-mention-id="@row.Key"
+                             data-selected="@(isSelected ? "true" : "false")"
+                             @onclick="@(_ => HandleActivateDisplayRow(capturedRow))">
+                            <span class="@($"aw-mention-cat-tile {catClass}")">
+                                <Icon Document="@CategoryIcon(row.Category)" Size="12px" />
+                            </span>
+                            <text class="aw-mention-cat-title">@row.Title</text>
+                            @if (row.HasSubtitle)
+                            {
+                                <text class="aw-mention-cat-preview">@row.Subtitle</text>
+                            }
+                            else
+                            {
+                                <span style="flex: 1;"></span>
+                            }
+                            @if (row.HasCountText)
+                            {
+                                <span class="aw-mention-count-pill">
+                                    <text>@row.CountText</text>
+                                </span>
+                            }
+                            <span class="aw-mention-chevron">
+                                <Icon Document="@ArcIcons.ChevronRight" Size="12px" />
+                            </span>
+                        </div>
+                    }
+                    else
+                    {
+                        var rowSelectableIndex = selectableCursor++;
+                        var isSelected = rowSelectableIndex == clampedSelected;
+                        var capturedRow = row;
+                        var rowId = row.Source?.Id ?? row.Key;
+                        if (row.IsSlashCommand)
+                        {
+                            <div @key="@row.Key"
+                                 class="@(isSelected ? "aw-mention-row slash selected" : "aw-mention-row slash")"
+                                 data-slot="mention-picker-row"
+                                 data-row-kind="command"
+                                 data-mention-id="@rowId"
+                                 data-selected="@(isSelected ? "true" : "false")"
+                                 @onclick="@(_ => HandleActivateDisplayRow(capturedRow))">
+                                <text class="aw-mention-slash-name">@row.Title</text>
+                                @if (row.HasSubtitle)
+                                {
+                                    <text class="aw-mention-slash-desc">@row.Subtitle</text>
+                                }
+                            </div>
+                        }
+                        else
+                        {
+                            var catClass = CategoryCssClass(row.Category);
+                            var resolvedFileIconKey = row.Category == AwMentionCategory.Files
+                                ? ResolveFileIconKey(row)
+                                : null;
+                            <div @key="@row.Key"
+                                 class="@(isSelected ? "aw-mention-row suggestion selected" : "aw-mention-row suggestion")"
+                                 data-slot="mention-picker-row"
+                                 data-row-kind="suggestion"
+                                 data-category="@row.Category"
+                                 data-mention-id="@rowId"
+                                 data-selected="@(isSelected ? "true" : "false")"
+                                 @onclick="@(_ => HandleActivateDisplayRow(capturedRow))">
+                                <div class="aw-mention-item-icon">
+                                    @if (row.HasAgentIcon)
+                                    {
+                                        <AgentIcon AgentId="@row.AgentId!" AgentName="@(row.AgentName ?? row.Title)" Size="14" />
+                                    }
+                                    else if (!string.IsNullOrEmpty(resolvedFileIconKey))
+                                    {
+                                        <FileIconView IconKey="@resolvedFileIconKey" Size="14" />
+                                    }
+                                    else if (row.Category == AwMentionCategory.Files)
+                                    {
+                                        <span class="aw-mention-item-glyph">
+                                            <Icon Document="@ResolveFallbackFileIcon(row.Title)" Size="13px" />
+                                        </span>
+                                    }
+                                    else
+                                    {
+                                        <span class="aw-mention-item-glyph">
+                                            <Icon Document="@CategoryIcon(row.Category)" Size="13px" />
+                                        </span>
+                                    }
+                                    @if (row.ShowStatusDot)
+                                    {
+                                        <span class="@(row.IsStatusRunning ? "aw-mention-status-dot running" : "aw-mention-status-dot")"
+                                              data-slot="mention-picker-status-dot"
+                                              data-running="@(row.IsStatusRunning ? "true" : "false")"></span>
+                                    }
+                                </div>
+
+                                <text class="aw-mention-item-title">@row.Title</text>
+
+                                @if (row.HasSubtitle)
+                                {
+                                    <text class="@(row.IsFileSubtitleMono ? "aw-mention-subtitle mono" : "aw-mention-subtitle")">@row.Subtitle</text>
+                                }
+
+                                @if (row.HasBadge)
+                                {
+                                    <span class="@($"aw-mention-badge {catClass}")">
+                                        <text>@row.BadgeText</text>
+                                    </span>
+                                }
+                            </div>
+                        }
+                    }
+                }
+            </div>
+        }
+
+        <!-- Compact Keyboard Navigation Footer -->
+        <div class="aw-mention-footer" data-slot="mention-picker-footer">
+            <text class="aw-mention-footer-text">@State.FooterHint</text>
+        </div>
+    </div>
+}
+
+@code {
+    private static readonly SvgDocument FilesCategoryIcon = SvgDocument.Parse(
+        """
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M20 7h-3a2 2 0 0 1-2-2V2" />
+          <path d="M9 18a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h7l4 4v10a2 2 0 0 1-2 2Z" />
+          <path d="M3 7.6v12.8A1.6 1.6 0 0 0 4.6 22h9.8" />
+        </svg>
+        """);
+
+    private static readonly SvgDocument PlugCategoryIcon = SvgDocument.Parse(
+        """
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22v-5" />
+          <path d="M9 8V2" />
+          <path d="M15 8V2" />
+          <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
+        </svg>
+        """);
+
+    public AwMentionPickerState State { get; set; } = new();
+
+    public Action<AwMentionRow>? OnItemSelected { get; set; }
+
+    public Action? OnClosed { get; set; }
+
+    public Action? OnKeepFocus { get; set; }
+
+    private AwMentionPickerState? _subscribedState;
+
+    private SvgDocument HeaderIcon
+    {
+        get
+        {
+            if (State.Mode == AwMentionPickerMode.SlashCommand)
+            {
+                return ArcIcons.Command;
+            }
+
+            if (State.IsInCategory)
+            {
+                return CategoryIcon(State.ActiveCategory);
+            }
+
+            if (State.IsSearchMode)
+            {
+                return ArcIcons.Search;
+            }
+
+            if (State.HeaderCategory != AwMentionCategory.None)
+            {
+                return CategoryIcon(State.HeaderCategory);
+            }
+
+            return ArcIcons.AtSign;
+        }
+    }
+
+    protected override void OnMount()
+    {
+        AwAgentGuiStyles.EnsureRegistered();
+        SyncStateSubscription();
+    }
+
+    protected override void OnUnmount()
+    {
+        UnsubscribeState();
+    }
+
+    protected override void AdoptProps(global::AwAUI.UI.Component other)
+    {
+        var next = (AwMentionPickerView)other;
+        State = next.State;
+        OnItemSelected = next.OnItemSelected;
+        OnClosed = next.OnClosed;
+        OnKeepFocus = next.OnKeepFocus;
+        if (IsMounted)
+        {
+            SyncStateSubscription();
+        }
+    }
+
+    private void SyncStateSubscription()
+    {
+        if (ReferenceEquals(_subscribedState, State))
+        {
+            return;
+        }
+
+        UnsubscribeState();
+        _subscribedState = State;
+        _subscribedState.PropertyChanged += HandleStateChanged;
+        _subscribedState.AllItems.CollectionChanged += HandleCollectionChanged;
+    }
+
+    private void UnsubscribeState()
+    {
+        if (_subscribedState is null)
+        {
+            return;
+        }
+
+        _subscribedState.PropertyChanged -= HandleStateChanged;
+        _subscribedState.AllItems.CollectionChanged -= HandleCollectionChanged;
+        _subscribedState = null;
+    }
+
+    public bool SelectHighlighted()
+    {
+        if (State.ShowEmptyCategoryState)
+        {
+            State.SearchAllCategories();
+            Invalidate();
+            OnKeepFocus?.Invoke();
+            return true;
+        }
+
+        var row = State.GetSelectedRow();
+        if (row is null)
+        {
+            return false;
+        }
+
+        SelectRow(row);
+        return true;
+    }
+
+    public void SelectRow(AwMentionRow row)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        if (row.IsCategoryEntry)
+        {
+            State.EnterCategory(row.Category);
+            Invalidate();
+            OnKeepFocus?.Invoke();
+            return;
+        }
+
+        OnItemSelected?.Invoke(row);
+        State.Close();
+        Invalidate();
+    }
+
+    private void HandleActivateDisplayRow(AwMentionDisplayRow row)
+    {
+        if (row.IsCategoryEntry)
+        {
+            State.EnterCategory(row.Category);
+            Invalidate();
+            OnKeepFocus?.Invoke();
+            return;
+        }
+
+        if (row.Source is { } source)
+        {
+            OnItemSelected?.Invoke(source);
+            State.Close();
+            Invalidate();
+        }
+    }
+
+    private void HandleStateChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        Invalidate();
+    }
+
+    private void HandleCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        Invalidate();
+    }
+
+    private void HandleGoBack(global::AwAUI.UI.PointerEvent e)
+    {
+        e.StopPropagation();
+        State.TryGoBack();
+        Invalidate();
+        OnKeepFocus?.Invoke();
+    }
+
+    private void HandleSearchAll(global::AwAUI.UI.PointerEvent e)
+    {
+        e.StopPropagation();
+        State.SearchAllCategories();
+        Invalidate();
+        OnKeepFocus?.Invoke();
+    }
+
+    private static int CountSelectable(IReadOnlyList<AwMentionDisplayRow> rows)
+    {
+        var count = 0;
+        for (var i = 0; i < rows.Count; i++)
+        {
+            if (rows[i].IsSelectable)
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static string CategoryCssClass(AwMentionCategory category) => category switch
+    {
+        AwMentionCategory.Sessions => "session",
+        AwMentionCategory.Agents => "agent",
+        AwMentionCategory.Devices => "device",
+        AwMentionCategory.Plugins => "plugin",
+        _ => "file",
+    };
+
+    private static SvgDocument SectionIcon(AwMentionDisplayRow row)
+    {
+        if (string.Equals(row.Key, "section:suggested", StringComparison.Ordinal))
+        {
+            return ArcIcons.Sparkles;
+        }
+
+        if (string.Equals(row.Key, "section:browse", StringComparison.Ordinal))
+        {
+            return ArcIcons.AtSign;
+        }
+
+        return CategoryIcon(row.Category);
+    }
+
+    private static SvgDocument CategoryIcon(AwMentionCategory category) => category switch
+    {
+        AwMentionCategory.Sessions => ArcIcons.MessageSquare,
+        AwMentionCategory.Files => FilesCategoryIcon,
+        AwMentionCategory.Agents => AwSidebarStyles.BotIcon,
+        AwMentionCategory.Devices => ArcIcons.Monitor,
+        AwMentionCategory.Plugins => PlugCategoryIcon,
+        AwMentionCategory.Commands => ArcIcons.Command,
+        _ => ArcIcons.AtSign,
+    };
+
+    private static string? ResolveFileIconKey(AwMentionDisplayRow row)
+    {
+        if (!string.IsNullOrWhiteSpace(row.FileIconKey)
+            && !row.FileIconKey.StartsWith('.')
+            && FileIconStore.Instance.Get(row.FileIconKey) is not null)
+        {
+            return row.FileIconKey;
+        }
+
+        if (!string.IsNullOrWhiteSpace(row.Title))
+        {
+            var resolved = FileIcons.KeyFor(row.Title, isDirectory: false);
+            if (!string.IsNullOrWhiteSpace(resolved) && FileIconStore.Instance.Get(resolved) is not null)
+            {
+                return resolved;
+            }
+        }
+
+        return null;
+    }
+
+    private static SvgDocument ResolveFallbackFileIcon(string fileName)
+    {
+        var ext = Path.GetExtension(fileName);
+        if (string.IsNullOrEmpty(ext))
+        {
+            return ArcIcons.FileText;
+        }
+
+        return ext.ToLowerInvariant() switch
+        {
+            ".json" or ".yaml" or ".yml" or ".toml" or ".xml" or ".csproj" or ".slnx" => ArcIcons.FileCode2,
+            ".png" or ".jpg" or ".jpeg" or ".gif" or ".webp" or ".svg" or ".ico" => ArcIcons.FileImage,
+            ".md" or ".txt" or ".log" or ".csv" or ".xlf" => ArcIcons.FileText,
+            _ => ArcIcons.FileCode,
+        };
+    }
+}

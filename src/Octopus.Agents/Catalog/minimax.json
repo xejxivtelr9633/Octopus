@@ -20,8 +20,7 @@
     "model": {
       "args": ["-m", "{value}"],
       "allowCustom": true,
-      "options": [],
-      "discover": { "kind": "acp" }
+      "options": []
     },
     "permission": {
       "default": "default",

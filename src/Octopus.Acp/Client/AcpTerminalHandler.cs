@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using Octopus.Acp.Transport;
+using Octopus.Platform;
 
 namespace Octopus.Acp.Client;
 
@@ -162,13 +163,13 @@ public sealed class AcpTerminalHandler : IAcpTerminalHandler
         {
             if (!proc.Start())
             {
-                proc.Dispose();
+                ProcessDisposal.Dispose(proc);
                 throw new AcpRpcException(-32603, $"Failed to start terminal command '{command}'.");
             }
         }
         catch (Exception ex) when (ex is not AcpRpcException)
         {
-            proc.Dispose();
+            ProcessDisposal.Dispose(proc);
             throw new AcpRpcException(-32603, $"Failed to start terminal command '{command}': {ex.Message}");
         }
 
@@ -284,6 +285,7 @@ public sealed class AcpTerminalHandler : IAcpTerminalHandler
         private readonly System.Diagnostics.Process _process;
         private readonly int _outputByteLimit;
         private readonly object _gate = new();
+        private readonly object _processGate = new();
         private byte[] _ring = [];
         private int _head;
         private int _count;
@@ -291,6 +293,7 @@ public sealed class AcpTerminalHandler : IAcpTerminalHandler
         private readonly Task _monitorTask;
         private bool _truncated;
         private bool _killed;
+        private bool _processReleased;
         private AcpTerminalExitStatus? _exitStatus;
         private int _disposed;
 
@@ -346,14 +349,18 @@ public sealed class AcpTerminalHandler : IAcpTerminalHandler
         public void Kill()
         {
             _killed = true;
-            try
+            lock (_processGate)
             {
-                if (!_process.HasExited)
+                if (_processReleased) return;
+                try
                 {
-                    _process.Kill(entireProcessTree: true);
+                    if (!_process.HasExited)
+                    {
+                        _process.Kill(entireProcessTree: true);
+                    }
                 }
+                catch { /* Already exited or race. */ }
             }
-            catch { /* Already exited or race. */ }
         }
 
         public async ValueTask DisposeAsync()
@@ -361,7 +368,19 @@ public sealed class AcpTerminalHandler : IAcpTerminalHandler
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             Kill();
             try { await _monitorTask.WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false); } catch { }
-            try { _process.Dispose(); } catch { }
+            ReleaseProcess();
+        }
+
+        private void ReleaseProcess()
+        {
+            lock (_processGate)
+            {
+                if (_processReleased) return;
+                _processReleased = true;
+                // Process.Dispose alone leaks the redirected stdout/stderr named-pipe handles; every agent shell command
+                // creates one of these terminals.
+                ProcessDisposal.Dispose(_process);
+            }
         }
 
         private async Task MonitorAsync()
@@ -381,6 +400,9 @@ public sealed class AcpTerminalHandler : IAcpTerminalHandler
 
             int? exitCode = null;
             try { exitCode = _process.ExitCode; } catch { }
+            // Released once the process exited and its readers drained, even when the agent never calls terminal/release:
+            // the terminal stays readable (exit status, buffered output) without holding the pipe handles.
+            ReleaseProcess();
             var status = _killed && !OperatingSystem.IsWindows()
                 ? new AcpTerminalExitStatus(exitCode, "SIGKILL")
                 : new AcpTerminalExitStatus(exitCode, null);

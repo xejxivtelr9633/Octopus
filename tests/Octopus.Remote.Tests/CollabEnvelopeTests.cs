@@ -47,6 +47,7 @@ public sealed class CollabEnvelopeTests
             (CollabEnvelope.Message("t_2_cd", "Codex", 1, 6, "camelCase?", expectReply: true, toRemote: true), "camelCase?", "Collab · From @Codex"),
             (CollabEnvelope.Reply("t_2_cd", "API", "Codex", 2, 6, "agreed", "Yes."), "Yes.", "Collab Reply · From @Codex"),
             (CollabEnvelope.Reply("t_2_cd", "API", "Codex", 2, 6, "agreed", "Which DB?", autoReportedFromSessionId: "s1"), "Which DB?", "Collab Reply · From @Codex"),
+            (CollabEnvelope.Signal(["Task #1 done", "Task #2 done"]), "- Task #1 done\n- Task #2 done", "Collab Signal · 2 updates"),
             (CollabEnvelope.Interjection("t_2_cd", "Ship it."), "Ship it.", "Collab · User Interjection"),
         };
         foreach (var (text, body, headerStart) in built)
@@ -57,6 +58,9 @@ public sealed class CollabEnvelopeTests
             Assert.StartsWith(headerStart, parsed.Header, StringComparison.Ordinal);
         }
         Assert.Equal("MacBook", CollabEnvelope.TryParse(built[1].Text)!.FromDevice);
+        Assert.True(CollabEnvelope.TryParse(built[5].Text)!.IsInternalSignal);
+        Assert.True(CollabEnvelope.TryParse(built[7].Text)!.IsInternalSignal);
+        Assert.False(CollabEnvelope.TryParse(built[0].Text)!.IsInternalSignal);
     }
 
     [Fact]

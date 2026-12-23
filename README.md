@@ -4,9 +4,9 @@
 
 # Octopus
 
-**Cross-Platform Terminal & AI Coding Agent Workbench**
+**Open-Source Agentic Development Environment (ADE) & Native AI Coding Workbench**
 
-Organize terminals, 60+ AI coding agents, files, Git worktrees, SSH tunnels, and remote devices by project — compiled natively with NativeAOT and protected with end-to-end encryption.
+Organize terminals, 64 AI coding agents (Claude Code, Codex CLI, Gemini CLI, OpenCode & more), files, Git worktrees, sandboxes, SSH tunnels, and remote devices by project — compiled natively with NativeAOT and protected with end-to-end encryption.
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -17,18 +17,22 @@ Organize terminals, 60+ AI coding agents, files, Git worktrees, SSH tunnels, and
 [![Avalonia 12.2](https://img.shields.io/badge/Avalonia-12.2.0-8B44AC?style=flat-square)](https://avaloniaui.net/)
 [![TKCode.Arc 1.3](https://img.shields.io/badge/TKCode.Arc-1.3.1-0EA5E9?style=flat-square)](https://docs.tkcode.si)
 
-[Website](https://octoterm.si/en) · [Downloads](https://github.com/AIDotNet/Octopus/releases) · [Changelog](CHANGELOG.md) · [Issues](https://github.com/AIDotNet/Octopus/issues) · [WeChat Group](#community)
+[Website](https://octoterm.si/en) · [What is an ADE?](https://octoterm.si/en/docs/concepts/ade) · [Docs](https://octoterm.si/en/docs) · [64 Agents](https://octoterm.si/en/agents) · [Downloads](https://octoterm.si/en/download) · [X (@octoterm)](https://x.com/octoterm) · [Changelog](CHANGELOG.md) · [Issues](https://github.com/AIDotNet/Octopus/issues) · [WeChat Group](#community)
 
 </div>
 
 ---
+
+## Why an ADE (Agentic Development Environment)?
+
+Traditional IDEs were designed for one developer editing one file at a time. **Octopus** is an open-source, cross-platform **ADE (Agentic Development Environment)** built for orchestrating multiple AI coding agents in parallel — with **64 built-in agents**, seamless **PTY Terminal ⇄ ACP Visual GUI** switching (51 agents), first-class **Git Worktree & sandbox isolation**, and **end-to-end encrypted iOS/Android remote control**. Read the full [ADE vs IDE architectural guide](https://octoterm.si/en/docs/concepts/ade) or explore [all 64 supported agents](https://octoterm.si/en/agents).
 
 ## At a Glance
 
 | Pillar | What Octopus Gives You |
 | --- | --- |
 | **Native Performance** | Built on .NET 11, Avalonia 12, and NativeAOT across macOS, Windows, and Linux — fast startup, low memory usage, no browser runtime. |
-| **61 Agents · Dual Mode** | Auto-detects 61 coding agent CLIs; switch seamlessly between real PTY terminals and an **ACP visual GUI** (49 agents supported) with multi-account isolation. |
+| **64 Agents · Dual Mode** | Auto-detects 64 coding agent CLIs; switch seamlessly between real PTY terminals and an **ACP visual GUI** (51 agents supported) with multi-account isolation. |
 | **Zero-Knowledge Remote** | Pick up work from another computer or the Android companion app over LAN, official encrypted relay, or self-hosted server — keys never leave your device. |
 | **Extensible & Transparent** | Sandboxed JavaScript plugin engine (`Jaunt`) with explicit permission grants, built-in 92-day usage & cost billing, and ECDSA-signed updates. |
 
@@ -40,11 +44,12 @@ Organize terminals, 60+ AI coding agents, files, Git worktrees, SSH tunnels, and
 - **Projects & Groups**: Group terminals, coding agents, and open files under each project; switching projects keeps background sessions running. Customize project tiles with Lucide icons, pixel icons, or your own images, and reorder via drag-and-drop.
 - **Shared Group Directories**: Enable *Merge Working Directories* on a project group to automatically pass sibling local project folders to agents that support additional directories.
 - **Split Layouts & Branch Workspaces**: Drag tabs into horizontal or vertical split panes saved per project. Spin up **Git Worktree** branch workspaces so multiple agents can edit isolated branches in parallel without conflicts.
+- **Collab Delegation** uses verified source snapshots for isolated local worktrees. Independent judges require known, distinct model vendors. Set the actual vendor for a single-vendor route under **Settings → Providers → Advanced**. Verified artifact reads with `read_delegated_artifact` are available on macOS arm64/x64 and Linux x64. Windows and other Linux architectures return `artifact_unavailable`.
 - **Refined Desktop Experience**: Switch between **Compact** and **Comfortable** UI density, light/dark themes, and English / Simplified Chinese UI. Supports system tray / menu bar residency, automatic session & open-tab restore on startup, and crash resilience with logs stored under `~/.octopus/logs/`.
 
-### 61 Built-in AI Coding Agents & ACP Visual GUI
+### 64 Built-in AI Coding Agents & ACP Visual GUI
 - **Dual-Mode Workflow (Terminal ⇄ ACP GUI)**:
-  - Run any agent in a native terminal, or switch to the **ACP (Agent Client Protocol)** visual interface (supported by **49 of 61** built-in agents via native ACP or official adapters, plus custom agent definitions and optional ACP Registry integration).
+  - Run any agent in a native terminal, or switch to the **ACP (Agent Client Protocol)** visual interface (supported by **51 of 64** built-in agents via native ACP or official adapters, plus custom agent definitions and optional ACP Registry integration).
   - Features a unified work timeline and docked activity tray, interactive permission approval cards and form prompts, collapsible tool calls and inline code diffs, queued prompts with **Immediate Send**, bundled model/provider brand icons, third-party API model discovery, and one-click **Continue in Terminal** handoff.
 - **Multi-Account & Session Lifecycle**:
   - Manage multiple subscription accounts per agent with isolated config directories (concurrent across projects/tabs) or keychain credential snapshots. Bind default accounts per project or pick one at launch.
@@ -54,38 +59,39 @@ Organize terminals, 60+ AI coding agents, files, Git worktrees, SSH tunnels, and
   - Automatic system proxy injection (`HTTP_PROXY` / `HTTPS_PROXY`) for CLI and ACP child processes without overriding explicit user proxy variables.
 
 <details>
-<summary><strong>View all 61 built-in coding agents (28 Native ACP · 21 ACP Adapter · 12 Terminal CLI)</strong></summary>
+<summary><strong>View all 64 built-in coding agents (32 Native ACP · 19 ACP Adapter · 13 Terminal CLI)</strong></summary>
 
-#### Native ACP + Terminal (28)
+#### Native ACP + Terminal (32)
 
 | | | | |
 | --- | --- | --- | --- |
 | Antigravity CLI (`agy`) | Augment Code (Auggie) | Autohand Code | Cline |
-| CodeBuddy Code | Cursor Agent | Devin CLI | Factory Droid |
-| Gemini CLI | GitHub Copilot CLI | Goose | Grok CLI |
-| Hermes Agent | IBM Bob | Junie | Kilo Code |
-| Kimi Code CLI | Kiro | MiMo Code | Muse Code |
-| omp | OpenCode | OpenHands CLI | Qoder CLI |
-| Qoder CLI CN | Qwen Code | Stakpak | VT Code |
+| CodeBuddy Code | Cursor Agent | DeepSeek Harness (`dsh`) | Devin CLI |
+| Doubao CLI | Factory Droid | Gemini CLI | GitHub Copilot CLI |
+| Goose | Grok CLI | Hermes Agent | IBM Bob |
+| Junie | Kilo Code | Kimi Code CLI | Kiro |
+| MiniMax Code | MiMo Code | Muse Code | omp |
+| OpenCode | OpenHands CLI | Qoder CLI | Qoder CLI CN |
+| Qwen Code | rpi | Stakpak | VT Code |
 
-#### ACP Adapter + Terminal (21)
-
-| | | | |
-| --- | --- | --- | --- |
-| Agoragentic | Amp | Claude Code | Codex CLI |
-| Cortex Code | Corust Agent | crow-cli | DeepAgents |
-| DimCode | Dirac | fast-agent | GLM Agent |
-| Harn | Kimchi | MiniMax Code | Minion Code |
-| Mistral Vibe | Nova | Pi | Poolside |
-| siGit Code | | | |
-
-#### Terminal CLI (12)
+#### ACP Adapter + Terminal (19)
 
 | | | | |
 | --- | --- | --- | --- |
-| Aider | Codebuff | Comate CLI | Continue CLI |
-| Crush | ForgeCode | Jules Tools | Letta Code |
-| Nanocoder | OpenClaw | Trae Agent | Warp Oz CLI |
+| Amp | Claude Code | Codex CLI | Cortex Code |
+| Corust Agent | crow-cli | DeepAgents | DimCode |
+| Dirac | fast-agent | GLM Agent | Harn |
+| Kimchi | Minion Code | Mistral Vibe | Nova |
+| Pi | Poolside | siGit Code | |
+
+#### Terminal CLI (13)
+
+| | | | |
+| --- | --- | --- | --- |
+| Agoragentic | Aider | Codebuff | Comate CLI |
+| Continue CLI | Crush | ForgeCode | Jules Tools |
+| Letta Code | Nanocoder | OpenClaw | Trae Agent |
+| Warp Oz CLI | | | |
 
 > You can also add custom agents or override launch commands, arguments, and environment variables in **Settings → Agents**.
 
@@ -113,6 +119,8 @@ Control your desktop projects, terminals, and ACP agents from another computer o
 | **Official Relay (`octoterm.si`)** | Yes | Sign in on your devices to view online/offline hosts under your account and connect across networks through a zero-knowledge ciphertext relay. |
 | **Self-Hosted Server** | Custom | Deploy your own Octopus Server and point clients to its URL at sign-in — identical end-to-end encryption guarantees. |
 
+In **Settings → Remote hosts**, enable **Prefer direct LAN connections** for a paired desktop. Octopus verifies the host on the same private IPv4 subnet over Wi-Fi or Ethernet and falls back to your configured connection if needed. For the first connection, it needs a saved address or a working route to learn one.
+
 - **Zero-Knowledge End-to-End Encryption**: Every device generates a local **ECDSA P-256** identity key (private keys never leave the device). Sessions negotiate ephemeral **ECDH P-256** keys with **HKDF-SHA256** and encrypt all frames with **AES-256-GCM**. The relay only forwards opaque ciphertext.
 - **Device Access Password**: Signed-in desktop hosts generate an 8-character access password stored in the OS keychain (or customizable). Another device under the same account authorizes once via end-to-end **PBKDF2-SHA256 + HMAC-SHA256** proof — the password is never sent to or stored by the relay, and any paired device can be revoked immediately.
 - **Mobile Companion (`Octopus.Mobile`)**: Touch-first app built with `TKCode.Arc.Mobile` featuring remote **ACP GUI conversations** with a unified work area and sliding live ticker, remote interactive terminals, remote file browser, Git changes & Diff viewer, project search, activity filters, workspace grouping, image upload, and Android in-app updates.
@@ -132,7 +140,7 @@ Download installers for your platform from [GitHub Releases](https://github.com/
 | --- | --- | --- |
 | **macOS** | `Octopus-<ver>-osx-arm64.dmg`<br>`Octopus-<ver>-osx-x64.dmg` | **macOS 13+** (Apple Silicon & Intel). Drag into Applications. Matching `.zip` packages are published for auto-updates. Before uninstalling, optionally run `/Applications/Octopus.app/Contents/MacOS/Octopus --cleanup-hooks` to remove external agent hooks. |
 | **Windows** | `Octopus-<ver>-win-x64-setup.exe`<br>`Octopus-<ver>-win-x64.zip` | **Windows 10/11 (64-bit)**. Inno Setup installer supports custom install paths and per-user / all-users install, and automatically cleans up external agent hooks on uninstall. Portable `.zip` also provided. |
-| **Linux** | `Octopus-<ver>-linux-x64.run`<br>`Octopus-<ver>-linux-x64.tar.gz` | **Linux x64**. `.run` supports interactive install or `--prefix DIR` (defaults to `/opt/octopus` for root, `~/.local/share/octopus` for user) and includes `uninstall.sh` with automatic hook cleanup. Portable `.tar.gz` also provided. |
+| **Linux** | `Octopus-<ver>-linux-x64.run`<br>`Octopus-<ver>-linux-arm64.run`<br>`Octopus-<ver>-linux-x64.tar.gz` / `Octopus-<ver>-linux-arm64.tar.gz` | **Linux x64 / ARM64**. `.run` supports interactive install or `--prefix DIR` (defaults to `/opt/octopus` for root, `~/.local/share/octopus` for user) and includes `uninstall.sh` with automatic hook cleanup. Portable `.tar.gz` also provided. |
 | **Android** | `Octopus-<ver>-android.apk` | **Android 7.0+ (API 24+)**. Official release APKs are release-signed, included in `update.json`, and support in-place upgrades and in-app updates. *(Custom/fork builds without signing secrets produce `*-android-debug.apk`.)* |
 
 > **iOS**: Source code for iPhone (`iOS 15+`, NativeAOT device builds) is included in [`Octopus.Mobile.slnx`](Octopus.Mobile.slnx); App Store release is not yet published.
@@ -152,7 +160,7 @@ Desktop app data is stored uniformly under `.octopus` in your home directory (ex
 ## Terminal Tips & Platform Notes
 
 <details>
-<summary><strong>Shortcuts, Scrollback, File Links & Windows ConPTY Details</strong></summary>
+<summary><strong>Shortcuts, Scrollback, File Links, Windows &amp; Linux Platform Details</strong></summary>
 
 ### Terminal Shortcuts & Interactions
 - **Scrollback Navigation**: A scrollbar appears automatically when scrollback history exists. Use mouse wheel, `Shift+PageUp` / `Shift+PageDown`, or `Shift+Home` / `Shift+End`. When an app/agent enables mouse reporting, normal wheel events go to the app — hold `Shift` while scrolling to inspect terminal history. Alternate-screen apps (`vim`, `less`) manage their own scrolling.
@@ -168,6 +176,25 @@ Desktop app data is stored uniformly under `.octopus` in your home directory (ex
 - Merges the latest user and system registry `PATH` on terminal launch so newly installed CLIs work immediately without restarting Octopus.
 - Probes npm/package-manager `.cmd` / `.bat` agent shims via `cmd.exe` with output capture and timeout protection, and resolves Windows batch shims for native ACP adapters.
 - Follows ConPTY console session lifetime (without forcing children into a Job Object) for Microsoft Store PowerShell compatibility — closing a terminal ends the console session without killing detached GUI apps.
+
+### Linux Platform Notes
+- Runs on Avalonia's X11 backend (via XWayland on Wayland desktops such as KDE Plasma 6 / Kubuntu 26). By default Octopus prioritizes **EGL → GLX → Software**, enables EGL partial presentation (`UsePartialPresentation`), and enables MIT-SHM (`UseXShmFramebuffer`) and retained framebuffers (`UseRetainedFramebuffer`) so CPU fallback stays responsive. When `LIBGL_ALWAYS_SOFTWARE=1` is set, Octopus skips EGL/GLX and uses `Software` + MIT-SHM directly.
+- If you experience lag, stuttering, or frame-pacing issues on specific GPU drivers, hybrid graphics, fractional scaling, or Wayland/XWayland compositors, you can override the rendering behavior via environment variables:
+  ```bash
+  # Switch rendering backend priority (supports comma-separated lists; software fallback is always kept)
+  OCTOPUS_LINUX_RENDERER=egl octopus       # default (egl -> glx -> software)
+  OCTOPUS_LINUX_RENDERER=vulkan octopus    # try Vulkan
+  OCTOPUS_LINUX_RENDERER=glx octopus       # try GLX
+  OCTOPUS_LINUX_RENDERER=software octopus  # force CPU rendering with MIT-SHM
+
+  # Disable EGL partial presentation or MIT-SHM if a driver/compositor misbehaves
+  OCTOPUS_LINUX_PARTIAL_PRESENTATION=0 octopus
+  OCTOPUS_LINUX_XSHM=0 octopus
+
+  # Isolate IME (e.g. fcitx5 / IBus) when diagnosing typing lag
+  AVALONIA_IM_MODULE=none octopus
+  ```
+- Startup logs in `~/.octopus/logs/startup-*.log` automatically record Linux display/IME environment variables, effective X11 rendering options, compositor GPU interop availability, and window scaling/transparency to aid troubleshooting.
 
 </details>
 
@@ -201,7 +228,7 @@ src/
 ├── Octopus.Storage                           Local persistence (projects.json, settings.json, etc.)
 ├── Octopus.Platform(.MacOS/.Linux/.Windows)  Shell discovery, env, paths, OS keychain & migration
 ├── Octopus.Terminal(.MiniPty/.Avalonia)      PTY abstractions, MiniPty backend & Avalonia control
-├── Octopus.Agents                            61 built-in agent definitions, scanner, accounts, sessions & signals
+├── Octopus.Agents                            64 built-in agent definitions, scanner, accounts, sessions & signals
 ├── Octopus.Acp                               ACP JSON-RPC runtime, 19 agent dialects & adapter installer
 ├── Octopus.SignalForwarder                   Bundled NativeAOT IPC signal forwarder (octopus-signal)
 ├── Octopus.FileSystem                        File tree, watcher, search & directory browser
@@ -228,7 +255,7 @@ tools/                                        Packaging, icon generation, update
 ```bash
 # Local packaging scripts
 tools/package-macos.sh osx-arm64 1.0.0 dist
-tools/package-linux.sh 1.0.0 <linux-x64-publish-dir> dist
+tools/package-linux.sh 1.0.0 <linux-x64-publish-dir> dist linux-x64
 ```
 
 <details>

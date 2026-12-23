@@ -1,0 +1,5 @@
+"NSLocalNetworkUsageDescription" = "Octopus connects to your computers on this network to show their terminals and agents.";
+"NSBluetoothAlwaysUsageDescription" = "Octopus can use Bluetooth to find and connect to your computers nearby.";
+"NSCameraUsageDescription" = "Octopus uses the camera to scan pairing and relay setup QR codes from your computer.";
+"NSMicrophoneUsageDescription" = "Octopus records your voice only while you hold \"Hold to talk\", to turn it into a message.";
+"NSSpeechRecognitionUsageDescription" = "Octopus uses speech recognition to turn what you say into a message for your agent.";

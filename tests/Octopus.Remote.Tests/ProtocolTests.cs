@@ -230,6 +230,76 @@ public class ProtocolTests
     }
 
     [Fact]
+    public void Slash_commands_round_trip_on_the_acp_composer()
+    {
+        var composer = new AcpComposerMessage
+        {
+            Commands =
+            [
+                new AcpSlashCommandMessage { Name = "review", Description = "Review the diff", InputHint = "[path]", IsSkill = true },
+                new AcpSlashCommandMessage { Name = "compact", Description = "Compact context" },
+            ],
+        };
+
+        var json = JsonSerializer.Serialize(composer, RemoteJsonContext.Default.AcpComposerMessage);
+        Assert.Contains("\"commands\":[", json);
+        Assert.Contains("\"name\":\"review\"", json);
+        Assert.Contains("\"inputHint\":\"[path]\"", json);
+        Assert.Contains("\"isSkill\":true", json);
+
+        var copy = JsonSerializer.Deserialize(json, RemoteJsonContext.Default.AcpComposerMessage)!;
+        Assert.NotNull(copy.Commands);
+        Assert.Equal(2, copy.Commands.Count);
+        Assert.Equal(("review", "Review the diff", "[path]", true), (copy.Commands[0].Name, copy.Commands[0].Description, copy.Commands[0].InputHint, copy.Commands[0].IsSkill));
+        Assert.Equal(("compact", "Compact context", null, false), (copy.Commands[1].Name, copy.Commands[1].Description, copy.Commands[1].InputHint, copy.Commands[1].IsSkill));
+    }
+
+    [Fact]
+    public void Slash_commands_stay_absent_for_older_hosts_and_empty_composers()
+    {
+        const string older = """{"models":[],"modes":[],"efforts":[]}""";
+        var legacy = JsonSerializer.Deserialize(older, RemoteJsonContext.Default.AcpComposerMessage)!;
+        Assert.Null(legacy.Commands);
+        Assert.DoesNotContain("commands", JsonSerializer.Serialize(legacy, RemoteJsonContext.Default.AcpComposerMessage));
+
+        var empty = JsonSerializer.Serialize(new AcpComposerMessage(), RemoteJsonContext.Default.AcpComposerMessage);
+        Assert.DoesNotContain("commands", empty);
+    }
+
+    [Fact]
+    public void Prompt_suggestion_round_trips_and_stays_absent_when_empty()
+    {
+        var composer = new AcpComposerMessage
+        {
+            PromptSuggestion = "Run the mobile test suite",
+        };
+
+        var json = JsonSerializer.Serialize(composer, RemoteJsonContext.Default.AcpComposerMessage);
+        Assert.Contains("\"promptSuggestion\":\"Run the mobile test suite\"", json);
+
+        var copy = JsonSerializer.Deserialize(json, RemoteJsonContext.Default.AcpComposerMessage)!;
+        Assert.Equal("Run the mobile test suite", copy.PromptSuggestion);
+
+        const string older = """{"models":[],"modes":[],"efforts":[]}""";
+        var legacy = JsonSerializer.Deserialize(older, RemoteJsonContext.Default.AcpComposerMessage)!;
+        Assert.Null(legacy.PromptSuggestion);
+        Assert.DoesNotContain("promptSuggestion", JsonSerializer.Serialize(legacy, RemoteJsonContext.Default.AcpComposerMessage));
+    }
+
+    [Fact]
+    public void Prompt_suggestion_validation_filters_blank_oversized_sentinel_and_json()
+    {
+        Assert.Equal("Run tests", AcpPromptSuggestionValidation.Validate("Run tests"));
+        Assert.Null(AcpPromptSuggestionValidation.Validate(null));
+        Assert.Null(AcpPromptSuggestionValidation.Validate("   "));
+        Assert.Null(AcpPromptSuggestionValidation.Validate("NO_PREDICTION"));
+        Assert.Null(AcpPromptSuggestionValidation.Validate("no_prediction"));
+        Assert.Null(AcpPromptSuggestionValidation.Validate("{\"suggestion\":\"nope\"}"));
+        Assert.Null(AcpPromptSuggestionValidation.Validate("[\"nope\"]"));
+        Assert.Null(AcpPromptSuggestionValidation.Validate(new string('a', AcpLimits.PromptSuggestionChars + 1)));
+    }
+
+    [Fact]
     public async Task Hello_tells_each_side_what_the_other_can_do_and_refuses_another_version()
     {
         var (device, host) = await Pair();
@@ -739,8 +809,20 @@ public class ProtocolTests
         var chClient2 = await SecureChannel.ConnectAsync(directA, clientKey, Laptop, PeerExpectation.Paired(hostKey.PublicKey)).WaitAsync(Limit);
         var chHost2 = await accepting2.WaitAsync(Limit);
 
-        await connHost.MigrateTransportAsync(chHost2).WaitAsync(Limit);
-        await connClient.MigrateTransportAsync(chClient2).WaitAsync(Limit);
+        // Coordinate both migrations after each peer has armed its pending-migration slot so neither side drops
+        // the old channel before the other's receive loop knows a replacement handshake is in progress.
+        var hostReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var clientMigration = connClient.MigrateAfterHandshakeAsync(async _ =>
+        {
+            await hostReady.Task.ConfigureAwait(false);
+            return chClient2;
+        }, TestContext.Current.CancellationToken).WaitAsync(Limit);
+        var hostMigration = connHost.MigrateAfterHandshakeAsync(_ =>
+        {
+            hostReady.SetResult();
+            return Task.FromResult(chHost2);
+        }, TestContext.Current.CancellationToken).WaitAsync(Limit);
+        await Task.WhenAll(hostMigration, clientMigration);
         Assert.Equal(1, connClient.MigrationCount);
         Assert.Equal(1, connHost.MigrationCount);
 
@@ -918,6 +1000,158 @@ public class ProtocolTests
         var decoded = JsonSerializer.Deserialize(encodedNothing, RemoteJsonContext.Default.AgentCatalogRequestMessage);
         Assert.NotNull(decoded);
         Assert.False(decoded!.Rescan);
+    }
+
+    [Fact]
+    public void ItemMessage_completion_metadata_is_wire_compatible_and_omits_nulls()
+    {
+        var created = new DateTimeOffset(2026, 6, 1, 9, 0, 0, TimeSpan.Zero);
+        var completed = new DateTimeOffset(2026, 6, 1, 9, 15, 0, TimeSpan.Zero);
+        var full = new ItemMessage
+        {
+            Id = "item-1",
+            ProjectId = "proj-1",
+            Kind = ItemKinds.Agent,
+            Title = "Agent",
+            CreatedAt = created,
+            LastActivityAt = completed,
+            LastCompletedAt = completed,
+            LastOutcome = ItemOutcomes.Completed,
+        };
+
+        var fullJson = JsonSerializer.Serialize(full, RemoteJsonContext.Default.ItemMessage);
+        Assert.Contains("\"createdAt\"", fullJson, StringComparison.Ordinal);
+        Assert.Contains("\"lastCompletedAt\"", fullJson, StringComparison.Ordinal);
+        Assert.Contains("\"lastOutcome\":\"completed\"", fullJson, StringComparison.Ordinal);
+
+        var roundTripped = JsonSerializer.Deserialize(fullJson, RemoteJsonContext.Default.ItemMessage);
+        Assert.NotNull(roundTripped);
+        Assert.Equal(created, roundTripped!.CreatedAt);
+        Assert.Equal(completed, roundTripped.LastCompletedAt);
+        Assert.Equal(ItemOutcomes.Completed, roundTripped.LastOutcome);
+
+        // Fresh item with null completion fields keeps wire payload clean.
+        var fresh = new ItemMessage { Id = "item-2", ProjectId = "proj-1", Title = "Shell" };
+        var freshJson = JsonSerializer.Serialize(fresh, RemoteJsonContext.Default.ItemMessage);
+        Assert.DoesNotContain("lastCompletedAt", freshJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("lastOutcome", freshJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("createdAt", freshJson, StringComparison.Ordinal);
+
+        // Legacy payload without new fields deserializes cleanly.
+        const string legacyJson = """{"id":"legacy-1","projectId":"proj-1","kind":"agent","title":"Old Host","activity":"idle","isRunning":true}""";
+        var legacy = JsonSerializer.Deserialize(legacyJson, RemoteJsonContext.Default.ItemMessage);
+        Assert.NotNull(legacy);
+        Assert.Null(legacy!.CreatedAt);
+        Assert.Null(legacy.LastCompletedAt);
+        Assert.Null(legacy.LastOutcome);
+        Assert.Null(legacy.Subagents);
+    }
+
+    [Fact]
+    public void Subagent_wire_messages_round_trip_and_omit_null_fields_for_legacy_peers()
+    {
+        var started = new DateTimeOffset(2026, 4, 10, 12, 0, 0, TimeSpan.Zero);
+        var ended = started.AddSeconds(18);
+
+        var item = new ItemMessage
+        {
+            Id = "item-sub-1",
+            ProjectId = "proj-1",
+            Kind = ItemKinds.Agent,
+            Title = "Parent",
+            Activity = ItemActivities.Working,
+            IsRunning = true,
+            Subagents =
+            [
+                new ItemSubagentMessage
+                {
+                    Id = "sub-1",
+                    Type = "Explore",
+                    Description = "Inspect remote workspace",
+                    Status = "running",
+                    ToolCount = 2,
+                    LastAction = "Read HostWorkspace.cs",
+                    IsBackground = true,
+                    StartedAt = started,
+                },
+            ],
+        };
+
+        var itemJson = JsonSerializer.Serialize(item, RemoteJsonContext.Default.ItemMessage);
+        Assert.Contains("\"subagents\"", itemJson, StringComparison.Ordinal);
+        var itemRoundTrip = JsonSerializer.Deserialize(itemJson, RemoteJsonContext.Default.ItemMessage);
+        Assert.NotNull(itemRoundTrip?.Subagents);
+        var roundTripItemSub = Assert.Single(itemRoundTrip!.Subagents!);
+        Assert.Equal("sub-1", roundTripItemSub.Id);
+        Assert.Equal("Explore", roundTripItemSub.Type);
+        Assert.Equal("Inspect remote workspace", roundTripItemSub.Description);
+        Assert.Equal("running", roundTripItemSub.Status);
+        Assert.Equal(2, roundTripItemSub.ToolCount);
+        Assert.Equal("Read HostWorkspace.cs", roundTripItemSub.LastAction);
+        Assert.True(roundTripItemSub.IsBackground);
+        Assert.Equal(started, roundTripItemSub.StartedAt);
+
+        var emptyItemJson = JsonSerializer.Serialize(new ItemMessage { Id = "item-plain", ProjectId = "proj-1", Title = "Plain" }, RemoteJsonContext.Default.ItemMessage);
+        Assert.DoesNotContain("subagents", emptyItemJson, StringComparison.Ordinal);
+
+        var snapshot = new AcpSnapshotMessage
+        {
+            ItemId = "item-sub-1",
+            State = AcpStates.Working,
+            Subagents =
+            [
+                new AcpSubagentMessage
+                {
+                    Id = "sub-2",
+                    AgentType = "general-purpose",
+                    Description = "Run verification",
+                    Model = "opus",
+                    Prompt = "Verify remote sync",
+                    Summary = "All checks passed",
+                    LastAction = "Bash dotnet test",
+                    WorktreeIsolation = "worktree",
+                    Status = "done",
+                    StartedAt = started,
+                    EndedAt = ended,
+                    Steps =
+                    [
+                        new AcpSubagentStepMessage
+                        {
+                            Id = "step-1",
+                            ToolName = "Read",
+                            Kind = "read",
+                            Target = "RemoteProjects.cs",
+                            Status = "completed",
+                        },
+                    ],
+                },
+            ],
+        };
+
+        var snapJson = JsonSerializer.Serialize(snapshot, RemoteJsonContext.Default.AcpSnapshotMessage);
+        Assert.Contains("\"subagents\"", snapJson, StringComparison.Ordinal);
+        var snapRoundTrip = JsonSerializer.Deserialize(snapJson, RemoteJsonContext.Default.AcpSnapshotMessage);
+        Assert.NotNull(snapRoundTrip?.Subagents);
+        var roundTripAcpSub = Assert.Single(snapRoundTrip!.Subagents!);
+        Assert.Equal("sub-2", roundTripAcpSub.Id);
+        Assert.Equal("general-purpose", roundTripAcpSub.AgentType);
+        Assert.Equal("Run verification", roundTripAcpSub.Description);
+        Assert.Equal("opus", roundTripAcpSub.Model);
+        Assert.Equal("worktree", roundTripAcpSub.WorktreeIsolation);
+        Assert.Equal("done", roundTripAcpSub.Status);
+        Assert.Equal(ended, roundTripAcpSub.EndedAt);
+        var roundTripStep = Assert.Single(roundTripAcpSub.Steps!);
+        Assert.Equal("step-1", roundTripStep.Id);
+        Assert.Equal("Read", roundTripStep.ToolName);
+        Assert.Equal("RemoteProjects.cs", roundTripStep.Target);
+
+        var update = new AcpUpdateMessage { ItemId = "item-sub-1", Subagents = snapshot.Subagents };
+        var updateJson = JsonSerializer.Serialize(update, RemoteJsonContext.Default.AcpUpdateMessage);
+        var updateRoundTrip = JsonSerializer.Deserialize(updateJson, RemoteJsonContext.Default.AcpUpdateMessage);
+        Assert.Single(updateRoundTrip!.Subagents!);
+
+        var plainUpdateJson = JsonSerializer.Serialize(new AcpUpdateMessage { ItemId = "item-sub-1" }, RemoteJsonContext.Default.AcpUpdateMessage);
+        Assert.DoesNotContain("subagents", plainUpdateJson, StringComparison.Ordinal);
     }
 
     private sealed class PausedWriteTransport(IMessageTransport inner) : IMessageTransport

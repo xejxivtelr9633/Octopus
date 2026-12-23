@@ -1,0 +1,154 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+
+  <!--
+    Host-portable OpenHarmony NativeAOT cross toolchain.
+    Upstream PublishAotCross wired the OpenHarmony SDK with hard-coded
+    '\' separators and '.exe' suffixes, so it only worked on a Windows host.
+    Everything here resolves through MSBuild path functions instead.
+  -->
+
+  <PropertyGroup>
+    <DisableUnsupportedError>true</DisableUnsupportedError>
+    <_OhosExe Condition="$([MSBuild]::IsOSPlatform('Windows'))">.exe</_OhosExe>
+    <_OhosExe Condition="'$(_OhosExe)' == ''"></_OhosExe>
+    <OpenHarmonyApiLevel Condition="'$(OpenHarmonyApiLevel)' == ''">26</OpenHarmonyApiLevel>
+    <OpenHarmonySdkRoot Condition="'$(OpenHarmonySdkRoot)' == ''">$(OHOS_SDK_ROOT)</OpenHarmonySdkRoot>
+    <OpenHarmonyAbi Condition="'$(OpenHarmonyAbi)' == '' and $(RuntimeIdentifier.EndsWith('-arm64'))">arm64-v8a</OpenHarmonyAbi>
+    <OpenHarmonyAbi Condition="'$(OpenHarmonyAbi)' == '' and $(RuntimeIdentifier.EndsWith('-x64'))">x86_64</OpenHarmonyAbi>
+    <OpenHarmonyTargetTriple Condition="'$(OpenHarmonyTargetTriple)' == '' and '$(OpenHarmonyAbi)' == 'arm64-v8a'">aarch64-linux-ohos</OpenHarmonyTargetTriple>
+    <OpenHarmonyTargetTriple Condition="'$(OpenHarmonyTargetTriple)' == '' and '$(OpenHarmonyAbi)' == 'x86_64'">x86_64-linux-ohos</OpenHarmonyTargetTriple>
+    <OpenHarmonySdkResolverProject>$([MSBuild]::NormalizePath('$(MSBuildThisFileDirectory)', '..', 'OpenHarmonySdkResolver', 'OpenHarmonySdkResolver.csproj'))</OpenHarmonySdkResolverProject>
+    <OpenHarmonySdkResolverPropsPath>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(BaseIntermediateOutputPath)', 'openharmony-sdk-$(OpenHarmonyApiLevel)-$(OpenHarmonyAbi).props'))</OpenHarmonySdkResolverPropsPath>
+  </PropertyGroup>
+
+  <Import Project="$(OpenHarmonySdkResolverPropsPath)" Condition="Exists('$(OpenHarmonySdkResolverPropsPath)')" />
+
+  <UsingTask TaskName="PrependPath"
+             TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Value ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System" />
+      <Using Namespace="System.IO" />
+      <Code Type="Fragment" Language="cs">
+        <![CDATA[
+          Environment.SetEnvironmentVariable("PATH", Value + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH"));
+        ]]>
+      </Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="ValidateOpenHarmonyRequestedProperties">
+    <Error Condition="'$(OpenHarmonyApiLevel)' == '25'"
+           Text="API 25 is intentionally unsupported: no compatible SDK or image is available." />
+    <Error Condition="'$(OpenHarmonySdkRoot)' == ''"
+           Text="OpenHarmonySdkRoot is required. Pass -p:OpenHarmonySdkRoot=&lt;sdk root&gt; or set OHOS_SDK_ROOT." />
+    <Error Condition="'$(OpenHarmonyAbi)' != 'arm64-v8a' and '$(OpenHarmonyAbi)' != 'x86_64'"
+           Text="OpenHarmonyAbi must be arm64-v8a or x86_64." />
+  </Target>
+
+  <Target Name="ResolveOpenHarmonySdk"
+          DependsOnTargets="ValidateOpenHarmonyRequestedProperties"
+          Condition="!Exists('$(OpenHarmonySdkResolverPropsPath)')">
+    <Error Condition="!Exists('$(OpenHarmonySdkResolverProject)')"
+           Text="OpenHarmony SDK resolver project was not found: '$(OpenHarmonySdkResolverProject)'." />
+    <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; run --project &quot;$(OpenHarmonySdkResolverProject)&quot; --configuration Release --no-launch-profile -- --sdk-root &quot;$(OpenHarmonySdkRoot)&quot; --api &quot;$(OpenHarmonyApiLevel)&quot; --output &quot;$(OpenHarmonySdkResolverPropsPath)&quot;" />
+    <Error Condition="!Exists('$(OpenHarmonySdkResolverPropsPath)')"
+           Text="OpenHarmony SDK resolver did not produce '$(OpenHarmonySdkResolverPropsPath)'." />
+  </Target>
+
+  <Target Name="ReadOpenHarmonySdkProps"
+          DependsOnTargets="ResolveOpenHarmonySdk"
+          Condition="'$(OpenHarmonyNativeRoot)' == ''">
+    <XmlPeek XmlInputPath="$(OpenHarmonySdkResolverPropsPath)" Query="/Project/PropertyGroup/OpenHarmonyNativeRoot/text()">
+      <Output TaskParameter="Result" PropertyName="OpenHarmonyNativeRoot" />
+    </XmlPeek>
+    <XmlPeek XmlInputPath="$(OpenHarmonySdkResolverPropsPath)" Query="/Project/PropertyGroup/OpenHarmonySdkFolder/text()">
+      <Output TaskParameter="Result" PropertyName="OpenHarmonySdkFolder" />
+    </XmlPeek>
+    <XmlPeek XmlInputPath="$(OpenHarmonySdkResolverPropsPath)" Query="/Project/PropertyGroup/OpenHarmonySdkManifestSha256/text()">
+      <Output TaskParameter="Result" PropertyName="OpenHarmonySdkManifestSha256" />
+    </XmlPeek>
+    <XmlPeek XmlInputPath="$(OpenHarmonySdkResolverPropsPath)" Query="/Project/PropertyGroup/OpenHarmonySdkPackageVersion/text()">
+      <Output TaskParameter="Result" PropertyName="OpenHarmonySdkPackageVersion" />
+    </XmlPeek>
+  </Target>
+
+  <Target Name="ValidateOpenHarmonySdk"
+          DependsOnTargets="ReadOpenHarmonySdkProps"
+          BeforeTargets="PrepareForBuild;SetupOSSpecificProps">
+    <PropertyGroup>
+      <OpenHarmonyBinDir>$([MSBuild]::NormalizePath('$(OpenHarmonyNativeRoot)', 'llvm', 'bin'))</OpenHarmonyBinDir>
+      <OpenHarmonySysroot>$([MSBuild]::NormalizePath('$(OpenHarmonyNativeRoot)', 'sysroot'))</OpenHarmonySysroot>
+      <OpenHarmonyClang>$([MSBuild]::NormalizePath('$(OpenHarmonyBinDir)', 'clang$(_OhosExe)'))</OpenHarmonyClang>
+      <OpenHarmonyClangXX>$([MSBuild]::NormalizePath('$(OpenHarmonyBinDir)', 'clang++$(_OhosExe)'))</OpenHarmonyClangXX>
+      <OpenHarmonyLinker>$([MSBuild]::NormalizePath('$(OpenHarmonyBinDir)', 'ld.lld$(_OhosExe)'))</OpenHarmonyLinker>
+    </PropertyGroup>
+    <Error Condition="'$(OpenHarmonyNativeRoot)' == '' or !Exists('$(OpenHarmonySysroot)')"
+           Text="OpenHarmony sysroot was not found: '$(OpenHarmonySysroot)'." />
+    <Error Condition="!Exists('$(OpenHarmonyClangXX)')"
+           Text="OpenHarmony clang++ was not found: '$(OpenHarmonyClangXX)'." />
+    <Message Text="OpenHarmony API $(OpenHarmonyApiLevel) / $(OpenHarmonyAbi): sdk folder '$(OpenHarmonySdkFolder)', native root '$(OpenHarmonyNativeRoot)'."
+             Importance="High" />
+  </Target>
+
+  <!-- ilc probes the C++ linker during SetupOSSpecificProps, so it must be chosen before that starts. -->
+  <Target Name="ConfigureOpenHarmonyToolchain"
+          DependsOnTargets="ValidateOpenHarmonySdk"
+          BeforeTargets="SetupOSSpecificProps">
+    <PrependPath Value="$(OpenHarmonyBinDir)" />
+    <PropertyGroup>
+      <CppCompilerAndLinker>$(OpenHarmonyClangXX)</CppCompilerAndLinker>
+      <CppCompilerAndLinkerAlternative />
+      <CppLinker>$(OpenHarmonyClangXX)</CppLinker>
+      <LinkerFlavor>lld</LinkerFlavor>
+      <CompressSymbols>false</CompressSymbols>
+    </PropertyGroup>
+  </Target>
+
+  <!--
+    seccomp workaround: real HarmonyOS devices (unlike the API 26 emulator) enforce the app
+    seccomp whitelist with SIGSYS kills, and the stock linux-musl runtime probes NUMA via
+    get_mempolicy at startup. seccompfix.c interposes syscall() inside the final shared
+    library so whitelisted-out syscalls are emulated as ENOSYS (see the file's header).
+  -->
+  <Target Name="CompileOpenHarmonySeccompFix"
+          DependsOnTargets="ValidateOpenHarmonySdk"
+          BeforeTargets="LinkNative"
+          Inputs="$([MSBuild]::NormalizePath('$(MSBuildThisFileDirectory)', 'seccompfix.c'))"
+          Outputs="$(IntermediateOutputPath)ohos-seccompfix.o">
+    <PropertyGroup>
+      <_OhosSeccompFixObj>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(IntermediateOutputPath)', 'ohos-seccompfix.o'))</_OhosSeccompFixObj>
+    </PropertyGroup>
+    <MakeDir Directories="$([System.IO.Path]::GetDirectoryName('$(_OhosSeccompFixObj)'))" />
+    <Exec Command="&quot;$(OpenHarmonyClang)&quot; --target=$(OpenHarmonyTargetTriple) --sysroot=&quot;$(OpenHarmonySysroot)&quot; -O2 -fno-stack-protector -ffreestanding -c &quot;$([MSBuild]::NormalizePath('$(MSBuildThisFileDirectory)', 'seccompfix.c'))&quot; -o &quot;$(_OhosSeccompFixObj)&quot;" />
+  </Target>
+
+  <Target Name="ApplyOpenHarmonyLinkFlags"
+          DependsOnTargets="ValidateOpenHarmonySdk;CompileOpenHarmonySeccompFix"
+          AfterTargets="SetupOSSpecificProps"
+          BeforeTargets="LinkNative">
+    <PropertyGroup>
+      <SysRoot>$(OpenHarmonySysroot)</SysRoot>
+      <CppCompilerAndLinker>$(OpenHarmonyClangXX)</CppCompilerAndLinker>
+      <CppLinker>$(OpenHarmonyClangXX)</CppLinker>
+      <LinkerFlavor>lld</LinkerFlavor>
+    </PropertyGroup>
+    <ItemGroup>
+      <!-- OpenHarmony has no GSS backend; keep OpenSSL but drop the missing shim. -->
+      <NetCoreAppNativeLibrary Remove="System.Net.Security.Native" />
+      <DirectPInvoke Remove="System.Net.Security.Native" />
+      <NativeLibrary Remove="$(IlcFrameworkNativePath)libSystem.Net.Security.Native.a" />
+      <LinkerArg Include="--target=$(OpenHarmonyTargetTriple)" />
+      <LinkerArg Include="--sysroot=&quot;$(OpenHarmonySysroot)&quot;" />
+      <LinkerArg Include="-L&quot;$(OpenHarmonySysroot)/usr/lib&quot;" />
+      <LinkerArg Include="-L&quot;$(OpenHarmonySysroot)/usr/lib/$(OpenHarmonyTargetTriple)&quot;" />
+      <LinkerArg Include="-lc++_shared" />
+      <!-- Linked as a plain object input: its syscall() definition wins over libc.so for every internal caller. -->
+      <LinkerArg Include="&quot;$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(IntermediateOutputPath)', 'ohos-seccompfix.o'))&quot;" />
+    </ItemGroup>
+  </Target>
+
+</Project>

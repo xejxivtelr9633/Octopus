@@ -25,6 +25,39 @@ public class ProcessRunnerTests
     }
 
     [Fact]
+    public async Task Repeated_runs_do_not_leak_redirected_pipe_handles()
+    {
+        // Windows is where a redirected Process stream is a named-pipe handle that Process.Dispose() leaves open.
+        if (!OperatingSystem.IsWindows()) return;
+
+        // Warm up the runtime and thread pool (their handles settle before the measured loop).
+        for (var i = 0; i < 5; i++)
+        {
+            _ = await _runner.RunAsync("cmd.exe", ["/c", "echo warm"]);
+        }
+
+        static int OpenHandles()
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            using var self = Process.GetCurrentProcess();
+            return self.HandleCount;
+        }
+
+        var before = OpenHandles();
+        for (var i = 0; i < 40; i++)
+        {
+            var result = await _runner.RunAsync("cmd.exe", ["/c", "echo hello"]);
+            Assert.True(result.Succeeded);
+        }
+        var after = OpenHandles();
+
+        // Without closing the redirected stdout/stderr readers every child leaves 1-2 named-pipe handles behind (~50-80 here).
+        Assert.True(after - before <= 16, $"Handles grew from {before} to {after} over 40 runs.");
+    }
+
+    [Fact]
     public async Task Timeout_kills_process_tree()
     {
         if (OperatingSystem.IsWindows()) return;
@@ -44,6 +77,56 @@ public class ProcessRunnerTests
         Assert.True(r.Succeeded);
         Assert.True(r.StandardOutput.Length > 800_000);
         Assert.True(r.StandardError.Length > 800_000);
+    }
+
+    [Fact]
+    public async Task Output_lines_arrive_while_the_program_still_runs()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var ct = TestContext.Current.CancellationToken;
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lines = new List<ProcessOutputLine>();
+        var run = _runner.RunWithOutputAsync("/bin/sh", ["-c", "echo one; read -r x < \"$FIFO\"; printf '10%%\\r90%%\\rdone\\r\\n'; echo tail >&2; exit 4"],
+            line =>
+            {
+                lines.Add(line);
+                first.TrySetResult();
+            },
+            new Dictionary<string, string> { ["FIFO"] = MakeFifo(out var release) }, timeout: TimeSpan.FromSeconds(20), cancellationToken: ct);
+        await first.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        Assert.False(run.IsCompleted);
+        await release();
+        var result = await run;
+        Assert.Equal(4, result.ExitCode);
+        Assert.Equal("one\n10%\r90%\rdone\r\n", result.StandardOutput);
+        Assert.Equal([new("one", false), new("10%", true), new("90%", true), new("done", false)], lines.Where(l => l.Text != "tail"));
+        Assert.Contains(new ProcessOutputLine("tail", false), lines);
+    }
+
+    private static string MakeFifo(out Func<Task> release)
+    {
+        var path = Path.Combine(Path.GetTempPath(), "octopus-fifo-" + Guid.NewGuid().ToString("N"));
+        using (var made = Process.Start("/usr/bin/mkfifo", path)) made.WaitForExit();
+        release = async () =>
+        {
+            await File.WriteAllTextAsync(path, "go\n");
+            File.Delete(path);
+        };
+        return path;
+    }
+
+    [Fact]
+    public void Lines_are_cut_the_same_way_in_any_chunks()
+    {
+        const string text = "a\r\nb\rc\n\nlast";
+        for (var size = 1; size <= text.Length; size++)
+        {
+            var lines = new List<ProcessOutputLine>();
+            var splitter = new OutputLineSplitter(lines.Add);
+            foreach (var chunk in text.Chunk(size)) splitter.Write(chunk);
+            splitter.Complete();
+            Assert.Equal([new("a", false), new("b", true), new("c", false), new("last", false)], lines);
+        }
     }
 
     [Fact]

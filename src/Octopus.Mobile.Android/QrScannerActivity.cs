@@ -7,11 +7,14 @@ using Android.Hardware.Camera2.Params;
 using Android.Media;
 using Android.OS;
 using Android.Runtime;
+using Android.Text;
 using Android.Util;
 using Android.Views;
+using Android.Window;
 using Java.Util.Concurrent;
-using Xamarin.Google.MLKit.Vision.BarCode;
+using Octopus.Mobile.Localization;
 using Xamarin.Google.MLKit.Vision.Barcode.Common;
+using Xamarin.Google.MLKit.Vision.BarCode;
 using Xamarin.Google.MLKit.Vision.Common;
 using GmsTask = Android.Gms.Tasks.Task;
 using IOnCompleteListener = Android.Gms.Tasks.IOnCompleteListener;
@@ -25,24 +28,30 @@ namespace Octopus.Mobile.Android;
 /// </summary>
 internal static class AndroidQrScanner
 {
+    internal const string ExtraScanToken = "octopus.qr.scan_token";
+
     private static readonly object Gate = new();
     private static TaskCompletionSource<string?>? s_pending;
-    private static int s_active;
+    private static long s_pendingToken;
+    private static long s_nextToken;
+    private static long s_activeToken;
 
     /// <summary>
     /// True while <see cref="QrScannerActivity"/> is launching or visible on top of <see cref="MainActivity"/>,
     /// used to suppress false background/foreground reconnect storms in <see cref="MainActivity.OnStop"/>.
     /// </summary>
-    internal static bool IsActive => Volatile.Read(ref s_active) != 0;
+    internal static bool IsActive => Interlocked.Read(ref s_activeToken) != 0;
 
     public static Task<string?> ScanAsync(Context fallbackContext)
     {
         var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var token = Interlocked.Increment(ref s_nextToken);
         TaskCompletionSource<string?>? previous;
         lock (Gate)
         {
             previous = s_pending;
             s_pending = tcs;
+            s_pendingToken = token;
         }
         previous?.TrySetResult(null);
 
@@ -51,29 +60,42 @@ internal static class AndroidQrScanner
             : fallbackContext;
 
         var intent = new Intent(host, typeof(QrScannerActivity));
+        intent.PutExtra(ExtraScanToken, token);
         if (host is not Activity) intent.AddFlags(ActivityFlags.NewTask);
-        Volatile.Write(ref s_active, 1);
+        Interlocked.Exchange(ref s_activeToken, token);
         try
         {
             host.StartActivity(intent);
         }
         catch
         {
-            Volatile.Write(ref s_active, 0);
-            Complete(null);
+            MarkClosed(token);
+            Complete(token, null);
         }
         return tcs.Task;
     }
 
-    internal static void MarkClosed() => Volatile.Write(ref s_active, 0);
-
-    internal static void Complete(string? value)
+    internal static void MarkClosed(long token)
     {
-        TaskCompletionSource<string?>? pending;
+        if (token == 0)
+        {
+            Interlocked.Exchange(ref s_activeToken, 0);
+            return;
+        }
+        Interlocked.CompareExchange(ref s_activeToken, 0, token);
+    }
+
+    internal static void Complete(long token, string? value)
+    {
+        TaskCompletionSource<string?>? pending = null;
         lock (Gate)
         {
-            pending = s_pending;
-            s_pending = null;
+            if (token == 0 || token == s_pendingToken)
+            {
+                pending = s_pending;
+                s_pending = null;
+                s_pendingToken = 0;
+            }
         }
         pending?.TrySetResult(value);
     }
@@ -91,8 +113,7 @@ internal static class AndroidQrScanner
 [Activity(
     Label = "Scan QR Code",
     Theme = "@android:style/Theme.Black.NoTitleBar.Fullscreen",
-    ScreenOrientation = ScreenOrientation.Portrait,
-    ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize)]
+    ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize)]
 public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageReader.IOnImageAvailableListener
 {
     private const int RequestCameraCode = 47601;
@@ -102,6 +123,7 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
     private sealed record CameraProfile(
         string CameraId,
         bool HasFlash,
+        bool IsFrontFacing,
         bool SupportsContinuousAf,
         bool SupportsAutoAf,
         int MaxAfRegions,
@@ -127,7 +149,11 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
     private FrameLayout? _root;
     private SurfaceView? _surfaceView;
     private ViewfinderOverlayView? _overlay;
+    private Button? _closeButton;
     private Button? _torchButton;
+    private AlertDialog? _permissionDialog;
+    private BackInvokedCallbackImpl? _backCallback;
+    private long _scanToken;
     private HandlerThread? _cameraThread;
     private Handler? _cameraHandler;
     private HandlerExecutor? _cameraExecutor;
@@ -152,8 +178,7 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
     private int _finished;
     private int _openGeneration;
 
-    private static bool IsChinese =>
-        Java.Util.Locale.Default?.Language?.StartsWith("zh", StringComparison.OrdinalIgnoreCase) == true;
+    private static string Text(MobileLangResourceKind kind) => MobileLangResources.Get(kind);
 
     private static IBarcodeScanner GetOrCreateBarcodeScanner()
     {
@@ -176,6 +201,7 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
     protected override void OnCreate(Bundle? savedInstanceState)
     {
         base.OnCreate(savedInstanceState);
+        _scanToken = Intent?.GetLongExtra(AndroidQrScanner.ExtraScanToken, 0) ?? 0;
 
         var root = new FrameLayout(this)
         {
@@ -196,9 +222,7 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
         root.AddView(surfaceView);
         _surfaceView = surfaceView;
 
-        var overlay = new ViewfinderOverlayView(this, IsChinese
-            ? "将电脑上的配对二维码放入框内"
-            : "Align the computer's pairing QR code inside the frame")
+        var overlay = new ViewfinderOverlayView(this, Text(MobileLangResourceKind.QrScannerHint))
         {
             LayoutParameters = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent),
         };
@@ -208,19 +232,24 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
         var density = Resources?.DisplayMetrics?.Density ?? 2f;
         int Dp(int v) => (int)(v * density + 0.5f);
 
-        var close = CreateTopButton(IsChinese ? "取消" : "Cancel", Dp);
-        var closeParams = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(40), GravityFlags.Top | GravityFlags.Start)
+        var closeText = Text(MobileLangResourceKind.Cancel);
+        var close = CreateTopButton(closeText, Dp, active: false);
+        close.ContentDescription = closeText;
+        var closeParams = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(48), GravityFlags.Top | GravityFlags.Start)
         {
-            LeftMargin = Dp(16),
+            MarginStart = Dp(16),
             TopMargin = Dp(44),
         };
         close.Click += (_, _) => FinishWithResult(null);
         root.AddView(close, closeParams);
+        _closeButton = close;
 
-        var torch = CreateTopButton(IsChinese ? "手电筒" : "Torch", Dp);
-        var torchParams = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(40), GravityFlags.Top | GravityFlags.End)
+        var torchText = Text(MobileLangResourceKind.QrScannerTorchOff);
+        var torch = CreateTopButton(torchText, Dp, active: false);
+        torch.ContentDescription = torchText;
+        var torchParams = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(48), GravityFlags.Top | GravityFlags.End)
         {
-            RightMargin = Dp(16),
+            MarginEnd = Dp(16),
             TopMargin = Dp(44),
         };
         torch.Visibility = ViewStates.Gone;
@@ -228,12 +257,20 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
         root.AddView(torch, torchParams);
         _torchButton = torch;
 
+        root.SetOnApplyWindowInsetsListener(new TopInsetsListener(this, Dp));
         root.LayoutChange += (_, _) => UpdateSurfaceAspectLayout();
 
+        if (OperatingSystem.IsAndroidVersionAtLeast(33))
+        {
+            _backCallback = new BackInvokedCallbackImpl(() => FinishWithResult(null));
+            OnBackInvokedDispatcher.RegisterOnBackInvokedCallback(IOnBackInvokedDispatcher.PriorityDefault, _backCallback);
+        }
+
         SetContentView(root);
+        root.RequestApplyInsets();
     }
 
-    private Button CreateTopButton(string text, Func<int, int> dp)
+    private Button CreateTopButton(string text, Func<int, int> dp, bool active)
     {
         var button = new Button(this)
         {
@@ -241,13 +278,51 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
             TextSize = 14,
         };
         button.SetAllCaps(false);
-        button.SetTextColor(Color.White);
-        button.SetPadding(dp(16), 0, dp(16), 0);
-        var bg = new global::Android.Graphics.Drawables.GradientDrawable();
-        bg.SetColor(Color.Argb(140, 0, 0, 0));
-        bg.SetCornerRadius(dp(20));
-        button.Background = bg;
+        button.SetMinWidth(dp(48));
+        button.SetMinHeight(dp(48));
+        button.SetPadding(dp(18), 0, dp(18), 0);
+        ApplyTopButtonStyle(button, dp, active);
         return button;
+    }
+
+    private static void ApplyTopButtonStyle(Button button, Func<int, int> dp, bool active)
+    {
+        button.SetTextColor(active ? Color.Black : Color.White);
+        var bg = new global::Android.Graphics.Drawables.GradientDrawable();
+        bg.SetColor(active ? Color.Argb(230, 250, 204, 21) : Color.Argb(150, 0, 0, 0));
+        bg.SetCornerRadius(dp(24));
+        button.Background = bg;
+    }
+
+    private void ApplyTopSafeInsets(int topInsetPx, int leftInsetPx, int rightInsetPx, Func<int, int> dp)
+    {
+        var topMargin = Math.Max(topInsetPx, dp(24)) + dp(12);
+        var isRtl = _root?.LayoutDirection == global::Android.Views.LayoutDirection.Rtl;
+        var startInset = isRtl ? rightInsetPx : leftInsetPx;
+        var endInset = isRtl ? leftInsetPx : rightInsetPx;
+        if (_closeButton?.LayoutParameters is FrameLayout.LayoutParams closeLp)
+        {
+            closeLp.TopMargin = topMargin;
+            closeLp.MarginStart = startInset + dp(16);
+            _closeButton.LayoutParameters = closeLp;
+        }
+        if (_torchButton?.LayoutParameters is FrameLayout.LayoutParams torchLp)
+        {
+            torchLp.TopMargin = topMargin;
+            torchLp.MarginEnd = endInset + dp(16);
+            _torchButton.LayoutParameters = torchLp;
+        }
+    }
+
+#pragma warning disable CA1422 // Fallback for Android 12 and below; Android 13+ uses OnBackInvokedCallback above.
+    public override void OnBackPressed() => FinishWithResult(null);
+#pragma warning restore CA1422
+
+    public override void OnConfigurationChanged(global::Android.Content.Res.Configuration newConfig)
+    {
+        base.OnConfigurationChanged(newConfig);
+        _root?.RequestApplyInsets();
+        UpdateSurfaceAspectLayout();
     }
 
     protected override void OnResume()
@@ -273,7 +348,7 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
     {
         base.OnStop();
         // If the user switched away from the app while the scanner was open (rather than finishing back to MainActivity),
-        // propagate the true background event to MobileHost.
+        // propagate the true background event to MobileHost (bypassing SuppressBackgroundTransition).
         if (!IsFinishing)
         {
             MobileHost.NotifyBackgrounded();
@@ -282,11 +357,23 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
 
     protected override void OnDestroy()
     {
+        if (_permissionDialog is not null)
+        {
+            try { _permissionDialog.Dismiss(); }
+            catch { }
+            _permissionDialog = null;
+        }
+        if (OperatingSystem.IsAndroidVersionAtLeast(33) && _backCallback is not null)
+        {
+            try { OnBackInvokedDispatcher.UnregisterOnBackInvokedCallback(_backCallback); }
+            catch { }
+            _backCallback = null;
+        }
+        AndroidQrScanner.MarkClosed(_scanToken);
         if (Interlocked.Exchange(ref _finished, 1) == 0)
         {
-            AndroidQrScanner.Complete(null);
+            AndroidQrScanner.Complete(_scanToken, null);
         }
-        AndroidQrScanner.MarkClosed();
         base.OnDestroy();
     }
 
@@ -294,21 +381,70 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
     {
         base.OnRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode != RequestCameraCode) return;
-        _permissionRequested = false;
         if (grantResults.Length > 0 && grantResults[0] == Permission.Granted)
         {
+            _permissionRequested = false;
             StartCameraThread();
             if (_surfaceReady)
             {
                 ScheduleOpenCamera();
             }
         }
+        else if (!ShouldShowRequestPermissionRationale(Manifest.Permission.Camera))
+        {
+            // Keep _permissionRequested = true while the settings dialog is active so the immediately following
+            // OnResume() does not re-trigger RequestPermissions in an infinite loop.
+            ShowPermissionSettingsDialog();
+        }
         else
         {
-            Toast.MakeText(
-                this,
-                IsChinese ? "需要相机权限才能扫描二维码" : "Camera permission is required to scan QR codes",
-                ToastLength.Short)?.Show();
+            _permissionRequested = false;
+            Toast.MakeText(this, Text(MobileLangResourceKind.QrScannerCameraRequired), ToastLength.Short)?.Show();
+            FinishWithResult(null);
+        }
+    }
+
+    private void ShowPermissionSettingsDialog()
+    {
+        if (_permissionDialog is not null) return;
+        if (IsFinishing || IsDestroyed)
+        {
+            FinishWithResult(null);
+            return;
+        }
+        try
+        {
+            var builder = new AlertDialog.Builder(this);
+            builder.SetTitle(Text(MobileLangResourceKind.QrScannerCameraRequired));
+            builder.SetMessage(Text(MobileLangResourceKind.QrScannerCameraHint));
+            builder.SetCancelable(true);
+            builder.SetNegativeButton(Text(MobileLangResourceKind.Cancel), (_, _) =>
+            {
+                _permissionDialog = null;
+                FinishWithResult(null);
+            });
+            builder.SetPositiveButton(Text(MobileLangResourceKind.QrScannerOpenSettings), (_, _) =>
+            {
+                _permissionDialog = null;
+                FinishWithResult(null);
+                try
+                {
+                    var intent = new Intent(global::Android.Provider.Settings.ActionApplicationDetailsSettings,
+                        global::Android.Net.Uri.FromParts("package", PackageName, null));
+                    StartActivity(intent);
+                }
+                catch { }
+            });
+            builder.SetOnCancelListener(new DialogCancelListener(() =>
+            {
+                _permissionDialog = null;
+                FinishWithResult(null);
+            }));
+            _permissionDialog = builder.Show();
+        }
+        catch
+        {
+            _permissionDialog = null;
             FinishWithResult(null);
         }
     }
@@ -323,6 +459,7 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
     public void SurfaceChanged(ISurfaceHolder holder, Format format, int width, int height)
     {
         _surfaceReady = true;
+        UpdateSurfaceAspectLayout();
     }
 
     public void SurfaceDestroyed(ISurfaceHolder holder)
@@ -335,7 +472,7 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
 
     private void EnsurePermissionAndOpenCamera()
     {
-        if (Volatile.Read(ref _finished) != 0 || IsFinishing || IsDestroyed) return;
+        if (Volatile.Read(ref _finished) != 0 || IsFinishing || IsDestroyed || _permissionDialog is not null) return;
         if (CheckSelfPermission(Manifest.Permission.Camera) == Permission.Granted)
         {
             StartCameraThread();
@@ -498,6 +635,7 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
         if (selectedId is null || selectedChars is null) return null;
 
         var hasFlash = ((Java.Lang.Boolean?)selectedChars.Get(CameraCharacteristics.FlashInfoAvailable))?.BooleanValue() == true;
+        var isFrontFacing = ((Java.Lang.Integer?)selectedChars.Get(CameraCharacteristics.LensFacing))?.IntValue() == (int)LensFacing.Front;
         var supportsContinuousAf = SupportsAfMode(selectedChars, (int)ControlAFMode.ContinuousPicture);
         var supportsAutoAf = SupportsAfMode(selectedChars, (int)ControlAFMode.Auto);
         var maxAfRegions = ((Java.Lang.Integer?)selectedChars.Get(CameraCharacteristics.ControlMaxRegionsAf))?.IntValue() ?? 0;
@@ -565,6 +703,7 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
         return new CameraProfile(
             selectedId,
             hasFlash,
+            isFrontFacing,
             supportsContinuousAf,
             supportsAutoAf,
             maxAfRegions,
@@ -687,8 +826,43 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
         return smallestUsable ?? candidates[0];
     }
 
+    private int GetDisplayRotationDegrees()
+    {
+        SurfaceOrientation rotation;
+        if (OperatingSystem.IsAndroidVersionAtLeast(30))
+        {
+            rotation = Display?.Rotation ?? SurfaceOrientation.Rotation0;
+        }
+        else
+        {
+#pragma warning disable CA1422 // API 24–29 fallback; API 30+ uses Activity.Display above.
+            rotation = WindowManager?.DefaultDisplay?.Rotation ?? SurfaceOrientation.Rotation0;
+#pragma warning restore CA1422
+        }
+        return rotation switch
+        {
+            SurfaceOrientation.Rotation90 => 90,
+            SurfaceOrientation.Rotation180 => 180,
+            SurfaceOrientation.Rotation270 => 270,
+            _ => 0,
+        };
+    }
+
     /// <summary>
-    /// Sizes the centered <see cref="SurfaceView"/> to center-crop fill the portrait display without stretching.
+    /// Computes the clockwise rotation (0/90/180/270) from the camera sensor's native orientation to the current
+    /// display orientation, used for preview aspect ratio, tap-to-focus coordinate mapping, and ML Kit frame decoding.
+    /// </summary>
+    private int GetRelativeCameraRotationDegrees(CameraProfile? profile)
+    {
+        var sensor = (((profile?.SensorOrientation ?? 90) % 360) + 360) % 360;
+        var display = GetDisplayRotationDegrees();
+        return profile?.IsFrontFacing == true
+            ? (sensor + display) % 360
+            : (sensor - display + 360) % 360;
+    }
+
+    /// <summary>
+    /// Sizes the centered <see cref="SurfaceView"/> to center-crop fill the current display orientation without stretching.
     /// </summary>
     private void UpdateSurfaceAspectLayout()
     {
@@ -697,8 +871,8 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
         var containerH = _root.Height;
         if (containerW <= 0 || containerH <= 0 || _previewWidth <= 0 || _previewHeight <= 0) return;
 
-        var sensorOrientation = _activeProfile?.SensorOrientation ?? 90;
-        var swapsAxes = sensorOrientation % 180 != 0;
+        var relativeRotation = GetRelativeCameraRotationDegrees(_activeProfile);
+        var swapsAxes = relativeRotation % 180 != 0;
         var bufferW = (float)(swapsAxes ? _previewHeight : _previewWidth);
         var bufferH = (float)(swapsAxes ? _previewWidth : _previewHeight);
         var scale = Math.Max(containerW / bufferW, containerH / bufferH);
@@ -881,10 +1055,12 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
             return;
         }
         e.Handled = true;
-        var tapX = e.Event.RawX;
-        var tapY = e.Event.RawY;
-        _overlay?.ShowFocusRing(tapX, tapY);
-        TriggerTapFocus(e.Event.GetX(), e.Event.GetY());
+        var localX = e.Event.GetX();
+        var localY = e.Event.GetY();
+        var overlayX = (_surfaceView?.Left ?? 0) + localX;
+        var overlayY = (_surfaceView?.Top ?? 0) + localY;
+        _overlay?.ShowFocusRing(overlayX, overlayY);
+        TriggerTapFocus(localX, localY);
     }
 
     private void TriggerTapFocus(float viewX, float viewY)
@@ -907,8 +1083,17 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
 
         var svW = Math.Max(1, _surfaceView.Width);
         var svH = Math.Max(1, _surfaceView.Height);
-        var nx = Math.Clamp(viewY / svH, 0f, 1f);
-        var ny = Math.Clamp(1f - viewX / svW, 0f, 1f);
+        var vx = Math.Clamp(viewX / svW, 0f, 1f);
+        var vy = Math.Clamp(viewY / svH, 0f, 1f);
+        if (profile.IsFrontFacing) vx = 1f - vx;
+        var orientation = GetRelativeCameraRotationDegrees(profile);
+        var (nx, ny) = orientation switch
+        {
+            90 => (vy, 1f - vx),
+            180 => (1f - vx, 1f - vy),
+            270 => (1f - vy, vx),
+            _ => (vx, vy),
+        };
         var cx = (int)(nx * profile.SensorWidth);
         var cy = (int)(ny * profile.SensorHeight);
         var half = Math.Max(64, Math.Min(profile.SensorWidth, profile.SensorHeight) / 10);
@@ -958,9 +1143,14 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
         if (!_hasFlash) return;
         _torchOn = !_torchOn;
         var torchOn = _torchOn;
-        _torchButton?.Text = torchOn
-            ? (IsChinese ? "关闭照明" : "Torch On")
-            : (IsChinese ? "手电筒" : "Torch");
+        if (_torchButton is not null)
+        {
+            var label = Text(torchOn ? MobileLangResourceKind.QrScannerTorchOn : MobileLangResourceKind.QrScannerTorchOff);
+            _torchButton.Text = label;
+            _torchButton.ContentDescription = label;
+            var density = Resources?.DisplayMetrics?.Density ?? 2f;
+            ApplyTopButtonStyle(_torchButton, v => (int)(v * density + 0.5f), active: torchOn);
+        }
 
         CameraCaptureSession? session;
         CaptureRequest.Builder? previewBuilder;
@@ -1007,7 +1197,7 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
             if (image is null) return;
             if (Volatile.Read(ref _finished) != 0) return;
 
-            var rotation = _activeProfile?.SensorOrientation ?? 90;
+            var rotation = GetRelativeCameraRotationDegrees(_activeProfile);
             var inputImage = InputImage.FromMediaImage(image, rotation);
             var scanner = GetOrCreateBarcodeScanner();
             var listener = new BarcodeTaskListener(this, image, inputImage, generation);
@@ -1130,7 +1320,8 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
         if (Interlocked.Exchange(ref _finished, 1) != 0) return;
         Interlocked.Increment(ref _openGeneration);
         Volatile.Write(ref _analyzing, 0);
-        AndroidQrScanner.Complete(value);
+        AndroidQrScanner.MarkClosed(_scanToken);
+        AndroidQrScanner.Complete(_scanToken, value);
         CloseCameraAndStopThreadAsync();
         RunOnUiThread(() =>
         {
@@ -1263,16 +1454,54 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
         public override void OnConfigureFailed(CameraCaptureSession session) => owner.FinishWithResult(null);
     }
 
+    private sealed class TopInsetsListener(QrScannerActivity owner, Func<int, int> dp) : Java.Lang.Object, View.IOnApplyWindowInsetsListener
+    {
+        public WindowInsets OnApplyWindowInsets(View v, WindowInsets insets)
+        {
+            int top;
+            int left;
+            int right;
+            if (OperatingSystem.IsAndroidVersionAtLeast(30))
+            {
+                var bars = insets.GetInsets(WindowInsets.Type.StatusBars() | WindowInsets.Type.DisplayCutout());
+                top = bars.Top;
+                left = bars.Left;
+                right = bars.Right;
+            }
+            else
+            {
+#pragma warning disable CA1422 // API 24–29 fallback; API 30+ uses GetInsets above.
+                top = insets.SystemWindowInsetTop;
+                left = insets.SystemWindowInsetLeft;
+                right = insets.SystemWindowInsetRight;
+#pragma warning restore CA1422
+            }
+            owner.ApplyTopSafeInsets(top, left, right, dp);
+            return insets;
+        }
+    }
+
+    private sealed class BackInvokedCallbackImpl(Action onBack) : Java.Lang.Object, IOnBackInvokedCallback
+    {
+        public void OnBackInvoked() => onBack();
+    }
+
+    private sealed class DialogCancelListener(Action onCancel) : Java.Lang.Object, IDialogInterfaceOnCancelListener
+    {
+        public void OnCancel(IDialogInterface? dialog) => onCancel();
+    }
+
     private sealed class ViewfinderOverlayView : View
     {
         private readonly string _hint;
         private readonly Paint _scrimPaint;
         private readonly Paint _cornerPaint;
         private readonly Paint _focusPaint;
-        private readonly Paint _textPaint;
+        private readonly TextPaint _textPaint;
         private readonly global::Android.Graphics.Path _scrimPath = new();
         private readonly RectF _cutoutRect = new();
         private readonly float _density;
+        private StaticLayout? _hintLayout;
         private float _left;
         private float _top;
         private float _right;
@@ -1284,7 +1513,8 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
         public ViewfinderOverlayView(Context context, string hint) : base(context)
         {
             _hint = hint;
-            _density = context.Resources?.DisplayMetrics?.Density ?? 2f;
+            var metrics = context.Resources?.DisplayMetrics;
+            _density = metrics?.Density ?? 2f;
             _scrimPaint = new Paint(PaintFlags.AntiAlias) { Color = Color.Argb(145, 0, 0, 0) };
             _scrimPaint.SetStyle(Paint.Style.Fill);
             _cornerPaint = new Paint(PaintFlags.AntiAlias)
@@ -1301,11 +1531,12 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
                 StrokeWidth = 2f * _density,
             };
             _focusPaint.SetStyle(Paint.Style.Stroke);
-            _textPaint = new Paint(PaintFlags.AntiAlias)
+            _textPaint = new TextPaint(PaintFlags.AntiAlias)
             {
                 Color = Color.White,
-                TextSize = 15f * _density,
-                TextAlign = Paint.Align.Center,
+                TextSize = metrics is not null
+                    ? TypedValue.ApplyDimension(ComplexUnitType.Sp, 15f, metrics)
+                    : 15f * _density,
             };
         }
 
@@ -1323,9 +1554,10 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
             base.OnSizeChanged(w, h, oldw, oldh);
             if (w <= 0 || h <= 0) return;
 
-            var side = Math.Min(w * 0.70f, 280f * _density);
+            var side = Math.Min(Math.Min(w, h) * 0.70f, 280f * _density);
+            var verticalShift = h > w ? 24f * _density : 10f * _density;
             _left = (w - side) / 2f;
-            _top = (h - side) / 2f - 24f * _density;
+            _top = (h - side) / 2f - verticalShift;
             _right = _left + side;
             _bottom = _top + side;
             var radius = 16f * _density;
@@ -1335,6 +1567,14 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
             _scrimPath.SetFillType(global::Android.Graphics.Path.FillType.EvenOdd!);
             _scrimPath.AddRect(0, 0, w, h, global::Android.Graphics.Path.Direction.Cw!);
             _scrimPath.AddRoundRect(_cutoutRect, radius, radius, global::Android.Graphics.Path.Direction.Cw!);
+
+            var maxHintWidth = Math.Max(1, w - (int)(48f * _density));
+            _hintLayout = StaticLayout.Builder
+                .Obtain(_hint, 0, _hint.Length, _textPaint, maxHintWidth)
+                .SetAlignment(global::Android.Text.Layout.Alignment.AlignCenter!)
+                .SetEllipsize(TextUtils.TruncateAt.End)
+                .SetMaxLines(3)
+                .Build();
         }
 
         protected override void OnDraw(Canvas canvas)
@@ -1365,7 +1605,14 @@ public sealed class QrScannerActivity : Activity, ISurfaceHolderCallback, ImageR
                 canvas.DrawCircle(_focusX, _focusY, 26f * _density, _focusPaint);
             }
 
-            canvas.DrawText(_hint, w / 2f, _bottom + 36f * _density, _textPaint);
+            if (_hintLayout is not null)
+            {
+                var hintY = Math.Min(_bottom + 24f * _density, Math.Max(0f, h - _hintLayout.Height - 16f * _density));
+                canvas.Save();
+                canvas.Translate(24f * _density, hintY);
+                _hintLayout.Draw(canvas);
+                canvas.Restore();
+            }
         }
     }
 }

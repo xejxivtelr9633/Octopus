@@ -17,6 +17,12 @@ public sealed record PluginProjectItemInfo(
     /// <summary>Agent: the model chosen when it was launched, when the agent reports one.</summary>
     string? Model = null);
 
+public sealed record PluginRunConfigurationInfo(
+    string Id,
+    string Name,
+    string Command,
+    string? WorkingDirectory = null);
+
 public sealed record PluginProjectInfo(
     string Id,
     string Name,
@@ -38,6 +44,9 @@ public sealed record PluginProjectInfo(
 {
     /// <summary>A built-in icon reference, if configured, for the permission-gated project list.</summary>
     public string? Icon { get; init; }
+
+    /// <summary>Saved run/test configurations of the project.</summary>
+    public IReadOnlyList<PluginRunConfigurationInfo>? RunConfigurations { get; init; }
 }
 
 public sealed record PluginProjectGroupInfo(
@@ -57,6 +66,12 @@ public interface IPluginProjectContext
     /// <summary>Project list or group snapshot changed. Consumers can refresh both lists.</summary>
     event EventHandler? ProjectsChanged { add { } remove { } }
     void SelectProject(string projectId) { }
+    Task SelectProjectAsync(string projectId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        SelectProject(projectId);
+        return Task.CompletedTask;
+    }
     void SetProjectHidden(string projectId, bool hidden) { }
     void ActivateItem(string itemId) { }
 }

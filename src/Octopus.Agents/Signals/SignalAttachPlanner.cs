@@ -50,7 +50,7 @@ public sealed class SignalAttachPlanner : ISignalAttachPlanner
 
         var context = new Context(this, request);
         var arguments = new List<string>();
-        var environment = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> environment = [with(StringComparer.Ordinal)];
         foreach (var attach in signals.Attach)
         {
             if (context.TryExpand(attach, out var args, out var env))
@@ -545,7 +545,7 @@ public sealed class SignalAttachPlanner : ISignalAttachPlanner
 
         private string? OpenCodeConfig()
         {
-            var channels = new Dictionary<string, string>(StringComparer.Ordinal);
+            Dictionary<string, string> channels = [with(StringComparer.Ordinal)];
             foreach (var (name, channel) in _signals.Channels)
             {
                 if (channel.Via == SignalVia.Plugin && !string.IsNullOrEmpty(channel.Event))

@@ -40,6 +40,8 @@ public sealed class AgentUsagePluginTests
         Assert.Contains(manifest.Contributes.UsageProviders, p => p.Agent == "copilot");
         Assert.Contains(manifest.Permissions.Requests, r => r.Key == "agents.probes.agy.usage");
         Assert.Contains(manifest.Permissions.Requests, r => r.Key == "agents.probes.copilot.quota");
+        Assert.Contains(manifest.Permissions.Requests, r => r.Key == "agents.probes.cursor.account");
+        Assert.Contains(manifest.Permissions.Requests, r => r.Key == "agents.probes.cursor.usage");
         Assert.Contains(manifest.Permissions.Requests, r => r.Key == "agents.probes.devin.account");
         Assert.Contains(manifest.Permissions.FsAgentData, d => d.Agent == "agy" && d.Include.Contains("brain/*/.system_generated/logs/transcript.jsonl"));
         Assert.Contains(manifest.Permissions.FsAgentData, d => d.Agent == "copilot" && d.Include.Contains("session-state/**/events.jsonl"));
@@ -182,6 +184,9 @@ public sealed class AgentUsagePluginTests
         Assert.Contains("\"value\":\"5h\"", compactText);
         Assert.Null(Find(compact, "Badge"));
         Assert.Equal(400, compact["p"]!["width"]!.GetValue<int>());
+        // The reset time is short text that fits its column, not the large countdown clock (#396).
+        Assert.Null(Find(compact, "Countdown"));
+        Assert.Matches("\"value\":\"(1h59|2h00)\"", compactText);
 
         var manifest = PluginManifestReader.ReadPackage(Path.Combine(harness.BuiltinRoot, Id), PluginSource.Builtin, requireDirectoryName: true).Manifest!;
         harness.Config.Set(manifest, "octopus.agent-usage.style", JsonValue.Create("comfortable"), byUser: true);
@@ -190,6 +195,7 @@ public sealed class AgentUsagePluginTests
         Assert.NotNull(Find(comfortable, "Badge"));
         Assert.DoesNotContain("\"value\":\"5h\"", comfortable.ToJsonString());
         Assert.Equal(440, comfortable["p"]!["width"]!.GetValue<int>());
+        Assert.Null(Find(comfortable, "Countdown"));
     }
 
     /// <summary>The first node of a rendered tree with the type <paramref name="type"/>, depth first.</summary>
@@ -434,6 +440,96 @@ public sealed class AgentUsagePluginTests
         var recoveredText = await DevinTabText();
         Assert.DoesNotContain("查询失败", recoveredText);
         Assert.DoesNotContain("Query failed", recoveredText);
+    }
+
+    [Fact]
+    public async Task Cursor_UsageProbe_BecomesSnapshotAndPopover()
+    {
+        var (harness, manager, agents) = await StartAsync();
+        await using var _ = harness;
+
+        await Harness.WaitUntil(() => harness.Usage.Get("cursor")?.Snapshot["windows"]?.AsArray().Count > 0, 10_000);
+        var snapshot = harness.Usage.Get("cursor")!.Snapshot;
+        Assert.Equal("Ultra", snapshot["plan"]!.GetValue<string>());
+        Assert.Equal("cli", snapshot["credentialSource"]!.GetValue<string>());
+        Assert.Contains("cursor:usage:", agents.ProbeRequests);
+        Assert.DoesNotContain("cursor:account:", agents.ProbeRequests);
+        var windows = snapshot["windows"]!.AsArray();
+        Assert.Equal(["cursor_models", "other_models", "on_demand", "plan"], windows.Select(w => w!["id"]!.GetValue<string>()).ToArray());
+        Assert.Equal("Cursor", windows[0]!["tag"]!.GetValue<string>());
+        Assert.Equal("Other", windows[1]!["tag"]!.GetValue<string>());
+        Assert.Equal("On-demand", windows[2]!["tag"]!.GetValue<string>());
+        Assert.Equal("Plan", windows[3]!["tag"]!.GetValue<string>());
+        Assert.Equal(10080 * 60_000, windows[0]!["durationMs"]!.GetValue<int>());
+
+        var plugin = manager.Find(Id)!;
+        var clicked = JsonNode.Parse(await plugin.InvokeAsync("indicator.click:octopus.agent-usage.indicator", [], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken))!;
+        var instance = clicked["instanceId"]!.GetValue<string>();
+        var onSelect = Find(clicked["tree"], "Tabs")!["p"]!["onSelect"]!["$h"]!.GetValue<string>();
+        await plugin.InvokeAsync("view.event", [instance, onSelect, new JsonArray("cursor")], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken);
+        var tree = JsonNode.Parse(await plugin.InvokeAsync("view.render", [instance], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken))!;
+        var text = tree.ToJsonString();
+        Assert.Contains("Ultra", text);
+        Assert.Contains("7d Cursor", text);
+        Assert.Contains("7d Other", text);
+        Assert.Contains("7d On-demand", text);
+        Assert.Contains("7d Plan", text);
+        Assert.Contains("Cursor CLI", text);
+    }
+
+    [Theory]
+    [InlineData("staleToken")]
+    [InlineData("encryptedDesktopUnsupported")]
+    public async Task Cursor_UnavailableProbe_BecomesALocalizedDashboardHintAndPopover(string failureKind)
+    {
+        var (harness, manager, agents) = await StartAsync((_, a) =>
+            a.CursorUsageData = JsonNode.Parse($$"""{"status":"unavailable","failureKind":"{{failureKind}}","isUnlimited":false,"windows":[]}"""));
+        await using var _ = harness;
+
+        await Harness.WaitUntil(() => harness.Usage.Get("cursor")?.Snapshot["unavailable"] is not null, 10_000);
+        var snapshot = harness.Usage.Get("cursor")!.Snapshot;
+        Assert.Equal(failureKind, snapshot["unavailable"]!["reason"]!.GetValue<string>());
+        Assert.True(snapshot["retry"]!.GetValue<bool>());
+        Assert.Equal("https://cursor.com/dashboard?tab=usage", snapshot["unavailable"]!["action"]!["url"]!.GetValue<string>());
+        Assert.Empty(snapshot["windows"]!.AsArray());
+        Assert.Contains("cursor:usage:", agents.ProbeRequests);
+
+        var plugin = manager.Find(Id)!;
+        var clicked = JsonNode.Parse(await plugin.InvokeAsync("indicator.click:octopus.agent-usage.indicator", [], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken))!;
+        var instance = clicked["instanceId"]!.GetValue<string>();
+        var onSelect = Find(clicked["tree"], "Tabs")!["p"]!["onSelect"]!["$h"]!.GetValue<string>();
+        await plugin.InvokeAsync("view.event", [instance, onSelect, new JsonArray("cursor")], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken);
+        var tree = JsonNode.Parse(await plugin.InvokeAsync("view.render", [instance], TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken))!;
+        var text = tree.ToJsonString(new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+        Assert.True(text.Contains("Open dashboard") || text.Contains("打开控制台"), text);
+        if (failureKind == "encryptedDesktopUnsupported")
+        {
+            Assert.Contains("Windows", text);
+            Assert.Contains("Cursor CLI", text);
+        }
+    }
+
+    [Fact]
+    public async Task Cursor_new_account_with_a_timeout_discards_the_previous_accounts_quota()
+    {
+        var (harness, manager, agents) = await StartAsync();
+        await using var _ = harness;
+
+        await Harness.WaitUntil(() => harness.Usage.Get("cursor")?.Snapshot["windows"]?.AsArray().Count > 0, 10_000);
+        agents.CursorUsageError = "Timeout";
+        agents.CursorUsageData = JsonNode.Parse("""{"credentialSource":"cli","credentialSubjectHash":"0123456789abcdef"}""");
+        await manager.ExecuteCommandAsync("octopus.agent-usage.refresh", cancellationToken: TestContext.Current.CancellationToken);
+        Assert.NotEmpty(harness.Usage.Get("cursor")!.Snapshot["windows"]!.AsArray());
+
+        agents.CursorUsageData = JsonNode.Parse("""{"credentialSource":"desktop","credentialSubjectHash":"fedcba9876543210"}""");
+        await manager.ExecuteCommandAsync("octopus.agent-usage.refresh", cancellationToken: TestContext.Current.CancellationToken);
+        await Harness.WaitUntil(() => harness.Usage.Get("cursor")?.Snapshot["credentialSource"]?.GetValue<string>() == "desktop", 10_000);
+
+        var snapshot = harness.Usage.Get("cursor")!.Snapshot;
+        Assert.Empty(snapshot["windows"]!.AsArray());
+        Assert.Null(snapshot["plan"]);
+        Assert.Equal("usageUnavailable", snapshot["unavailable"]!["reason"]!.GetValue<string>());
+        Assert.True(snapshot["retry"]!.GetValue<bool>());
     }
 
     [Fact]
@@ -1513,6 +1609,11 @@ public sealed class AgentUsagePluginTests
         /// <summary>Every probe the plugin asked for: "agent:account" (the account empty for the default).</summary>
         public ConcurrentQueue<string> Probes { get; } = new();
 
+        public ConcurrentQueue<string> ProbeRequests { get; } = new();
+
+        public JsonNode? CursorUsageData { get; set; }
+        public string? CursorUsageError { get; set; }
+
         /// <summary>Agent ids whose next probe should fail once, then succeed normally.</summary>
         public ConcurrentDictionary<string, bool> FailNextProbes { get; } = new();
 
@@ -1548,13 +1649,24 @@ public sealed class AgentUsagePluginTests
             router.Request("agents.runProbe", (call, _) =>
             {
                 var agentId = call.String("agentId");
+                var probe = call.String("probe");
                 Probes.Enqueue($"{agentId}:{call.String("account")}");
+                ProbeRequests.Enqueue($"{agentId}:{probe}:{call.String("account")}");
                 if (agentId is not null && FailNextProbes.TryRemove(agentId, out var _))
                 {
                     return Task.FromResult(PluginReply.Of(new JsonObject { ["ok"] = false, ["error"] = "NotDeclared" }));
                 }
                 var futureIso = DateTimeOffset.UtcNow.AddHours(3).ToString("O");
                 var futureWeekIso = DateTimeOffset.UtcNow.AddDays(5).ToString("O");
+                var futureMs = DateTimeOffset.UtcNow.AddDays(5).ToUnixTimeMilliseconds();
+                var cursorUsageData = CursorUsageData?.DeepClone() ?? JsonNode.Parse($$"""
+                    { "status": "ok", "plan": "unified_ultra", "isUnlimited": false, "credentialSource": "cli", "credentialSubjectHash": "0123456789abcdef", "windows": [
+                      { "id": "cursor_models", "name": "Cursor Models", "usedPercent": 42, "windowMinutes": 10080, "resetsAt": {{futureMs}} },
+                      { "id": "other_models", "name": "Other Models", "usedPercent": 12, "windowMinutes": 10080, "resetsAt": {{futureMs}} },
+                      { "id": "on_demand", "name": "On-demand", "usedPercent": 8, "windowMinutes": 10080, "resetsAt": {{futureMs}} },
+                      { "id": "plan", "name": "Plan", "usedPercent": 35, "windowMinutes": 10080, "resetsAt": {{futureMs}} }
+                    ] }
+                    """);
                 return Task.FromResult(PluginReply.Of(agentId switch
                 {
                     // As this machine's codex app-server answered in P0 (design 13 §3), with a weekly window added.
@@ -1598,7 +1710,15 @@ public sealed class AgentUsagePluginTests
                             ? JsonNode.Parse("""{ "quotaSnapshots": { "premium_interactions": { "isUnlimitedEntitlement": true } } }""")
                             : JsonNode.Parse($$"""{ "quotaSnapshots": { "premium_interactions": { "entitlementRequests": 300, "usedRequests": 60, "remainingPercentage": 80, "resetDate": "{{futureWeekIso}}" } } }"""),
                     },
-                    "cursor" => new JsonObject { ["ok"] = true, ["account"] = "", ["data"] = new JsonObject { ["subscriptionTier"] = "pro" } },
+                    "cursor" when probe == "usage" => new JsonObject
+                    {
+                        ["ok"] = CursorUsageError is null,
+                        ["error"] = CursorUsageError,
+                        ["account"] = "",
+                        ["completedAt"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                        ["data"] = cursorUsageData,
+                    },
+                    "cursor" => new JsonObject { ["ok"] = true, ["account"] = "", ["completedAt"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ["data"] = new JsonObject { ["subscriptionTier"] = "pro" } },
                     // `devin auth status` after key-value parsing and selection; the email and team id never leave the host.
                     "devin" => new JsonObject { ["ok"] = true, ["account"] = "", ["completedAt"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ["data"] = JsonNode.Parse("""{ "account": { "tier": "Devin Pro", "plan": "Pro" } }""") },
                     // claude auth status --json, as this machine answered (the e-mail is not selected by the probe).

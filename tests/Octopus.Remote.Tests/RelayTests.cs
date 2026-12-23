@@ -18,8 +18,9 @@ public class RelayTests
     private static async Task Until(Func<bool> done, string what)
     {
         var end = Environment.TickCount64 + (long)Limit.TotalMilliseconds;
-        while (!done() && Environment.TickCount64 < end) await Task.Delay(10);
-        Assert.True(done(), what);
+        bool ok;
+        while (!(ok = done()) && Environment.TickCount64 < end) await Task.Delay(10);
+        Assert.True(ok, what);
     }
 
     /// <summary>A host that lets one paired device in and answers each message with "echo: " and the same words.</summary>
@@ -79,6 +80,9 @@ public class RelayTests
         link.Start();
         await Until(() => link.State == RelayLinkState.Online, "the host registers at the relay");
         Assert.Equal([host.Id], relay.Hosts);
+        var (hostPlatform, hostVersion) = Assert.Single(relay.RegisterClients);
+        Assert.Equal(RelayClientInfo.Platform, hostPlatform);
+        Assert.Equal(RelayClientInfo.AppVersion, hostVersion);
 
         Assert.Equal("echo: the words nobody else may read", await AskAsync(relay.Endpoint, host, device, "the words nobody else may read"));
         // A second device connection gets a tunnel of its own.
@@ -200,6 +204,9 @@ public class RelayTests
 
         var next = await RelayAccountClient.RefreshAsync(url, tokens.RefreshToken).WaitAsync(Limit);
         Assert.NotEqual(tokens.RefreshToken, next!.RefreshToken);
+        var (refreshPlatform, refreshVersion) = Assert.Single(relay.RefreshClients);
+        Assert.Equal(RelayClientInfo.Platform, refreshPlatform);
+        Assert.Equal(RelayClientInfo.AppVersion, refreshVersion);
         Assert.Null(await RelayAccountClient.RefreshAsync(url, tokens.RefreshToken).WaitAsync(Limit));
         await RelayAccountClient.RevokeAsync(url, next.RefreshToken).WaitAsync(Limit);
         Assert.Null(await RelayAccountClient.RefreshAsync(url, next.RefreshToken).WaitAsync(Limit));

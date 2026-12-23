@@ -115,6 +115,9 @@ public sealed class MacUpdateInstaller : IUpdateInstaller
             fi
             rm -rf "$old"
             echo "result=ok"
+            if [ -x /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister ]; then
+              /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app" >/dev/null 2>&1 || true
+            fi
             {{relaunch}}
 
             """;

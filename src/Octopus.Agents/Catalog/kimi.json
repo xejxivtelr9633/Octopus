@@ -12,7 +12,8 @@
     "installHints": [
       { "kind": "script", "command": "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash" },
       { "kind": "npm", "command": "npm i -g @moonshot-ai/kimi-code" }
-    ]
+    ],
+    "latest": { "kind": "npm", "package": "@moonshot-ai/kimi-code" }
   },
   "capabilities": {
     "model": {

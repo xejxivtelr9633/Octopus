@@ -146,7 +146,7 @@ public sealed class PluginEngineVersionTests : IDisposable
         var telemetryDir = Path.Combine(repoRoot, "src", "Octopus.App", "BuiltinPlugins", "octopus.session-telemetry");
         var telemetry = PluginManifestReader.ReadPackage(telemetryDir, PluginSource.Builtin, requireDirectoryName: true);
         Assert.True(telemetry.IsValid, string.Join("\n", telemetry.Issues));
-        Assert.Equal(">=2.0.0", telemetry.Manifest!.Engines.Engine);
+        Assert.Equal(">=2.7.0", telemetry.Manifest!.Engines.Engine);
         Assert.Null(PluginCompatibility.Check(telemetry.Manifest, host));
 
         var templateDir = Path.Combine(repoRoot, "src", "Octopus.App", "BuiltinSkills", "octopus-plugin", "templates", "agent-mcp-tools");
@@ -179,7 +179,8 @@ public sealed class PluginEngineVersionTests : IDisposable
             var result = PluginManifestReader.ReadPackage(dir, PluginSource.File, requireDirectoryName: true);
             Assert.True(result.IsValid, $"{Path.GetFileName(dir)}: {string.Join("; ", result.Issues)}");
             Assert.Empty(result.Issues);
-            Assert.Equal(">=2.0.0", result.Manifest!.Engines.Engine);
+            Assert.NotNull(result.Manifest!.Engines.Engine);
+            Assert.StartsWith(">=2.", result.Manifest.Engines.Engine, StringComparison.Ordinal);
             Assert.Null(PluginCompatibility.Check(result.Manifest, hostV2));
             Assert.NotNull(PluginCompatibility.Check(result.Manifest, hostV1));
 

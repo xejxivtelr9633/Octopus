@@ -233,6 +233,68 @@ export function cursorFromAbout(data) {
   };
 }
 
+function cursorPlan(raw) {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return undefined;
+  const normalized = raw.trim().toLowerCase().replace(/^unified_/, '');
+  const known = { enterprise: 'Enterprise', pro: 'Pro', team: 'Team', free: 'Free', ultra: 'Ultra' };
+  if (known[normalized]) return known[normalized];
+  return normalized.split(/[_\s-]+/).filter(Boolean).map(part => (/^\d+x$/i.test(part) ? part.toLowerCase() : part[0].toUpperCase() + part.slice(1))).join(' ') || undefined;
+}
+
+export function cursorFromUsage(data) {
+  const plan = cursorPlan(data?.plan);
+  const credentialSource = ['cli', 'cliKeyring', 'desktop'].includes(data?.credentialSource) ? data.credentialSource : undefined;
+  const credentialSubjectHash = typeof data?.credentialSubjectHash === 'string' && /^[0-9a-f]{16}$/.test(data.credentialSubjectHash)
+    ? data.credentialSubjectHash : undefined;
+  const snapshot = { plan, windows: [], source: 'official', credentialSource, credentialSubjectHash };
+  if (data?.isUnlimited === true) return { ...snapshot, credits: { unlimited: true } };
+  const rawWindows = Array.isArray(data?.windows) ? data.windows : [];
+  const hasPools = rawWindows.some(w => w?.id !== 'plan');
+  const labels = {
+    cursor_models: { label: t('Cursor 模型', 'Cursor Models'), tag: 'Cursor' },
+    other_models: { label: t('其他模型', 'Other Models'), tag: 'Other' },
+    on_demand: { label: t('按需用量', 'On-demand'), tag: 'On-demand' },
+  };
+  const windows = rawWindows
+    .map((w, index) => {
+      const usedPercent = num(w?.usedPercent);
+      if (usedPercent === undefined) return undefined;
+      const minutes = num(w.windowMinutes);
+      const known = labels[w.id];
+      const isPlan = w.id === 'plan';
+      return {
+        id: typeof w.id === 'string' && w.id.length > 0 ? w.id : `cursor-${index}`,
+        label: known?.label ?? (isPlan ? (hasPools ? t('套餐总量', 'Plan') : windowLabel(minutes)) : (typeof w.name === 'string' ? w.name : windowLabel(minutes))),
+        tag: known?.tag ?? (isPlan && hasPools ? 'Plan' : undefined),
+        usedPercent,
+        resetsAt: when(w.resetsAt),
+        durationMs: minutes ? minutes * 60_000 : undefined,
+      };
+    })
+    .filter(Boolean);
+  snapshot.windows = windows;
+  if (windows.length === 0) {
+    const kind = typeof data?.failureKind === 'string' ? data.failureKind : 'usageUnavailable';
+    const hints = {
+      missingCredentials: t('没有找到 Cursor 的登录；在 Cursor 或 Cursor CLI 登录后重试。', 'No Cursor sign-in was found; sign in to Cursor or the Cursor CLI and try again.'),
+      encryptedDesktopUnsupported: t(
+        'Octopus 仅在 Windows 支持加密的 Cursor 桌面登录。在 macOS 或 Linux 可用 Cursor CLI 登录以查询用量。',
+        'Octopus supports encrypted Cursor desktop sign-in on Windows. On macOS or Linux, sign in to the Cursor CLI to check usage.'),
+      staleToken: t('Cursor 的登录已过期；重新登录后重试。', 'The Cursor sign-in has expired; sign in again and retry.'),
+      noAllowance: t('Cursor 没有返回这个账户的套餐额度；请在控制台确认。', 'Cursor returned no plan allowance for this account; check the dashboard.'),
+      rateLimited: t('Cursor 暂时限制了用量查询；稍后重试。', 'Cursor is rate-limiting usage queries for now; try again later.'),
+      usageUnavailable: t('暂时拿不到 Cursor 的用量；请在控制台查看或稍后重试。', 'Cursor usage is unavailable for now; check the dashboard or try again later.'),
+    };
+    snapshot.unavailable = {
+      reason: kind,
+      hint: hints[kind] ?? hints.usageUnavailable,
+      action: { label: t('打开控制台', 'Open dashboard'), url: 'https://cursor.com/dashboard?tab=usage' },
+    };
+    if (kind !== 'noAllowance') snapshot.retry = true;
+  }
+  return snapshot;
+}
+
 // ───────────────────────── Devin CLI: plan only ─────────────────────────
 
 /** `devin auth status` (parsed as key-values and reduced by the probe) → the tier/plan. Devin has no machine-readable quota command. */

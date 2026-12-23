@@ -189,7 +189,7 @@ public sealed class SshSystemMetricsCollector(IProcessRunner runner, Func<IReadO
 
     private static Dictionary<string, string> SplitSections(string output)
     {
-        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> result = [with(StringComparer.Ordinal)];
         string? current = null;
         var sb = new StringBuilder();
         foreach (var rawLine in output.Split('\n'))
@@ -212,7 +212,7 @@ public sealed class SshSystemMetricsCollector(IProcessRunner runner, Func<IReadO
 
     private static SystemMetricsSnapshot ParseSnapshot(string sshHost, Dictionary<string, string> sections, SystemMetricsRequest req, HostDeltaCache cache, long nowMs)
     {
-        var hostMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> hostMap = [with(StringComparer.OrdinalIgnoreCase)];
         if (sections.TryGetValue("HOST", out var hostText))
         {
             foreach (var line in hostText.Split('\n', StringSplitOptions.RemoveEmptyEntries))
@@ -397,7 +397,7 @@ public sealed class SshSystemMetricsCollector(IProcessRunner runner, Func<IReadO
 
     private static MemoryMetrics ParseLinuxMeminfo(string text)
     {
-        var map = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, long> map = [with(StringComparer.OrdinalIgnoreCase)];
         foreach (var line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
             var colon = line.IndexOf(':');
@@ -493,7 +493,7 @@ public sealed class SshSystemMetricsCollector(IProcessRunner runner, Func<IReadO
 
     private static List<NetworkInterfaceMetrics> ParseLinuxNet(string text, HostDeltaCache cache, long nowMs)
     {
-        var totals = new Dictionary<string, (long Rx, long Tx, string? Ip)>(StringComparer.Ordinal);
+        Dictionary<string, (long Rx, long Tx, string? Ip)> totals = [with(StringComparer.Ordinal)];
         foreach (var line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Skip(2))
         {
             var colon = line.IndexOf(':');
@@ -513,7 +513,7 @@ public sealed class SshSystemMetricsCollector(IProcessRunner runner, Func<IReadO
 
     private static List<NetworkInterfaceMetrics> ParseMacNet(string text, HostDeltaCache cache, long nowMs)
     {
-        var totals = new Dictionary<string, (long Rx, long Tx, string? Ip)>(StringComparer.Ordinal);
+        Dictionary<string, (long Rx, long Tx, string? Ip)> totals = [with(StringComparer.Ordinal)];
         foreach (var line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Skip(1))
         {
             var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
@@ -538,7 +538,7 @@ public sealed class SshSystemMetricsCollector(IProcessRunner runner, Func<IReadO
 
     private static List<NetworkInterfaceMetrics> ComputeRates(Dictionary<string, (long Rx, long Tx, string? Ip)> totals, HostDeltaCache cache, long nowMs)
     {
-        var list = new List<NetworkInterfaceMetrics>(totals.Count);
+        List<NetworkInterfaceMetrics> list = [with(capacity: totals.Count)];
         lock (cache.Gate)
         {
             foreach (var (name, (rx, tx, ip)) in totals)

@@ -26,6 +26,10 @@ REQUIRED_CREDENTIALS = {
     "ANDROID_KEYSTORE": "Android release keystore",
     "ANDROID_KEYSTORE_PASSWORD": "Android release keystore password",
     "ANDROID_KEY_ALIAS": "Android release key alias",
+    "OHOS_KEYSTORE": "HarmonyOS release keystore (base64 .p12)",
+    "OHOS_KEYSTORE_PASSWORD": "HarmonyOS release keystore password",
+    "OHOS_CERTIFICATE": "HarmonyOS release certificate (base64 .cer)",
+    "OHOS_PROFILE": "HarmonyOS release provisioning profile (base64 .p7b)",
 }
 
 WORKFLOW_MARKERS = [
@@ -36,6 +40,7 @@ WORKFLOW_MARKERS = [
     "tools/sign-windows.ps1",
     "Require signed macOS packages for tags",
     "Require signed Android packages for tags",
+    "Require signed HarmonyOS packages for tags",
 ]
 
 ACTION_MARKERS = [

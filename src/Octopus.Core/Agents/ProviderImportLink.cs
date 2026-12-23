@@ -271,9 +271,13 @@ public static class ProviderImportLink
         string? name = null,
         string? protocol = null,
         string? source = null,
-        IEnumerable<string>? models = null)
+        IEnumerable<string>? models = null,
+        ProviderImportTarget target = ProviderImportTarget.Local,
+        string? cloudMachineId = null)
     {
         var parts = new List<string> { $"v={CurrentVersion}" };
+        if (target != ProviderImportTarget.Local) parts.Add($"target={FormatTarget(target)}");
+        if (!string.IsNullOrWhiteSpace(cloudMachineId)) parts.Add($"cloudMachineId={Uri.EscapeDataString(cloudMachineId.Trim())}");
         if (!string.IsNullOrWhiteSpace(name)) parts.Add($"name={Uri.EscapeDataString(name.Trim())}");
         if (!string.IsNullOrWhiteSpace(protocol)) parts.Add($"protocol={Uri.EscapeDataString(protocol.Trim())}");
         if (!string.IsNullOrWhiteSpace(baseUrl)) parts.Add($"baseUrl={Uri.EscapeDataString(baseUrl.Trim())}");
@@ -285,6 +289,54 @@ public static class ProviderImportLink
         }
         if (!string.IsNullOrWhiteSpace(source)) parts.Add($"source={Uri.EscapeDataString(source.Trim())}");
         return $"{Scheme}://{Host}{Path}?{string.Join("&", parts)}";
+    }
+
+    /// <summary>Formats <see cref="ProviderImportTarget"/> to its canonical OPIP v1 token (<c>local</c>, <c>cloud</c>, or <c>both</c>).</summary>
+    public static string FormatTarget(ProviderImportTarget target) => target switch
+    {
+        ProviderImportTarget.Cloud => "cloud",
+        ProviderImportTarget.Both => "both",
+        _ => "local",
+    };
+
+    /// <summary>Parses a target token (<c>local</c>, <c>cloud</c>, <c>both</c>, or comma-separated combinations).</summary>
+    public static bool TryParseTarget(string? raw, out ProviderImportTarget target, out string? error)
+    {
+        target = ProviderImportTarget.Local;
+        error = null;
+
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return true;
+        }
+
+        ProviderImportTarget combined = 0;
+        foreach (var part in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            switch (part.ToLowerInvariant())
+            {
+                case "local":
+                case "desktop":
+                case "client":
+                    combined |= ProviderImportTarget.Local;
+                    break;
+                case "cloud":
+                case "octopus-cloud":
+                case "octopus_cloud":
+                    combined |= ProviderImportTarget.Cloud;
+                    break;
+                case "both":
+                case "all":
+                    combined |= ProviderImportTarget.Both;
+                    break;
+                default:
+                    error = $"Unsupported import target '{part}'. Expected local, cloud, or both.";
+                    return false;
+            }
+        }
+
+        target = combined == 0 ? ProviderImportTarget.Local : combined;
+        return true;
     }
 
     /// <summary>
@@ -438,6 +490,13 @@ public static class ProviderImportLink
         var externalId = SanitizeSingleLine(GetFirst(query, "externalId", "id"), MaxExternalIdLength);
         var source = SanitizeSingleLine(GetFirst(query, "source", "from"), 64);
         var homepage = ValidateOptionalHomepage(GetFirst(query, "docsUrl", "homepage"));
+        var rawTarget = GetFirst(query, "target", "destination", "scope");
+        var cloudMachineId = SanitizeSingleLine(GetFirst(query, "cloudMachineId", "machineId", "cloudId"), 128);
+
+        if (!TryParseTarget(rawTarget, out var target, out error))
+        {
+            return false;
+        }
 
         if (!TryResolveProtocols(rawProtocol, out var protocols, out var isAutoFanOut, out error))
         {
@@ -528,6 +587,8 @@ public static class ProviderImportLink
             Version = version,
             Source = string.IsNullOrWhiteSpace(source) ? null : source,
             HomepageUrl = homepage,
+            Target = target,
+            CloudMachineId = string.IsNullOrWhiteSpace(cloudMachineId) ? null : cloudMachineId,
             IsAutoProtocolFanOut = isAutoFanOut,
             Items = items,
         };
@@ -577,6 +638,18 @@ public static class ProviderImportLink
             var topHomepage = ValidateOptionalHomepage(
                 GetString(root, "homepage", "docsUrl")
                 ?? (queryOverrides is not null ? GetFirst(queryOverrides, "docsUrl", "homepage") : null));
+
+            var rawTarget = (queryOverrides is not null ? GetFirst(queryOverrides, "target", "destination", "scope") : null)
+                ?? GetString(root, "target", "destination", "scope");
+            if (!TryParseTarget(rawTarget, out var topTarget, out error))
+            {
+                return false;
+            }
+
+            var topCloudMachineId = SanitizeSingleLine(
+                (queryOverrides is not null ? GetFirst(queryOverrides, "cloudMachineId", "machineId", "cloudId") : null)
+                ?? GetString(root, "cloudMachineId", "machineId", "cloudId"),
+                128);
 
             var queryApiKey = queryOverrides is not null ? SanitizeApiKey(GetFirst(queryOverrides, "apiKey", "key", "token")) : null;
             var queryBaseUrl = queryOverrides is not null ? GetFirst(queryOverrides, "baseUrl", "endpoint", "url", "host", "apiHost") : null;
@@ -720,6 +793,8 @@ public static class ProviderImportLink
                 Version = version,
                 Source = string.IsNullOrWhiteSpace(topSource) ? null : topSource,
                 HomepageUrl = topHomepage,
+                Target = topTarget,
+                CloudMachineId = string.IsNullOrWhiteSpace(topCloudMachineId) ? null : topCloudMachineId,
                 IsAutoProtocolFanOut = anyAutoFanOut && itemElements.Count == 1,
                 Items = items,
             };
@@ -888,7 +963,7 @@ public static class ProviderImportLink
 
     private static bool TryParseHeaders(JsonElement entry, out Dictionary<string, string> headers, out string? error)
     {
-        headers = new Dictionary<string, string>(StringComparer.Ordinal);
+        headers = [with(StringComparer.Ordinal)];
         error = null;
 
         if (!entry.TryGetProperty("headers", out var headersEl) || headersEl.ValueKind != JsonValueKind.Object)
@@ -931,7 +1006,7 @@ public static class ProviderImportLink
     private static List<ManagedModelSpec> ParseJsonModels(JsonElement entry)
     {
         var result = new List<ManagedModelSpec>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seen = [with(StringComparer.Ordinal)];
 
         if (entry.TryGetProperty("models", out var modelsEl))
         {
@@ -1008,7 +1083,7 @@ public static class ProviderImportLink
         string? haikuModel)
     {
         var result = new List<ManagedModelSpec>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seen = [with(StringComparer.Ordinal)];
         foreach (var id in ParseCsv(rawModels, MaxModelsPerProvider))
         {
             if (seen.Add(id))
@@ -1080,7 +1155,7 @@ public static class ProviderImportLink
 
     private static Dictionary<string, string> ParseQuery(string query)
     {
-        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> map = [with(StringComparer.OrdinalIgnoreCase)];
         if (string.IsNullOrEmpty(query)) return map;
         var span = query.StartsWith('?') ? query[1..] : query;
         foreach (var pair in span.Split('&', StringSplitOptions.RemoveEmptyEntries))
@@ -1183,7 +1258,7 @@ public static class ProviderImportLink
 
         if (el.ValueKind == JsonValueKind.Array)
         {
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> seen = [with(StringComparer.OrdinalIgnoreCase)];
             foreach (var item in el.EnumerateArray())
             {
                 if (list.Count >= maxCount) break;
@@ -1228,7 +1303,7 @@ public static class ProviderImportLink
     {
         var list = new List<string>();
         if (string.IsNullOrWhiteSpace(raw)) return list;
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seen = [with(StringComparer.Ordinal)];
         foreach (var part in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             if (list.Count >= maxCount) break;

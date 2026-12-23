@@ -100,7 +100,8 @@ public sealed record UsageBudgetDecision(
     bool Allowed,
     string? BlockedReason = null,
     string? OverrideModelId = null,
-    bool IsWarningOnly = false)
+    bool IsWarningOnly = false,
+    UsageBudgetStatus? Status = null)
 {
     public static UsageBudgetDecision Permit { get; } = new(true);
 }
@@ -331,7 +332,7 @@ public sealed class UsageBudgetGuard : IUsageBudgetGuard
                     UsageBudgetActions.PauseBackgroundOnly when !isBackground => new UsageBudgetDecision(true, status.SummaryReason, IsWarningOnly: true),
                     UsageBudgetActions.FallbackModel when !string.IsNullOrWhiteSpace(_settings.FallbackModelId) =>
                         new UsageBudgetDecision(true, status.SummaryReason, OverrideModelId: _settings.FallbackModelId!.Trim(), IsWarningOnly: true),
-                    _ => new UsageBudgetDecision(false, status.SummaryReason),
+                    _ => new UsageBudgetDecision(false, status.SummaryReason, Status: status),
                 };
             }
         }

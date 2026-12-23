@@ -281,6 +281,69 @@ public sealed class ProviderImportProtocolTests : IDisposable
         Assert.Equal("cowork-key", await service.ReadSecretAsync(CoWorkProviderIds.Anthropic));
     }
 
+    [Fact]
+    public void TryParse_supports_target_and_cloud_machine_id_in_query_and_json()
+    {
+        var cloudUri = new Uri("octopus://provider/import?v=1&target=cloud&cloudMachineId=cm-123&baseUrl=https://api.routin.ai&apiKey=sk-test&protocol=anthropic");
+        Assert.True(ProviderImportLink.TryParse(cloudUri, out var cloudPayload, out var err1), err1);
+        Assert.NotNull(cloudPayload);
+        Assert.Equal(ProviderImportTarget.Cloud, cloudPayload!.Target);
+        Assert.Equal("cm-123", cloudPayload.CloudMachineId);
+
+        var bothUri = new Uri("octopus://provider/import?v=1&target=both&baseUrl=https://api.routin.ai&protocol=anthropic");
+        Assert.True(ProviderImportLink.TryParse(bothUri, out var bothPayload, out var err2), err2);
+        Assert.Equal(ProviderImportTarget.Both, bothPayload!.Target);
+
+        var commaUri = new Uri("octopus://provider/import?v=1&target=local,cloud&baseUrl=https://api.routin.ai&protocol=anthropic");
+        Assert.True(ProviderImportLink.TryParse(commaUri, out var commaPayload, out var err3), err3);
+        Assert.Equal(ProviderImportTarget.Both, commaPayload!.Target);
+
+        var json = """
+        {
+          "version": 1,
+          "source": "routin-ai",
+          "target": "cloud",
+          "cloudMachineId": "cm-json",
+          "providers": [
+            {
+              "externalId": "routin-ai:plan:anthropic",
+              "name": "Routin.ai Plan (Claude)",
+              "protocol": "anthropic",
+              "baseUrl": "https://api.routin.ai/plan",
+              "apiKey": "plan-secret"
+            }
+          ]
+        }
+        """;
+        var encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(json)).Replace('+', '-').Replace('/', '_').TrimEnd('=');
+        var jsonUri = new Uri($"octopus://provider/import?v=1&data={encoded}");
+        Assert.True(ProviderImportLink.TryParse(jsonUri, out var jsonPayload, out var err4), err4);
+        Assert.Equal(ProviderImportTarget.Cloud, jsonPayload!.Target);
+        Assert.Equal("cm-json", jsonPayload.CloudMachineId);
+
+        // Top-level query target overrides JSON target when both are present.
+        var overrideUri = new Uri($"octopus://provider/import?v=1&target=both&data={encoded}");
+        Assert.True(ProviderImportLink.TryParse(overrideUri, out var overridePayload, out var err5), err5);
+        Assert.Equal(ProviderImportTarget.Both, overridePayload!.Target);
+
+        // Invalid target fails cleanly.
+        var badUri = new Uri("octopus://provider/import?v=1&target=mars&baseUrl=https://api.routin.ai");
+        Assert.False(ProviderImportLink.TryParse(badUri, out _, out var err6));
+        Assert.Contains("Unsupported import target", err6);
+
+        // BuildQueryUri roundtrip with target & cloudMachineId.
+        var built = ProviderImportLink.BuildQueryUri(
+            "https://api.routin.ai",
+            apiKey: "sk-1",
+            name: "Routin",
+            protocol: "anthropic",
+            source: "routin-ai",
+            target: ProviderImportTarget.Cloud,
+            cloudMachineId: "cm-9");
+        Assert.Contains("target=cloud", built);
+        Assert.Contains("cloudMachineId=cm-9", built);
+    }
+
     private sealed class StubHttpHandler(string responseBody) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>

@@ -161,6 +161,9 @@ public static class ProbeKinds
 
     /// <summary>Start the executable and speak JSON-RPC 2.0 over its standard input and output.</summary>
     public const string JsonRpcStdio = "jsonRpcStdio";
+
+    /// <summary>Read Cursor's local sign-in and fetch the official dashboard usage totals in the host.</summary>
+    public const string CursorUsage = "cursorUsage";
 }
 
 /// <summary>The <c>framing</c> values of a <see cref="ProbeKinds.JsonRpcStdio"/> probe.</summary>

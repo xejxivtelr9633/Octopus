@@ -1,0 +1,133 @@
+{
+  "schema": 1,
+  "id": "octopus.channel-feishu",
+  "name": "Feishu Channel",
+  "version": "1.0.0",
+  "description": "Official Feishu / Lark messaging channel using WebSocket long connection (protobuf frames) and CardKit 2.0 native streaming.",
+  "publisher": "Octopus",
+  "icon": "lucide:feather",
+  "engines": {
+    "api": 0,
+    "engine": ">=2.0.0"
+  },
+  "main": "main.js",
+  "builtin": true,
+  "activation": [
+    "onChannel:feishu"
+  ],
+  "permissions": {
+    "channels": true,
+    "net": {
+      "hosts": [
+        "open.feishu.cn",
+        "open.larksuite.com"
+      ],
+      "sockets": [
+        "*.feishu.cn",
+        "*.larksuite.com"
+      ],
+      "requestsPerMinute": 300
+    }
+  },
+  "contributes": {
+    "channels": [
+      {
+        "id": "feishu",
+        "title": "Feishu",
+        "icon": "lucide:feather",
+        "description": "Connect your Bot to Feishu / Lark via App ID & App Secret.",
+        "auth": {
+          "kind": "form",
+          "fields": [
+            {
+              "key": "appId",
+              "type": "string",
+              "label": "App ID",
+              "placeholder": "cli_a1b2c3d4e5f6...",
+              "help": "Create a custom app in Feishu Open Platform, enable Bot & WebSocket long connection, and copy its App ID.",
+              "helpUrl": "https://open.feishu.cn/app",
+              "localized": {
+                "zh-CN": {
+                  "label": "App ID",
+                  "help": "在飞书开放平台创建自建应用，开启机器人能力与长连接订阅，然后复制 App ID。"
+                }
+              }
+            },
+            {
+              "key": "appSecret",
+              "type": "secret",
+              "label": "App Secret",
+              "placeholder": "App Secret",
+              "help": "Copy the App Secret from Credentials & Basic Info in the Feishu developer console.",
+              "helpUrl": "https://open.feishu.cn/app",
+              "localized": {
+                "zh-CN": {
+                  "label": "App Secret",
+                  "help": "在飞书开发者后台「凭证与基础信息」页复制 App Secret。"
+                }
+              }
+            }
+          ]
+        },
+        "settings": [
+          {
+            "key": "domain",
+            "type": "enum",
+            "label": "Region",
+            "default": "feishu",
+            "options": ["feishu", "lark"],
+            "localized": {
+              "zh-CN": {
+                "label": "服务区域"
+              }
+            }
+          }
+        ],
+        "capabilities": {
+          "conversations": ["dm", "group", "thread"],
+          "ingress": "socket",
+          "text": {
+            "format": "lark-md",
+            "maxLength": 4096
+          },
+          "streaming": {
+            "mode": "native",
+            "update": "full",
+            "minIntervalMs": 800,
+            "groupMinIntervalMs": 1000,
+            "maxUpdates": 200,
+            "maxDurationSec": 540,
+            "idleExpireSec": 0
+          },
+          "deliveryReceipts": "confirmed",
+          "ackDeadlineMs": 3000,
+          "typing": false,
+          "edit": true,
+          "delete": false,
+          "replyTo": true,
+          "reactions": true,
+          "buttons": {
+            "callback": true,
+            "maxPerRow": 3
+          },
+          "media": {
+            "inbound": ["image", "file"],
+            "outbound": ["image", "file"],
+            "maxUploadBytes": 31457280,
+            "maxDownloadBytes": 31457280
+          },
+          "voice": "none",
+          "mentions": true,
+          "proactive": "any",
+          "replyWindowSec": 0
+        },
+        "localized": {
+          "zh-CN": {
+            "title": "飞书",
+            "description": "通过飞书开放平台自建应用长连接接入 Bot，支持 CardKit 2.0 原生流式卡片与按钮审批。"
+          }
+        }
+      }
+    ]
+  }
+}

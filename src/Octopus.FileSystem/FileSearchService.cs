@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Frozen;
 using System.IO.Enumeration;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -8,7 +9,7 @@ using System.Threading.Channels;
 namespace Octopus.FileSystem;
 
 /// <summary>Recursive name and content search (with regex, whole-word, case sensitivity, globs, and cross-file replace).</summary>
-public sealed class FileSearchService : IFileSearchService
+public sealed class FileSearchService(TimeProvider? timeProvider = null) : IFileSearchService, IDisposable
 {
     public const int MaxNameResults = 500;
     internal const int MaxMatchesPerFile = 20;
@@ -18,13 +19,18 @@ public sealed class FileSearchService : IFileSearchService
     private const int BinaryProbeSize = 8192;
     private const string ManifestFileName = "manifest.tsv";
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly UTF8Encoding Utf8WithBom = new(encoderShouldEmitUTF8Identifier: true);
+    private static readonly UTF8Encoding Utf8Strict = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
 
-    private static readonly HashSet<string> SkippedDirectories = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly FrozenSet<string> SkippedDirectories = new[]
     {
         ".git", "node_modules", "bin", "obj", ".vs", ".idea", "dist", "build", "target", ".next", "__pycache__",
         ".gradle", ".venv", ".svn", ".hg",
-    };
+    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> SkippedDirectoriesLookup =
+        SkippedDirectories.GetAlternateLookup<ReadOnlySpan<char>>();
 
     private static readonly EnumerationOptions Options = new()
     {
@@ -33,12 +39,25 @@ public sealed class FileSearchService : IFileSearchService
         AttributesToSkip = 0,
     };
 
+    private readonly FileContentIndex _contentIndex = new(timeProvider ?? TimeProvider.System);
+
+    public bool HasIndexedContentSearch(string root, string query, ContentSearchOptions options) =>
+        CanIndexQuery(query, options) && _contentIndex.IsReady(root);
+
+    private static bool CanIndexQuery(string query, ContentSearchOptions options) =>
+        !options.UseRegex && !options.WholeWord && ContentTrigrams.CanFilter(query);
+
+    public void Dispose() => _contentIndex.Dispose();
+
+    public IAsyncEnumerable<FileEntry> SearchNamesAsync(string root, string query, CancellationToken cancellationToken = default) =>
+        SearchNamesAsync(root, query, includeHidden: true, cancellationToken);
+
     public async IAsyncEnumerable<FileEntry> SearchNamesAsync(
-        string root, string query, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        string root, string query, bool includeHidden, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrEmpty(query)) yield break;
         // Best matches first needs the whole walk: collect on a worker, then order.
-        var found = await Task.Run(() => CollectNames(root, query, cancellationToken), cancellationToken).ConfigureAwait(false);
+        var found = await Task.Run(() => CollectNames(root, query, includeHidden, cancellationToken), cancellationToken).ConfigureAwait(false);
         foreach (var entry in found)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -46,10 +65,10 @@ public sealed class FileSearchService : IFileSearchService
         }
     }
 
-    private static List<FileEntry> CollectNames(string root, string query, CancellationToken token)
+    private static List<FileEntry> CollectNames(string root, string query, bool includeHidden, CancellationToken token)
     {
         var matches = new List<(FileEntry Entry, int Rank)>();
-        foreach (var entry in Walk(root, token))
+        foreach (var (entry, _) in Walk(root, inspectFileLinks: false, token, includeHidden: includeHidden))
         {
             var index = entry.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase);
             if (index < 0) continue;
@@ -77,38 +96,101 @@ public sealed class FileSearchService : IFileSearchService
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrEmpty(query)) yield break;
+        cancellationToken.ThrowIfCancellationRequested();
+
         var useLiteralFastPath = !options.UseRegex && !options.WholeWord;
         var literalComparison = options.CaseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        var asciiQueryBytes = useLiteralFastPath ? TryBuildAsciiQueryBytes(query, options.CaseSensitive) : null;
         var matcher = useLiteralFastPath ? null : CompileMatcher(query, options);
         var includeGlobs = ParseGlobs(options.IncludeGlob);
         var excludeGlobs = ParseGlobs(options.ExcludeGlob);
+        var canUseIndex = CanIndexQuery(query, options);
+        var searchedIndex = 0;
         var truncated = false;
 
-        var channel = Channel.CreateBounded<ContentMatch>(new BoundedChannelOptions(256) { SingleReader = true, SingleWriter = true });
-        var worker = Task.Run(() =>
+        var workerCount = Math.Clamp(Environment.ProcessorCount, 2, 8);
+        var maxInFlight = workerCount * 16;
+        using var searchCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var searchToken = searchCts.Token;
+        using var inFlight = new SemaphoreSlim(maxInFlight, maxInFlight);
+        var workChannel = Channel.CreateBounded<(int Seq, string Path)>(
+            new BoundedChannelOptions(maxInFlight) { SingleWriter = true, SingleReader = false });
+        var resultChannel = Channel.CreateUnbounded<(int Seq, List<ContentMatch>? Matches, bool FileTruncated)>(
+            new UnboundedChannelOptions { SingleWriter = false, SingleReader = true });
+
+        var pipelineTask = Task.Run(async () =>
         {
             Exception? error = null;
             try
             {
-                var total = 0;
-                foreach (var entry in Walk(root, cancellationToken))
+                var producerTask = Task.Run(async () =>
                 {
-                    if (entry.IsDirectory) continue;
-                    if (!MatchesPathFilters(root, entry.FullPath, includeGlobs, excludeGlobs)) continue;
-                    var fileMatches = useLiteralFastPath
-                        ? SearchFileLiteral(entry.FullPath, query, literalComparison, out var fileTruncated, cancellationToken)
-                        : SearchFile(entry.FullPath, matcher!, out fileTruncated, cancellationToken);
-                    foreach (var match in fileMatches)
+                    Exception? producerError = null;
+                    try
                     {
-                        if (fileTruncated) truncated = true;
-                        channel.Writer.WriteAsync(match, cancellationToken).AsTask().GetAwaiter().GetResult();
-                        if (++total >= MaxMatchesTotal)
+                        var candidates = canUseIndex ? _contentIndex.FindCandidates(root, query, searchToken) : null;
+                        Volatile.Write(ref searchedIndex, candidates is not null ? 1 : 0);
+                        var seq = 0;
+                        foreach (var path in candidates ?? EnumerateFiles(root, includeGlobs, excludeGlobs, searchToken))
                         {
-                            truncated = true;
-                            return;
+                            searchToken.ThrowIfCancellationRequested();
+                            if (!MatchesPathFilters(root, path, includeGlobs, excludeGlobs)) continue;
+                            await inFlight.WaitAsync(searchToken).ConfigureAwait(false);
+                            try
+                            {
+                                await workChannel.Writer.WriteAsync((seq++, path), searchToken).ConfigureAwait(false);
+                            }
+                            catch
+                            {
+                                inFlight.Release();
+                                throw;
+                            }
                         }
                     }
+                    catch (OperationCanceledException) when (searchToken.IsCancellationRequested)
+                    {
+                    }
+                    catch (Exception e)
+                    {
+                        producerError = e;
+                    }
+                    finally
+                    {
+                        workChannel.Writer.TryComplete(producerError);
+                    }
+                }, CancellationToken.None);
+
+                var workers = new Task[workerCount];
+                for (var w = 0; w < workerCount; w++)
+                {
+                    workers[w] = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await foreach (var (seq, path) in workChannel.Reader.ReadAllAsync(searchToken).ConfigureAwait(false))
+                            {
+                                var fileMatches = useLiteralFastPath
+                                    ? SearchFileLiteral(path, query, literalComparison, asciiQueryBytes, out var fileTruncated, searchToken)
+                                    : SearchFile(path, matcher!, out fileTruncated, searchToken);
+                                resultChannel.Writer.TryWrite((seq, fileMatches, fileTruncated));
+                            }
+                        }
+                        catch (OperationCanceledException) when (searchToken.IsCancellationRequested)
+                        {
+                        }
+                        catch
+                        {
+                            searchCts.Cancel();
+                            throw;
+                        }
+                    }, CancellationToken.None);
                 }
+
+                await producerTask.ConfigureAwait(false);
+                await Task.WhenAll(workers).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (searchToken.IsCancellationRequested)
+            {
             }
             catch (Exception e)
             {
@@ -116,20 +198,58 @@ public sealed class FileSearchService : IFileSearchService
             }
             finally
             {
-                channel.Writer.TryComplete(error);
+                resultChannel.Writer.TryComplete(error);
             }
         }, CancellationToken.None);
 
+        var total = 0;
+        var nextSeq = 0;
+        var reachedLimit = false;
+        var pending = new Dictionary<int, (List<ContentMatch>? Matches, bool FileTruncated)>();
         try
         {
-            await foreach (var match in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
-                yield return match;
+            await foreach (var item in resultChannel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                pending[item.Seq] = (item.Matches, item.FileTruncated);
+                while (pending.Remove(nextSeq, out var ready))
+                {
+                    nextSeq++;
+                    inFlight.Release();
+                    if (ready.Matches is { Count: > 0 } fileMatches)
+                    {
+                        if (ready.FileTruncated) truncated = true;
+                        foreach (var match in fileMatches)
+                        {
+                            yield return match;
+                            if (++total >= MaxMatchesTotal)
+                            {
+                                truncated = true;
+                                reachedLimit = true;
+                                break;
+                            }
+                        }
+                        if (reachedLimit) break;
+                    }
+                }
+                if (reachedLimit)
+                {
+                    searchCts.Cancel();
+                    break;
+                }
+            }
+            if (!reachedLimit)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
         }
         finally
         {
-            // Stops the walker when the consumer stops early.
-            channel.Writer.TryComplete();
-            await worker.ConfigureAwait(false);
+            searchCts.Cancel();
+            await pipelineTask.ConfigureAwait(false);
+            if (canUseIndex && Volatile.Read(ref searchedIndex) == 0 && !cancellationToken.IsCancellationRequested)
+            {
+                _ = Task.Run(() => _contentIndex.Warm(root), cancellationToken);
+            }
             onTruncated?.Invoke(truncated);
         }
     }
@@ -152,12 +272,25 @@ public sealed class FileSearchService : IFileSearchService
         var matcher = CompileMatcher(query, options);
         var includeGlobs = ParseGlobs(options.IncludeGlob);
         var excludeGlobs = ParseGlobs(options.ExcludeGlob);
-        var targetSet = targetFiles is { Count: > 0 }
-            ? new HashSet<string>(targetFiles, PathGlob.PlatformIgnoresCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
-            : null;
-        var dirtySet = dirtyFiles is { Count: > 0 }
-            ? new HashSet<string>(dirtyFiles, PathGlob.PlatformIgnoresCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
-            : null;
+        var comparer = PathGlob.PlatformIgnoresCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        HashSet<string>? targetSet = null;
+        if (targetFiles is { Count: > 0 })
+        {
+            targetSet =
+            [
+                with(comparer),
+                ..targetFiles,
+            ];
+        }
+        HashSet<string>? dirtySet = null;
+        if (dirtyFiles is { Count: > 0 })
+        {
+            dirtySet =
+            [
+                with(comparer),
+                ..dirtyFiles,
+            ];
+        }
 
         return Task.Run(() =>
         {
@@ -170,9 +303,7 @@ public sealed class FileSearchService : IFileSearchService
 
             var candidates = targetSet is not null
                 ? targetSet
-                : Walk(root, cancellationToken)
-                    .Where(e => !e.IsDirectory && MatchesPathFilters(root, e.FullPath, includeGlobs, excludeGlobs))
-                    .Select(e => e.FullPath);
+                : EnumerateFiles(root, includeGlobs, excludeGlobs, cancellationToken).Where(path => MatchesPathFilters(root, path, includeGlobs, excludeGlobs));
 
             try
             {
@@ -198,10 +329,9 @@ public sealed class FileSearchService : IFileSearchService
                     string originalText;
                     try
                     {
-                        var utf8Strict = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
                         originalText = hasUtf8Bom
-                            ? utf8Strict.GetString(rawBytes, 3, rawBytes.Length - 3)
-                            : utf8Strict.GetString(rawBytes);
+                            ? Utf8Strict.GetString(rawBytes, 3, rawBytes.Length - 3)
+                            : Utf8Strict.GetString(rawBytes);
                     }
                     catch (DecoderFallbackException)
                     {
@@ -238,9 +368,10 @@ public sealed class FileSearchService : IFileSearchService
                             backupIndex++;
                         }
 
-                        var outEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: hasUtf8Bom);
+                        var outEncoding = hasUtf8Bom ? Utf8WithBom : Utf8NoBom;
                         var updatedBytes = outEncoding.GetBytes(updatedText);
                         WriteAtomic(filePath, updatedBytes);
+                        _contentIndex.PathReplaced(filePath);
                     }
                     modified.Add(filePath);
                     totalReplacements += count;
@@ -269,6 +400,7 @@ public sealed class FileSearchService : IFileSearchService
                 var bakPath = Path.Combine(backupDirectory, entry.BackupName);
                 if (!File.Exists(bakPath)) continue;
                 WriteAtomic(entry.OriginalPath, File.ReadAllBytes(bakPath));
+                _contentIndex.PathReplaced(entry.OriginalPath);
                 if (entry.Mode is { } mode)
                 {
                     TrySetUnixFileMode(entry.OriginalPath, mode);
@@ -373,16 +505,102 @@ public sealed class FileSearchService : IFileSearchService
     private static bool MatchesPathFilters(string root, string fullPath, List<PathGlob> includeGlobs, List<PathGlob> excludeGlobs)
     {
         if (includeGlobs.Count == 0 && excludeGlobs.Count == 0) return true;
-        var relative = Path.GetRelativePath(root, fullPath).Replace('\\', '/');
-        if (includeGlobs.Count > 0 && !includeGlobs.Any(g => g.IsMatch(relative)))
+        var relative = Path.GetRelativePath(root, fullPath);
+        if (includeGlobs.Count > 0)
         {
-            return false;
+            var matched = false;
+            for (var i = 0; i < includeGlobs.Count; i++)
+            {
+                if (includeGlobs[i].IsMatch(relative))
+                {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return false;
         }
-        if (excludeGlobs.Count > 0 && excludeGlobs.Any(g => g.IsMatch(relative)))
+        for (var i = 0; i < excludeGlobs.Count; i++)
         {
-            return false;
+            if (excludeGlobs[i].IsMatch(relative)) return false;
         }
         return true;
+    }
+
+    private static bool ShouldTraverseDirectory(string root, string fullPath, List<PathGlob>? includeGlobs, List<PathGlob>? excludeGlobs)
+    {
+        var hasInclude = includeGlobs is { Count: > 0 };
+        var hasExclude = excludeGlobs is { Count: > 0 };
+        if (!hasInclude && !hasExclude) return true;
+        var relative = Path.GetRelativePath(root, fullPath).AsSpan();
+        if (includeGlobs is { Count: > 0 })
+        {
+            var couldMatch = false;
+            for (var i = 0; i < includeGlobs.Count; i++)
+            {
+                if (includeGlobs[i].CouldMatchInside(relative))
+                {
+                    couldMatch = true;
+                    break;
+                }
+            }
+            if (!couldMatch) return false;
+        }
+        if (excludeGlobs is { Count: > 0 })
+        {
+            for (var i = 0; i < excludeGlobs.Count; i++)
+            {
+                if (excludeGlobs[i].MatchesAllInside(relative)) return false;
+            }
+        }
+        return true;
+    }
+
+    private static byte[]? TryBuildAsciiQueryBytes(string query, bool caseSensitive)
+    {
+        var bytes = new byte[query.Length];
+        for (var i = 0; i < query.Length; i++)
+        {
+            var c = query[i];
+            if (c > 0x7F) return null;
+            bytes[i] = !caseSensitive && c is >= 'A' and <= 'Z' ? (byte)(c | 0x20) : (byte)c;
+        }
+        return bytes;
+    }
+
+    private static bool ContainsAsciiIgnoreCase(ReadOnlySpan<byte> haystack, ReadOnlySpan<byte> lowerNeedle)
+    {
+        var needleLen = lowerNeedle.Length;
+        if (needleLen == 0) return true;
+        if (haystack.Length < needleLen) return false;
+
+        var firstLower = lowerNeedle[0];
+        var firstUpper = firstLower is >= (byte)'a' and <= (byte)'z' ? (byte)(firstLower - 32) : firstLower;
+        var limit = haystack.Length - needleLen;
+        var offset = 0;
+
+        while (offset <= limit)
+        {
+            var slice = haystack.Slice(offset, limit - offset + 1);
+            var idx = firstLower == firstUpper
+                ? slice.IndexOf(firstLower)
+                : slice.IndexOfAny(firstLower, firstUpper);
+            if (idx < 0) return false;
+            offset += idx;
+
+            var matched = true;
+            for (var i = 1; i < needleLen; i++)
+            {
+                var b = haystack[offset + i];
+                var n = lowerNeedle[i];
+                if (b == n) continue;
+                if (n is >= (byte)'a' and <= (byte)'z' && (b | 0x20) == n) continue;
+                matched = false;
+                break;
+            }
+            if (matched) return true;
+            offset++;
+        }
+        return false;
     }
 
     private static bool IsBinary(byte[] bytes) =>
@@ -441,10 +659,11 @@ public sealed class FileSearchService : IFileSearchService
         }
     }
 
-    private static IEnumerable<ContentMatch> SearchFileLiteral(
+    private static List<ContentMatch>? SearchFileLiteral(
         string path,
         string query,
         StringComparison comparison,
+        byte[]? asciiQueryBytes,
         out bool truncated,
         CancellationToken token)
     {
@@ -454,29 +673,16 @@ public sealed class FileSearchService : IFileSearchService
         char[]? rentedChars = null;
         try
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
-            var fileLen64 = stream.Length;
-            if (fileLen64 == 0 || fileLen64 > MaxFileSize) return [];
-            var fileLen = (int)fileLen64;
+            var rawSpan = ReadLiteralBytes(path, ref rentedBytes);
+            if (rawSpan.IsEmpty) return null;
 
-            rentedBytes = ArrayPool<byte>.Shared.Rent(fileLen);
-            var totalRead = 0;
-            while (totalRead < fileLen)
+            // Fast UTF-8 byte-level whole-file reject for pure ASCII queries before decoding to UTF-16.
+            if (asciiQueryBytes is not null)
             {
-                var read = stream.Read(rentedBytes, totalRead, fileLen - totalRead);
-                if (read == 0) break;
-                totalRead += read;
-            }
-            if (totalRead == 0) return [];
-
-            var rawSpan = rentedBytes.AsSpan(0, totalRead);
-            var probeLen = Math.Min(totalRead, BinaryProbeSize);
-            if (rawSpan[..probeLen].IndexOf((byte)0) >= 0) return [];
-
-            // Strip UTF-8 BOM if present to match StreamReader behavior.
-            if (rawSpan.Length >= 3 && rawSpan[0] == 0xEF && rawSpan[1] == 0xBB && rawSpan[2] == 0xBF)
-            {
-                rawSpan = rawSpan[3..];
+                var found = comparison == StringComparison.Ordinal
+                    ? rawSpan.IndexOf(asciiQueryBytes) >= 0
+                    : ContainsAsciiIgnoreCase(rawSpan, asciiQueryBytes);
+                if (!found) return null;
             }
 
             var maxChars = Encoding.UTF8.GetMaxCharCount(rawSpan.Length);
@@ -486,9 +692,9 @@ public sealed class FileSearchService : IFileSearchService
             var querySpan = query.AsSpan();
 
             // Fast whole-file reject: ~98% of files do not contain the literal query and exit with 0 string allocations.
-            if (textSpan.IndexOf(querySpan, comparison) < 0)
+            if (asciiQueryBytes is null && textSpan.IndexOf(querySpan, comparison) < 0)
             {
-                return [];
+                return null;
             }
 
             var pos = 0;
@@ -541,17 +747,36 @@ public sealed class FileSearchService : IFileSearchService
             if (rentedChars is not null) ArrayPool<char>.Shared.Return(rentedChars);
             if (rentedBytes is not null) ArrayPool<byte>.Shared.Return(rentedBytes);
         }
-        return matches is null ? [] : matches;
+        return matches;
     }
 
-    private static IEnumerable<ContentMatch> SearchFile(string path, Regex matcher, out bool truncated, CancellationToken token)
+    internal static ReadOnlySpan<byte> ReadLiteralBytes(string path, ref byte[]? buffer)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
+        var length = stream.Length;
+        if (length == 0 || length > MaxFileSize) return [];
+
+        buffer = ArrayPool<byte>.Shared.Rent((int)length);
+        var totalRead = 0;
+        while (totalRead < length)
+        {
+            var read = stream.Read(buffer.AsSpan(totalRead, (int)length - totalRead));
+            if (read == 0) break;
+            totalRead += read;
+        }
+        var bytes = buffer.AsSpan(0, totalRead);
+        if (bytes[..Math.Min(bytes.Length, BinaryProbeSize)].Contains((byte)0)) return [];
+        return bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? bytes[3..] : bytes;
+    }
+
+    private static List<ContentMatch>? SearchFile(string path, Regex matcher, out bool truncated, CancellationToken token)
     {
         truncated = false;
-        var matches = new List<ContentMatch>();
+        List<ContentMatch>? matches = null;
         try
         {
             var info = new FileInfo(path);
-            if (info.Length > MaxFileSize) return matches;
+            if (info.Length > MaxFileSize) return null;
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var probeLen = Math.Min(BinaryProbeSize, (int)Math.Min(info.Length, BinaryProbeSize));
             if (probeLen > 0)
@@ -560,7 +785,7 @@ public sealed class FileSearchService : IFileSearchService
                 try
                 {
                     var read = stream.Read(probe, 0, probeLen);
-                    if (Array.IndexOf(probe, (byte)0, 0, read) >= 0) return matches;
+                    if (Array.IndexOf(probe, (byte)0, 0, read) >= 0) return null;
                 }
                 finally
                 {
@@ -586,7 +811,7 @@ public sealed class FileSearchService : IFileSearchService
                 if (!m.Success) continue;
                 var text = line;
                 if (text.Length > MaxLineLength) text = text[..MaxLineLength];
-                matches.Add(new ContentMatch(path, number, m.Index, text, m.Length));
+                (matches ??= []).Add(new ContentMatch(path, number, m.Index, text, m.Length));
                 if (matches.Count >= MaxMatchesPerFile)
                 {
                     truncated = true;
@@ -605,30 +830,50 @@ public sealed class FileSearchService : IFileSearchService
         return matches;
     }
 
+    private static IEnumerable<string> EnumerateFiles(
+        string root,
+        List<PathGlob>? includeGlobs,
+        List<PathGlob>? excludeGlobs,
+        CancellationToken cancellationToken) =>
+        Walk(root, inspectFileLinks: false, cancellationToken, includeGlobs, excludeGlobs)
+            .Where(item => !item.Entry.IsDirectory)
+            .Select(item => item.Entry.FullPath);
+
+    internal static IEnumerable<(string Path, bool IsLink)> EnumerateContentFiles(string root, CancellationToken cancellationToken) =>
+        Walk(root, inspectFileLinks: true, cancellationToken).Where(item => !item.Entry.IsDirectory)
+            .Select(item => (item.Entry.FullPath, item.IsLink));
+
+    internal static bool IsSkippedDirectory(ReadOnlySpan<char> name) => SkippedDirectoriesLookup.Contains(name);
+
     /// <summary>Every file and folder below <paramref name="root"/>, breadth-first so shallow matches come early.</summary>
-    private static IEnumerable<FileEntry> Walk(string root, CancellationToken token)
+    private static IEnumerable<(FileEntry Entry, bool IsLink)> Walk(
+        string root,
+        bool inspectFileLinks,
+        CancellationToken cancellationToken,
+        List<PathGlob>? includeGlobs = null,
+        List<PathGlob>? excludeGlobs = null,
+        bool includeHidden = true)
     {
         var queue = new Queue<string>();
         queue.Enqueue(root);
         while (queue.Count > 0)
         {
-            token.ThrowIfCancellationRequested();
+            cancellationToken.ThrowIfCancellationRequested();
             var directory = queue.Dequeue();
-            IEnumerable<(FileEntry Entry, bool Enter)> children;
+            IEnumerable<(FileEntry Entry, bool IsLink)> children;
             try
             {
                 // The enumerator's own entry data, not a lookup per entry: a search walks the whole tree on every pause in
                 // typing, and on a large repository that lookup was most of the time.
-                children = new FileSystemEnumerable<(FileEntry, bool)>(directory, static (ref FileSystemEntry e) =>
+                children = new FileSystemEnumerable<(FileEntry, bool)>(directory, (ref FileSystemEntry e) =>
                 {
                     var name = e.FileName.ToString();
                     var isDirectory = e.IsDirectory;
-                    // A link is listed but not entered: it could loop back.
-                    var enter = isDirectory && (e.Attributes & FileAttributes.ReparsePoint) == 0;
-                    return (new FileEntry(name, e.ToFullPath(), isDirectory, name.StartsWith('.') || e.IsHidden), enter);
+                    var isLink = (isDirectory || inspectFileLinks) && (e.Attributes & FileAttributes.ReparsePoint) != 0;
+                    return (new FileEntry(name, e.ToFullPath(), isDirectory, name.StartsWith('.') || e.IsHidden), isLink);
                 }, Options)
                 {
-                    ShouldIncludePredicate = static (ref FileSystemEntry e) => !(e.IsDirectory && SkippedDirectories.Contains(e.FileName.ToString())),
+                    ShouldIncludePredicate = static (ref FileSystemEntry e) => !(e.IsDirectory && IsSkippedDirectory(e.FileName)),
                 };
             }
             catch (Exception)
@@ -638,7 +883,7 @@ public sealed class FileSearchService : IFileSearchService
             using var enumerator = children.GetEnumerator();
             while (true)
             {
-                (FileEntry Entry, bool Enter) child;
+                (FileEntry Entry, bool IsLink) child;
                 try
                 {
                     if (!enumerator.MoveNext()) break;
@@ -648,8 +893,14 @@ public sealed class FileSearchService : IFileSearchService
                 {
                     break;
                 }
-                yield return child.Entry;
-                if (child.Enter) queue.Enqueue(child.Entry.FullPath);
+                if (!includeHidden && child.Entry.IsHidden) continue;
+                yield return child;
+                if (child.Entry.IsDirectory
+                    && !child.IsLink
+                    && ShouldTraverseDirectory(root, child.Entry.FullPath, includeGlobs, excludeGlobs))
+                {
+                    queue.Enqueue(child.Entry.FullPath);
+                }
             }
         }
     }

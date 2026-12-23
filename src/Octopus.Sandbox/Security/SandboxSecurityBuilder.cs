@@ -123,7 +123,7 @@ public static class SandboxSecurityBuilder
         string? homeDirectory = null)
     {
         var mounts = new List<SandboxBindMount>();
-        var seenContainerPaths = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seenContainerPaths = [with(StringComparer.Ordinal)];
 
         if (policy.BlockSensitiveHostPaths && IsSensitiveHostPath(workingDirectory, homeDirectory))
         {

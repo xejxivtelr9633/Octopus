@@ -153,6 +153,13 @@ public static class AgentSearchPaths
         return result;
     }
 
+    /// <summary>The npm prefix inside Octopus' data folder, for agents whose global npm folder the user cannot write to.</summary>
+    public static string UserPrefix(string dataDirectory) => Path.Combine(dataDirectory, "npm");
+
+    /// <summary>Where npm puts the commands of <see cref="UserPrefix"/>.</summary>
+    public static string UserPrefixBin(string dataDirectory) => OperatingSystem.IsWindows()
+        ? UserPrefix(dataDirectory) : Path.Combine(UserPrefix(dataDirectory), "bin");
+
     /// <summary>The same for this machine.</summary>
     public static IReadOnlyList<string> ForThisMachine() => ForThisMachine(environment: null);
 

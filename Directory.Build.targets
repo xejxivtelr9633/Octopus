@@ -15,4 +15,33 @@
             <NativeSystemLibrary Include="util;proc" />
         </ItemGroup>
     </Target>
+
+    <!-- .NET 11's prebuilt libSystem.Security.Cryptography.Native.Apple.a (pal_swiftbindings.o) was compiled
+         with -target *-apple-macos14.0, emitting imports of _swift_getTypeByMangledNameInContext2 and
+         _swift_getTypeByMangledNameInContextInMetadataState2 (absent from macOS 13's libswiftCore.dylib).
+         Link hidden shims ahead of -lswiftCore so macOS 13 launches using the macOS 10.15+ entry points
+         while macOS 14+ still delegates to the real *2 symbols via dlsym. -->
+    <PropertyGroup Condition="'$(PublishAot)' == 'true' And '$(RuntimeIdentifier)' != '' And $(RuntimeIdentifier.StartsWith('osx'))">
+        <_MacOs13SwiftCompatArch Condition="$(RuntimeIdentifier.EndsWith('-arm64'))">arm64</_MacOs13SwiftCompatArch>
+        <_MacOs13SwiftCompatArch Condition="$(RuntimeIdentifier.EndsWith('-x64'))">x86_64</_MacOs13SwiftCompatArch>
+        <_MacOs13SwiftCompatSrc>$(MSBuildThisFileDirectory)packaging/macos/swift_compat_macos13.c</_MacOs13SwiftCompatSrc>
+        <_MacOs13SwiftCompatObj>$(IntermediateOutputPath)swift_compat_macos13.o</_MacOs13SwiftCompatObj>
+    </PropertyGroup>
+
+    <Target Name="CompileMacOs13SwiftCompatShim"
+            Condition="'$(_MacOs13SwiftCompatArch)' != '' And $([MSBuild]::IsOSPlatform('OSX'))"
+            Inputs="$(_MacOs13SwiftCompatSrc)"
+            Outputs="$(_MacOs13SwiftCompatObj)">
+        <MakeDir Directories="$(IntermediateOutputPath)" />
+        <Exec Command="xcrun clang -c -O2 -Wall -Wextra -Werror -fvisibility=hidden -target $(_MacOs13SwiftCompatArch)-apple-macos$(AppleMinOSVersion) &quot;$(_MacOs13SwiftCompatSrc)&quot; -o &quot;$(_MacOs13SwiftCompatObj)&quot;" />
+    </Target>
+
+    <Target Name="AddMacOs13SwiftCompatShim"
+            DependsOnTargets="CompileMacOs13SwiftCompatShim"
+            BeforeTargets="SetupOSSpecificProps"
+            Condition="'$(_MacOs13SwiftCompatArch)' != '' And $([MSBuild]::IsOSPlatform('OSX'))">
+        <ItemGroup>
+            <NativeLibrary Include="$(_MacOs13SwiftCompatObj)" />
+        </ItemGroup>
+    </Target>
 </Project>

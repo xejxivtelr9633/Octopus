@@ -20,10 +20,10 @@ internal static class MiniToml
 
     public static Dictionary<string, object?> Parse(string text)
     {
-        var values = new Dictionary<string, object?>(StringComparer.Ordinal);
+        Dictionary<string, object?> values = [with(StringComparer.Ordinal)];
         var parser = new Parser(text);
         var table = "";
-        var arrayTables = new Dictionary<string, int>(StringComparer.Ordinal);
+        Dictionary<string, int> arrayTables = [with(StringComparer.Ordinal)];
         while (true)
         {
             parser.SkipBlank(newlines: true);
@@ -234,7 +234,7 @@ internal static class MiniToml
         private Dictionary<string, object?> ReadInlineTable()
         {
             Expect("{");
-            var table = new Dictionary<string, object?>(StringComparer.Ordinal);
+            Dictionary<string, object?> table = [with(StringComparer.Ordinal)];
             while (true)
             {
                 SkipBlank(newlines: true);

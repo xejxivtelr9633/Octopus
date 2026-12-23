@@ -33,26 +33,39 @@ internal sealed class RemoteTerminalConnection : ITerminalMirrorConnection
     private readonly Lock _sizeGate = new();
     private long _sizeCalls;
     private long _sizeApplied;
+    private int _resyncVersion;
     private int _disposed;
 
     private enum IncomingKind { Frame, Exited, Resync, Lost }
 
     /// <summary>What arrived for this terminal, in the order it arrived: a data frame, or one of the three ways the output ends or restarts.</summary>
-    private readonly record struct Incoming(IncomingKind Kind, FrameType Type = default, byte[]? Payload = null, int? ExitCode = null);
+    private readonly record struct Incoming(IncomingKind Kind, FrameType Type = default, byte[]? Payload = null, int? ExitCode = null, int ResyncVersion = 0);
 
     private readonly bool _claimOnAttach;
+    private readonly bool _supportsClipboardWrite;
+    private readonly Func<LlmTunnelProviderMessage?>? _tunnelProviderFactory;
     private bool _hasScreen;
     private ulong _lastPosition;
     // The next attach takes a fresh snapshot even though there is a screen to resume.
     private bool _freshNext;
 
     /// <param name="claimOnAttach">False: only look, at whatever size the terminal has; the size is taken by typing or by <see cref="ClaimSizeAsync"/>.</param>
-    public RemoteTerminalConnection(RemoteHostClient client, string itemId, int columns, int rows, bool restart, bool claimOnAttach = true)
+    public RemoteTerminalConnection(
+        RemoteHostClient client,
+        string itemId,
+        int columns,
+        int rows,
+        bool restart,
+        bool claimOnAttach = true,
+        bool supportsClipboardWrite = false,
+        Func<LlmTunnelProviderMessage?>? tunnelProviderFactory = null)
     {
         _client = client;
         _itemId = itemId;
         _restart = restart;
         _claimOnAttach = claimOnAttach;
+        _supportsClipboardWrite = supportsClipboardWrite;
+        _tunnelProviderFactory = tunnelProviderFactory;
         (_columns, _rows) = (columns, rows);
         _channel = client.Register(this);
     }
@@ -90,9 +103,17 @@ internal sealed class RemoteTerminalConnection : ITerminalMirrorConnection
 
     // ---- from the client's receiving thread: only queue ----
 
-    public void OnFrame(FrameType type, ReadOnlyMemory<byte> payload) => _incoming.Writer.TryWrite(new Incoming(IncomingKind.Frame, type, payload.ToArray()));
+    public void OnFrame(FrameType type, ReadOnlyMemory<byte> payload) =>
+        _incoming.Writer.TryWrite(new Incoming(IncomingKind.Frame, type, payload.ToArray(), ResyncVersion: Volatile.Read(ref _resyncVersion)));
+
     public void OnExited(int? exitCode) => _incoming.Writer.TryWrite(new Incoming(IncomingKind.Exited, ExitCode: exitCode));
-    public void OnResync() => _incoming.Writer.TryWrite(new Incoming(IncomingKind.Resync));
+
+    public void OnResync()
+    {
+        var version = Interlocked.Increment(ref _resyncVersion);
+        _incoming.Writer.TryWrite(new Incoming(IncomingKind.Resync, ResyncVersion: version));
+    }
+
     public void OnConnectionLost() => _incoming.Writer.TryWrite(new Incoming(IncomingKind.Lost));
 
     public TerminalMirrorEvent? TakeEvent()
@@ -110,8 +131,11 @@ internal sealed class RemoteTerminalConnection : ITerminalMirrorConnection
         {
             if (_restart)
             {
-                await _client.CallAsync(RemoteMethods.SessionRestart, new ItemRefMessage { ItemId = _itemId },
-                    RemoteJsonContext.Default.ItemRefMessage, RemoteJsonContext.Default.Nothing, token).ConfigureAwait(false);
+                await _client.CallAsync(RemoteMethods.SessionRestart, new RestartItemMessage
+                {
+                    ItemId = _itemId,
+                    TunnelProvider = _tunnelProviderFactory?.Invoke(),
+                }, RemoteJsonContext.Default.RestartItemMessage, RemoteJsonContext.Default.Nothing, token).ConfigureAwait(false);
             }
         }
         catch (Exception e) when (e is RemoteException or IOException) { failure = e.Message; }
@@ -144,6 +168,7 @@ internal sealed class RemoteTerminalConnection : ITerminalMirrorConnection
             if (item.Kind == IncomingKind.Lost) break;
             if (item.Kind == IncomingKind.Resync)
             {
+                if (item.ResyncVersion != Volatile.Read(ref _resyncVersion)) continue;
                 // The host stopped feeding this terminal because it fell behind: start over from a fresh snapshot (or ring delta if still within window).
                 // Not from the ring twice in a row: a replay that fell behind would fall behind again, and earlier hosts
                 // give up at once on any resume past their first megabyte of output.
@@ -169,6 +194,8 @@ internal sealed class RemoteTerminalConnection : ITerminalMirrorConnection
                 exit = new TerminalExit(item.ExitCode, null);
                 break;
             }
+            // Fast-drop stale frames queued before OnResync() so backlogged output never stalls TerminalCore or advances _lastPosition.
+            if (item.ResyncVersion != Volatile.Read(ref _resyncVersion)) continue;
             var payload = item.Payload ?? [];
             switch (item.Type)
             {
@@ -268,6 +295,8 @@ internal sealed class RemoteTerminalConnection : ITerminalMirrorConnection
             Snapshot = _client.NativeSnapshots ? SnapshotFormats.Native : SnapshotFormats.Vt,
             ClaimSize = claim,
             ResumeFrom = resumeFrom,
+            SupportsClipboardWrite = _supportsClipboardWrite,
+            TunnelProvider = _tunnelProviderFactory?.Invoke(),
         }, RemoteJsonContext.Default.AttachMessage, RemoteJsonContext.Default.AttachedMessage, cancellationToken).ConfigureAwait(false);
         ApplySize(call, attached.Columns, attached.Rows, attached.OwnsSize);
         return attached;

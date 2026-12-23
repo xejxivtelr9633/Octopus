@@ -113,7 +113,7 @@ public static class FuzzyPathMatcher
         if (prepared.IsEmpty)
         {
             var count = Math.Min(maxResults, entries.Length);
-            var list = new List<WorkspaceFileMatch>(count);
+            List<WorkspaceFileMatch> list = [with(capacity: count)];
             for (var i = 0; i < count; i++)
             {
                 var rel = entries[i].RelativePath;
@@ -167,7 +167,7 @@ public static class FuzzyPathMatcher
 
         if (topCount == 0) return [];
 
-        var result = new List<WorkspaceFileMatch>(topCount);
+        List<WorkspaceFileMatch> result = [with(capacity: topCount)];
         for (var i = 0; i < topCount; i++)
         {
             var rel = entries[topIndices[i]].RelativePath;

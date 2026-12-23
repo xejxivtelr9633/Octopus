@@ -6,14 +6,14 @@ namespace Octopus.Agents.Tests;
 public class CatalogTests
 {
     private static readonly string[] ExpectedIds =
-        ["claude", "codex", "grok", "opencode", "cursor", "muse", "gemini", "copilot",
+        ["claude", "codex", "agy", "grok", "opencode", "cursor", "muse", "gemini", "copilot",
          "amp", "droid", "aider", "qwen", "kiro", "goose", "crush", "kimi",
          "cline", "kilo", "auggie", "codebuddy", "qoder", "qoder-cn", "vibe", "pi", "openhands",
-         "continue", "junie", "letta", "codebuff", "nanocoder", "jules", "omp", "agy",
+         "continue", "junie", "letta", "codebuff", "nanocoder", "jules", "omp",
          "devin", "hermes", "autohand", "mimo", "vtcode", "bob", "stakpak", "minimax",
-         "glm", "comate", "trae", "dimcode", "cortex", "poolside", "deepagents", "fast-agent",
+         "glm", "comate", "trae", "doubao", "deepseek-harness", "dimcode", "cortex", "poolside", "deepagents", "fast-agent",
          "dirac", "sigit", "nova", "kimchi", "harn", "crow", "corust", "minion",
-         "agoragentic", "oz", "forge", "openclaw"];
+         "agoragentic", "oz", "forge", "openclaw", "rpi"];
 
     [Fact]
     public void Builtins_load_in_fixed_order_without_errors()
@@ -32,8 +32,16 @@ public class CatalogTests
             Assert.False(string.IsNullOrEmpty(d.Homepage), d.Id);
             Assert.False(d.IsCustom);
         }
-        // Hints are optional only for agents whose installer is unknown.
-        Assert.All(Builtins.All.Definitions.Where(d => d.Id is not ("grok" or "muse")), d => Assert.NotEmpty(d.Detect.InstallHints));
+        // Hints are optional only for agents whose installer is unknown or withdrawn upstream (#375).
+        Assert.All(Builtins.All.Definitions.Where(d => d.Id is not ("grok" or "muse" or "agoragentic")), d => Assert.NotEmpty(d.Detect.InstallHints));
+    }
+
+    [Fact]
+    public void Agoragentic_does_not_recommend_legacy_npm_installer_or_acp_adapter()
+    {
+        var agoragentic = Builtins.Get("agoragentic");
+        Assert.Empty(agoragentic.Detect.InstallHints);
+        Assert.Null(agoragentic.Acp);
     }
 
     [Fact]
@@ -87,6 +95,9 @@ public class CatalogTests
         Assert.Equal(AgentCliMcpModes.CursorPlugin, Builtins.Get("cursor").CliMcp?.Mode);
         Assert.Equal("2026.11.30", Builtins.Get("cursor").CliMcp?.MinVersion);
         Assert.Null(Builtins.Get("cursor").CliMcp?.ApproveArgs);
+        Assert.Equal(AgentCliMcpModes.CopilotConfig, Builtins.Get("copilot").CliMcp?.Mode);
+        Assert.Equal("1.0.88", Builtins.Get("copilot").CliMcp?.MinVersion);
+        Assert.Equal(["--reasoning-effort", "{value}"], Builtins.Get("copilot").Capabilities.Effort?.Args);
 
         var gemini = Builtins.Get("gemini").CliMcp;
         var agy = Builtins.Get("agy").CliMcp;
@@ -213,8 +224,27 @@ public class CatalogTests
         Assert.Equal(builtIn.Probes?.Keys, devin.Probes?.Keys);
         Assert.Equal(builtIn.Signals is not null, devin.Signals is not null);
         Assert.Equal(builtIn.Accounts is not null, devin.Accounts is not null);
+        Assert.NotNull(builtIn.ModelVendor);
+        Assert.Equal(builtIn.ModelVendor, devin.ModelVendor);
         Assert.NotNull(devin.Probes);
         Assert.Contains("account", devin.Probes);
+    }
+
+    [Fact]
+    public void User_replacement_can_override_or_opt_out_of_the_built_in_vendor()
+    {
+        using var dir = new TempDir();
+        var agents = Path.Combine(dir.Path, "data", "agents");
+        Directory.CreateDirectory(agents);
+        File.WriteAllText(Path.Combine(agents, "devin.json"),
+            """{ "id": "devin", "name": "My Devin", "modelVendor": "" }""");
+        File.WriteAllText(Path.Combine(agents, "claude.json"),
+            """{ "id": "claude", "name": "My Claude", "modelVendor": "openai" }""");
+
+        var catalog = new AgentCatalog(new TestPaths(dir.Path));
+
+        Assert.Equal("", catalog.Find("devin")!.ModelVendor);
+        Assert.Equal("openai", catalog.Find("claude")!.ModelVendor);
     }
 
     [Fact]
@@ -284,6 +314,34 @@ public class CatalogTests
         var effort = Builtins.Get("claude").Capabilities.Effort!;
         Assert.Equal(["low", "medium", "high"], effort.PerModel!["haiku"]);
         Assert.True(Builtins.Get("claude").Verified);
+    }
+
+    [Fact]
+    public void Claude_5_6_models_are_declared_in_claude_agy_and_cursor_catalogs()
+    {
+        var claude = Builtins.Get("claude");
+        var claudeModels = claude.Capabilities.Model!.Options.ToDictionary(o => o.Id, StringComparer.Ordinal);
+        Assert.Equal("Claude Opus 5.6", claudeModels["opus"].Label);
+        Assert.Equal("claude-opus-5-6", claudeModels["opus"].Note);
+        Assert.Equal("Claude Sonnet 5.6", claudeModels["sonnet"].Label);
+        Assert.Equal("claude-sonnet-5-6", claudeModels["sonnet"].Note);
+
+        var claudeEffortIds = claude.Capabilities.Effort!.Options.Select(o => o.Id).ToList();
+        Assert.Contains("medium", claudeEffortIds);
+        Assert.DoesNotContain("off", claudeEffortIds);
+        Assert.DoesNotContain("none", claudeEffortIds);
+
+        var agyIds = Builtins.Get("agy").Capabilities.Model!.Options.Select(o => o.Id).ToList();
+        Assert.Contains("claude-opus-5-6-high", agyIds);
+        Assert.Contains("claude-opus-5-6-medium", agyIds);
+        Assert.Contains("claude-opus-5-6-low", agyIds);
+        Assert.Contains("claude-sonnet-5-6-high", agyIds);
+        Assert.Contains("claude-sonnet-5-6-medium", agyIds);
+        Assert.Contains("claude-sonnet-5-6-low", agyIds);
+
+        var cursorIds = Builtins.Get("cursor").Capabilities.Model!.Options.Select(o => o.Id).ToList();
+        Assert.Contains("claude-opus-5-6-high", cursorIds);
+        Assert.Contains("claude-sonnet-5-6-high", cursorIds);
     }
 
     [Fact]
@@ -380,9 +438,9 @@ public class CatalogTests
         var acpAgents = Builtins.All.Definitions.Where(d => d.SupportsAcp).ToList();
         var terminalOnly = Builtins.All.Definitions.Where(d => !d.SupportsAcp).Select(d => d.Id).Order().ToList();
 
-        Assert.Equal(49, acpAgents.Count);
+        Assert.Equal(51, acpAgents.Count);
         Assert.Equal(
-            ["aider", "codebuff", "comate", "continue", "crush", "forge", "jules", "letta", "nanocoder", "openclaw", "oz", "trae"],
+            ["agoragentic", "aider", "codebuff", "comate", "continue", "crush", "forge", "jules", "letta", "nanocoder", "openclaw", "oz", "trae"],
             terminalOnly);
 
         // Native and adapter specs are well-formed.
@@ -403,8 +461,11 @@ public class CatalogTests
         Assert.Equal("antigravity", back.Acp!.Dialect);
         Assert.Equal(AcpPermissionStrategy.AgentMode, back.Acp.PermissionStrategy);
         Assert.Contains("--dangerously-skip-permissions", back.Acp.FullAccessArgs);
-        Assert.Equal("accept-edits", back.Acp.PermissionModes!["acceptEdits"]);
-        Assert.Equal("auto", back.Acp.PermissionModes!["full"]);
+        Assert.Equal("default", back.Acp.PermissionModes![PermissionModes.Default]);
+        Assert.Equal("accept-edits", back.Acp.PermissionModes[PermissionModes.AcceptEdits]);
+        Assert.Equal("auto", back.Acp.PermissionModes[PermissionModes.Auto]);
+        Assert.Equal("plan", back.Acp.PermissionModes[PermissionModes.Plan]);
+        Assert.False(back.Acp.PermissionModes.ContainsKey(PermissionModes.Full));
 
         // Surface resolver enforces hard constraint: non-ACP agents ALWAYS resolve to Terminal.
         var settings = new Octopus.Core.Settings.AgentSettings { DefaultSurface = AgentSurface.Gui };
@@ -572,7 +633,6 @@ public class CatalogTests
         Assert.Equal("native", def.Acp!.Mode);
         Assert.Equal(["acp"], def.Acp.Args);
         Assert.Equal("minimax", def.Acp.Dialect);
-        Assert.Equal("acp", def.Capabilities.Model!.Discover!.Kind);
         Assert.Equal(AcpPermissionStrategy.AgentMode, def.Acp.PermissionStrategy);
         Assert.Equal("permissionMode", def.Acp.PermissionConfigId);
         Assert.Equal("default", def.Acp.PermissionModes!["default"]);
@@ -613,5 +673,90 @@ public class CatalogTests
 
         Assert.Equal("permissionMode", acp.PermissionConfigId);
         Assert.Equal("bypassPermissions", acp.PermissionModes!["full"]);
+    }
+
+    [Fact]
+    public void Doubao_definition_declares_cli_and_native_acp_capabilities()
+    {
+        var def = Builtins.Get("doubao");
+
+        Assert.Equal("Doubao CLI", def.Name);
+        Assert.Equal("bytedance", def.ModelVendor);
+        Assert.Equal(["doubao"], def.Detect.Executables);
+        Assert.Contains(def.Detect.InstallHints, h => h.Kind == "npm" && h.Command.Contains("@bytedance/doubao-cli", StringComparison.Ordinal));
+
+        Assert.Equal(["--model", "{value}"], def.Capabilities.Model!.Args);
+        Assert.Equal(["--effort", "{value}"], def.Capabilities.Effort!.Args);
+        Assert.Equal(["-p", "{value}"], def.Capabilities.Prompt!.Args);
+        Assert.Equal(["-c"], def.Capabilities.Resume!.ContinueLatest);
+        Assert.Equal(["--resume", "{id}"], def.Capabilities.Resume.ById);
+        Assert.Equal(["--dangerously-bypass-approvals-and-sandbox"], def.Capabilities.Permission!.Modes[PermissionModes.Full].Args);
+
+        Assert.True(def.SupportsAcp);
+        Assert.NotNull(def.Acp);
+        Assert.Equal("native", def.Acp!.Mode);
+        Assert.Equal(["acp", "serve"], def.Acp.Args);
+        Assert.Equal(["--yolo"], def.Acp.FullAccessArgs);
+        Assert.Equal("doubao", def.Acp.Dialect);
+        Assert.Equal(AcpPermissionStrategy.AgentMode, def.Acp.PermissionStrategy);
+        Assert.Equal("default", def.Acp.PermissionModes![PermissionModes.Default]);
+        Assert.Equal("auto", def.Acp.PermissionModes[PermissionModes.Auto]);
+        Assert.Equal("plan", def.Acp.PermissionModes[PermissionModes.Plan]);
+        Assert.Equal("bypass_permissions", def.Acp.PermissionModes[PermissionModes.Full]);
+    }
+
+    [Fact]
+    public void DeepSeekHarness_definition_declares_cli_cowork_provider_and_native_acp()
+    {
+        var def = Builtins.Get("deepseek-harness");
+
+        Assert.Equal("DeepSeek Harness", def.Name);
+        Assert.Equal(["dsh"], def.Detect.Executables);
+        Assert.Contains(def.Detect.InstallHints, h => h.Kind == "npm" && h.Command.Contains("@deepseek-ai/dsh", StringComparison.Ordinal));
+
+        Assert.True(def.SupportsAcp);
+        Assert.NotNull(def.Acp);
+        Assert.Equal("native", def.Acp!.Mode);
+        Assert.Equal(["--profile", "acp"], def.Acp.Args);
+        Assert.Equal("deepseek-harness", def.Acp.Dialect);
+
+        Assert.True(def.SupportsManagedProviders);
+        Assert.Equal(ProviderMaterializeStrategies.DeepSeekHarnessHomeOverlay, def.ProviderSupport!.Strategy);
+        Assert.Equal(ProviderProtocolNames.OpenAIChat, def.ProviderSupport.Protocols[0]);
+        Assert.Contains(ProviderProtocolNames.Anthropic, def.ProviderSupport.Protocols);
+    }
+
+    [Fact]
+    public void Rpi_definition_declares_native_acp_and_pi_provider_overlay()
+    {
+        var def = Builtins.Get("rpi");
+
+        Assert.Equal("rpi", def.Name);
+        Assert.Equal(["rpi"], def.Detect.Executables);
+        Assert.Equal("rpi\\s+(\\d+\\.\\d+\\.\\d+)", def.Detect.VersionRegex);
+        Assert.Contains(def.Detect.InstallHints, h => h.Kind == "npm" && h.Command.Contains("@bigfishnpm/rpi", StringComparison.Ordinal));
+
+        Assert.Equal(["--model", "{value}"], def.Capabilities.Model!.Args);
+        Assert.Equal(["--thinking", "{value}"], def.Capabilities.Effort!.Args);
+        Assert.Equal("RPI_CODING_AGENT_DIR", def.Capabilities.Env!.Known.Single().Name);
+        Assert.Equal(["--session", "{id}"], def.Capabilities.Resume!.ById);
+        Assert.Equal(["--continue"], def.Capabilities.Resume.ContinueLatest);
+
+        Assert.True(def.SupportsAcp);
+        Assert.NotNull(def.Acp);
+        Assert.Equal("native", def.Acp!.Mode);
+        Assert.Equal(["--acp"], def.Acp.Args);
+        Assert.Equal("1", def.Acp.Env["RPI_ACP_NO_AUTO_REGISTER_ZED"]);
+        Assert.Equal("generic", def.Acp.Dialect);
+        Assert.Equal("1.4.0", def.Acp.MinVersion);
+
+        Assert.True(def.SupportsManagedProviders);
+        Assert.Equal(ProviderMaterializeStrategies.PiAgentDirOverlay, def.ProviderSupport!.Strategy);
+        Assert.Equal("RPI_CODING_AGENT_DIR", def.ProviderSupport.IsolateConfigDirEnv);
+        Assert.Equal("octopus/", def.ProviderSupport.ModelPrefix);
+        Assert.True(def.ProviderSupport.SupportsProtocol(ProviderProtocol.OpenAIChat));
+        Assert.True(def.ProviderSupport.SupportsProtocol(ProviderProtocol.OpenAIResponses));
+        Assert.True(def.ProviderSupport.SupportsProtocol(ProviderProtocol.Anthropic));
+        Assert.True(def.ProviderSupport.SupportsProtocol(ProviderProtocol.Gemini));
     }
 }

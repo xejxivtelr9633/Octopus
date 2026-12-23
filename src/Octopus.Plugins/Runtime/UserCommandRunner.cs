@@ -33,7 +33,7 @@ public sealed class UserCommandRunner(IProcessRunner processes, IShellResolver s
             ShellKind.Cmd => ["/d", "/s", "/c", commandLine],
             _ => ["-c", commandLine],
         };
-        var environment = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> environment = [with(StringComparer.Ordinal)];
         foreach (var (key, value) in await login.GetAsync(cancellationToken).ConfigureAwait(false))
         {
             if (!key.StartsWith("OCTOPUS_", StringComparison.Ordinal)) environment[key] = value;

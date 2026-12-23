@@ -24,6 +24,12 @@ public sealed class PluginPaths(IAppPaths app)
     /// </summary>
     public string FilesDirectoryOf(string id) => Path.Combine(DataDirectoryOf(id), "files");
 
+    /// <summary>
+    /// Host-owned directory for verified managed binaries declared in <c>contributes.binaries</c>.
+    /// Kept outside <see cref="FilesDirectoryOf"/> so plugin JS cannot tamper with executables directly.
+    /// </summary>
+    public string BinariesDirectoryOf(string id) => Path.Combine(DataDirectoryOf(id), "bin");
+
     /// <summary>The plugin's temporary directory (its <c>tmp</c> file scope), emptied when the app exits.</summary>
     public string TempDirectoryOf(string id) => Path.Combine(app.CacheDirectory, "plugin-tmp", id);
 }

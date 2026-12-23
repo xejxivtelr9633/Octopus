@@ -36,6 +36,13 @@ public interface IFileTreeService
         WatchChanges(root, () => onChanged(true), debounce);
 
     /// <summary>
+    /// As <see cref="WatchChanges(string, Action{bool}, TimeSpan)"/>, also passing the changed paths collected during
+    /// the debounce window (empty when the watcher overflowed or could not enumerate individual paths).
+    /// </summary>
+    IDisposable WatchChanges(string root, Action<IReadOnlyList<string>, bool> onChanged, TimeSpan debounce) =>
+        WatchChanges(root, gitMeta => onChanged([], gitMeta), debounce);
+
+    /// <summary>
     /// Watches the directory a git repository keeps its state in (found with <c>git rev-parse</c>, so it also works
     /// when the project is a sub-folder of the repository or a linked worktree): <c>HEAD</c>, <c>index</c>,
     /// <c>packed-refs</c> and <c>refs/</c>. <paramref name="commonDirectory"/> is the shared one of a worktree (may be the same).
@@ -54,6 +61,20 @@ public interface IFileTreeService
     Task CreateDirectoryAsync(string path, CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("This file tree cannot create folders.");
 
+    /// <summary>
+    /// Creates a folder during a batch operation without triggering a full-tree cache refresh. Defaults to
+    /// <see cref="CreateDirectoryAsync"/>; callers are expected to refresh affected directories once the batch ends.
+    /// </summary>
+    Task CreateDirectoryQuietAsync(string path, CancellationToken cancellationToken = default) =>
+        CreateDirectoryAsync(path, cancellationToken);
+
+    /// <summary>
+    /// Asynchronously lists a directory's entries when supported (or returns null to signal callers to fall back to
+    /// per-file <see cref="ExistsAsync"/> checks). Used by batch upload to collapse N existence checks into 1 round-trip.
+    /// </summary>
+    Task<IReadOnlyList<FileEntry>?> ListDirectoryAsync(string directory, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<FileEntry>?>(null);
+
     /// <summary>Renames or moves a file or folder. Throws <see cref="IOException"/> when the new name is taken.</summary>
     Task RenameAsync(string path, string newPath, CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("This file tree cannot rename.");
@@ -61,6 +82,23 @@ public interface IFileTreeService
     /// <summary>Deletes a file or folder: into the trash where this computer has one, otherwise for good.</summary>
     Task DeleteAsync(string path, bool isDirectory, CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("This file tree cannot delete.");
+
+    /// <summary>Whether a file or folder already exists at <paramref name="path"/>.</summary>
+    Task<bool> ExistsAsync(string path, CancellationToken cancellationToken = default) =>
+        Task.FromResult(false);
+
+    /// <summary>
+    /// Streams <paramref name="length"/> bytes from <paramref name="content"/> into <paramref name="path"/> atomically
+    /// (writing to a temporary file first and swapping it in on completion). <paramref name="bytesWritten"/> receives
+    /// cumulative bytes transferred. On failure or cancellation, no partial file is left at <paramref name="path"/>.
+    /// </summary>
+    Task WriteStreamAsync(
+        string path,
+        Stream content,
+        long length,
+        IProgress<long>? bytesWritten = null,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("This file tree cannot stream file writes.");
 }
 
 /// <summary>A line of a file that contains the search text.</summary>
@@ -91,6 +129,10 @@ public interface IFileSearchService
     /// <summary>Files and folders whose name contains <paramref name="query"/> (case-insensitive), best matches first.</summary>
     IAsyncEnumerable<FileEntry> SearchNamesAsync(string root, string query, CancellationToken cancellationToken = default);
 
+    /// <summary>Optionally skip hidden entries and subtrees before ranking and limiting matches.</summary>
+    IAsyncEnumerable<FileEntry> SearchNamesAsync(string root, string query, bool includeHidden, CancellationToken cancellationToken = default) =>
+        SearchNamesAsync(root, query, cancellationToken);
+
     /// <summary>
     /// Lines that contain <paramref name="query"/> (case-insensitive) in text files below <paramref name="root"/>.
     /// Skips binary files, files over 1 MB and the folders nobody wants searched (.git, node_modules, bin, obj, …).
@@ -105,6 +147,9 @@ public interface IFileSearchService
         Action<bool>? onTruncated = null,
         CancellationToken cancellationToken = default) =>
         SearchContentAsync(root, query, cancellationToken);
+
+    /// <summary>Whether this query can use the current content index and start while the user is still typing.</summary>
+    bool HasIndexedContentSearch(string root, string query, ContentSearchOptions options) => false;
 
     /// <summary>
     /// Replaces matching occurrences across files under <paramref name="root"/> with optional backup for undo.
@@ -152,6 +197,12 @@ public interface IWorkspaceFileIndex : IDisposable
 
     /// <summary>Marks <paramref name="root"/> dirty so the next query refreshes its snapshot.</summary>
     void Invalidate(string root);
+
+    /// <summary>
+    /// Evicts cached workspace snapshots and their filesystem watchers to reclaim memory when idle.
+    /// When <paramref name="keepRoot"/> is specified, that workspace slot is retained while all others are disposed.
+    /// </summary>
+    void Trim(string? keepRoot = null) { }
 }
 
 /// <summary>
@@ -176,7 +227,6 @@ public interface IRemoteFileTree : IFileTreeService
     Task<byte[]> ReadAsync(string path, long maxBytes, CancellationToken cancellationToken = default);
     /// <summary>Replaces a file's content; the old content stays whole until the new one is complete.</summary>
     Task WriteAsync(string path, byte[] bytes, CancellationToken cancellationToken = default);
-    Task<bool> ExistsAsync(string path, CancellationToken cancellationToken = default);
 }
 
 /// <summary>A file on another machine is larger than what is copied to this one.</summary>

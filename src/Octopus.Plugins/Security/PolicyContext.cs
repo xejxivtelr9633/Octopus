@@ -58,7 +58,7 @@ public sealed class PolicyContext
     private Resolved BuildResolved()
     {
         var agents = AgentCredentials.Select(a => new AgentCredentialLocation(Resolve(a.DataDirectory), a.Files)).ToArray();
-        var credentialFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> credentialFiles = [with(StringComparer.OrdinalIgnoreCase)];
         foreach (var agent in agents)
         {
             foreach (var name in SensitiveFiles.AgentCredentialNames)

@@ -98,6 +98,7 @@ internal sealed record ChainCommand(string? Shell, IReadOnlyList<string>? Argv)
         }
 
         using var process = Process.Start(start) ?? throw new InvalidOperationException("the chained command did not start");
+        using var processStreams = new ProcessStreamsLease(process);
         var output = new MemoryStream();
         var reading = process.StandardOutput.BaseStream.CopyToAsync(output);
         try
@@ -129,4 +130,14 @@ internal sealed record ChainCommand(string? Shell, IReadOnlyList<string>? Argv)
     private static string QuoteForShell(string value) => OperatingSystem.IsWindows()
         ? "\"" + value.Replace("\"", "\\\"") + "\""
         : "'" + value.Replace("'", "'\\''") + "'";
+
+    /// <summary>Closes the redirected stdin/stdout pipes; Process.Dispose alone leaves those named-pipe handles open.</summary>
+    private sealed class ProcessStreamsLease(Process process) : IDisposable
+    {
+        public void Dispose()
+        {
+            try { process.StandardInput.Dispose(); } catch { }
+            try { process.StandardOutput.Dispose(); } catch { }
+        }
+    }
 }

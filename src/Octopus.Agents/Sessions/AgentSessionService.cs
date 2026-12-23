@@ -31,6 +31,18 @@ public interface IAgentSessionService
     /// <summary>The sessions of one agent in a project, every account it has on this machine.</summary>
     Task<AgentSessionGroup> ListAsync(AgentDefinition agent, string projectPath, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Lists local sessions for one agent across discovered accounts (plus optional extra directories).
+    /// When <paramref name="projectPaths"/> is null or empty, enumerates sessions across all workspaces via
+    /// <see cref="ISessionSource.ListAllAsync"/>.
+    /// </summary>
+    Task<IReadOnlyList<AgentSessionInfo>> ListLocalIndexAsync(
+        AgentDefinition agent,
+        IReadOnlyCollection<string>? projectPaths = null,
+        IReadOnlyCollection<string>? extraAccountDirectories = null,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<AgentSessionInfo>>([]);
+
     Task<SessionTranscript> ReadAsync(AgentSessionInfo session, CancellationToken cancellationToken = default);
 
     /// <summary>The ways a session of <paramref name="sourceAgentId"/> can reach <paramref name="target"/>, native first.</summary>
@@ -52,6 +64,7 @@ public sealed class AgentSessionService : IAgentSessionService
     private readonly Dictionary<string, ISessionSource> _sources;
     private readonly IReadOnlyList<ISessionConverter> _converters;
     private readonly string _home;
+    private readonly bool _customHome;
 
     public AgentSessionService(IAgentAccountDiscovery accounts, IEnumerable<ISessionSource> sources, IEnumerable<ISessionConverter> converters, string? home = null)
     {
@@ -59,6 +72,7 @@ public sealed class AgentSessionService : IAgentSessionService
         _sources = sources.ToDictionary(s => s.AgentId, StringComparer.Ordinal);
         // Native first: it keeps the whole history, the handoff is what is left when nothing can.
         _converters = [.. converters.OrderBy(c => c.Kind == SessionMigrationKind.Native ? 0 : 1)];
+        _customHome = home is not null;
         _home = home ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     }
 
@@ -124,6 +138,141 @@ public sealed class AgentSessionService : IAgentSessionService
             .OrderByDescending(a => a.Sessions.Max(s => s.UpdatedAt))
             .ToList();
         return new AgentSessionGroup(agent, true, accounts);
+    }
+
+    public async Task<IReadOnlyList<AgentSessionInfo>> ListLocalIndexAsync(
+        AgentDefinition agent,
+        IReadOnlyCollection<string>? projectPaths = null,
+        IReadOnlyCollection<string>? extraAccountDirectories = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!_sources.TryGetValue(agent.Id, out var source)) return [];
+        var defaultDirectory = ResolveDefaultDirectory(agent);
+        var directories = await DirectoriesAsync(agent, defaultDirectory, cancellationToken).ConfigureAwait(false);
+        var seenDirs = new HashSet<string>(directories, PathKey.Comparer);
+
+        void TryAddDir(string? candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate)) return;
+            var normalized = SignalAccounts.NormalizeDirectory(candidate, _home);
+            if (normalized.Length > 0 && Directory.Exists(normalized) && seenDirs.Add(normalized))
+            {
+                directories.Add(normalized);
+            }
+        }
+
+        if (extraAccountDirectories is not null)
+        {
+            foreach (var extra in extraAccountDirectories) TryAddDir(extra);
+        }
+
+        if (agent.Id is PiSessionSource.OmpId or PiSessionSource.PiId)
+        {
+            if (!_customHome)
+            {
+                TryAddDir(Environment.GetEnvironmentVariable("PI_CODING_AGENT_SESSION_DIR"));
+                TryAddDir(Environment.GetEnvironmentVariable("PI_CODING_AGENT_DIR"));
+            }
+            TryAddDir(Path.Combine(_home, ".omp", "agent"));
+            TryAddDir(Path.Combine(_home, ".pi", "agent"));
+        }
+
+        if (directories.Count == 0) return [];
+
+        var distinctPaths = projectPaths?
+            .Where(static p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(PathKey.Comparer)
+            .ToList();
+
+        var tasks = new List<Task<IReadOnlyList<AgentSessionInfo>>>();
+        HashSet<string>? postFilterPaths = null;
+        if (distinctPaths is { Count: 1 })
+        {
+            var singlePath = distinctPaths[0];
+            foreach (var dir in directories)
+            {
+                tasks.Add(SafeListAsync(source, dir, singlePath, cancellationToken));
+            }
+        }
+        else if (distinctPaths is { Count: > 1 } && source is not ClaudeSessionSource)
+        {
+            // Non-bucketed sources (Pi/Codex/Agy/Devin/OpenCode) scan the same store regardless of projectPath;
+            // scan each account directory once via ListAllAsync and filter by the requested paths in memory.
+            postFilterPaths = new HashSet<string>(distinctPaths, PathKey.Comparer);
+            foreach (var dir in directories)
+            {
+                tasks.Add(SafeListAllAsync(source, dir, cancellationToken));
+            }
+        }
+        else if (distinctPaths is { Count: > 1 })
+        {
+            foreach (var dir in directories)
+            {
+                foreach (var projectPath in distinctPaths)
+                {
+                    tasks.Add(SafeListAsync(source, dir, projectPath, cancellationToken));
+                }
+            }
+        }
+        else
+        {
+            foreach (var dir in directories)
+            {
+                tasks.Add(SafeListAllAsync(source, dir, cancellationToken));
+            }
+        }
+
+        var batches = await Task.WhenAll(tasks).ConfigureAwait(false);
+        Dictionary<string, AgentSessionInfo> merged = [with(StringComparer.Ordinal)];
+        foreach (var batch in batches)
+        {
+            foreach (var item in batch)
+            {
+                if (postFilterPaths is not null
+                    && (string.IsNullOrWhiteSpace(item.WorkingDirectory) || !postFilterPaths.Contains(item.WorkingDirectory!)))
+                {
+                    continue;
+                }
+                if (!merged.TryGetValue(item.SessionId, out var existing) || IsRicherOrNewer(item, existing))
+                {
+                    merged[item.SessionId] = item;
+                }
+            }
+        }
+        var result = merged.Values.ToList();
+        result.Sort(static (a, b) => b.UpdatedAt.CompareTo(a.UpdatedAt));
+        return result;
+    }
+
+    private static async Task<IReadOnlyList<AgentSessionInfo>> SafeListAsync(ISessionSource source, string directory, string projectPath, CancellationToken ct)
+    {
+        try
+        {
+            return await source.ListAsync(directory, projectPath, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return [];
+        }
+    }
+
+    private static async Task<IReadOnlyList<AgentSessionInfo>> SafeListAllAsync(ISessionSource source, string directory, CancellationToken ct)
+    {
+        try
+        {
+            return await source.ListAllAsync(directory, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return [];
+        }
+    }
+
+    private static bool IsRicherOrNewer(AgentSessionInfo candidate, AgentSessionInfo existing)
+    {
+        if (candidate.UpdatedAt != existing.UpdatedAt) return candidate.UpdatedAt > existing.UpdatedAt;
+        if (candidate.MessageCount != existing.MessageCount) return candidate.MessageCount > existing.MessageCount;
+        return !string.IsNullOrWhiteSpace(candidate.Summary) && string.IsNullOrWhiteSpace(existing.Summary);
     }
 
     public Task<SessionTranscript> ReadAsync(AgentSessionInfo session, CancellationToken cancellationToken = default) =>
@@ -206,7 +355,17 @@ internal static class PathKey
     {
         private static readonly StringComparison Mode = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
 
-        private static string Trim(string path) => path.Length > 1 ? path.TrimEnd('/', '\\') : path;
+        private static string Trim(string path)
+        {
+            var normalized = OperatingSystem.IsWindows() ? path.Replace('/', '\\') : path;
+            var trimmed = normalized.Length > 1 ? normalized.TrimEnd('/', '\\') : normalized;
+            if (OperatingSystem.IsWindows() && trimmed.Length == 2 && trimmed[1] == ':')
+            {
+                return trimmed + "\\";
+            }
+
+            return trimmed;
+        }
 
         public bool Equals(string? x, string? y) => x is null || y is null ? x == y : string.Equals(Trim(x), Trim(y), Mode);
 

@@ -32,6 +32,46 @@ public sealed class EnvModule : IPluginApiModule
 
     private string Language => _settings.Current.Appearance.Language is { Length: > 0 } language ? language : "zh-CN";
 
+    /// <summary>Additive host capabilities negotiated via <c>env.capabilities</c> / <c>env.hasCapability(name)</c>.</summary>
+    public static readonly IReadOnlyList<string> HostCapabilities =
+    [
+        "ui.incrementalDiff",
+        "effects.composerSnow",
+        "overlays.v1",
+        "composer.actions",
+        "composer.slashCommands",
+        "timeline.actions",
+        "timeline.cards",
+        "events.coalesced",
+        "timers.sharedScheduler",
+        "timers.backgroundThrottling",
+        "activation.extended",
+        "agents.list.remote",
+        "agents.supportsPluginTools",
+        "sessions.remoteEvents",
+        "textEditor.v1",
+        "textEditor.decorations",
+        "textEditor.gutter",
+        "textEditor.viewZones",
+        "git.show",
+        "git.diffHunks",
+        "git.events",
+        "git.stageHunkCommand",
+        "decorations.v1",
+        "ui.webview",
+        "ui.canvas",
+        "editors.custom",
+        "slots.v1",
+        "terminals.v1",
+        "commands.builtinCatalog",
+        "keybindings.v1",
+        "context.v1",
+        "textEditor.willSave",
+        "agents.promptIntercept",
+        "agents.toolMiddleware",
+        "plugins.exports",
+    ];
+
     public static string Platform =>
         OperatingSystem.IsMacOS() ? "macos" : OperatingSystem.IsWindows() ? "windows" : "linux";
 
@@ -45,6 +85,7 @@ public sealed class EnvModule : IPluginApiModule
             ["platform"] = Platform,
             ["language"] = Language,
             ["isDev"] = call.Plugin.Package.Source == PluginSource.Dev,
+            ["capabilities"] = new JsonArray([.. HostCapabilities.Select(c => JsonValue.Create(c))]),
         }.ToJsonString());
         router.Sync("l10n.bundle", call => _bundles.GetOrAdd((call.Plugin.Id, Language), key => LoadBundle(call.Plugin.Package.Directory, key.Language)));
     }

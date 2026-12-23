@@ -54,6 +54,14 @@ public enum BotGroupReplyModeKind
     Mentions
 }
 
+/// <summary>Opt-in collaboration discipline for a Bot Group (#426).</summary>
+public enum BotGroupCollabMode
+{
+    OrchestratorLed,
+    ParallelByNeed,
+    IndependentReview
+}
+
 public sealed class BotGroupReplyMode
 {
     public BotGroupReplyModeKind Kind { get; set; } = BotGroupReplyModeKind.Mentions;
@@ -115,6 +123,8 @@ public sealed class BotGroupDefinition
     public int MaxHops { get; set; } = DefaultMaxHops;
     /// <summary>Optional work / permission mode override for all members (<c>auto</c>, <c>accept_edits</c>, <c>ask</c>, <c>read_only</c>); <c>null</c> follows each bot's own setting.</summary>
     public string? PermissionMode { get; set; }
+    /// <summary>Collaboration coordination mode metadata (#426).</summary>
+    public BotGroupCollabMode CollabMode { get; set; } = BotGroupCollabMode.OrchestratorLed;
     public List<BotGroupMember> Members { get; set; } = [];
     public List<string> FormerChatIds { get; set; } = [];
     public List<BotGroupThread> Threads { get; set; } = [];
@@ -142,6 +152,54 @@ public enum BotGroupTurnStatus
     Stopped,
     Failed
 }
+
+/// <summary>Verification status separating evidence-backed completions from bare replies and unconfirmable turns (#426).</summary>
+public enum BotGroupTurnVerificationState
+{
+    None,
+    Verified,
+    NeedsVerification,
+    Unconfirmed
+}
+
+/// <summary>Per-turn token and cost accounting, distinguishing isolated incremental usage from shared sessions (#426).</summary>
+public sealed class BotTurnTokenUsage
+{
+    public string? ModelId { get; set; }
+    /// <summary>Non-cached input tokens attributed to this turn.</summary>
+    public long InputTokens { get; set; }
+    public long CacheReadTokens { get; set; }
+    public long CacheCreationTokens { get; set; }
+    public long OutputTokens { get; set; }
+    public decimal? EstimatedCostUsd { get; set; }
+    /// <summary>
+    /// True when tokens are isolated to this turn. False when collected from a shared long session that cannot
+    /// isolate per-task delta, so aggregators never falsely double-count it.
+    /// </summary>
+    public bool IsIncremental { get; set; } = true;
+    public string? AttributionNote { get; set; }
+
+    public BotTurnTokenUsage Copy() => (BotTurnTokenUsage)MemberwiseClone();
+}
+
+/// <summary>Audit entry for a single turn settled by <c>ReconcileGroupAsync</c> (#426).</summary>
+public sealed record BotGroupReconcileItem(
+    string MessageId,
+    string OperationId,
+    string BotId,
+    string BotName,
+    BotGroupTurnStatus PreviousStatus,
+    BotGroupTurnStatus NewStatus,
+    BotGroupTurnVerificationState VerificationState,
+    string Reason);
+
+/// <summary>Result returned by <c>ReconcileGroupAsync</c> summarizing live vs settled turns (#426).</summary>
+public sealed record BotGroupReconcileResult(
+    string GroupId,
+    int ActiveCount,
+    int SettledCount,
+    IReadOnlyList<BotGroupReconcileItem> SettledTurns,
+    IReadOnlyList<string> ActiveOperationIds);
 
 /// <summary>A file created, modified, deleted, or moved by a member bot during a group turn.</summary>
 public sealed class BotGroupFileChange
@@ -175,7 +233,23 @@ public sealed class BotGroupTurn
     public List<string>? HandedOff { get; set; }
     /// <summary>Files created, modified, moved, or deleted during this turn; null when none were recorded.</summary>
     public List<BotGroupFileChange>? ImpactedFiles { get; set; }
+    /// <summary>Optional link to the active <see cref="BotWorkItem.Id"/> this turn belongs to (#426).</summary>
+    public string? WorkItemId { get; set; }
+    /// <summary>Delivery verification state distinguishing evidence-bearing completions from bare/unconfirmed replies (#426).</summary>
+    public BotGroupTurnVerificationState VerificationState { get; set; } = BotGroupTurnVerificationState.None;
+    public string? VerificationNote { get; set; }
+    /// <summary>Operation id of the earlier failed/stopped turn this turn retries (#426).</summary>
+    public string? RetryOfOperationId { get; set; }
+    /// <summary>Optional token/cost usage for this turn (#426).</summary>
+    public BotTurnTokenUsage? Usage { get; set; }
+    /// <summary>True when dispatching this turn overlapped an already-active turn for the same bot and request/work item (#426).</summary>
+    public bool DuplicateDispatchDetected { get; set; }
+    public string? DuplicateDispatchNote { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    /// <summary>Timestamp when this turn actually transitioned from <see cref="BotGroupTurnStatus.Queued"/> to <see cref="BotGroupTurnStatus.Running"/>.</summary>
+    public DateTimeOffset? StartedAt { get; set; }
+    /// <summary>Most recent streaming/progress timestamp used for stale detection and reconciliation (#426).</summary>
+    public DateTimeOffset? LastActivityAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
 
     /// <summary>A copy that stays as it is while the original keeps changing; texts are shared, they never change in place.</summary>
@@ -184,6 +258,7 @@ public sealed class BotGroupTurn
         var copy = (BotGroupTurn)MemberwiseClone();
         copy.HandedOff = HandedOff?.ToList();
         copy.ImpactedFiles = ImpactedFiles?.ConvertAll(f => f.Copy());
+        copy.Usage = Usage?.Copy();
         return copy;
     }
 }
@@ -217,6 +292,8 @@ public sealed class BotGroupMessage
     public string? HandoffSourceOperationId { get; set; }
     /// <summary>True when automatic handoff stopped because <see cref="HopDepth"/> reached the group's hop budget.</summary>
     public bool PausedByHopLimit { get; set; }
+    /// <summary>Optional linked <see cref="BotWorkItem.Id"/> propagated across turns and handoffs (#426).</summary>
+    public string? WorkItemId { get; set; }
     /// <summary>Pending targets held when <see cref="PausedByHopLimit"/> is true, so the user can resume them.</summary>
     public List<string>? PausedTargetBotIds { get; set; }
     /// <summary>Source turn operation id that hit the hop limit, used to resume handoffs cleanly.</summary>

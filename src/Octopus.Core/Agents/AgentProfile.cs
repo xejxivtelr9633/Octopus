@@ -15,6 +15,8 @@ public sealed class AgentProfile
     public string? Permission { get; set; }
     /// <summary>Per-agent surface override (GUI vs Terminal); null follows <c>AgentSettings.DefaultSurface</c>. Ignored when the agent does not support ACP.</summary>
     public AgentSurface? Surface { get; set; }
+    /// <summary>Per-agent native prompt suggestions override; null follows <c>AgentSettings.AcpEnablePromptSuggestions</c>.</summary>
+    public bool? PromptSuggestions { get; set; }
     /// <summary>Global default account id for this agent; null uses the implicit <c>default</c> account.</summary>
     public string? DefaultAccountId { get; set; }
     /// <summary>Unified global default backend (<c>account:&lt;id&gt;</c> or <c>provider:&lt;id&gt;</c>); falls back to <see cref="DefaultAccountId"/> when null.</summary>
@@ -23,6 +25,24 @@ public sealed class AgentProfile
     public Dictionary<string, string> Env { get; set; } = [];
     /// <summary>Feature id to value. bool: "true"; list: items separated by newlines.</summary>
     public Dictionary<string, string> Features { get; set; } = [];
+    /// <summary>
+    /// Which of several installed copies Octopus uses, by path. Null, or a path that no longer runs, means the first one
+    /// on PATH. Unlike <see cref="Command"/> it still is a detected installation, so versions and updates keep working.
+    /// </summary>
+    public string? PreferredPath { get; set; }
+    /// <summary>What to do about a new version; null follows <c>AgentSettings.DefaultUpdatePolicy</c>.</summary>
+    public AgentUpdatePolicy? UpdatePolicy { get; set; }
+}
+
+/// <summary>What Octopus does when an agent has a newer version.</summary>
+public enum AgentUpdatePolicy
+{
+    /// <summary>Say so and let the user start the update.</summary>
+    Notify,
+    /// <summary>Update without asking, once no session uses the agent. Never for scripts or updates that need admin rights.</summary>
+    Auto,
+    /// <summary>Stay on the installed version: no notice, not part of "update all".</summary>
+    Pin,
 }
 
 /// <summary>What was chosen for one launch (the "+" menu). Overrides the profile where set.</summary>
@@ -30,6 +50,12 @@ public sealed class AgentLaunchOptions
 {
     public string? Model { get; set; }
     public string? Effort { get; set; }
+    /// <summary>When true, <see cref="Model"/> is the complete admission-time selector even when null; no profile/default may be injected.</summary>
+    public bool ModelPinned { get; set; }
+    /// <summary>When true, <see cref="Effort"/> is the complete admission-time selector even when null; no profile value may be injected.</summary>
+    public bool EffortPinned { get; set; }
+    /// <summary>When true, <see cref="BackendRef"/> is the complete admission-time route even when null; no project/profile/default route may be injected.</summary>
+    public bool BackendPinned { get; set; }
     public bool? Fast { get; set; }
     /// <summary>Optional per-launch permission mode override (e.g. <c>plan</c> for read-only delegated agents).</summary>
     public string? Permission { get; set; }
@@ -39,6 +65,16 @@ public sealed class AgentLaunchOptions
     public string? BackendRef { get; set; }
     /// <summary>Surface explicitly chosen for this launch (GUI or Terminal); null follows the profile and global default.</summary>
     public AgentSurface? Surface { get; set; }
+
+    /// <summary>
+    /// Per-session MCP server allowlist (normalized server names).
+    /// <list type="bullet">
+    /// <item><c>null</c>: follow global / project / agent default MCP assignment rules.</item>
+    /// <item>Empty list: disable all user/team/legacy-ACP MCP servers for this session.</item>
+    /// <item>Non-empty list: enable exactly these scope-eligible MCP servers for this session (still subject to team enforced blocklists).</item>
+    /// </list>
+    /// </summary>
+    public List<string>? McpServers { get; set; }
 
     /// <summary>The initial prompt. Used for the first start only and never saved.</summary>
     [JsonIgnore]
@@ -57,6 +93,13 @@ public sealed class AgentLaunchOptions
     /// </summary>
     [JsonIgnore]
     public string? DraftSourceItemId { get; set; }
+
+    /// <summary>
+    /// Opaque in-memory seed id carrying a sliced timeline and portable context handoff when forking from an earlier
+    /// turn without native ACP cursor fork support (#341). Consumed once when the new tab initializes. Never saved.
+    /// </summary>
+    [JsonIgnore]
+    public string? ForkedTimelineSeedId { get; set; }
 
     /// <summary>Collaboration thread id for the initial delegated prompt. Never saved.</summary>
     [JsonIgnore]
@@ -110,13 +153,22 @@ public sealed class AgentInstallation
     public long? FileLength { get; set; }
     /// <summary>Target file UTC last-write ticks at last probe.</summary>
     public long? LastWriteUtcTicks { get; set; }
+
+    /// <summary>A separate object with the same values (the lists of a scan result are read from several threads).</summary>
+    public AgentInstallation Clone() => (AgentInstallation)MemberwiseClone();
 }
 
 /// <summary>The content of agent-scan.json.</summary>
 public sealed class AgentScanResult
 {
     public DateTimeOffset ScannedAt { get; set; }
+    /// <summary>The copy Octopus uses of each installed agent: one entry per agent.</summary>
     public List<AgentInstallation> Installations { get; set; } = [];
+    /// <summary>
+    /// Further working copies of agents that are in <see cref="Installations"/>, in PATH order. Kept apart because every
+    /// reader of <see cref="Installations"/> expects one entry per agent.
+    /// </summary>
+    public List<AgentInstallation> Duplicates { get; set; } = [];
 }
 
 /// <summary>The compiled command of an agent launch: an executable with an argument array, never a joined string.</summary>

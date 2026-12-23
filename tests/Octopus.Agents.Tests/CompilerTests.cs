@@ -138,6 +138,12 @@ public class CompilerTests
     {
         var cmd = Compile("codex", new AgentProfile { Model = "gpt-5.6-terra", Effort = "max", Permission = PermissionModes.DontAsk });
         Assert.Equal(["-m", "gpt-5.6-terra", "-c", "model_reasoning_effort=\"max\"", "-a", "never", "-s", "workspace-write"], cmd.Arguments);
+
+        var persistentCmd = Compile("codex", new AgentProfile { Model = "gpt-6.3-astra", Effort = "persistent" });
+        Assert.Equal(["-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=\"persistent\""], persistentCmd.Arguments);
+
+        var ultraCmd = Compile("codex", new AgentProfile { Model = "gpt-6.2-astra", Effort = "ultra" });
+        Assert.Equal(["-m", "gpt-6.2-astra", "-c", "model_reasoning_effort=\"ultra\""], ultraCmd.Arguments);
     }
 
     [Fact]
@@ -169,6 +175,8 @@ public class CompilerTests
 
         def.Capabilities.Effort!.PerModel = new() { ["haiku"] = ["low"] };
         Assert.Equal(["--model", "sonnet", "--effort", "max"], Run("sonnet", "max").Arguments);
+        Assert.Equal(["low"], Compiler.EffortOptionsFor(def, "claude-haiku-4-5").Select(o => o.Id));
+        Assert.Equal(["low"], Compiler.EffortOptionsFor(def, "anthropic/claude-haiku-5-5").Select(o => o.Id));
     }
 
     [Fact]
@@ -311,7 +319,9 @@ public class CompilerTests
         Assert.Equal("1", claude.Environment["KEEP"]);
         Assert.Equal(["resume", "0c3e55f2"], Compile("codex", launch: launch).Arguments);
         Assert.Equal(["--session", "0c3e55f2"], Compile("opencode", launch: launch).Arguments);
+        Assert.Equal(["--session", "0c3e55f2"], Compile("pi", launch: launch).Arguments);
         Assert.Equal(["--resume", "0c3e55f2"], Compile("devin", launch: launch).Arguments);
+        Assert.Equal(["--resume", "0c3e55f2"], Compile("grok", launch: launch).Arguments);
         // An agent that cannot resume by id starts as it would have without one.
         Assert.Equal(["--continue"], Compile("auggie", launch: launch).Arguments);
     }

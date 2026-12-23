@@ -36,14 +36,39 @@ public static class SkillMarkdownCodec
                 if (afterClosing < normalized.Length && normalized[afterClosing] == '\n') afterClosing++;
                 body = normalized[afterClosing..].TrimStart('\n');
 
-                foreach (var rawLine in frontmatter.Split('\n'))
+                var lines = frontmatter.Split('\n');
+                for (var lineIndex = 0; lineIndex < lines.Length; lineIndex++)
                 {
-                    var line = rawLine.Trim();
+                    var line = lines[lineIndex].Trim();
                     if (line.Length == 0 || line.StartsWith('#')) continue;
                     var colon = line.IndexOf(':');
                     if (colon <= 0) continue;
                     var key = line[..colon].Trim().ToLowerInvariant();
-                    var value = Unquote(line[(colon + 1)..].Trim());
+                    var rawValue = line[(colon + 1)..].Trim();
+                    string value;
+                    if (rawValue is ">" or ">-" or ">+" or "|" or "|-" or "|+" && key == "description")
+                    {
+                        var block = new List<string>();
+                        while (lineIndex + 1 < lines.Length)
+                        {
+                            var next = lines[lineIndex + 1];
+                            if (next.Length > 0 && !char.IsWhiteSpace(next[0])) break;
+                            lineIndex++;
+                            block.Add(next.Trim());
+                        }
+                        value = rawValue.StartsWith('|', StringComparison.Ordinal)
+                            ? string.Join('\n', block).TrimEnd('\n')
+                            : string.Join(' ', block.Where(static l => l.Length > 0));
+                        if (rawValue.EndsWith('+') && block.Count > 0)
+                        {
+                            var lastContent = block.FindLastIndex(static line => line.Length > 0);
+                            value += new string('\n', block.Count - Math.Max(0, lastContent));
+                        }
+                    }
+                    else
+                    {
+                        value = Unquote(rawValue);
+                    }
                     switch (key)
                     {
                         case "name" when value.Length > 0:

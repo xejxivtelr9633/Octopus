@@ -76,19 +76,22 @@ public sealed class AgySessionSource : ISessionSource
     public Task<IReadOnlyList<AgentSessionInfo>> ListAsync(string accountDirectory, string projectPath, CancellationToken cancellationToken = default) =>
         Task.Run<IReadOnlyList<AgentSessionInfo>>(() => List(accountDirectory, projectPath, cancellationToken), cancellationToken);
 
+    public Task<IReadOnlyList<AgentSessionInfo>> ListAllAsync(string accountDirectory, CancellationToken cancellationToken = default) =>
+        Task.Run<IReadOnlyList<AgentSessionInfo>>(() => List(accountDirectory, projectPath: null, cancellationToken), cancellationToken);
+
     public Task<SessionTranscript> ReadAsync(AgentSessionInfo session, CancellationToken cancellationToken = default) =>
         Task.Run(() => new SessionTranscript(session, ReadTurns(session.FilePath, cancellationToken)), cancellationToken);
 
-    private List<AgentSessionInfo> List(string accountDirectory, string projectPath, CancellationToken ct)
+    private List<AgentSessionInfo> List(string accountDirectory, string? projectPath, CancellationToken ct)
     {
         var dbPath = Path.Combine(accountDirectory, "conversation_summaries.db");
         if (!File.Exists(dbPath)) return [];
 
-        var project = NormalizePath(projectPath);
+        var project = string.IsNullOrWhiteSpace(projectPath) ? null : NormalizePath(projectPath);
         var rows = ReadSummaryRows(dbPath, project, ct);
         if (rows.Count == 0) return [];
 
-        var result = new List<AgentSessionInfo>(rows.Count);
+        List<AgentSessionInfo> result = [with(capacity: rows.Count)];
         foreach (var row in rows)
         {
             ct.ThrowIfCancellationRequested();
@@ -106,6 +109,9 @@ public sealed class AgySessionSource : ISessionSource
             var started = Earliest(scan?.Started, dbUserInput, dbUpdated) ?? fallbackTime;
             var updated = Latest(scan?.Updated, dbUpdated, dbUserInput) ?? started;
             var title = dbTitle ?? dbPreview ?? scan?.FirstPrompt ?? row.Id;
+            var summary = scan?.LastAssistant
+                ?? (dbPreview is not null && !string.Equals(dbPreview, title, StringComparison.Ordinal) ? dbPreview : null);
+            var summaryRole = scan?.LastAssistant is not null ? "assistant" : (summary is not null ? "user" : null);
 
             result.Add(new AgentSessionInfo(
                 Id,
@@ -117,14 +123,17 @@ public sealed class AgySessionSource : ISessionSource
                 messageCount,
                 scan?.Model,
                 GitBranch: null,
-                transcriptPath));
+                transcriptPath,
+                WorkingDirectory: row.WorkingDirectory,
+                Summary: summary,
+                SummaryRole: summaryRole));
         }
 
         result.Sort(static (a, b) => b.UpdatedAt.CompareTo(a.UpdatedAt));
         return result;
     }
 
-    private static List<SummaryRow> ReadSummaryRows(string dbPath, string project, CancellationToken ct)
+    private static List<SummaryRow> ReadSummaryRows(string dbPath, string? project, CancellationToken ct)
     {
         var rows = new List<SummaryRow>();
         try
@@ -154,13 +163,14 @@ public sealed class AgySessionSource : ISessionSource
                 var id = reader.IsDBNull(0) ? "" : reader.GetString(0);
                 if (string.IsNullOrWhiteSpace(id)) continue;
                 var workspaceUris = reader.IsDBNull(5) ? "" : reader.GetString(5);
-                if (!MatchesProject(workspaceUris, project)) continue;
+                if (project is not null && !MatchesProject(workspaceUris, project)) continue;
                 rows.Add(new SummaryRow(
                     id,
                     reader.IsDBNull(1) ? "" : reader.GetString(1),
                     reader.IsDBNull(2) ? "" : reader.GetString(2),
                     reader.IsDBNull(4) ? "" : reader.GetString(4),
-                    reader.IsDBNull(6) ? "" : reader.GetString(6)));
+                    reader.IsDBNull(6) ? "" : reader.GetString(6),
+                    FirstWorkspacePath(workspaceUris)));
             }
         }
         catch (Exception e) when (e is SqliteException or IOException or UnauthorizedAccessException)
@@ -196,7 +206,7 @@ public sealed class AgySessionSource : ISessionSource
     private static TranscriptScan ScanFile(string path, long length, long ticks, CancellationToken ct)
     {
         DateTimeOffset? started = null, updated = null;
-        string? model = null, firstPrompt = null;
+        string? model = null, firstPrompt = null, lastAssistant = null;
         var messages = 0;
 
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
@@ -236,9 +246,10 @@ public sealed class AgySessionSource : ISessionSource
                     {
                         model = m;
                     }
-                    if (!string.IsNullOrWhiteSpace(Str(root, "content")))
+                    if (Str(root, "content") is { } reply && !string.IsNullOrWhiteSpace(reply))
                     {
                         messages++;
+                        lastAssistant = Shorten(reply);
                     }
                 }
             }
@@ -246,7 +257,7 @@ public sealed class AgySessionSource : ISessionSource
             {
             }
         }
-        return new TranscriptScan(length, ticks, started, updated, messages, model, firstPrompt);
+        return new TranscriptScan(length, ticks, started, updated, messages, model, firstPrompt, lastAssistant);
     }
 
     private static List<SessionTurn> ReadTurns(string path, CancellationToken ct)
@@ -422,6 +433,28 @@ public sealed class AgySessionSource : ISessionSource
             }
         }
         return raw;
+    }
+
+    internal static string? FirstWorkspacePath(string workspaceUrisJson)
+    {
+        if (string.IsNullOrWhiteSpace(workspaceUrisJson)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(workspaceUrisJson);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return null;
+            foreach (var item in doc.RootElement.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String) continue;
+                var raw = item.GetString();
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                var candidate = UriToPath(raw);
+                if (!string.IsNullOrWhiteSpace(candidate)) return candidate;
+            }
+        }
+        catch (JsonException)
+        {
+        }
+        return null;
     }
 
     internal static bool MatchesProject(string workspaceUrisJson, string normalizedProject)
@@ -692,7 +725,7 @@ public sealed class AgySessionSource : ISessionSource
         return null;
     }
 
-    private sealed record SummaryRow(string Id, string Title, string Preview, string LastModifiedTime, string LastUserInputTime);
+    private sealed record SummaryRow(string Id, string Title, string Preview, string LastModifiedTime, string LastUserInputTime, string? WorkingDirectory = null);
 
     private sealed record TranscriptScan(
         long Length,
@@ -701,5 +734,6 @@ public sealed class AgySessionSource : ISessionSource
         DateTimeOffset? Updated,
         int MessageCount,
         string? Model,
-        string? FirstPrompt);
+        string? FirstPrompt,
+        string? LastAssistant = null);
 }

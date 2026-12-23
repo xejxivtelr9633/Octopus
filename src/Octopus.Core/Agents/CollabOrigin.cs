@@ -28,15 +28,48 @@ public readonly record struct CollabOrigin(CollabOriginKind Kind, string? Device
     public static CollabOrigin Describe(
         (string Title, bool SameProject, string? Host)? parent,
         string? originDevice,
-        string? originSession)
+        string? originSession) =>
+        Describe(parent, originDevice, originSession, originDeviceId: null, viewingDeviceId: null, viewingDeviceName: null);
+
+    /// <summary>
+    /// Perspective-aware origin rule (design/29 §3.3): suppresses self-origin badges whenever the delegating device is
+    /// the same computer currently being viewed (matched by immutable device id first, then display name fallback).
+    /// </summary>
+    public static CollabOrigin Describe(
+        (string Title, bool SameProject, string? Host)? parent,
+        string? originDevice,
+        string? originSession,
+        string? originDeviceId,
+        string? viewingDeviceId,
+        string? viewingDeviceName)
     {
         if (parent is { } p)
         {
-            if (p.Host is { Length: > 0 } host) return new CollabOrigin(CollabOriginKind.OtherDevice, host, p.Title);
+            if (p.Host is { Length: > 0 } host)
+            {
+                if (IsSameDevice(originDeviceId, host, viewingDeviceId, viewingDeviceName))
+                {
+                    return new CollabOrigin(p.SameProject ? CollabOriginKind.SameProjectParent : CollabOriginKind.LocalParentElsewhere, null, p.Title);
+                }
+                return new CollabOrigin(CollabOriginKind.OtherDevice, host, p.Title);
+            }
             return new CollabOrigin(p.SameProject ? CollabOriginKind.SameProjectParent : CollabOriginKind.LocalParentElsewhere, null, p.Title);
         }
-        return originDevice is { Length: > 0 } device
-            ? new CollabOrigin(CollabOriginKind.OtherDevice, device, string.IsNullOrWhiteSpace(originSession) ? null : originSession)
-            : None;
+        if (string.IsNullOrWhiteSpace(originDevice)) return None;
+        if (IsSameDevice(originDeviceId, originDevice, viewingDeviceId, viewingDeviceName)) return None;
+        return new CollabOrigin(CollabOriginKind.OtherDevice, originDevice.Trim(), string.IsNullOrWhiteSpace(originSession) ? null : originSession.Trim());
+    }
+
+    public static bool IsSameDevice(string? candidateId, string? candidateName, string? viewingDeviceId, string? viewingDeviceName)
+    {
+        if (!string.IsNullOrWhiteSpace(candidateId) && !string.IsNullOrWhiteSpace(viewingDeviceId))
+        {
+            return string.Equals(candidateId.Trim(), viewingDeviceId.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+        if (!string.IsNullOrWhiteSpace(candidateName) && !string.IsNullOrWhiteSpace(viewingDeviceName))
+        {
+            return string.Equals(candidateName.Trim(), viewingDeviceName.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
     }
 }

@@ -11,7 +11,30 @@ namespace Octopus.Platform.Windows;
 /// </summary>
 public sealed class WindowsLoginEnvironment : ILoginEnvironment
 {
+    private readonly Lock _gate = new();
+    private Task<IReadOnlyDictionary<string, string>>? _cached;
+
     public Task<IReadOnlyDictionary<string, string>> GetAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            return _cached ??= Task.FromResult(BuildSnapshot());
+        }
+    }
+
+    public Task<IReadOnlyDictionary<string, string>> RefreshAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var fresh = Task.FromResult(BuildSnapshot());
+        lock (_gate)
+        {
+            _cached = fresh;
+        }
+        return fresh;
+    }
+
+    private static IReadOnlyDictionary<string, string> BuildSnapshot()
     {
         var env = HostEnvironmentFilter.SnapshotProcessEnvironment(StringComparer.OrdinalIgnoreCase);
         try
@@ -22,14 +45,14 @@ public sealed class WindowsLoginEnvironment : ILoginEnvironment
         {
             // Keep the inherited PATH.
         }
-        return Task.FromResult<IReadOnlyDictionary<string, string>>(env);
+        return env;
     }
 
     /// <summary>The inherited PATH, then the registry's, then the usual install folders, without repeats.</summary>
     internal static string MergePath(string? inherited)
     {
-        var directories = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        List<string> directories = [];
+        HashSet<string> seen = [with(StringComparer.OrdinalIgnoreCase)];
         void AddAll(IEnumerable<string> candidates)
         {
             foreach (var raw in candidates)
@@ -127,8 +150,8 @@ public sealed class WindowsLoginEnvironment : ILoginEnvironment
         Func<string, bool> directoryExists,
         Func<string, IReadOnlyList<string>> subdirectories)
     {
-        var result = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        List<string> result = [];
+        HashSet<string> seen = [with(StringComparer.OrdinalIgnoreCase)];
 
         void Add(string? directory)
         {

@@ -159,7 +159,7 @@ public static class BotCatalog
             McpUrl: "https://mcp.feishu.cn/mcp", Transport: "http", AuthMode: "oauth", NameZh: "飞书"),
         new("dingtalk", "DingTalk", "chat", "接入钉钉 MCP 广场，操作钉钉文档、日程与待办", "Connect DingTalk MCP Plaza for docs, calendar and tasks", "#0089ff", "DT", "MessageSquare",
             McpUrl: null, Transport: "http", AuthMode: "bearer", NameZh: "钉钉", TokenUrl: "https://mcp.dingtalk.com"),
-        new("slack", "Slack", "chat", "在频道和私信中接收提及并回复", "Receive mentions and reply in channels and DMs", "#4a154b", "SL", "Hash",
+        new("slack", "Slack", "chat", "通过 MCP 读写 Slack 频道消息、检索历史与发送通知", "Read and post Slack messages, search history and send notifications via MCP", "#4a154b", "SL", "Hash",
             McpUrl: null, Transport: "http", AuthMode: "bearer", TokenUrl: "https://api.slack.com/apps"),
 
         // Monitoring (3)

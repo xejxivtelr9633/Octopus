@@ -1,0 +1,124 @@
+{
+  "schema": 1,
+  "id": "octopus.channel-qqbot",
+  "name": "QQ Bot Channel",
+  "version": "1.0.0",
+  "description": "Official QQ Bot channel over WebSocket gateway with C2C native streaming, group @mention handling, and 5-minute passive reply window.",
+  "publisher": "Octopus",
+  "icon": "lucide:bot",
+  "engines": {
+    "api": 0,
+    "engine": ">=2.0.0"
+  },
+  "main": "main.js",
+  "builtin": true,
+  "activation": [
+    "onChannel:qqbot"
+  ],
+  "permissions": {
+    "channels": true,
+    "net": {
+      "hosts": [
+        "bots.qq.com",
+        "api.sgroup.qq.com",
+        "sandbox.api.sgroup.qq.com",
+        "*.qpic.cn",
+        "*.qq.com"
+      ],
+      "sockets": [
+        "api.sgroup.qq.com",
+        "sandbox.api.sgroup.qq.com",
+        "*.qq.com"
+      ],
+      "requestsPerMinute": 300
+    }
+  },
+  "contributes": {
+    "channels": [
+      {
+        "id": "qqbot",
+        "title": "QQ Bot",
+        "icon": "lucide:bot",
+        "description": "Connect your Bot to QQ via AppID & AppSecret over official WebSocket gateway.",
+        "auth": {
+          "kind": "form",
+          "fields": [
+            {
+              "key": "appId",
+              "type": "string",
+              "label": "AppID",
+              "placeholder": "102000000",
+              "help": "Copy the Bot AppID from QQ Open Platform.",
+              "helpUrl": "https://q.qq.com/",
+              "localized": {
+                "zh-CN": {
+                  "label": "AppID",
+                  "help": "在 QQ 开放平台机器人管理页复制 AppID。"
+                }
+              }
+            },
+            {
+              "key": "clientSecret",
+              "type": "secret",
+              "label": "AppSecret",
+              "placeholder": "AppSecret",
+              "help": "Copy the Bot AppSecret from QQ Open Platform.",
+              "helpUrl": "https://q.qq.com/",
+              "localized": {
+                "zh-CN": {
+                  "label": "AppSecret",
+                  "help": "在 QQ 开放平台复制机器人 AppSecret。"
+                }
+              }
+            }
+          ]
+        },
+        "settings": [],
+        "capabilities": {
+          "conversations": ["dm", "group"],
+          "ingress": "socket",
+          "text": {
+            "format": "markdown",
+            "maxLength": 5000
+          },
+          "streaming": {
+            "mode": "native",
+            "update": "full",
+            "minIntervalMs": 800,
+            "groupMinIntervalMs": 1500,
+            "maxUpdates": 150,
+            "maxDurationSec": 270,
+            "idleExpireSec": 0
+          },
+          "deliveryReceipts": "confirmed",
+          "ackDeadlineMs": 0,
+          "typing": false,
+          "edit": false,
+          "delete": false,
+          "replyTo": true,
+          "reactions": false,
+          "buttons": {
+            "callback": false,
+            "maxPerRow": 1
+          },
+          "media": {
+            "inbound": ["image", "file", "audio", "video"],
+            "outbound": ["image", "file"],
+            "maxUploadBytes": 20971520,
+            "maxDownloadBytes": 20971520
+          },
+          "voice": "audio",
+          "mentions": true,
+          "proactive": "window",
+          "replyWindowSec": 300
+        },
+        "localized": {
+          "zh-CN": {
+            "title": "QQ 机器人",
+            "description": "通过 QQ 开放平台 WebSocket 网关接入 Bot，支持私聊原生流式回复与群 @ 对话。"
+          }
+        }
+      }
+    ]
+  }
+}

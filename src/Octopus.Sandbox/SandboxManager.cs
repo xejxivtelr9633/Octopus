@@ -820,7 +820,7 @@ public sealed class SandboxManager : ISandboxManager, IDisposable
 
     private static Dictionary<string, string> ReadProcessEnvironment()
     {
-        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> result = [with(StringComparer.OrdinalIgnoreCase)];
         foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
         {
             if (entry.Key is string key && entry.Value is string val)

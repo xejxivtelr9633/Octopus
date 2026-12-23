@@ -4,6 +4,7 @@
   "name": "Gemini CLI",
   "icon": "gemini",
   "homepage": "https://github.com/google-gemini/gemini-cli",
+  "modelVendor": "google",
   "verified": false,
   "detect": {
     "executables": ["gemini"],

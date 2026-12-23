@@ -1,0 +1,77 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <!-- Unified Octopus CLI & headless host (design/cli/01-总体设计.md).
+         Pure .NET 11 with zero Avalonia/Skia/Arc/Jaunt dependencies, compiled with NativeAOT Size optimization
+         and multicall __signal dispatch to minimize release size. -->
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <AssemblyName>octopus</AssemblyName>
+        <RootNamespace>Octopus.Cli</RootNamespace>
+        <IsAotCompatible>true</IsAotCompatible>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="'$(RuntimeIdentifier)' != '' And '$(Configuration)' == 'Release'">
+        <PublishAot>true</PublishAot>
+        <OptimizationPreference>Size</OptimizationPreference>
+        <IlcFoldIdenticalMethodBodies>true</IlcFoldIdenticalMethodBodies>
+        <IlcGenerateStackTraceData>false</IlcGenerateStackTraceData>
+        <StripSymbols>true</StripSymbols>
+        <InvariantGlobalization>true</InvariantGlobalization>
+        <UseSystemResourceKeys>true</UseSystemResourceKeys>
+        <EventSourceSupport>false</EventSourceSupport>
+        <DebuggerSupport>false</DebuggerSupport>
+        <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+        <MetricsSupport>false</MetricsSupport>
+        <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
+        <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
+        <XmlResolverIsNetworkingEnabledByDefault>false</XmlResolverIsNetworkingEnabledByDefault>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="'$(RuntimeIdentifier)' != '' And $(RuntimeIdentifier.StartsWith('osx'))">
+        <DefineConstants>$(DefineConstants);OCTOPUS_CLI_MACOS_ONLY</DefineConstants>
+    </PropertyGroup>
+    <PropertyGroup Condition="'$(RuntimeIdentifier)' != '' And $(RuntimeIdentifier.StartsWith('win'))">
+        <DefineConstants>$(DefineConstants);OCTOPUS_CLI_WINDOWS_ONLY</DefineConstants>
+    </PropertyGroup>
+    <PropertyGroup Condition="'$(RuntimeIdentifier)' != '' And $(RuntimeIdentifier.StartsWith('linux'))">
+        <DefineConstants>$(DefineConstants);OCTOPUS_CLI_LINUX_ONLY</DefineConstants>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="6" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="../Octopus.Core/Octopus.Core.csproj" />
+        <ProjectReference Include="../Octopus.Platform/Octopus.Platform.csproj" />
+        <ProjectReference Include="../Octopus.Platform.MacOS/Octopus.Platform.MacOS.csproj"
+                          Condition="'$(RuntimeIdentifier)' == '' Or $(RuntimeIdentifier.StartsWith('osx'))" />
+        <ProjectReference Include="../Octopus.Platform.Linux/Octopus.Platform.Linux.csproj"
+                          Condition="'$(RuntimeIdentifier)' == '' Or $(RuntimeIdentifier.StartsWith('linux'))" />
+        <ProjectReference Include="../Octopus.Platform.Windows/Octopus.Platform.Windows.csproj"
+                          Condition="'$(RuntimeIdentifier)' == '' Or $(RuntimeIdentifier.StartsWith('win'))" />
+        <ProjectReference Include="../Octopus.Storage/Octopus.Storage.csproj" />
+        <ProjectReference Include="../Octopus.Agents/Octopus.Agents.csproj" />
+        <ProjectReference Include="../Octopus.Acp/Octopus.Acp.csproj" />
+        <ProjectReference Include="../Octopus.Terminal/Octopus.Terminal.csproj" />
+        <ProjectReference Include="../Octopus.Terminal.MiniPty/Octopus.Terminal.MiniPty.csproj" />
+        <ProjectReference Include="../Octopus.FileSystem/Octopus.FileSystem.csproj" />
+        <ProjectReference Include="../Octopus.Git/Octopus.Git.csproj" />
+        <ProjectReference Include="../Octopus.Remote/Octopus.Remote.csproj" />
+        <ProjectReference Include="../Octopus.Remote.Host/Octopus.Remote.Host.csproj" />
+        <ProjectReference Include="../Octopus.Remote.Client/Octopus.Remote.Client.csproj" />
+        <ProjectReference Include="../Octopus.Runtime/Octopus.Runtime.csproj" />
+        <ProjectReference Include="../Octopus.Updates/Octopus.Updates.csproj" />
+    </ItemGroup>
+
+    <!-- Fold octopus-signal into the same NativeAOT binary (multicall __signal entry) to avoid shipping a second runtime. -->
+    <ItemGroup>
+        <Compile Include="../Octopus.SignalForwarder/*.cs"
+                 Exclude="../Octopus.SignalForwarder/Program.cs"
+                 LinkBase="SignalForwarder" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <InternalsVisibleTo Include="Octopus.Cli.Tests" />
+    </ItemGroup>
+</Project>

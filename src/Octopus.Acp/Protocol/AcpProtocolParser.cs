@@ -1,24 +1,33 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Octopus.Acp.Dialects;
 using Octopus.Core.Agents;
+using Octopus.Core.Common;
 
 namespace Octopus.Acp.Protocol;
 
 /// <summary>Zero-reflection <see cref="JsonElement"/> parsers and request builders for ACP schema-v1.21.0 + v2 preview.</summary>
 public static partial class AcpProtocolParser
 {
+    private const string CodexUserInputOtherOption = "None of the above";
+    private const string CodexUserInputOtherDescription = "Provide a different answer in the note field.";
+
     public static AcpInitializeResult ParseInitialize(JsonElement root)
     {
+        var protocolVersion = TryInt(root, "protocolVersion") ?? AcpProtocolConstants.ProtocolVersion;
+        var v2Info = TryObj(root, "info");
+        var v2Caps = TryObj(root, "capabilities");
         var result = new AcpInitializeResult
         {
-            ProtocolVersion = TryInt(root, "protocolVersion") ?? AcpProtocolConstants.ProtocolVersion,
+            ProtocolVersion = protocolVersion,
+            UsesV2WireFormat = protocolVersion >= 2 && (v2Info is not null || v2Caps is not null),
             RawMeta = TryClone(root, "_meta"),
         };
 
-        if (TryObj(root, "agentInfo") is { } info)
+        if ((result.UsesV2WireFormat ? v2Info : TryObj(root, "agentInfo")) is { } info)
         {
             result.AgentInfo = new AcpImplementation
             {
@@ -28,7 +37,11 @@ public static partial class AcpProtocolParser
             };
         }
 
-        if (TryObj(root, "agentCapabilities") is { } caps)
+        if (result.UsesV2WireFormat)
+        {
+            result.AgentCapabilities = ParseV2AgentCapabilities(TryObj(root, "capabilities"));
+        }
+        else if (TryObj(root, "agentCapabilities") is { } caps)
         {
             result.AgentCapabilities.LoadSession = TryBool(caps, "loadSession") == true;
             if (TryObj(caps, "promptCapabilities") is { } pc)
@@ -78,7 +91,7 @@ public static partial class AcpProtocolParser
             foreach (var a in auths.EnumerateArray())
             {
                 if (a.ValueKind != JsonValueKind.Object) continue;
-                var id = TryStr(a, "id");
+                var id = TryStr(a, result.UsesV2WireFormat ? "methodId" : "id");
                 if (string.IsNullOrEmpty(id)) continue;
                 var method = new AcpAuthMethod
                 {
@@ -124,8 +137,50 @@ public static partial class AcpProtocolParser
         return result;
     }
 
-    public static AcpSessionStartResult ParseSessionStart(string kind, string? fallbackSessionId, JsonElement root)
+    private static AcpAgentCapabilities ParseV2AgentCapabilities(JsonElement? capabilities)
     {
+        var session = TryObj(capabilities, "session");
+        var prompt = TryObj(session, "prompt");
+        var mcp = TryObj(session, "mcp");
+        var auth = TryObj(capabilities, "auth");
+        return new AcpAgentCapabilities
+        {
+            PromptCapabilities = new AcpPromptCapabilities
+            {
+                Image = TryObj(prompt, "image") is not null,
+                Audio = TryObj(prompt, "audio") is not null,
+                EmbeddedContext = TryObj(prompt, "embeddedContext") is not null,
+            },
+            McpCapabilities = new AcpMcpCapabilities
+            {
+                Http = TryObj(mcp, "http") is not null,
+                Sse = TryObj(mcp, "sse") is not null,
+            },
+            AuthCapabilities = new AcpAuthCapabilities
+            {
+                Logout = auth is not null,
+                Terminal = TryObj(auth, "terminal") is not null,
+            },
+            SessionCapabilities = new AcpSessionCapabilities
+            {
+                SupportsList = true,
+                SupportsClose = true,
+                SupportsResume = true,
+                SupportsDelete = TryObj(session, "delete") is not null,
+                SupportsFork = TryObj(session, "fork") is not null,
+                SupportsArchive = TryObj(session, "archive") is not null,
+                SupportsAdditionalDirectories = TryObj(session, "additionalDirectories") is not null,
+            },
+        };
+    }
+
+    public static AcpSessionStartResult ParseSessionStart(
+        string kind,
+        string? fallbackSessionId,
+        JsonElement root,
+        IAcpDialect? dialect = null)
+    {
+        var cmdsArr = TryArr(root, "availableCommands") ?? TryArr(root, "commands");
         return new AcpSessionStartResult
         {
             Kind = kind,
@@ -133,6 +188,7 @@ public static partial class AcpProtocolParser
             Modes = TryObj(root, "modes") is { } m ? ParseModeState(m) : null,
             ConfigOptions = TryArr(root, "configOptions") is { } c ? ParseConfigOptions(c) : [],
             Models = TryObj(root, "models") is { } md ? ParseModelState(md) : null,
+            AvailableCommands = cmdsArr is { } cmds ? ParseAvailableCommands(cmds, dialect ?? GenericAcpDialect.Instance) : null,
         };
     }
 
@@ -257,7 +313,11 @@ public static partial class AcpProtocolParser
         return result;
     }
 
-    public static AcpToolCallUpdate ParseToolCallUpdate(JsonElement obj, IAcpDialect dialect)
+    public static AcpToolCallUpdate ParseToolCallUpdate(
+        JsonElement obj,
+        IAcpDialect dialect,
+        string? inheritedKind = null,
+        string? inheritedName = null)
     {
         // Borrow live JsonElement views from the caller's JsonDocument during parse + dialect normalization
         // so we avoid cloning multi-KB rawInput / rawOutput / _meta payloads on every streaming tool update.
@@ -298,13 +358,7 @@ public static partial class AcpProtocolParser
                 var bType = TryStr(block, "type");
                 if (bType == "diff")
                 {
-                    var path = TryStr(block, "path") ?? "";
-                    tc.Diffs.Add(new AcpToolDiff
-                    {
-                        Path = path,
-                        OldText = TryStr(block, "oldText"),
-                        NewText = TryStr(block, "newText") ?? "",
-                    });
+                    ReadToolDiff(block, tc.Diffs);
                 }
                 else if (bType == "terminal")
                 {
@@ -312,6 +366,15 @@ public static partial class AcpProtocolParser
                     if (!string.IsNullOrWhiteSpace(termId) && !tc.TerminalIds.Contains(termId, StringComparer.Ordinal))
                     {
                         tc.TerminalIds.Add(termId);
+                    }
+                }
+                else if (bType == "session")
+                {
+                    var childSid = TryStr(block, "sessionId");
+                    if (!string.IsNullOrWhiteSpace(childSid))
+                    {
+                        AddUniqueTargetSubagentId(tc, childSid);
+                        tc.SubagentChildSessionId ??= childSid;
                     }
                 }
                 else if (bType == "content" && TryObj(block, "content") is { } inner)
@@ -334,6 +397,7 @@ public static partial class AcpProtocolParser
         }
 
         // Extract generic command/stdout/stderr/exitCode and subagent/workflow/background metadata before dialect hook.
+        var codexMeta = TryObj(tc.Meta, "codex") ?? TryObj(tc.Meta, "openai");
         tc.ParentToolCallId ??= TryStr(obj, "parentToolCallId")
             ?? TryStr(obj, "parentToolUseId")
             ?? TryStr(obj, "parent_tool_use_id")
@@ -341,9 +405,15 @@ public static partial class AcpProtocolParser
             ?? TryStr(tc.Meta, "parentToolUseId")
             ?? TryStr(tc.Meta, "parent_tool_use_id")
             ?? TryStr(TryObj(tc.Meta, "claudeCode"), "parentToolUseId")
-            ?? TryStr(TryObj(tc.Meta, "claudeCode"), "parent_tool_use_id");
+            ?? TryStr(TryObj(tc.Meta, "claudeCode"), "parent_tool_use_id")
+            ?? TryStr(codexMeta, "parentToolCallId")
+            ?? TryStr(codexMeta, "parentToolUseId")
+            ?? TryStr(codexMeta, "parent_tool_use_id")
+            ?? TryStr(codexMeta, "parentThreadId")
+            ?? TryStr(codexMeta, "parent_thread_id");
 
         tc.Name ??= TryStr(TryObj(tc.Meta, "claudeCode"), "toolName")
+            ?? TryStr(tc.Meta, "codebuddy.ai/toolName")
             ?? TryStr(tc.Meta, "toolName");
 
         if (tc.RawInput is { ValueKind: JsonValueKind.Object } rawIn)
@@ -357,8 +427,12 @@ public static partial class AcpProtocolParser
             }
             tc.SubagentType ??= TryStr(rawIn, "subagent_type")
                 ?? TryStr(rawIn, "subagentType")
+                ?? TryStr(rawIn, "subagent_name")
+                ?? TryStr(rawIn, "subagentName")
                 ?? TryStr(rawIn, "agent_type")
                 ?? TryStr(rawIn, "agentType")
+                ?? TryStr(rawIn, "agent_role")
+                ?? TryStr(rawIn, "agentRole")
                 ?? TryStr(rawIn, "TypeName")
                 ?? TryStr(rawIn, "typeName");
             var model = TryStr(rawIn, "model") ?? TryStr(rawIn, "Model");
@@ -379,6 +453,7 @@ public static partial class AcpProtocolParser
                 ?? TryStr(rawIn, "bash_id")
                 ?? TryStr(rawIn, "bashId");
             tc.PlanMarkdown ??= TryStr(rawIn, "plan");
+            ExtractCodexSubagentMetadata(rawIn, tc);
         }
         if (tc.RawOutput is { ValueKind: JsonValueKind.Object } rawOut)
         {
@@ -399,7 +474,18 @@ public static partial class AcpProtocolParser
             tc.SubagentChildSessionId ??= TryStr(outputMeta, "sessionId")
                 ?? TryStr(outputMeta, "session_id")
                 ?? TryStr(outputMeta, "childSessionId")
-                ?? (TryStr(outputMeta, "taskId") is { Length: > 0 } taskId && taskId.StartsWith("ses_", StringComparison.Ordinal) ? taskId : null);
+                ?? (TryStr(outputMeta, "taskId") is { Length: > 0 } taskId && taskId.StartsWith("ses_", StringComparison.Ordinal) ? taskId : null)
+                ?? TryStr(rawOut, "agent_id")
+                ?? TryStr(rawOut, "agentId")
+                ?? TryStr(rawOut, "agentThreadId")
+                ?? TryStr(rawOut, "agent_thread_id")
+                ?? TryStr(rawOut, "thread_id")
+                ?? TryStr(rawOut, "threadId")
+                ?? TryStr(rawOut, "subagentSessionId")
+                ?? TryStr(rawOut, "childSessionId")
+                ?? TryStr(rawOut, "sessionId")
+                ?? TryStr(rawOut, "session_id");
+            ExtractCodexSubagentMetadata(rawOut, tc);
         }
 
         // OpenCode also embeds the child session in the task output text: `to continue: task(task_id="ses_…")`.
@@ -416,10 +502,393 @@ public static partial class AcpProtocolParser
             }
         }
 
-        ClassifyToolSemantics(tc);
+        var nameBeforeDialect = tc.Name;
+        ClassifyToolSemantics(tc, inheritedName);
         dialect.NormalizeToolUpdate(tc);
+        if (string.IsNullOrEmpty(tc.WorkflowAction)
+            && !tc.IsSubagentLaunch
+            && !string.IsNullOrWhiteSpace(tc.Name)
+            && !string.Equals(tc.Name, nameBeforeDialect, StringComparison.Ordinal))
+        {
+            ClassifyToolSemantics(tc, inheritedName);
+        }
+        else if (tc.WorkflowAction == "task_create"
+            && !string.Equals(tc.Status, "failed", StringComparison.OrdinalIgnoreCase)
+            && (tc.WorkflowTasks.Count == 0 || string.IsNullOrWhiteSpace(tc.WorkflowTasks[0].Id)))
+        {
+            TryEnrichCreatedTaskFromOutput(tc);
+        }
+        ExtractExplicitImageFields(tc, inheritedKind, inheritedName);
         FinalizeDetachedToolPayloads(tc);
         return tc;
+    }
+
+    private static void ReadToolDiff(JsonElement block, List<AcpToolDiff> diffs)
+    {
+        if (TryArr(block, "changes") is { } changes)
+        {
+            var patch = TryObj(block, "patch");
+            var gitPatch = TryStr(patch, "format") == "git_patch" ? TryStr(patch, "text") : null;
+            List<(string Path, string? Operation)> parsedChanges = [];
+            foreach (var change in changes.EnumerateArray())
+            {
+                if (TryStr(change, "path") is { Length: > 0 } path)
+                {
+                    parsedChanges.Add((path, TryStr(change, "operation")));
+                }
+            }
+
+            var assignedPatches = new string?[parsedChanges.Count];
+            if (gitPatch is not null && parsedChanges.Count > 0)
+            {
+                var sections = SplitGitPatchSections(gitPatch);
+                if (sections.Count == 0)
+                {
+                    assignedPatches[0] = gitPatch;
+                }
+                else
+                {
+                    var matches = MatchGitPatchSectionsToChanges(sections, parsedChanges);
+                    for (var sectionIndex = 0; sectionIndex < sections.Count; sectionIndex++)
+                    {
+                        if (matches[sectionIndex] is { } changeIndex)
+                        {
+                            assignedPatches[changeIndex] = sections[sectionIndex];
+                        }
+                    }
+                }
+            }
+
+            for (var i = 0; i < parsedChanges.Count; i++)
+            {
+                diffs.Add(new AcpToolDiff
+                {
+                    Path = parsedChanges[i].Path,
+                    GitPatch = assignedPatches[i],
+                    Operation = parsedChanges[i].Operation,
+                });
+            }
+        }
+        else if (TryStr(block, "path") is { Length: > 0 } path)
+        {
+            diffs.Add(new AcpToolDiff { Path = path, OldText = TryStr(block, "oldText"), NewText = TryStr(block, "newText") ?? "" });
+        }
+    }
+
+    private static List<string> SplitGitPatchSections(string patch)
+    {
+        List<int> starts = [];
+        var lineStart = 0;
+        while (lineStart < patch.Length)
+        {
+            if (patch.AsSpan(lineStart).StartsWith("diff --git ", StringComparison.Ordinal))
+            {
+                starts.Add(lineStart);
+            }
+            var newline = patch.IndexOf('\n', lineStart);
+            if (newline < 0) break;
+            lineStart = newline + 1;
+        }
+        if (starts.Count == 0) return [];
+
+        List<string> sections = [with(capacity: starts.Count)];
+        for (var i = 0; i < starts.Count; i++)
+        {
+            var start = i == 0 ? 0 : starts[i];
+            var end = i + 1 < starts.Count ? starts[i + 1] : patch.Length;
+            sections.Add(patch[start..end]);
+        }
+        return sections;
+    }
+
+    private static int?[] MatchGitPatchSectionsToChanges(
+        IReadOnlyList<string> sections,
+        IReadOnlyList<(string Path, string? Operation)> changes)
+    {
+        var candidates = sections.Select(ExtractGitPatchSectionPathCandidates).ToArray();
+        var normalizedChanges = changes.Select(c => NormalizeGitChangePath(c.Path)).ToArray();
+        var matches = new int?[sections.Count];
+        var usedChanges = new bool[changes.Count];
+
+        for (var priority = 0; priority < 5; priority++)
+        {
+            for (var sectionIndex = 0; sectionIndex < sections.Count; sectionIndex++)
+            {
+                if (matches[sectionIndex].HasValue) continue;
+                foreach (var candidate in candidates[sectionIndex][priority])
+                {
+                    for (var changeIndex = 0; changeIndex < normalizedChanges.Length; changeIndex++)
+                    {
+                        if (usedChanges[changeIndex]) continue;
+                        if (!string.Equals(normalizedChanges[changeIndex], candidate, StringComparison.Ordinal)) continue;
+                        matches[sectionIndex] = changeIndex;
+                        usedChanges[changeIndex] = true;
+                        break;
+                    }
+                    if (matches[sectionIndex].HasValue) break;
+                }
+            }
+        }
+
+        List<(int MatchLength, int Priority, int SectionIndex, int ChangeIndex)> suffixMatches = [];
+        for (var priority = 0; priority < 5; priority++)
+        {
+            for (var sectionIndex = 0; sectionIndex < sections.Count; sectionIndex++)
+            {
+                if (matches[sectionIndex].HasValue) continue;
+                foreach (var candidate in candidates[sectionIndex][priority])
+                {
+                    for (var changeIndex = 0; changeIndex < normalizedChanges.Length; changeIndex++)
+                    {
+                        if (usedChanges[changeIndex]) continue;
+                        var changePath = normalizedChanges[changeIndex];
+                        if (!GitPatchPathsSuffixMatch(changePath, candidate)) continue;
+                        suffixMatches.Add((Math.Min(changePath.Length, candidate.Length), priority, sectionIndex, changeIndex));
+                    }
+                }
+            }
+        }
+        suffixMatches.Sort(static (a, b) =>
+        {
+            var cmp = b.MatchLength.CompareTo(a.MatchLength);
+            if (cmp != 0) return cmp;
+            cmp = a.Priority.CompareTo(b.Priority);
+            if (cmp != 0) return cmp;
+            cmp = a.SectionIndex.CompareTo(b.SectionIndex);
+            return cmp != 0 ? cmp : a.ChangeIndex.CompareTo(b.ChangeIndex);
+        });
+        foreach (var (_, _, sectionIndex, changeIndex) in suffixMatches)
+        {
+            if (matches[sectionIndex].HasValue || usedChanges[changeIndex]) continue;
+            matches[sectionIndex] = changeIndex;
+            usedChanges[changeIndex] = true;
+        }
+
+        var nextChange = 0;
+        for (var sectionIndex = 0; sectionIndex < sections.Count; sectionIndex++)
+        {
+            if (matches[sectionIndex].HasValue) continue;
+            while (nextChange < usedChanges.Length && usedChanges[nextChange]) nextChange++;
+            if (nextChange >= usedChanges.Length) break;
+            matches[sectionIndex] = nextChange;
+            usedChanges[nextChange] = true;
+        }
+        return matches;
+    }
+
+    private static bool GitPatchPathsSuffixMatch(string changePath, string patchPath)
+    {
+        if (changePath.Length == 0 || patchPath.Length == 0) return false;
+        return changePath.EndsWith("/" + patchPath, StringComparison.Ordinal)
+            || patchPath.EndsWith("/" + changePath, StringComparison.Ordinal);
+    }
+
+    private static List<List<string>> ExtractGitPatchSectionPathCandidates(string section)
+    {
+        List<List<string>> groups = [[], [], [], [], []];
+        using var reader = new StringReader(section);
+        while (reader.ReadLine() is { } line)
+        {
+            if (line.StartsWith("@@", StringComparison.Ordinal)) break;
+            if (line.StartsWith("rename to ", StringComparison.Ordinal))
+            {
+                AddGitPatchPath(groups[0], line["rename to ".Length..], stripDiffPrefix: false);
+            }
+            else if (line.StartsWith("copy to ", StringComparison.Ordinal))
+            {
+                AddGitPatchPath(groups[0], line["copy to ".Length..], stripDiffPrefix: false);
+            }
+            else if (line.StartsWith("+++ ", StringComparison.Ordinal))
+            {
+                AddGitPatchPath(groups[1], line[4..]);
+            }
+            else if (line.StartsWith("--- ", StringComparison.Ordinal))
+            {
+                AddGitPatchPath(groups[2], line[4..]);
+            }
+            else if (line.StartsWith("diff --git ", StringComparison.Ordinal))
+            {
+                AddDiffGitHeaderPaths(groups[3], line);
+            }
+            else if (line.StartsWith("Binary files ", StringComparison.Ordinal))
+            {
+                AddBinaryHeaderPaths(groups[4], line);
+            }
+        }
+        return groups;
+    }
+
+    private static void AddDiffGitHeaderPaths(List<string> group, string line)
+    {
+        var rest = line["diff --git ".Length..];
+        if (rest.Length == 0) return;
+        string? first = null;
+        string? second = null;
+
+        if (rest[0] == '"' && TryDecodeGitCQuotedPath(rest, out var quotedFirst, out var consumed))
+        {
+            first = quotedFirst;
+            var position = consumed;
+            while (position < rest.Length && char.IsWhiteSpace(rest[position])) position++;
+            if (position < rest.Length)
+            {
+                second = rest[position..];
+            }
+        }
+        else
+        {
+            var separator = -1;
+            var search = 0;
+            while (true)
+            {
+                var index = rest.IndexOf(" b/", search, StringComparison.Ordinal);
+                if (index < 0) break;
+                if (separator < 0) separator = index;
+                var left = NormalizeGitPatchPath(rest[..index]);
+                var right = NormalizeGitPatchPath(rest[(index + 1)..]);
+                if (string.Equals(left, right, StringComparison.Ordinal))
+                {
+                    separator = index;
+                    break;
+                }
+                search = index + 1;
+            }
+            if (separator >= 0)
+            {
+                first = rest[..separator];
+                second = rest[(separator + 1)..];
+            }
+            else
+            {
+                var space = rest.IndexOf(' ', StringComparison.Ordinal);
+                if (space > 0)
+                {
+                    first = rest[..space];
+                    second = rest[(space + 1)..];
+                }
+            }
+        }
+
+        if (first is not null) AddGitPatchPath(group, first);
+        if (second is not null) AddGitPatchPath(group, second);
+    }
+
+    private static void AddBinaryHeaderPaths(List<string> group, string line)
+    {
+        const string prefix = "Binary files ";
+        const string suffix = " differ";
+        if (!line.StartsWith(prefix, StringComparison.Ordinal) || !line.EndsWith(suffix, StringComparison.Ordinal)) return;
+        var payload = line[prefix.Length..^suffix.Length];
+        string? first = null;
+        string? second = null;
+        if (payload.StartsWith('"') && TryDecodeGitCQuotedPath(payload, out var quotedFirst, out var consumed))
+        {
+            first = quotedFirst;
+            var remainder = payload[consumed..];
+            if (remainder.StartsWith(" and ", StringComparison.Ordinal))
+            {
+                second = remainder[5..];
+            }
+        }
+        else
+        {
+            var separator = payload.IndexOf(" and ", StringComparison.Ordinal);
+            if (separator >= 0)
+            {
+                first = payload[..separator];
+                second = payload[(separator + 5)..];
+            }
+        }
+        if (first is not null) AddGitPatchPath(group, first);
+        if (second is not null) AddGitPatchPath(group, second);
+    }
+
+    private static void AddGitPatchPath(List<string> group, string rawPath, bool stripDiffPrefix = true)
+    {
+        var path = NormalizeGitPatchPath(rawPath, stripDiffPrefix);
+        if (path.Length == 0 || string.Equals(path, "/dev/null", StringComparison.Ordinal)) return;
+        if (!group.Contains(path, StringComparer.Ordinal)) group.Add(path);
+    }
+
+    private static string NormalizeGitChangePath(string path)
+    {
+        var normalized = path.Trim().Replace('\\', '/');
+        while (normalized.StartsWith("./", StringComparison.Ordinal)) normalized = normalized[2..];
+        return normalized;
+    }
+
+    private static string NormalizeGitPatchPath(string rawPath, bool stripDiffPrefix = true)
+    {
+        var path = rawPath.Trim();
+        if (path.StartsWith('"') && TryDecodeGitCQuotedPath(path, out var decoded, out _))
+        {
+            path = decoded;
+        }
+        path = path.Replace('\\', '/');
+        if (stripDiffPrefix && (path.StartsWith("a/", StringComparison.Ordinal) || path.StartsWith("b/", StringComparison.Ordinal)))
+        {
+            path = path[2..];
+        }
+        while (path.StartsWith("./", StringComparison.Ordinal)) path = path[2..];
+        return path;
+    }
+
+    private static bool TryDecodeGitCQuotedPath(string text, out string decoded, out int consumed)
+    {
+        decoded = "";
+        consumed = 0;
+        if (text.Length < 2 || text[0] != '"') return false;
+        var bytes = new List<byte>(text.Length);
+        Span<byte> utf8 = stackalloc byte[4];
+        for (var i = 1; i < text.Length; i++)
+        {
+            var ch = text[i];
+            if (ch == '"')
+            {
+                consumed = i + 1;
+                decoded = Encoding.UTF8.GetString(bytes.ToArray());
+                return true;
+            }
+            if (ch != '\\')
+            {
+                var charLen = char.IsHighSurrogate(ch) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]) ? 2 : 1;
+                var written = Encoding.UTF8.GetBytes(text.AsSpan(i, charLen), utf8);
+                for (var b = 0; b < written; b++) bytes.Add(utf8[b]);
+                if (charLen == 2) i++;
+                continue;
+            }
+            if (++i >= text.Length) break;
+            var escaped = text[i];
+            if (escaped is >= '0' and <= '7')
+            {
+                var value = 0;
+                var digits = 0;
+                while (digits < 3 && i < text.Length && text[i] is >= '0' and <= '7')
+                {
+                    value = value * 8 + text[i] - '0';
+                    i++;
+                    digits++;
+                }
+                i--;
+                bytes.Add((byte)value);
+                continue;
+            }
+            var mapped = escaped switch
+            {
+                'a' => '\a',
+                'b' => '\b',
+                'f' => '\f',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'v' => '\v',
+                '\\' => '\\',
+                '"' => '"',
+                _ => escaped,
+            };
+            bytes.AddRange(Encoding.UTF8.GetBytes(mapped.ToString()));
+        }
+        return false;
     }
 
     [System.Text.RegularExpressions.GeneratedRegex(@"task\(task_id=""(ses_[A-Za-z0-9]+)""")]
@@ -487,22 +956,32 @@ public static partial class AcpProtocolParser
 
     private static bool HasOversizedProperty(JsonElement obj, int maxStringChars)
     {
+        if (System.Runtime.InteropServices.JsonMarshal.GetRawUtf8Value(obj).Length > maxStringChars)
+        {
+            return true;
+        }
         var count = 0;
         foreach (var prop in obj.EnumerateObject())
         {
             if (++count > 24) return true;
-            if (prop.Value.ValueKind == JsonValueKind.String
-                && prop.Value.GetString() is { Length: > 0 } s
-                && s.Length > maxStringChars)
-            {
-                return true;
-            }
             if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
             {
                 return true;
             }
         }
         return false;
+    }
+
+    private static JsonElement? TryCloneBoundedRawInput(JsonElement obj, string prop)
+    {
+        if (TryProp(obj, prop) is not { } value
+            || value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            return null;
+        }
+        return System.Runtime.InteropServices.JsonMarshal.GetRawUtf8Value(value).Length <= MaxClonedRawInputStringChars
+            ? value.Clone()
+            : null;
     }
 
     private static JsonElement? TryProp(JsonElement el, string prop) =>
@@ -517,10 +996,64 @@ public static partial class AcpProtocolParser
         "Agent", "Task", "TodoWrite", "TaskCreate", "TaskUpdate", "EnterPlanMode", "ExitPlanMode",
         "TaskOutput", "BashOutput", "TaskStop", "KillShell", "Bash",
         "invoke_subagent", "update_steps", "manage_subagents", "manage_task",
+        "invoke_agent", "delegate_to_agent", "write_todos",
+        "tracker_create_task", "tracker_update_task", "tracker_get_task",
+        "tracker_list_tasks", "tracker_add_dependency", "tracker_visualize",
+        "enter_plan_mode", "exit_plan_mode",
+        "plan_enter", "plan_exit", "EnterSpecMode", "ExitSpecMode", "enter_spec_mode", "exit_spec_mode", "plan_mode_respond",
+        "todo", "todo_write", "update_todo", "update_todos", "update_todo_list", "todo_list", "manage_todo_list",
+        "SetTodoList", "set_todo_list", "todo__write", "todo__todo_write", "focus_chain", "task_tracker", "update_plan",
+        "create_task", "add_task", "update_task", "complete_task", "delete_task",
+        "subagent", "use_subagent", "spawn_subagent", "create_subagent", "run_subagent", "call_subagent",
+        "launch_subagent", "start_subagent", "subagent_run", "delegate", "summon__delegate",
+        "delegate_task", "delegate_task_async", "subagent__execute_task", "dynamic_task__create_task",
+        "new_task", "sessions_spawn", "read_agent",
+        "spawnAgent", "spawn_agent", "wait_agent", "waitAgent", "sendInput", "send_input",
+        "followupTask", "followup_task", "closeAgent", "close_agent",
+        "interruptAgent", "interrupt_agent", "resumeAgent", "resume_agent",
+        "collab_agent_tool_call", "collabAgentToolCall", "listAgents", "list_agents",
         "image_generation", "image_gen", "generate_image", "create_image", "text_to_image",
     };
 
-    internal static void ClassifyToolSemantics(AcpToolCallUpdate tc)
+    private static readonly HashSet<string> DelegatedSubagentToolNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "invoke_agent", "delegate_to_agent",
+        "subagent", "use_subagent", "spawn_subagent", "create_subagent", "run_subagent", "call_subagent",
+        "launch_subagent", "start_subagent", "subagent_run",
+        "delegate", "summon__delegate", "delegate_task", "delegate_task_async",
+        "subagent__execute_task", "dynamic_task__create_task",
+        "new_task", "sessions_spawn",
+    };
+
+    private static readonly HashSet<string> TodoWorkflowToolNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "TodoWrite", "write_todos", "todo_write", "todo", "update_todo", "update_todos",
+        "update_todo_list", "todo_list", "manage_todo_list",
+        "SetTodoList", "set_todo_list", "todo__write", "todo__todo_write",
+        "focus_chain", "task_tracker", "update_plan", "update_steps",
+    };
+
+    private static readonly HashSet<string> EnterPlanToolNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "EnterPlanMode", "enter_plan_mode", "plan_enter", "EnterSpecMode", "enter_spec_mode",
+    };
+
+    private static readonly HashSet<string> ExitPlanToolNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ExitPlanMode", "exit_plan_mode", "plan_exit", "ExitSpecMode", "exit_spec_mode",
+    };
+
+    private static readonly HashSet<string> TaskCreateToolNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "TaskCreate", "tracker_create_task", "create_task", "add_task",
+    };
+
+    private static readonly HashSet<string> TaskUpdateToolNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "TaskUpdate", "tracker_update_task", "update_task", "complete_task", "delete_task",
+    };
+
+    internal static void ClassifyToolSemantics(AcpToolCallUpdate tc, string? inheritedName = null)
     {
         var toolName = tc.Name;
         if (string.IsNullOrWhiteSpace(toolName) && !string.IsNullOrWhiteSpace(tc.Title))
@@ -535,7 +1068,20 @@ public static partial class AcpProtocolParser
             if (WorkflowToolHeadNames.Contains(head))
             {
                 toolName = head;
+                tc.Name ??= head;
             }
+        }
+        if (string.IsNullOrWhiteSpace(toolName) && !string.IsNullOrWhiteSpace(inheritedName))
+        {
+            toolName = inheritedName;
+        }
+        if ((string.Equals(toolName, "collab_agent_tool_call", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(toolName, "collabAgentToolCall", StringComparison.OrdinalIgnoreCase))
+            && tc.RawInput is { ValueKind: JsonValueKind.Object } collabIn
+            && (TryStr(collabIn, "tool") ?? TryStr(collabIn, "action")) is { Length: > 0 } innerTool)
+        {
+            toolName = innerTool;
+            tc.Name = innerTool;
         }
 
         if (string.Equals(tc.Status, "generating", StringComparison.OrdinalIgnoreCase)
@@ -579,39 +1125,164 @@ public static partial class AcpProtocolParser
                 }
             }
         }
+        else if (string.Equals(toolName, "spawnAgent", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(toolName, "spawn_agent", StringComparison.OrdinalIgnoreCase))
+        {
+            tc.IsSubagentLaunch = true;
+            tc.IsBackground = true;
+            tc.SubagentRunsAsynchronously = true;
+            if (tc.RawInput is { ValueKind: JsonValueKind.Object } ri)
+            {
+                tc.SubagentType ??= TryStr(ri, "role") ?? TryStr(ri, "agent_type") ?? TryStr(ri, "agentType");
+                tc.SubagentPrompt ??= TryStr(ri, "prompt") ?? TryStr(ri, "Prompt") ?? TryStr(ri, "message") ?? TryStr(ri, "input");
+                tc.Description ??= TryStr(ri, "nickname") ?? TryStr(ri, "name") ?? TryStr(ri, "title");
+                if (string.IsNullOrWhiteSpace(tc.Description) && tc.SubagentPrompt is { Length: > 0 } prompt)
+                {
+                    tc.Description = FirstLineTruncated(prompt, 100);
+                }
+            }
+            tc.SubagentType ??= "subagent";
+        }
+        else if (string.Equals(toolName, "wait_agent", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(toolName, "waitAgent", StringComparison.OrdinalIgnoreCase)
+            || (string.Equals(toolName, "wait", StringComparison.OrdinalIgnoreCase) && HasCodexSubagentContext(tc)))
+        {
+            tc.WorkflowAction = "subagent_wait";
+            ExtractCodexTargetIdsFromInput(tc);
+        }
+        else if (string.Equals(toolName, "sendInput", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(toolName, "send_input", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(toolName, "followupTask", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(toolName, "followup_task", StringComparison.OrdinalIgnoreCase)
+            || ((string.Equals(toolName, "sendMessage", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(toolName, "send_message", StringComparison.OrdinalIgnoreCase))
+                && HasCodexSubagentContext(tc)))
+        {
+            tc.WorkflowAction = "subagent_interact";
+            if (tc.RawInput is { ValueKind: JsonValueKind.Object } ri)
+            {
+                tc.SubagentPrompt ??= TryStr(ri, "prompt") ?? TryStr(ri, "message") ?? TryStr(ri, "input");
+            }
+            ExtractCodexTargetIdsFromInput(tc);
+        }
+        else if (string.Equals(toolName, "closeAgent", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(toolName, "close_agent", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(toolName, "interruptAgent", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(toolName, "interrupt_agent", StringComparison.OrdinalIgnoreCase))
+        {
+            tc.WorkflowAction = "subagent_stop";
+            ExtractCodexTargetIdsFromInput(tc);
+        }
+        else if (string.Equals(toolName, "resumeAgent", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(toolName, "resume_agent", StringComparison.OrdinalIgnoreCase))
+        {
+            tc.WorkflowAction = "subagent_resume";
+            ExtractCodexTargetIdsFromInput(tc);
+        }
+        else if ((string.Equals(toolName, "listAgents", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(toolName, "list_agents", StringComparison.OrdinalIgnoreCase))
+            && HasCodexSubagentContext(tc))
+        {
+            tc.WorkflowAction = "subagent_list";
+        }
+        else if (string.Equals(toolName, "read_agent", StringComparison.OrdinalIgnoreCase))
+        {
+            tc.WorkflowAction = "subagent_wait";
+            ExtractCodexTargetIdsFromInput(tc);
+            if (tc.RawInput is { ValueKind: JsonValueKind.Object } ri)
+            {
+                AddUniqueTargetSubagentId(tc, TryId(ri, "agent_id") ?? TryId(ri, "agentId") ?? TryId(ri, "id"));
+            }
+        }
+        else if ((toolName is not null && DelegatedSubagentToolNames.Contains(toolName))
+            || string.Equals(tc.Kind, "subagent", StringComparison.OrdinalIgnoreCase))
+        {
+            tc.IsSubagentLaunch = true;
+            if (string.Equals(toolName, "delegate_task_async", StringComparison.OrdinalIgnoreCase))
+            {
+                tc.IsBackground = true;
+                tc.SubagentRunsAsynchronously = true;
+            }
+            ApplySubagentInputMetadata(tc, defaultType: "subagent");
+        }
         else if (string.Equals(toolName, "Agent", StringComparison.OrdinalIgnoreCase)
             || string.Equals(toolName, "Task", StringComparison.OrdinalIgnoreCase)
             || !string.IsNullOrWhiteSpace(tc.SubagentType))
         {
             tc.IsSubagentLaunch = true;
-            tc.SubagentType ??= "general-purpose";
-            if (tc.RawInput is { ValueKind: JsonValueKind.Object } ri)
-            {
-                tc.SubagentPrompt ??= TryStr(ri, "prompt") ?? TryStr(ri, "Prompt");
-            }
+            ApplySubagentInputMetadata(tc, defaultType: "general-purpose");
         }
-        else if (string.Equals(toolName, "EnterPlanMode", StringComparison.OrdinalIgnoreCase))
+        else if (toolName is not null && EnterPlanToolNames.Contains(toolName))
         {
             tc.WorkflowAction = "enter_plan";
         }
-        else if (string.Equals(toolName, "ExitPlanMode", StringComparison.OrdinalIgnoreCase))
+        else if (string.Equals(toolName, "plan_mode_respond", StringComparison.OrdinalIgnoreCase))
         {
-            tc.WorkflowAction = "exit_plan";
-        }
-        else if (string.Equals(toolName, "TodoWrite", StringComparison.OrdinalIgnoreCase))
-        {
-            tc.WorkflowAction = "todo_write";
-            if (tc.RawInput is { ValueKind: JsonValueKind.Object } ri && TryArr(ri, "todos") is { } todos)
+            tc.WorkflowAction = "enter_plan";
+            if (tc.RawInput is { ValueKind: JsonValueKind.Object } ri)
             {
-                tc.WorkflowTasks = ParsePlanEntries(todos);
+                tc.PlanMarkdown ??= TryStr(ri, "response") ?? TryStr(ri, "plan") ?? TryStr(ri, "markdown");
+                if (tc.WorkflowTasks.Count == 0 && TryStr(ri, "task_progress") is { Length: > 0 } progress)
+                {
+                    tc.WorkflowTasks = ParseMarkdownChecklistEntries(progress);
+                }
             }
         }
-        else if (string.Equals(toolName, "update_steps", StringComparison.OrdinalIgnoreCase))
+        else if (toolName is not null && ExitPlanToolNames.Contains(toolName))
         {
-            tc.WorkflowAction = "todo_write";
-            if (tc.RawInput is { ValueKind: JsonValueKind.Object } ri && TryArr(ri, "steps") is { } steps)
+            tc.WorkflowAction = "exit_plan";
+            if (tc.RawInput is { ValueKind: JsonValueKind.Object } ri)
             {
-                tc.WorkflowTasks = ParsePlanEntries(steps);
+                tc.PlanMarkdown ??= TryStr(ri, "plan")
+                    ?? TryStr(ri, "spec")
+                    ?? TryStr(ri, "markdown")
+                    ?? TryStr(ri, "content");
+                var planPath = TryStr(ri, "plan_file")
+                    ?? TryStr(ri, "planPath")
+                    ?? TryStr(ri, "spec_file")
+                    ?? TryStr(ri, "specPath")
+                    ?? TryStr(ri, "file_path")
+                    ?? TryStr(ri, "path");
+                if (!string.IsNullOrWhiteSpace(planPath)
+                    && !tc.Locations.Any(l => string.Equals(l.Path, planPath, StringComparison.Ordinal)))
+                {
+                    tc.Locations.Add(new AcpToolLocation { Path = planPath });
+                }
+            }
+        }
+        else if (toolName is not null && TodoWorkflowToolNames.Contains(toolName))
+        {
+            if (tc.RawInput is { ValueKind: JsonValueKind.Object } ri)
+            {
+                if (TryExtractTodoWorkflowEntries(ri, out var entries, out var isExplicitClear, out var isReadOnly))
+                {
+                    if (isExplicitClear)
+                    {
+                        tc.WorkflowAction = "todo_clear";
+                    }
+                    else if (!isReadOnly)
+                    {
+                        tc.WorkflowAction = "todo_write";
+                        tc.WorkflowTasks = entries;
+                    }
+                }
+                else
+                {
+                    // Query-only call (e.g. Kimi SetTodoList without `todos`, or todo_list load/view):
+                    // keep WorkflowAction unset so existing tasks aren't wiped.
+                    if (string.Equals(toolName, "TodoWrite", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(toolName, "write_todos", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(toolName, "update_steps", StringComparison.OrdinalIgnoreCase))
+                    {
+                        tc.WorkflowAction = "todo_write";
+                    }
+                }
+            }
+            else if (string.Equals(toolName, "TodoWrite", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(toolName, "write_todos", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(toolName, "update_steps", StringComparison.OrdinalIgnoreCase))
+            {
+                tc.WorkflowAction = "todo_write";
             }
         }
         else if (string.Equals(toolName, "manage_subagents", StringComparison.OrdinalIgnoreCase))
@@ -654,51 +1325,78 @@ public static partial class AcpProtocolParser
                 }
             }
         }
-        else if (string.Equals(toolName, "TaskCreate", StringComparison.OrdinalIgnoreCase))
+        else if (toolName is not null && TaskCreateToolNames.Contains(toolName))
         {
             tc.WorkflowAction = "task_create";
-            if (tc.RawInput is { ValueKind: JsonValueKind.Object } ri)
+            var ri = tc.RawInput is { ValueKind: JsonValueKind.Object } rawInObj ? rawInObj : (JsonElement?)null;
+            var inputId = ri is not null
+                ? TryId(ri, "taskId") ?? TryId(ri, "task_id") ?? TryId(ri, "id")
+                : null;
+            var outputInfo = string.Equals(tc.Status, "failed", StringComparison.OrdinalIgnoreCase)
+                ? null
+                : TryExtractCreatedTaskInfo(tc);
+            var resolvedId = outputInfo?.Id ?? inputId;
+            var subject = ri is not null
+                ? TryStr(ri, "subject") ?? TryStr(ri, "content") ?? TryStr(ri, "title") ?? TryStr(ri, "text") ?? TryStr(ri, "description")
+                : null;
+            subject ??= outputInfo?.Subject;
+            var status = ri is not null
+                ? NormalizeTaskStatus(TryStr(ri, "status")) ?? (!string.IsNullOrWhiteSpace(subject) ? "pending" : "")
+                : "";
+            if (!string.IsNullOrWhiteSpace(subject) || !string.IsNullOrWhiteSpace(resolvedId))
             {
-                var subject = TryStr(ri, "subject") ?? TryStr(ri, "content") ?? TryStr(ri, "description");
-                if (!string.IsNullOrWhiteSpace(subject))
-                {
-                    tc.WorkflowTasks =
-                    [
-                        new AcpPlanEntry
-                        {
-                            Id = TryStr(ri, "taskId") ?? TryStr(ri, "id") ?? tc.ToolCallId,
-                            Content = subject,
-                            ActiveForm = TryStr(ri, "activeForm"),
-                            Status = TryStr(ri, "status") ?? "pending",
-                            Owner = TryStr(ri, "owner"),
-                        },
-                    ];
-                }
+                tc.WorkflowTasks =
+                [
+                    new AcpPlanEntry
+                    {
+                        Id = resolvedId,
+                        Content = subject ?? "",
+                        ActiveForm = ri is not null ? TryStr(ri, "activeForm") : null,
+                        Status = status,
+                        Owner = ri is not null ? TryStr(ri, "owner") : null,
+                    },
+                ];
             }
         }
-        else if (string.Equals(toolName, "TaskUpdate", StringComparison.OrdinalIgnoreCase))
+        else if (toolName is not null && TaskUpdateToolNames.Contains(toolName))
         {
             tc.WorkflowAction = "task_update";
             if (tc.RawInput is { ValueKind: JsonValueKind.Object } ri)
             {
+                var defaultStatus = string.Equals(toolName, "complete_task", StringComparison.OrdinalIgnoreCase)
+                    ? "completed"
+                    : string.Equals(toolName, "delete_task", StringComparison.OrdinalIgnoreCase)
+                        ? "deleted"
+                        : "";
                 var entry = new AcpPlanEntry
                 {
-                    Id = TryStr(ri, "taskId") ?? TryStr(ri, "id"),
-                    Content = TryStr(ri, "subject") ?? TryStr(ri, "content") ?? "",
+                    Id = TryId(ri, "taskId") ?? TryId(ri, "task_id") ?? TryId(ri, "id"),
+                    Content = TryStr(ri, "subject") ?? TryStr(ri, "content") ?? TryStr(ri, "title") ?? TryStr(ri, "text") ?? "",
                     ActiveForm = TryStr(ri, "activeForm"),
-                    Status = TryStr(ri, "status") ?? "",
+                    Status = NormalizeTaskStatus(TryStr(ri, "status"))
+                        ?? (TryBool(ri, "completed") == true ? "completed" : defaultStatus),
                     Owner = TryStr(ri, "owner"),
                 };
-                if (TryArr(ri, "addBlockedBy") is { } deps)
+                if ((TryArr(ri, "addBlockedBy") ?? TryArr(ri, "dependencies")) is { } deps)
                 {
                     foreach (var d in deps.EnumerateArray())
                     {
-                        var depId = d.ValueKind == JsonValueKind.String ? d.GetString() : d.GetRawText();
+                        var depId = NormalizeTaskId(d.ValueKind == JsonValueKind.String ? d.GetString() : d.GetRawText());
                         if (!string.IsNullOrWhiteSpace(depId)) entry.BlockedBy.Add(depId);
                     }
                 }
-                tc.WorkflowTasks = [entry];
+                if (!string.IsNullOrWhiteSpace(entry.Id) || !string.IsNullOrWhiteSpace(entry.Content))
+                {
+                    tc.WorkflowTasks = [entry];
+                }
             }
+        }
+        else if (string.Equals(toolName, "tracker_get_task", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(toolName, "tracker_list_tasks", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(toolName, "tracker_add_dependency", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(toolName, "tracker_visualize", StringComparison.OrdinalIgnoreCase))
+        {
+            tc.WorkflowAction = "tracker_sync";
         }
         else if (string.Equals(toolName, "TaskOutput", StringComparison.OrdinalIgnoreCase)
             || string.Equals(toolName, "BashOutput", StringComparison.OrdinalIgnoreCase))
@@ -729,13 +1427,28 @@ public static partial class AcpProtocolParser
         }
     }
 
-    public static AcpPermissionRequest? ParsePermissionRequest(JsonElement? parameters, string requestId, IAcpDialect dialect)
+    public static AcpPermissionRequest? ParsePermissionRequest(JsonElement? parameters, string requestId, IAcpDialect dialect, bool v2 = false)
     {
         if (parameters is not { ValueKind: JsonValueKind.Object } obj) return null;
         var sessionId = TryStr(obj, "sessionId") ?? "";
-        var tc = TryObj(obj, "toolCall") is { } tcEl
-            ? ParseToolCallUpdate(tcEl, dialect)
+        var tool = TryObj(obj, "toolCall");
+        if (v2)
+        {
+            var subject = TryObj(obj, "subject");
+            tool = TryStr(subject, "type") == "tool_call" ? TryObj(subject, "toolCall") : null;
+        }
+        var tc = tool is { } call
+            ? ParseToolCallUpdate(call, dialect)
             : new AcpToolCallUpdate();
+        if (v2)
+        {
+            tc.Title ??= TryStr(obj, "title");
+            if (tool is { } subjectTool && tc.RawInput is null)
+            {
+                tc.RawInput = TryCloneBoundedRawInput(subjectTool, "rawInput")
+                    ?? TryCloneBoundedRawInput(subjectTool, "args");
+            }
+        }
         List<AcpPermissionOption> options = TryArr(obj, "options") is { } opts
             ? [with(capacity: opts.GetArrayLength())]
             : [];
@@ -776,6 +1489,8 @@ public static partial class AcpProtocolParser
             SessionId = sessionId,
             ToolCall = tc,
             Options = options,
+            ActionDetail = v2 ? TryStr(obj, "description") : null,
+            RequireManualApproval = v2 && string.IsNullOrWhiteSpace(tc.ToolCallId),
         };
     }
 
@@ -792,7 +1507,7 @@ public static partial class AcpProtocolParser
 
         if (TryObj(obj, "requestedSchema") is { } schema && TryObj(schema, "properties") is { } props)
         {
-            var requiredSet = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> requiredSet = [with(StringComparer.Ordinal)];
             if (TryArr(schema, "required") is { } reqArr)
             {
                 foreach (var r in reqArr.EnumerateArray())
@@ -836,6 +1551,23 @@ public static partial class AcpProtocolParser
                 if (type == "array" && TryObj(prop.Value, "items") is { } arrItems)
                 {
                     ReadSchemaEnumOptions(arrItems, item.Options);
+                }
+                var isCodexOther = TryObj(prop.Value, "_meta") is { } meta
+                    && TryObj(meta, "codex") is { } codexMeta
+                    && TryBool(codexMeta, "isOther") == true;
+                if (isCodexOther
+                    && item.Options.Count > 0
+                    && !item.MultiSelect
+                    && !item.Options.Any(o =>
+                        string.Equals(o.Id, CodexUserInputOtherOption, StringComparison.Ordinal)
+                        || string.Equals(o.Label, CodexUserInputOtherOption, StringComparison.Ordinal)))
+                {
+                    item.Options.Add(new AcpQuestionOption
+                    {
+                        Id = CodexUserInputOtherOption,
+                        Label = CodexUserInputOtherOption,
+                        Description = CodexUserInputOtherDescription,
+                    });
                 }
                 if (type == "boolean" && item.Options.Count == 0)
                 {
@@ -953,94 +1685,174 @@ public static partial class AcpProtocolParser
 
     public static JsonArray SerializeMcpServers(
         IReadOnlyList<AcpMcpServerConfig>? servers,
-        AcpMcpCapabilities agentCaps)
+        AcpMcpCapabilities? agentCaps,
+        int protocolVersion) =>
+        SerializeMcpServersWithReport(servers, agentCaps, protocolVersion).Serialized;
+
+    public static (JsonArray Serialized, List<AcpMcpAttachmentStatus> Report) SerializeMcpServersWithReport(
+        IReadOnlyList<AcpMcpServerConfig>? servers,
+        AcpMcpCapabilities? agentCaps,
+        int protocolVersion)
     {
         var arr = new JsonArray();
-        if (servers is not { Count: > 0 }) return arr;
+        var report = new List<AcpMcpAttachmentStatus>();
+        if (servers is not { Count: > 0 }) return (arr, report);
+        var caps = agentCaps ?? new AcpMcpCapabilities();
+        var includeStdioType = protocolVersion >= 2;
+        HashSet<string> seenNames = [with(StringComparer.OrdinalIgnoreCase)];
+
+        static bool IsValidHttpUrl(string? url, out string normalized)
+        {
+            normalized = "";
+            if (string.IsNullOrWhiteSpace(url)) return false;
+            var trimmed = url.Trim();
+            if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)
+                || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            {
+                return false;
+            }
+            normalized = trimmed;
+            return true;
+        }
+
+        static JsonObject BuildStdioEntry(string name, string command, AcpMcpServerConfig srv, bool includeType)
+        {
+            var argsArr = new JsonArray();
+            if (srv.Args is { Count: > 0 })
+            {
+                foreach (var a in srv.Args)
+                {
+                    if (a is not null)
+                    {
+                        argsArr.Add((JsonNode)JsonValue.Create(a));
+                    }
+                }
+            }
+            var envArr = new JsonArray();
+            if (srv.Env is { Count: > 0 })
+            {
+                foreach (var (k, v) in srv.Env)
+                {
+                    if (!string.IsNullOrWhiteSpace(k))
+                    {
+                        envArr.Add((JsonNode)new JsonObject { ["name"] = k.Trim(), ["value"] = v ?? "" });
+                    }
+                }
+            }
+            var entry = new JsonObject();
+            if (includeType)
+            {
+                entry["type"] = "stdio";
+            }
+            entry["name"] = name;
+            entry["command"] = command;
+            entry["args"] = argsArr;
+            entry["env"] = envArr;
+            return entry;
+        }
 
         foreach (var srv in servers)
         {
             if (srv is null || !srv.Enabled || string.IsNullOrWhiteSpace(srv.Name)) continue;
-            var transport = string.IsNullOrWhiteSpace(srv.Transport) ? "stdio" : srv.Transport.Trim().ToLowerInvariant();
+            var name = srv.Name.Trim();
+            var command = string.IsNullOrWhiteSpace(srv.Command) ? null : srv.Command.Trim();
+            var requestedTransport = string.IsNullOrWhiteSpace(srv.Transport) ? "stdio" : srv.Transport.Trim().ToLowerInvariant();
+            var transport = requestedTransport;
             if (transport == "auto")
             {
                 // Prefer direct HTTP when the agent advertises HTTP MCP support (zero extra subprocess);
                 // otherwise fall back to the bundled stdio bridge command if configured.
-                if (agentCaps.Http && !string.IsNullOrWhiteSpace(srv.Url))
+                if (caps.Http && IsValidHttpUrl(srv.Url, out _))
                 {
                     transport = "http";
                 }
-                else if (!string.IsNullOrWhiteSpace(srv.Command))
+                else if (command is not null)
                 {
                     transport = "stdio";
                 }
                 else
                 {
+                    if (seenNames.Add(name))
+                    {
+                        var reason = !caps.Http && IsValidHttpUrl(srv.Url, out _)
+                            ? "Agent does not advertise HTTP MCP support and no stdio fallback command is configured."
+                            : "Missing valid HTTP URL or stdio fallback command.";
+                        var state = !caps.Http && IsValidHttpUrl(srv.Url, out _)
+                            ? AcpMcpAttachmentState.SkippedUnsupportedTransport
+                            : AcpMcpAttachmentState.SkippedInvalidConfig;
+                        report.Add(new AcpMcpAttachmentStatus(name, requestedTransport, null, state, reason));
+                    }
                     continue;
                 }
             }
             if (transport == "stdio")
             {
-                if (string.IsNullOrWhiteSpace(srv.Command)) continue;
-                var argsArr = new JsonArray();
-                foreach (var a in srv.Args) argsArr.Add((JsonNode)JsonValue.Create(a));
-                var envArr = new JsonArray();
-                foreach (var (k, v) in srv.Env)
+                if (!seenNames.Add(name)) continue;
+                if (command is null)
                 {
-                    if (!string.IsNullOrWhiteSpace(k))
-                    {
-                        envArr.Add((JsonNode)new JsonObject { ["name"] = k, ["value"] = v });
-                    }
+                    report.Add(new AcpMcpAttachmentStatus(name, requestedTransport, null, AcpMcpAttachmentState.SkippedInvalidConfig, "Missing stdio command."));
+                    continue;
                 }
-                arr.Add((JsonNode)new JsonObject
-                {
-                    ["name"] = srv.Name,
-                    ["command"] = srv.Command,
-                    ["args"] = argsArr,
-                    ["env"] = envArr,
-                });
+                arr.Add((JsonNode)BuildStdioEntry(name, command, srv, includeStdioType));
+                report.Add(new AcpMcpAttachmentStatus(name, requestedTransport, "stdio", AcpMcpAttachmentState.Loaded));
             }
-            else if ((transport == "http" && agentCaps.Http) || (transport == "sse" && agentCaps.Sse))
+            else if ((transport == "http" && caps.Http) || (transport == "sse" && caps.Sse))
             {
-                if (string.IsNullOrWhiteSpace(srv.Url)) continue;
-                var hdrArr = new JsonArray();
-                foreach (var (k, v) in srv.Headers)
+                if (!seenNames.Add(name)) continue;
+                if (!IsValidHttpUrl(srv.Url, out var url))
                 {
-                    if (!string.IsNullOrWhiteSpace(k))
+                    report.Add(new AcpMcpAttachmentStatus(name, requestedTransport, null, AcpMcpAttachmentState.SkippedInvalidConfig, "Invalid HTTP(S) endpoint URL."));
+                    continue;
+                }
+                var hdrArr = new JsonArray();
+                if (srv.Headers is { Count: > 0 })
+                {
+                    foreach (var (k, v) in srv.Headers)
                     {
-                        hdrArr.Add((JsonNode)new JsonObject { ["name"] = k, ["value"] = v });
+                        if (!string.IsNullOrWhiteSpace(k))
+                        {
+                            hdrArr.Add((JsonNode)new JsonObject { ["name"] = k.Trim(), ["value"] = v ?? "" });
+                        }
                     }
                 }
                 arr.Add((JsonNode)new JsonObject
                 {
                     ["type"] = transport,
-                    ["name"] = srv.Name,
-                    ["url"] = srv.Url,
+                    ["name"] = name,
+                    ["url"] = url,
                     ["headers"] = hdrArr,
                 });
+                report.Add(new AcpMcpAttachmentStatus(name, requestedTransport, transport, AcpMcpAttachmentState.Loaded));
             }
-            else if (transport == "http" && !agentCaps.Http && !string.IsNullOrWhiteSpace(srv.Command))
+            else if (transport == "http" && !caps.Http && command is not null)
             {
-                var argsArr = new JsonArray();
-                foreach (var a in srv.Args) argsArr.Add((JsonNode)JsonValue.Create(a));
-                var envArr = new JsonArray();
-                foreach (var (k, v) in srv.Env)
-                {
-                    if (!string.IsNullOrWhiteSpace(k))
-                    {
-                        envArr.Add((JsonNode)new JsonObject { ["name"] = k, ["value"] = v });
-                    }
-                }
-                arr.Add((JsonNode)new JsonObject
-                {
-                    ["name"] = srv.Name,
-                    ["command"] = srv.Command,
-                    ["args"] = argsArr,
-                    ["env"] = envArr,
-                });
+                if (!seenNames.Add(name)) continue;
+                arr.Add((JsonNode)BuildStdioEntry(name, command, srv, includeStdioType));
+                report.Add(new AcpMcpAttachmentStatus(name, requestedTransport, "stdio", AcpMcpAttachmentState.Loaded));
+            }
+            else if (transport is "http" or "sse")
+            {
+                if (!seenNames.Add(name)) continue;
+                var label = transport.ToUpperInvariant();
+                report.Add(new AcpMcpAttachmentStatus(
+                    name,
+                    requestedTransport,
+                    null,
+                    AcpMcpAttachmentState.SkippedUnsupportedTransport,
+                    $"Agent does not advertise {label} MCP support."));
+            }
+            else
+            {
+                if (!seenNames.Add(name)) continue;
+                report.Add(new AcpMcpAttachmentStatus(
+                    name,
+                    requestedTransport,
+                    null,
+                    AcpMcpAttachmentState.SkippedInvalidConfig,
+                    $"Unsupported MCP transport '{transport}'."));
             }
         }
-        return arr;
+        return (arr, report);
     }
 
     public static AcpSessionListResult ParseSessionListResult(JsonElement root)
@@ -1054,25 +1866,338 @@ public static partial class AcpProtocolParser
             foreach (var item in arr.EnumerateArray())
             {
                 if (item.ValueKind != JsonValueKind.Object) continue;
-                var id = TryStr(item, "sessionId");
+                var id = TryStr(item, "sessionId") ?? TryStr(item, "id");
                 if (string.IsNullOrEmpty(id)) continue;
-                DateTimeOffset? updatedAt = null;
-                if (TryStr(item, "updatedAt") is { Length: > 0 } ts
-                    && DateTimeOffset.TryParse(ts, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto))
-                {
-                    updatedAt = dto;
-                }
+
+                var meta = TryClone(item, "_meta");
+                var (allScopes, nameSafeScopes) = CollectSessionMetadataScopes(item, meta);
+
+                var cwd = FirstNonEmptyString(allScopes, "cwd", "workingDirectory", "working_directory", "directory");
+                var title = FirstNonEmptyString(allScopes, "title", "sessionTitle", "session_title")
+                    ?? FirstNonEmptyString(nameSafeScopes, "name");
+                var (summary, summaryRole) = ExtractSessionSummary(allScopes);
+                var model = ExtractSessionModel(allScopes);
+                var messageCount = FirstNonNegativeInt(allScopes, "messageCount", "message_count", "messagesCount", "messages_count", "turnCount", "turn_count", "stepCount");
+                var gitBranch = FirstNonEmptyString(allScopes, "gitBranch", "git_branch", "branch");
+                var createdAt = FirstTimestamp(allScopes, "createdAt", "created_at", "startedAt", "started_at");
+                var updatedAt = FirstTimestamp(allScopes, "updatedAt", "updated_at", "lastModifiedAt", "last_modified_at", "modifiedAt", "lastActivityAt", "last_activity_at", "timestamp")
+                    ?? createdAt;
+
                 result.Sessions.Add(new AcpSessionInfo
                 {
                     SessionId = id,
-                    Cwd = TryStr(item, "cwd"),
-                    Title = TryStr(item, "title"),
+                    Cwd = cwd,
+                    Title = title,
+                    Summary = summary,
+                    SummaryRole = summaryRole,
+                    Model = model,
+                    MessageCount = messageCount,
+                    GitBranch = gitBranch,
+                    CreatedAt = createdAt,
                     UpdatedAt = updatedAt,
-                    Meta = TryClone(item, "_meta"),
+                    Meta = meta,
                 });
             }
         }
         return result;
+    }
+
+    private static readonly HashSet<string> ExcludedSessionMetaSubObjects = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "model", "git", "auth", "client", "agent", "usage", "workspace", "cost", "tokens",
+        "account", "provider", "user", "env", "environment", "error", "permissions", "capabilities",
+    };
+
+    private static readonly HashSet<string> NamedSessionMetaNamespaces = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "session", "omp", "pi", "claude", "codex", "orca", "opencode", "devin", "agy",
+        "cursor", "copilot", "goose", "gemini", "amp", "info", "metadata",
+    };
+
+    private static (List<JsonElement> AllScopes, List<JsonElement> NameSafeScopes) CollectSessionMetadataScopes(JsonElement item, JsonElement? meta)
+    {
+        List<JsonElement> allScopes = [with(capacity: 4), item];
+        List<JsonElement> nameSafeScopes = [with(capacity: 4), item];
+        if (meta is { ValueKind: JsonValueKind.Object } metaObj)
+        {
+            allScopes.Add(metaObj);
+            nameSafeScopes.Add(metaObj);
+            foreach (var prop in metaObj.EnumerateObject())
+            {
+                if (prop.Value.ValueKind != JsonValueKind.Object) continue;
+                if (ExcludedSessionMetaSubObjects.Contains(prop.Name)) continue;
+                allScopes.Add(prop.Value);
+                if (NamedSessionMetaNamespaces.Contains(prop.Name))
+                {
+                    nameSafeScopes.Add(prop.Value);
+                }
+            }
+        }
+        return (allScopes, nameSafeScopes);
+    }
+
+    private static string? FirstNonEmptyString(List<JsonElement> scopes, params string[] keys)
+    {
+        foreach (var scope in scopes)
+        {
+            foreach (var key in keys)
+            {
+                var value = TryStr(scope, key);
+                if (!string.IsNullOrWhiteSpace(value)) return value.Trim();
+            }
+        }
+        return null;
+    }
+
+    private static int? FirstNonNegativeInt(List<JsonElement> scopes, params string[] keys)
+    {
+        foreach (var scope in scopes)
+        {
+            foreach (var key in keys)
+            {
+                if (!scope.TryGetProperty(key, out var prop)) continue;
+                if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out var num) && num >= 0)
+                {
+                    return num;
+                }
+                if (prop.ValueKind == JsonValueKind.String
+                    && int.TryParse(prop.GetString()?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+                    && parsed >= 0)
+                {
+                    return parsed;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static DateTimeOffset? FirstTimestamp(List<JsonElement> scopes, params string[] keys)
+    {
+        foreach (var scope in scopes)
+        {
+            foreach (var key in keys)
+            {
+                if (!scope.TryGetProperty(key, out var prop)) continue;
+                if (TryParseTimestamp(prop) is { } dto) return dto;
+            }
+        }
+        return null;
+    }
+
+    private static DateTimeOffset? TryParseTimestamp(JsonElement prop)
+    {
+        if (prop.ValueKind == JsonValueKind.String)
+        {
+            var ts = prop.GetString();
+            if (!string.IsNullOrWhiteSpace(ts))
+            {
+                if (DateTimeOffset.TryParse(ts, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto))
+                {
+                    return dto;
+                }
+                if (long.TryParse(ts, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedNum))
+                {
+                    return TryUnixTimestamp(parsedNum);
+                }
+                if (double.TryParse(ts, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedDouble))
+                {
+                    return TryUnixTimestamp(parsedDouble);
+                }
+            }
+            return null;
+        }
+        if (prop.ValueKind == JsonValueKind.Number)
+        {
+            if (prop.TryGetInt64(out var num))
+            {
+                return TryUnixTimestamp(num);
+            }
+            if (prop.TryGetDouble(out var d))
+            {
+                return TryUnixTimestamp(d);
+            }
+        }
+        return null;
+    }
+
+    private static DateTimeOffset? TryUnixTimestamp(long raw)
+    {
+        if (raw <= 0) return null;
+        try
+        {
+            // Threshold ~year 33658 in seconds vs year 1970+ in milliseconds.
+            return raw >= 100_000_000_000L
+                ? DateTimeOffset.FromUnixTimeMilliseconds(raw)
+                : DateTimeOffset.FromUnixTimeSeconds(raw);
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return null;
+        }
+    }
+
+    private static DateTimeOffset? TryUnixTimestamp(double raw)
+    {
+        if (!double.IsFinite(raw) || raw <= 0) return null;
+        try
+        {
+            var ms = raw >= 100_000_000_000.0
+                ? (long)Math.Round(raw)
+                : (long)Math.Round(raw * 1000.0);
+            return DateTimeOffset.FromUnixTimeMilliseconds(ms);
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return null;
+        }
+        catch (OverflowException)
+        {
+            return null;
+        }
+    }
+
+    private static (string? Summary, string? Role) ExtractSessionSummary(List<JsonElement> scopes)
+    {
+        var assistantPreview = FirstNonEmptyString(scopes, "lastAssistantMessage", "last_assistant_message", "lastReply", "last_reply");
+        if (assistantPreview is not null)
+        {
+            return (assistantPreview, "assistant");
+        }
+        var explicitRole = FirstNonEmptyString(scopes, "summaryRole", "summary_role", "lastMessageRole", "last_message_role");
+        var generic = FirstNonEmptyString(scopes, "summary", "preview", "lastMessage", "last_message", "description");
+        if (generic is not null)
+        {
+            return (generic, explicitRole);
+        }
+        return (null, null);
+    }
+
+    private static string? ExtractSessionModel(List<JsonElement> scopes)
+    {
+        var fallbackProvider = FirstNonEmptyString(scopes, "provider", "providerId", "provider_id");
+        foreach (var scope in scopes)
+        {
+            var scopeProvider = TryStr(scope, "provider") ?? TryStr(scope, "providerId") ?? TryStr(scope, "provider_id") ?? fallbackProvider;
+            foreach (var key in (string[])["model", "modelId", "model_id", "modelName", "model_name"])
+            {
+                if (!scope.TryGetProperty(key, out var prop)) continue;
+                if (prop.ValueKind == JsonValueKind.String && prop.GetString() is { Length: > 0 } str && !string.IsNullOrWhiteSpace(str))
+                {
+                    var trimmed = str.Trim();
+                    return FormatProviderModel(scopeProvider, trimmed);
+                }
+                if (prop.ValueKind == JsonValueKind.Object)
+                {
+                    var nestedProvider = TryStr(prop, "provider") ?? TryStr(prop, "providerId") ?? TryStr(prop, "provider_id") ?? scopeProvider;
+                    var nestedModel = TryStr(prop, "id") ?? TryStr(prop, "modelId") ?? TryStr(prop, "model_id") ?? TryStr(prop, "name");
+                    if (!string.IsNullOrWhiteSpace(nestedModel))
+                    {
+                        return FormatProviderModel(nestedProvider, nestedModel.Trim());
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static string FormatProviderModel(string? provider, string model)
+    {
+        if (string.IsNullOrWhiteSpace(provider) || model.Contains('/'))
+        {
+            return model;
+        }
+        return $"{provider.Trim()}/{model}";
+    }
+
+    private const int MaxPromptSuggestionChars = 1000;
+
+    [GeneratedRegex(@"\s+")]
+    private static partial Regex PromptSuggestionWhitespaceRegex();
+
+    public static string? NormalizePromptSuggestionText(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        return ValidatePromptSuggestionText(PromptSuggestionWhitespaceRegex().Replace(raw.Trim(), " "));
+    }
+
+    public static string? ValidatePromptSuggestionText(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || text.Length > MaxPromptSuggestionChars)
+        {
+            return null;
+        }
+        var prompt = text.AsSpan().Trim();
+        if (prompt.Equals("NO_PREDICTION", StringComparison.OrdinalIgnoreCase)) return null;
+        if (prompt[0] is '{' or '[')
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(text);
+                return null;
+            }
+            catch (JsonException)
+            {
+            }
+        }
+        return text;
+    }
+
+    public static bool TryParsePromptSuggestionsUpdate(JsonElement obj, out IReadOnlyList<string> suggestions)
+    {
+        suggestions = [];
+        if (TryArr(obj, "suggestions") is not { } arr)
+        {
+            return false;
+        }
+        suggestions = ParsePromptSuggestionArray(arr, allowAdapterText: false);
+        return true;
+    }
+
+    public static bool TryExtractPromptSuggestionsFromMeta(JsonElement? meta, out IReadOnlyList<string> suggestions)
+    {
+        suggestions = [];
+        if (meta is not { ValueKind: JsonValueKind.Object } obj
+            || !obj.TryGetProperty("promptSuggestions", out var promptSuggestions))
+        {
+            return false;
+        }
+        suggestions = TryArr(promptSuggestions, "suggestions") is { } arr
+            ? ParsePromptSuggestionArray(arr, allowAdapterText: true)
+            : [];
+        return true;
+    }
+
+    private static List<string> ParsePromptSuggestionArray(JsonElement arr, bool allowAdapterText)
+    {
+        var list = new List<string>();
+        foreach (var item in arr.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var suggestion = item.TryGetProperty("prompt", out var prompt)
+                ? ParseTextOnlySuggestion(prompt)
+                : allowAdapterText ? NormalizePromptSuggestionText(TryStr(item, "text")) : null;
+            if (suggestion is not null)
+            {
+                list.Add(suggestion);
+            }
+        }
+        return list;
+    }
+
+    private static string? ParseTextOnlySuggestion(JsonElement prompt)
+    {
+        if (prompt.ValueKind != JsonValueKind.Array) return null;
+        var result = new StringBuilder();
+        foreach (var block in prompt.EnumerateArray())
+        {
+            if (TryStr(block, "type") != "text" || TryStr(block, "text") is not { } text
+                || text.Length > MaxPromptSuggestionChars - result.Length)
+            {
+                return null;
+            }
+            result.Append(text);
+        }
+        return ValidatePromptSuggestionText(result.ToString());
     }
 
     public static AcpSessionInfoUpdate ParseSessionInfoUpdate(JsonElement obj)
@@ -1087,6 +2212,32 @@ public static partial class AcpProtocolParser
         {
             Title = TryStr(obj, "title"),
             UpdatedAt = updatedAt,
+            Meta = TryClone(obj, "_meta"),
+        };
+    }
+
+    public static AcpSessionNotice? ParseSessionNotice(JsonElement obj)
+    {
+        var title = TryStr(obj, "title")?.Trim() ?? "";
+        var description = TryStr(obj, "description")?.Trim() ?? TryStr(obj, "message")?.Trim();
+        if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(description))
+        {
+            return null;
+        }
+        var severity = TryStr(obj, "severity")?.Trim().ToLowerInvariant() switch
+        {
+            "info" => "info",
+            "error" or "danger" or "fatal" => "error",
+            _ => "warning",
+        };
+        return new AcpSessionNotice
+        {
+            Severity = severity,
+            Title = AcpSignInUrlRedactor.Redact(string.IsNullOrEmpty(title) ? description! : title),
+            Description = !string.IsNullOrEmpty(title) && !string.IsNullOrEmpty(description)
+                ? AcpSignInUrlRedactor.Redact(description)
+                : null,
+            Code = TryStr(obj, "code"),
             Meta = TryClone(obj, "_meta"),
         };
     }
@@ -1185,28 +2336,34 @@ public static partial class AcpProtocolParser
         foreach (var item in arr.EnumerateArray())
         {
             if (item.ValueKind != JsonValueKind.Object) continue;
-            var content = TryStr(item, "content") ?? TryStr(item, "subject") ?? TryStr(item, "title");
-            if (string.IsNullOrEmpty(content)) continue;
-            var rawStatus = TryStr(item, "status") ?? "pending";
-            var normalizedStatus = rawStatus switch
+            var content = TryStr(item, "content")
+                ?? TryStr(item, "subject")
+                ?? TryStr(item, "title")
+                ?? TryStr(item, "text")
+                ?? TryStr(item, "step")
+                ?? TryStr(item, "name")
+                ?? TryStr(item, "description");
+            if (string.IsNullOrWhiteSpace(content)) continue;
+            var normalizedStatus = NormalizeTaskStatus(TryStr(item, "status") ?? TryStr(item, "state"));
+            if (normalizedStatus is null)
             {
-                "done" or "skipped" => "completed",
-                _ => rawStatus,
-            };
+                var doneBool = TryBool(item, "completed") ?? TryBool(item, "done");
+                normalizedStatus = doneBool == true ? "completed" : "pending";
+            }
             var entry = new AcpPlanEntry
             {
-                Id = TryStr(item, "id"),
+                Id = TryId(item, "id") ?? TryId(item, "taskId") ?? TryId(item, "task_id"),
                 Content = content,
                 ActiveForm = TryStr(item, "activeForm"),
                 Priority = TryStr(item, "priority") ?? "medium",
                 Status = normalizedStatus,
                 Owner = TryStr(item, "owner"),
             };
-            if (TryArr(item, "blockedBy") is { } deps)
+            if ((TryArr(item, "blockedBy") ?? TryArr(item, "dependencies")) is { } deps)
             {
                 foreach (var d in deps.EnumerateArray())
                 {
-                    var depId = d.ValueKind == JsonValueKind.String ? d.GetString() : d.GetRawText();
+                    var depId = NormalizeTaskId(d.ValueKind == JsonValueKind.String ? d.GetString() : d.GetRawText());
                     if (!string.IsNullOrWhiteSpace(depId)) entry.BlockedBy.Add(depId);
                 }
             }
@@ -1214,6 +2371,202 @@ public static partial class AcpProtocolParser
         }
         return list;
     }
+
+    /// <summary>
+    /// Parses Markdown checklists (e.g. Copilot <c>update_todo</c>, Cline <c>update_todo_list</c>/<c>focus_chain</c>,
+    /// Goose <c>todo__write</c>) into structured <see cref="AcpPlanEntry"/> items.
+    /// </summary>
+    public static List<AcpPlanEntry> ParseMarkdownChecklistEntries(string? markdown)
+    {
+        if (string.IsNullOrWhiteSpace(markdown)) return [];
+        List<AcpPlanEntry> entries = [];
+        foreach (var rawLine in markdown.Replace("\r\n", "\n").Split('\n'))
+        {
+            var match = MarkdownCheckboxLineRegex().Match(rawLine);
+            if (!match.Success) continue;
+            var marker = match.Groups[1].Value;
+            var text = match.Groups[2].Value.Trim();
+            if (string.IsNullOrEmpty(text)) continue;
+            var status = marker switch
+            {
+                "x" or "X" => "completed",
+                "-" or "~" or ">" or "/" => "in_progress",
+                _ => "pending",
+            };
+            entries.Add(new AcpPlanEntry
+            {
+                Content = text,
+                Status = status,
+            });
+        }
+        return entries;
+    }
+
+    private static void ApplySubagentInputMetadata(AcpToolCallUpdate tc, string defaultType)
+    {
+        if (tc.RawInput is { ValueKind: JsonValueKind.Object } ri)
+        {
+            var mode = TryStr(ri, "mode");
+            if (string.Equals(mode, "background", StringComparison.OrdinalIgnoreCase)
+                || TryBool(ri, "async") == true
+                || TryBool(ri, "is_async") == true)
+            {
+                tc.IsBackground = true;
+                tc.SubagentRunsAsynchronously = true;
+            }
+
+            tc.SubagentType ??= TryStr(ri, "agent_name")
+                ?? TryStr(ri, "agentName")
+                ?? TryStr(ri, "subagent_name")
+                ?? TryStr(ri, "subagentName")
+                ?? TryStr(ri, "agent")
+                ?? TryStr(ri, "role")
+                ?? TryStr(ri, "mode_slug")
+                ?? (mode is not null
+                    && !string.Equals(mode, "background", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(mode, "sync", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(mode, "foreground", StringComparison.OrdinalIgnoreCase)
+                    ? mode
+                    : null)
+                ?? TryStr(ri, "recipe")
+                ?? TryStr(ri, "source")
+                ?? TryStr(ri, "name");
+
+            tc.SubagentPrompt ??= TryStr(ri, "prompt")
+                ?? TryStr(ri, "Prompt")
+                ?? TryStr(ri, "objective")
+                ?? TryStr(ri, "goal")
+                ?? TryStr(ri, "instructions")
+                ?? TryStr(ri, "query")
+                ?? TryStr(ri, "task")
+                ?? TryStr(ri, "message")
+                ?? TryStr(ri, "context")
+                ?? TryStr(ri, "input");
+
+            // Hermes batch delegation (`delegate_task({ tasks: [{ goal, role, context }] })`) or multi-task spawns.
+            if (string.IsNullOrWhiteSpace(tc.SubagentPrompt) && TryArr(ri, "tasks") is { } batchTasks && batchTasks.GetArrayLength() > 0)
+            {
+                List<string> goals = [];
+                string? firstRole = null;
+                foreach (var taskEl in batchTasks.EnumerateArray())
+                {
+                    if (taskEl.ValueKind != JsonValueKind.Object) continue;
+                    firstRole ??= TryStr(taskEl, "role") ?? TryStr(taskEl, "agent") ?? TryStr(taskEl, "agent_name");
+                    var g = TryStr(taskEl, "goal") ?? TryStr(taskEl, "prompt") ?? TryStr(taskEl, "task") ?? TryStr(taskEl, "description");
+                    if (!string.IsNullOrWhiteSpace(g)) goals.Add(g.Trim());
+                }
+                if (firstRole is not null)
+                {
+                    tc.SubagentType ??= firstRole;
+                }
+                else if (goals.Count > 1)
+                {
+                    tc.SubagentType ??= $"batch ({goals.Count})";
+                }
+                if (goals.Count > 0)
+                {
+                    tc.SubagentPrompt = string.Join("\n", goals.Select((g, i) => $"{i + 1}. {g}"));
+                    tc.Description ??= goals.Count == 1
+                        ? FirstLineTruncated(goals[0], 100)
+                        : $"{goals.Count} tasks: {FirstLineTruncated(goals[0], 80)}";
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(tc.Description) && tc.SubagentPrompt is { Length: > 0 } prompt)
+            {
+                tc.Description = FirstLineTruncated(prompt, 100);
+            }
+        }
+        tc.SubagentType ??= defaultType;
+    }
+
+    internal static bool TryExtractTodoWorkflowEntries(
+        JsonElement ri,
+        out List<AcpPlanEntry> entries,
+        out bool isExplicitClear,
+        out bool isReadOnly)
+    {
+        entries = [];
+        isExplicitClear = false;
+        isReadOnly = false;
+
+        var cmd = TryStr(ri, "command") ?? TryStr(ri, "action") ?? TryStr(ri, "op");
+        if (cmd is not null)
+        {
+            if (cmd.Equals("view", StringComparison.OrdinalIgnoreCase)
+                || cmd.Equals("read", StringComparison.OrdinalIgnoreCase)
+                || cmd.Equals("load", StringComparison.OrdinalIgnoreCase)
+                || cmd.Equals("get", StringComparison.OrdinalIgnoreCase)
+                || cmd.Equals("list", StringComparison.OrdinalIgnoreCase))
+            {
+                isReadOnly = true;
+                return true;
+            }
+            if (cmd.Equals("clear", StringComparison.OrdinalIgnoreCase)
+                || cmd.Equals("reset", StringComparison.OrdinalIgnoreCase))
+            {
+                isExplicitClear = true;
+                return true;
+            }
+        }
+
+        foreach (var arrKey in (ReadOnlySpan<string>)["todos", "tasks", "task_list", "items", "steps", "plan", "entries"])
+        {
+            if (TryArr(ri, arrKey) is { } arr)
+            {
+                if (arr.GetArrayLength() == 0)
+                {
+                    isExplicitClear = true;
+                }
+                else
+                {
+                    entries = ParsePlanEntries(arr);
+                }
+                return true;
+            }
+        }
+
+        // Oh-My-Pi phased todo format: `{ phases: [{ name, tasks: [{ content, status }] }] }`.
+        if (TryArr(ri, "phases") is { } phases)
+        {
+            if (phases.GetArrayLength() == 0)
+            {
+                isExplicitClear = true;
+                return true;
+            }
+            foreach (var phase in phases.EnumerateArray())
+            {
+                if (phase.ValueKind != JsonValueKind.Object) continue;
+                var phaseTasks = TryArr(phase, "tasks") ?? TryArr(phase, "todos") ?? TryArr(phase, "items");
+                if (phaseTasks is { } pt)
+                {
+                    entries.AddRange(ParsePlanEntries(pt));
+                }
+            }
+            return entries.Count > 0;
+        }
+
+        // Markdown checklist string (Copilot `update_todo`, Cline `update_todo_list`/`focus_chain`, Goose `todo__write`).
+        foreach (var strKey in (ReadOnlySpan<string>)["todos", "todo", "todo_list", "task_progress", "checklist", "markdown", "content"])
+        {
+            if (ri.TryGetProperty(strKey, out var strEl) && strEl.ValueKind == JsonValueKind.String)
+            {
+                var raw = strEl.GetString();
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    isExplicitClear = true;
+                    return true;
+                }
+                entries = ParseMarkdownChecklistEntries(raw);
+                return entries.Count > 0;
+            }
+        }
+
+        return false;
+    }
+
+    [GeneratedRegex(@"^\s*(?:[-*+]|\d+[.)])\s+\[([ xX\-~>/])\]\s+(.+)$", RegexOptions.CultureInvariant)]
+    private static partial Regex MarkdownCheckboxLineRegex();
 
     public static List<AcpAvailableCommand> ParseAvailableCommands(JsonElement arr, IAcpDialect dialect)
     {
@@ -1225,7 +2578,9 @@ public static partial class AcpProtocolParser
             if (item.ValueKind != JsonValueKind.Object) continue;
             var name = TryStr(item, "name");
             if (string.IsNullOrEmpty(name)) continue;
-            var bare = name.TrimStart('/');
+            var rawName = name.Trim();
+            var stripDollar = dialect.SkillProfile?.SkillPrefix == '$';
+            var bare = stripDollar ? rawName.TrimStart('/', '$') : rawName.TrimStart('/');
             if (withheld.Contains(bare, StringComparer.OrdinalIgnoreCase)) continue;
 
             var cmd = new AcpAvailableCommand
@@ -1235,6 +2590,10 @@ public static partial class AcpProtocolParser
                 InputHint = TryStr(TryObj(item, "input"), "hint"),
                 Meta = TryClone(item, "_meta"),
             };
+            if (stripDollar && rawName.StartsWith('$', StringComparison.Ordinal))
+            {
+                cmd.IsSkill = true;
+            }
             if (dialect.ExtractSkillDescription(cmd) is { } skillDesc)
             {
                 cmd.IsSkill = true;
@@ -1360,6 +2719,7 @@ public static partial class AcpProtocolParser
         ExtractImagesFromPayload(upd, tc.Images, tc.ImagePrompt);
         ClassifyToolSemantics(tc);
         dialect.NormalizeToolUpdate(tc);
+        ExtractExplicitImageFields(tc, inheritedKind: null, inheritedName: null);
         FinalizeDetachedToolPayloads(tc);
         return tc;
     }
@@ -1433,8 +2793,6 @@ public static partial class AcpProtocolParser
 
     internal static void ExtractImageGenerationMetadata(AcpToolCallUpdate tc)
     {
-        ExtractExplicitImageFields(tc);
-
         if (tc.RawInput is { ValueKind: JsonValueKind.Object } rawIn)
         {
             if (tc.IsImageGeneration || tc.Images.Count > 0)
@@ -1533,19 +2891,68 @@ public static partial class AcpProtocolParser
     /// <summary>
     /// Local tools (shell, file read/search/edit) echo file contents, so a <c>![x](url)</c> in their output is
     /// source text, not a result to show. Only MCP / fetch / image tools get image cards extracted.
+    /// Untyped <c>tool_call_update</c> deltas (no kind and no name) are also skipped so follow-up frames from
+    /// local tools never leak README badges or source markdown as image cards.
     /// </summary>
-    private static bool IsLocalToolOutput(AcpToolCallUpdate tc)
+    private static bool ShouldExtractExplicitImages(AcpToolCallUpdate tc, string? inheritedKind, string? inheritedName)
     {
-        if (tc.Kind is "read" or "edit" or "delete" or "move" or "search" or "execute" or "think") return true;
-        var n = tc.Name;
-        if (string.IsNullOrEmpty(n) || n.StartsWith("mcp__", StringComparison.OrdinalIgnoreCase)) return false;
-        return n.ToLowerInvariant() is "bash" or "read" or "grep" or "glob" or "edit" or "write" or "multiedit"
-            or "notebookedit" or "ls" or "shell" or "exec_command" or "terminal";
+        var kind = !string.IsNullOrWhiteSpace(tc.Kind) ? tc.Kind : inheritedKind;
+        if (!string.IsNullOrEmpty(kind)
+            && kind.ToLowerInvariant() is "read" or "edit" or "delete" or "move" or "search" or "execute" or "think" or "switch_mode")
+        {
+            return false;
+        }
+        if (tc.IsImageGeneration
+            || string.Equals(kind, "image", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(kind, "fetch", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        var n = !string.IsNullOrWhiteSpace(tc.Name) ? tc.Name : inheritedName;
+        if (string.IsNullOrEmpty(n))
+        {
+            return false;
+        }
+        if (n.StartsWith("mcp__", StringComparison.OrdinalIgnoreCase)
+            || n.StartsWith("mcp_", StringComparison.OrdinalIgnoreCase)
+            || n.StartsWith("mcp:", StringComparison.OrdinalIgnoreCase)
+            || n.StartsWith("mcp/", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        return n.ToLowerInvariant() is not ("bash" or "read" or "grep" or "glob" or "edit" or "write" or "multiedit"
+            or "notebookedit" or "ls" or "shell" or "exec_command" or "terminal"
+            or "read_file" or "write_file" or "edit_file" or "delete_file" or "move_file"
+            or "view_file" or "str_replace" or "str_replace_editor" or "apply_patch"
+            or "grep_files" or "grep_search" or "search_files" or "find_files" or "find_by_name"
+            or "list_files" or "list_dir" or "run_command" or "execute_command" or "rg" or "fd");
     }
 
-    private static void ExtractExplicitImageFields(AcpToolCallUpdate tc)
+    private static bool IsUnsupportedScrapedImageUri(string value)
     {
-        if (IsLocalToolOutput(tc)) return;
+        var trimmed = value.Trim();
+        if (trimmed.StartsWith("data:image/svg+xml", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        var clean = trimmed.Split('?', '#')[0];
+        if (clean.EndsWith(".svg", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)
+            && (uri.Host.Equals("img.shields.io", StringComparison.OrdinalIgnoreCase)
+                || uri.Host.Equals("badgen.net", StringComparison.OrdinalIgnoreCase)
+                || uri.Host.Equals("flat.badgen.net", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    private static void ExtractExplicitImageFields(AcpToolCallUpdate tc, string? inheritedKind, string? inheritedName)
+    {
+        if (!ShouldExtractExplicitImages(tc, inheritedKind, inheritedName)) return;
         var state = new ExplicitImageScanState();
         if (tc.RawOutput is { } rawOut)
         {
@@ -1595,6 +3002,7 @@ public static partial class AcpProtocolParser
         {
             if (target.Count >= MaxExtractedToolImages) break;
             var value = match.Groups["value"].Value;
+            if (IsUnsupportedScrapedImageUri(value)) continue;
             var alt = match.Groups["alt"].Value;
             if (CreateImageFromAmbiguousValue(value, null, alt) is { } image)
             {
@@ -1964,12 +3372,9 @@ public static partial class AcpProtocolParser
 
     private static string? InferImageMime(string? b64, string? pathOrUri)
     {
-        if (!string.IsNullOrEmpty(b64))
+        if (!string.IsNullOrEmpty(b64) && ImageMimeSniffer.SniffFromBase64(b64) is { } sniffed)
         {
-            if (b64.StartsWith("iVBORw0KGgo", StringComparison.Ordinal)) return "image/png";
-            if (b64.StartsWith("/9j/", StringComparison.Ordinal)) return "image/jpeg";
-            if (b64.StartsWith("UklGR", StringComparison.Ordinal)) return "image/webp";
-            if (b64.StartsWith("R0lGOD", StringComparison.Ordinal)) return "image/gif";
+            return sniffed;
         }
         if (!string.IsNullOrEmpty(pathOrUri))
         {
@@ -2076,11 +3481,14 @@ public static partial class AcpProtocolParser
                 {
                     if (agentSupportsImages && !dialect.DropsPromptImages && !string.IsNullOrEmpty(att.Base64Data))
                     {
+                        // Trust the actual image header over an extension-derived MIME type;
+                        // strict agents reject payloads whose header disagrees with mimeType.
+                        var mimeType = ImageMimeSniffer.SniffFromBase64(att.Base64Data) ?? att.MimeType ?? "image/png";
                         var imgObj = new JsonObject
                         {
                             ["type"] = "image",
                             ["data"] = att.Base64Data,
-                            ["mimeType"] = att.MimeType ?? "image/png",
+                            ["mimeType"] = mimeType,
                         };
                         AttachAnnotations(imgObj, att.Annotations);
                         blocks.Add((JsonNode)imgObj);
@@ -2320,9 +3728,288 @@ public static partial class AcpProtocolParser
             ? v.GetString()
             : null;
 
+    internal static string? TryId(JsonElement? el, string prop)
+    {
+        if (el is not { ValueKind: JsonValueKind.Object } obj || !obj.TryGetProperty(prop, out var v))
+        {
+            return null;
+        }
+        var raw = v.ValueKind switch
+        {
+            JsonValueKind.String => v.GetString(),
+            JsonValueKind.Number => v.GetRawText(),
+            _ => null,
+        };
+        return NormalizeTaskId(raw);
+    }
+
+    public static string? NormalizeTaskId(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var trimmed = raw.Trim();
+        if (trimmed.Length > 1 && trimmed[0] == '#')
+        {
+            trimmed = trimmed[1..].Trim();
+        }
+        return trimmed.Length > 0 ? trimmed : null;
+    }
+
+    internal static string? NormalizeTaskStatus(string? rawStatus)
+    {
+        if (string.IsNullOrWhiteSpace(rawStatus)) return null;
+        return rawStatus.Trim().ToLowerInvariant() switch
+        {
+            "done" or "skipped" or "complete" or "completed" or "closed" or "finished" or "resolved" => "completed",
+            "in_progress" or "in-progress" or "inprogress" or "running" or "active" or "doing" or "working" or "started" => "in_progress",
+            "failed" or "error" => "failed",
+            "deleted" or "removed" or "cancelled" or "canceled" or "abandoned" => "deleted",
+            "pending" or "todo" or "open" or "blocked" or "not_started" or "queued" => "pending",
+            var other => other,
+        };
+    }
+
+    private static void TryEnrichCreatedTaskFromOutput(AcpToolCallUpdate tc)
+    {
+        var info = TryExtractCreatedTaskInfo(tc);
+        if (info is null) return;
+        if (tc.WorkflowTasks.Count > 0)
+        {
+            var entry = tc.WorkflowTasks[0];
+            if (string.IsNullOrWhiteSpace(entry.Id) && !string.IsNullOrWhiteSpace(info.Value.Id))
+            {
+                entry.Id = info.Value.Id;
+            }
+            if (string.IsNullOrWhiteSpace(entry.Content) && !string.IsNullOrWhiteSpace(info.Value.Subject))
+            {
+                entry.Content = info.Value.Subject;
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(info.Value.Id) || !string.IsNullOrWhiteSpace(info.Value.Subject))
+        {
+            tc.WorkflowTasks =
+            [
+                new AcpPlanEntry
+                {
+                    Id = info.Value.Id,
+                    Content = info.Value.Subject ?? "",
+                    Status = "",
+                },
+            ];
+        }
+    }
+
+    /// <summary>
+    /// Extracts the server-assigned task ID (and optional subject) from a <c>TaskCreate</c> completion output
+    /// (<c>rawOutput</c>, <c>stdout</c>, <c>textOutputs</c>, or dialect raw-response metadata).
+    /// </summary>
+    public static (string? Id, string? Subject)? TryExtractCreatedTaskInfo(AcpToolCallUpdate tc)
+    {
+        string? bestId = null;
+        string? bestSubject = null;
+        var toolCallId = string.IsNullOrWhiteSpace(tc.ToolCallId) ? null : tc.ToolCallId.Trim();
+
+        void Merge((string? Id, string? Subject)? candidate)
+        {
+            if (candidate is null) return;
+            if (bestId is null && !string.IsNullOrWhiteSpace(candidate.Value.Id))
+            {
+                bestId = candidate.Value.Id;
+            }
+            if (bestSubject is null && !string.IsNullOrWhiteSpace(candidate.Value.Subject))
+            {
+                bestSubject = candidate.Value.Subject;
+            }
+        }
+
+        if (tc.RawOutput is { } rawOut)
+        {
+            Merge(ExtractCreatedTaskInfoFromJson(rawOut, toolCallId, depth: 0));
+        }
+        if (bestId is null && tc.Meta is { ValueKind: JsonValueKind.Object } meta)
+        {
+            if (TryObj(meta, "codebuddy.ai/rawResponse") is { } cbRaw)
+            {
+                Merge(ExtractCreatedTaskInfoFromJson(cbRaw, toolCallId, depth: 0));
+            }
+            if (bestId is null && TryObj(meta, "claudeCode") is { } ccMeta)
+            {
+                if (TryProp(ccMeta, "toolUseResult") is { } ccRes)
+                {
+                    Merge(ExtractCreatedTaskInfoFromJson(ccRes, toolCallId, depth: 0));
+                }
+                else if (TryProp(ccMeta, "rawResponse") is { } ccRaw)
+                {
+                    Merge(ExtractCreatedTaskInfoFromJson(ccRaw, toolCallId, depth: 0));
+                }
+            }
+        }
+        if (bestId is null && !string.IsNullOrWhiteSpace(tc.Stdout))
+        {
+            Merge(ExtractCreatedTaskInfoFromText(tc.Stdout, toolCallId));
+        }
+        if (bestId is null)
+        {
+            foreach (var text in tc.TextOutputs)
+            {
+                Merge(ExtractCreatedTaskInfoFromText(text, toolCallId));
+                if (bestId is not null) break;
+            }
+        }
+
+        return bestId is not null || bestSubject is not null ? (bestId, bestSubject) : null;
+    }
+
+    private static (string? Id, string? Subject)? ExtractCreatedTaskInfoFromJson(JsonElement el, string? toolCallId, int depth)
+    {
+        if (depth > 3) return null;
+        if (el.ValueKind == JsonValueKind.String)
+        {
+            return ExtractCreatedTaskInfoFromText(el.GetString(), toolCallId);
+        }
+        if (el.ValueKind == JsonValueKind.Array)
+        {
+            string? id = null;
+            string? subject = null;
+            foreach (var item in el.EnumerateArray())
+            {
+                var found = ExtractCreatedTaskInfoFromJson(item, toolCallId, depth + 1);
+                if (found is null) continue;
+                id ??= found.Value.Id;
+                subject ??= found.Value.Subject;
+                if (id is not null) return (id, subject);
+            }
+            return subject is not null ? (null, subject) : null;
+        }
+        if (el.ValueKind != JsonValueKind.Object) return null;
+
+        // Check nested "task" first so wrapper objects with request/call IDs don't shadow task.id.
+        if (TryObj(el, "task") is { } taskObj)
+        {
+            var nested = ExtractCreatedTaskInfoFromJson(taskObj, toolCallId, depth + 1);
+            if (nested is { Id: not null }) return nested;
+        }
+
+        var directId = FilterOutEchoedToolCallId(
+            TryId(el, "taskId") ?? TryId(el, "task_id") ?? TryId(el, "id"),
+            toolCallId);
+        var directSubject = TryStr(el, "subject") ?? TryStr(el, "title");
+        if (directId is not null)
+        {
+            return (directId, string.IsNullOrWhiteSpace(directSubject) ? null : directSubject.Trim());
+        }
+
+        foreach (var nestedProp in NestedTaskPayloadProps)
+        {
+            if (TryProp(el, nestedProp) is { ValueKind: JsonValueKind.Object or JsonValueKind.Array } child)
+            {
+                var nested = ExtractCreatedTaskInfoFromJson(child, toolCallId, depth + 1);
+                if (nested is { Id: not null })
+                {
+                    return (nested.Value.Id, nested.Value.Subject ?? directSubject);
+                }
+            }
+        }
+
+        foreach (var textProp in TaskOutputTextProps)
+        {
+            if (TryStr(el, textProp) is { Length: > 0 } str)
+            {
+                var parsed = ExtractCreatedTaskInfoFromText(str, toolCallId);
+                if (parsed is { Id: not null })
+                {
+                    return (parsed.Value.Id, parsed.Value.Subject ?? directSubject);
+                }
+            }
+        }
+
+        return !string.IsNullOrWhiteSpace(directSubject) ? (null, directSubject.Trim()) : null;
+    }
+
+    private static readonly string[] NestedTaskPayloadProps = ["data", "result", "payload", "toolUseResult"];
+    private static readonly string[] TaskOutputTextProps = ["text", "content", "output", "message", "result"];
+
+    private static (string? Id, string? Subject)? ExtractCreatedTaskInfoFromText(string? text, string? toolCallId)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var trimmed = text.Trim();
+
+        if (trimmed[0] == '{' || trimmed[0] == '[')
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(trimmed);
+                var fromJson = ExtractCreatedTaskInfoFromJson(doc.RootElement, toolCallId, depth: 0);
+                if (fromJson is { Id: not null }) return fromJson;
+            }
+            catch (JsonException)
+            {
+                // Not valid JSON; fall through to text regex patterns.
+            }
+        }
+
+        var m = CreatedTaskPrefixRegex().Match(trimmed);
+        if (m.Success)
+        {
+            var id = FilterOutEchoedToolCallId(NormalizeTaskId(m.Groups[1].Value), toolCallId);
+            var subject = m.Groups[2].Success ? m.Groups[2].Value.Trim() : null;
+            if (id is not null) return (id, string.IsNullOrWhiteSpace(subject) ? null : subject);
+        }
+
+        m = CreatedTaskVerbFirstRegex().Match(trimmed);
+        if (m.Success)
+        {
+            var id = FilterOutEchoedToolCallId(NormalizeTaskId(m.Groups[1].Value), toolCallId);
+            var subject = m.Groups[2].Success ? m.Groups[2].Value.Trim() : null;
+            if (id is not null) return (id, string.IsNullOrWhiteSpace(subject) ? null : subject);
+        }
+
+        m = CreatedTaskCjkRegex().Match(trimmed);
+        if (m.Success)
+        {
+            var rawId = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
+            var id = FilterOutEchoedToolCallId(NormalizeTaskId(rawId), toolCallId);
+            var subject = m.Groups[3].Success ? m.Groups[3].Value.Trim() : null;
+            if (id is not null) return (id, string.IsNullOrWhiteSpace(subject) ? null : subject);
+        }
+
+        m = CreatedTaskIdFieldRegex().Match(trimmed);
+        if (m.Success)
+        {
+            var id = FilterOutEchoedToolCallId(NormalizeTaskId(m.Groups[1].Value), toolCallId);
+            if (id is not null) return (id, null);
+        }
+
+        return null;
+    }
+
+    private static string? FilterOutEchoedToolCallId(string? id, string? toolCallId)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return null;
+        if (toolCallId is not null
+            && string.Equals(id, toolCallId, StringComparison.OrdinalIgnoreCase)
+            && !id.All(char.IsDigit))
+        {
+            return null;
+        }
+        return id;
+    }
+
+    [GeneratedRegex(@"(?i)\btask\s+#?(\d+)\s+(?:was\s+)?created(?:\s+successfully)?(?:\s*[:：-]\s*([^\r\n]+))?", RegexOptions.CultureInvariant)]
+    private static partial Regex CreatedTaskPrefixRegex();
+
+    [GeneratedRegex(@"(?i)\bcreated\s+task\s+#?(\d+)\b(?:\s*[:：-]\s*([^\r\n]+))?", RegexOptions.CultureInvariant)]
+    private static partial Regex CreatedTaskVerbFirstRegex();
+
+    [GeneratedRegex(@"(?:(?:已创建|创建)任务\s*#?(\d+)|任务\s*#?(\d+)\s*(?:创建成功|已创建))(?:\s*[:：-]\s*([^\r\n]+))?", RegexOptions.CultureInvariant)]
+    private static partial Regex CreatedTaskCjkRegex();
+
+    [GeneratedRegex(@"(?i)\btask[_\s]?id\s*[:=]\s*""?#?([A-Za-z0-9_-]+)""?", RegexOptions.CultureInvariant)]
+    private static partial Regex CreatedTaskIdFieldRegex();
+
     internal static int? TryInt(JsonElement? el, string prop) =>
         el is { ValueKind: JsonValueKind.Object } obj
         && obj.TryGetProperty(prop, out var v)
+        && v.ValueKind == JsonValueKind.Number
         && v.TryGetInt32(out var n)
             ? n
             : null;
@@ -2330,6 +4017,7 @@ public static partial class AcpProtocolParser
     internal static long? TryLong(JsonElement? el, string prop) =>
         el is { ValueKind: JsonValueKind.Object } obj
         && obj.TryGetProperty(prop, out var v)
+        && v.ValueKind == JsonValueKind.Number
         && v.TryGetInt64(out var n)
             ? n
             : null;
@@ -2364,4 +4052,298 @@ public static partial class AcpProtocolParser
 
     private static bool HasNonNull(JsonElement obj, string prop) =>
         obj.TryGetProperty(prop, out var v) && v.ValueKind != JsonValueKind.Null;
+
+    internal static void AddUniqueTargetSubagentId(AcpToolCallUpdate tc, string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return;
+        var trimmed = id.Trim();
+        if (!tc.TargetSubagentIds.Contains(trimmed, StringComparer.Ordinal))
+        {
+            tc.TargetSubagentIds.Add(trimmed);
+        }
+    }
+
+    internal static bool HasCodexSubagentContext(AcpToolCallUpdate tc)
+    {
+        if (tc.TargetSubagentIds.Count > 0 || tc.SubagentStates.Count > 0 || !string.IsNullOrWhiteSpace(tc.SubagentChildSessionId))
+        {
+            return true;
+        }
+        if (tc.RawInput is { ValueKind: JsonValueKind.Object } ri)
+        {
+            return HasNonNull(ri, "senderThreadId")
+                || HasNonNull(ri, "sender_thread_id")
+                || HasNonNull(ri, "receiverThreadIds")
+                || HasNonNull(ri, "receiver_thread_ids")
+                || HasNonNull(ri, "agentsStates")
+                || HasNonNull(ri, "agents_states")
+                || HasNonNull(ri, "agentThreadId")
+                || HasNonNull(ri, "agent_thread_id")
+                || HasNonNull(ri, "agent_id")
+                || HasNonNull(ri, "agentId")
+                || HasNonNull(ri, "agent_ids")
+                || HasNonNull(ri, "agentIds");
+        }
+        return false;
+    }
+
+    private static void ExtractCodexSubagentMetadata(JsonElement obj, AcpToolCallUpdate tc)
+    {
+        var singleId = TryStr(obj, "agentThreadId")
+            ?? TryStr(obj, "agent_thread_id")
+            ?? TryStr(obj, "subagentSessionId")
+            ?? TryStr(obj, "subagent_session_id")
+            ?? TryStr(obj, "childSessionId")
+            ?? TryStr(obj, "child_session_id")
+            ?? TryStr(obj, "agent_id")
+            ?? TryStr(obj, "agentId");
+        if (!string.IsNullOrWhiteSpace(singleId))
+        {
+            tc.SubagentChildSessionId ??= singleId;
+            AddUniqueTargetSubagentId(tc, singleId);
+        }
+
+        if ((TryArr(obj, "receiverThreadIds") ?? TryArr(obj, "receiver_thread_ids")) is { } receivers)
+        {
+            foreach (var entry in receivers.EnumerateArray())
+            {
+                if (entry.ValueKind == JsonValueKind.String && entry.GetString() is { Length: > 0 } id)
+                {
+                    tc.SubagentChildSessionId ??= id;
+                    AddUniqueTargetSubagentId(tc, id);
+                }
+            }
+        }
+
+        if ((TryObj(obj, "agentsStates") ?? TryObj(obj, "agents_states")) is { } statesObj)
+        {
+            foreach (var prop in statesObj.EnumerateObject())
+            {
+                if (string.IsNullOrWhiteSpace(prop.Name) || prop.Value.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+                AddUniqueTargetSubagentId(tc, prop.Name);
+                tc.SubagentChildSessionId ??= prop.Name;
+                var status = TryStr(prop.Value, "status");
+                var message = TryStr(prop.Value, "message") ?? TryStr(prop.Value, "error");
+                var existing = tc.SubagentStates.FirstOrDefault(s => string.Equals(s.AgentId, prop.Name, StringComparison.Ordinal));
+                if (existing is null)
+                {
+                    tc.SubagentStates.Add(new AcpSubagentStatusSnapshot
+                    {
+                        AgentId = prop.Name,
+                        Status = status,
+                        Message = message,
+                    });
+                }
+                else
+                {
+                    if (!string.IsNullOrWhiteSpace(status)) existing.Status = status;
+                    if (!string.IsNullOrWhiteSpace(message)) existing.Message = message;
+                }
+            }
+        }
+    }
+
+    private static void ExtractCodexTargetIdsFromInput(AcpToolCallUpdate tc)
+    {
+        if (tc.RawInput is not { ValueKind: JsonValueKind.Object } ri) return;
+
+        foreach (var singleKey in new[] { "id", "agent_id", "agentId", "target_id", "targetId", "agentThreadId", "agent_thread_id", "thread_id", "threadId" })
+        {
+            if (TryStr(ri, singleKey) is { Length: > 0 } singleId)
+            {
+                AddUniqueTargetSubagentId(tc, singleId);
+                tc.SubagentChildSessionId ??= singleId;
+            }
+        }
+
+        foreach (var arrayKey in new[] { "ids", "agent_ids", "agentIds", "receiverThreadIds", "receiver_thread_ids" })
+        {
+            if (TryArr(ri, arrayKey) is not { } arr) continue;
+            foreach (var item in arr.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 } id)
+                {
+                    AddUniqueTargetSubagentId(tc, id);
+                    tc.SubagentChildSessionId ??= id;
+                }
+            }
+        }
+    }
+
+    internal static string? FirstLineTruncated(string? text, int maxChars)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var firstLine = text.Replace("\r\n", "\n")
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(firstLine)) return null;
+        return firstLine.Length > maxChars ? firstLine[..maxChars] + "…" : firstLine;
+    }
+
+    /// <summary>Parses an ACP v2 <c>subagent_update</c> notification payload.</summary>
+    public static AcpSubagentUpdate? ParseSubagentUpdate(JsonElement upd, string? parentSessionId = null)
+    {
+        var childSessionId = TryStr(upd, "sessionId");
+        if (string.IsNullOrWhiteSpace(childSessionId)) return null;
+
+        var result = new AcpSubagentUpdate
+        {
+            ChildSessionId = childSessionId,
+            ParentSessionId = parentSessionId,
+            Title = TryStr(upd, "title"),
+            Description = TryStr(upd, "description"),
+            WorkingDirectory = TryStr(upd, "cwd"),
+        };
+
+        if (TryObj(upd, "state") is { } stateObj)
+        {
+            ApplyStateSnapshot(result, stateObj);
+        }
+
+        if (TryObj(upd, "capabilities") is { } capsObj && capsObj.TryGetProperty("cancel", out var cancelEl))
+        {
+            result.CanCancel = cancelEl.ValueKind != JsonValueKind.Null;
+        }
+
+        return result;
+    }
+
+    /// <summary>Parses an ACP v1 AIR <c>subagent_spawned</c> notification payload.</summary>
+    public static AcpSubagentUpdate? ParseSubagentSpawned(JsonElement upd, string? parentSessionId = null)
+    {
+        var childSessionId = TryStr(upd, "subagentSessionId") ?? TryStr(upd, "sessionId");
+        if (string.IsNullOrWhiteSpace(childSessionId)) return null;
+
+        return new AcpSubagentUpdate
+        {
+            ChildSessionId = childSessionId,
+            ParentSessionId = parentSessionId,
+            Title = TryStr(upd, "name") ?? TryStr(upd, "title"),
+            Prompt = TryStr(upd, "task") ?? TryStr(upd, "prompt"),
+            State = "running",
+        };
+    }
+
+    /// <summary>Parses an ACP v1 AIR <c>subagent_state_update</c> notification payload.</summary>
+    public static AcpSubagentUpdate? ParseSubagentStateUpdate(JsonElement upd, string? parentSessionId = null)
+    {
+        var childSessionId = TryStr(upd, "subagentSessionId") ?? TryStr(upd, "sessionId");
+        if (string.IsNullOrWhiteSpace(childSessionId)) return null;
+
+        return new AcpSubagentUpdate
+        {
+            ChildSessionId = childSessionId,
+            ParentSessionId = parentSessionId,
+            State = TryStr(upd, "state"),
+        };
+    }
+
+    /// <summary>Parses an ACP v2 <c>state_update</c> arriving on a child subagent session.</summary>
+    public static AcpSubagentUpdate? ParseChildStateUpdate(JsonElement upd, string childSessionId)
+    {
+        if (string.IsNullOrWhiteSpace(childSessionId)) return null;
+        var state = TryStr(upd, "state");
+        if (string.IsNullOrWhiteSpace(state)) return null;
+
+        var result = new AcpSubagentUpdate
+        {
+            ChildSessionId = childSessionId,
+        };
+        ApplyStateSnapshot(result, upd);
+        return result;
+    }
+
+    private static void ApplyStateSnapshot(AcpSubagentUpdate target, JsonElement stateObj)
+    {
+        target.State = TryStr(stateObj, "state");
+        target.StopReason = TryStr(stateObj, "stopReason");
+        target.ErrorMessage = TryStr(TryObj(stateObj, "error"), "message") ?? TryStr(stateObj, "error");
+    }
+
+    /// <summary>Parses an ACP v2 <c>session_message</c> or <c>session_message_chunk</c> notification payload.</summary>
+    public static AcpSessionMessageUpdate? ParseSessionMessage(string kind, JsonElement upd)
+    {
+        var messageId = TryStr(upd, "messageId") ?? "";
+        var isChunk = string.Equals(kind, "session_message_chunk", StringComparison.Ordinal);
+        string? text = null;
+
+        if (isChunk)
+        {
+            if (TryObj(upd, "content") is { } block)
+            {
+                text = ExtractContentBlockText(block);
+            }
+        }
+        else if (TryArr(upd, "content") is { } contentArr)
+        {
+            var sb = new StringBuilder();
+            foreach (var block in contentArr.EnumerateArray())
+            {
+                var part = ExtractContentBlockText(block);
+                if (!string.IsNullOrEmpty(part))
+                {
+                    if (sb.Length > 0) sb.Append('\n');
+                    sb.Append(part);
+                }
+            }
+            if (sb.Length > 0) text = sb.ToString();
+        }
+        else if (TryObj(upd, "content") is { } singleBlock)
+        {
+            text = ExtractContentBlockText(singleBlock);
+        }
+
+        var sender = TryStr(upd, "senderSessionId");
+        var recipient = TryStr(upd, "recipientSessionId");
+        if (string.IsNullOrEmpty(messageId) && string.IsNullOrEmpty(sender) && string.IsNullOrEmpty(recipient) && string.IsNullOrEmpty(text))
+        {
+            return null;
+        }
+
+        return new AcpSessionMessageUpdate
+        {
+            MessageId = messageId,
+            SenderSessionId = sender,
+            RecipientSessionId = recipient,
+            Text = text,
+            IsChunk = isChunk,
+        };
+    }
+
+    /// <summary>
+    /// Extracts the underlying Codex thread id from a <c>codex-acp</c> child session id of the form
+    /// <c>&lt;encodedRoot&gt;:subagent:&lt;encodedThreadId&gt;</c> (or <c>&lt;threadId&gt;:generation:&lt;n&gt;</c>).
+    /// </summary>
+    public static string? TryExtractCodexSubagentThreadId(string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId)) return null;
+        const string marker = ":subagent:";
+        var idx = sessionId.IndexOf(marker, StringComparison.Ordinal);
+        if (idx >= 0)
+        {
+            var tail = sessionId[(idx + marker.Length)..];
+            if (tail.Length == 0) return null;
+            try
+            {
+                var decoded = Uri.UnescapeDataString(tail);
+                return string.IsNullOrWhiteSpace(decoded) ? null : decoded;
+            }
+            catch (UriFormatException)
+            {
+                return tail;
+            }
+        }
+
+        const string genMarker = ":generation:";
+        var genIdx = sessionId.IndexOf(genMarker, StringComparison.Ordinal);
+        if (genIdx > 0)
+        {
+            return sessionId[..genIdx];
+        }
+
+        return null;
+    }
 }

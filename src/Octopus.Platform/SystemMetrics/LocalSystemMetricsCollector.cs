@@ -719,7 +719,7 @@ public sealed class LocalSystemMetricsCollector(IProcessRunner runner) : ILocalS
     public static List<DiskMetrics> ParseDfOutput(string output)
     {
         var disks = new List<DiskMetrics>();
-        var seenMounts = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seenMounts = [with(StringComparer.Ordinal)];
         foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries).Skip(1))
         {
             var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
@@ -868,7 +868,7 @@ public sealed class LocalSystemMetricsCollector(IProcessRunner runner) : ILocalS
 
     private List<NetworkInterfaceMetrics> ComputeNetRates(Dictionary<string, (long Rx, long Tx, string? Ip)> totals, long nowMs)
     {
-        var result = new List<NetworkInterfaceMetrics>(totals.Count);
+        List<NetworkInterfaceMetrics> result = [with(capacity: totals.Count)];
         foreach (var (name, (rx, tx, ip)) in totals)
         {
             double rxRate = 0, txRate = 0;

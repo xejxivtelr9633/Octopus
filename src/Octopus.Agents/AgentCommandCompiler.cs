@@ -8,7 +8,7 @@ namespace Octopus.Agents;
 public sealed class AgentCommandCompiler : IAgentCommandCompiler
 {
     private const string FastSuffix = "-fast";
-    private static readonly string[] KnownEffortSuffixes = ["-low", "-medium", "-high", "-xhigh", "-max"];
+    private static readonly string[] KnownEffortSuffixes = ["-low", "-medium", "-high", "-xhigh", "-max", "-ultra", "-persistent"];
 
     private readonly IShellCommandBuilder _shell;
 
@@ -21,7 +21,7 @@ public sealed class AgentCommandCompiler : IAgentCommandCompiler
         var launch = request.Launch;
         var caps = def.Capabilities;
         var args = new List<string>();
-        var env = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> env = [with(StringComparer.Ordinal)];
 
         // Executable: the profile's command (may carry arguments), else the detected file name, else the first name.
         string executable;
@@ -64,8 +64,8 @@ public sealed class AgentCommandCompiler : IAgentCommandCompiler
             args.AddRange(signals.Arguments);
         }
 
-        var model = Normalize(launch?.Model ?? profile.Model ?? request.DefaultModel);
-        var effort = Normalize(launch?.Effort ?? profile.Effort);
+        var model = Normalize(launch?.ModelPinned == true ? launch.Model : launch?.Model ?? profile.Model ?? request.DefaultModel);
+        var effort = Normalize(launch?.EffortPinned == true ? launch.Effort : launch?.Effort ?? profile.Effort);
         var fast = launch?.Fast ?? profile.Fast;
 
         // Effort only counts when the (possibly model-narrowed) options contain it.
@@ -276,15 +276,47 @@ public sealed class AgentCommandCompiler : IAgentCommandCompiler
             return effort.Options;
         }
         List<string>? allowed = null;
-        if (!string.IsNullOrEmpty(model) && effort.PerModel.TryGetValue(model, out var exact))
+        if (!string.IsNullOrEmpty(model))
         {
-            allowed = exact;
+            if (effort.PerModel.TryGetValue(model, out var exact))
+            {
+                allowed = exact;
+            }
+            else
+            {
+                foreach (var (key, values) in effort.PerModel)
+                {
+                    if (key != "*" && MatchesModelFamilyToken(model, key))
+                    {
+                        allowed = values;
+                        break;
+                    }
+                }
+            }
         }
-        else if (effort.PerModel.TryGetValue("*", out var wildcard))
+        if (allowed is null && effort.PerModel.TryGetValue("*", out var wildcard))
         {
             allowed = wildcard;
         }
         return allowed is null ? effort.Options : effort.Options.Where(o => allowed.Contains(o.Id)).ToList();
+    }
+
+    public static bool MatchesModelFamilyToken(string model, string token)
+    {
+        if (string.IsNullOrWhiteSpace(model) || string.IsNullOrWhiteSpace(token)) return false;
+        var idx = model.IndexOf(token, StringComparison.OrdinalIgnoreCase);
+        while (idx >= 0)
+        {
+            var beforeOk = idx == 0 || model[idx - 1] is '/' or '-' or '_' or '.' or ':';
+            var afterIdx = idx + token.Length;
+            var afterOk = afterIdx == model.Length || model[afterIdx] is '/' or '-' or '_' or '.' or ':';
+            if (beforeOk && afterOk)
+            {
+                return true;
+            }
+            idx = model.IndexOf(token, idx + 1, StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
     }
 
     private static string DefaultExecutable(AgentDefinition def, string? installedPath)

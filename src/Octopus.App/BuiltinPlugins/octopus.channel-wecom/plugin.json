@@ -1,0 +1,121 @@
+{
+  "schema": 1,
+  "id": "octopus.channel-wecom",
+  "name": "WeCom Intelligent Bot Channel",
+  "version": "1.0.0",
+  "description": "Official WeCom Intelligent Bot channel over WebSocket long connection (wss://openws.work.weixin.qq.com) with stream messages, template card approvals, 512 KB chunked upload, and AES-256-CBC media decryption.",
+  "publisher": "Octopus",
+  "icon": "lucide:building-2",
+  "engines": {
+    "api": 0,
+    "engine": ">=2.0.0"
+  },
+  "main": "main.js",
+  "builtin": true,
+  "activation": [
+    "onChannel:wecom"
+  ],
+  "permissions": {
+    "channels": true,
+    "net": {
+      "hosts": [
+        "qyapi.weixin.qq.com",
+        "openws.work.weixin.qq.com",
+        "*.qpic.cn",
+        "*.weixin.qq.com"
+      ],
+      "sockets": [
+        "openws.work.weixin.qq.com"
+      ],
+      "requestsPerMinute": 300
+    }
+  },
+  "contributes": {
+    "channels": [
+      {
+        "id": "wecom",
+        "title": "WeCom",
+        "icon": "lucide:building-2",
+        "description": "Connect your Bot to WeCom Intelligent Bot via WebSocket long connection.",
+        "auth": {
+          "kind": "form",
+          "fields": [
+            {
+              "key": "botId",
+              "type": "string",
+              "label": "Bot ID",
+              "placeholder": "aib_xxxxxxxxxxxx",
+              "help": "Create an Intelligent Bot in WeCom Admin Console, choose Long Connection mode, and copy the Bot ID.",
+              "helpUrl": "https://developer.work.weixin.qq.com/",
+              "localized": {
+                "zh-CN": {
+                  "label": "Bot ID",
+                  "help": "在企业微信管理后台创建智能机器人，选择「长连接模式」，复制 Bot ID。"
+                }
+              }
+            },
+            {
+              "key": "secret",
+              "type": "secret",
+              "label": "Secret",
+              "placeholder": "Bot Secret",
+              "help": "Copy the Long Connection Secret of your WeCom Intelligent Bot.",
+              "helpUrl": "https://developer.work.weixin.qq.com/",
+              "localized": {
+                "zh-CN": {
+                  "label": "Secret",
+                  "help": "复制企业微信智能机器人的长连接 Secret。"
+                }
+              }
+            }
+          ]
+        },
+        "settings": [],
+        "capabilities": {
+          "conversations": ["dm", "group"],
+          "ingress": "socket",
+          "text": {
+            "format": "wecom-md",
+            "maxLength": 4000
+          },
+          "streaming": {
+            "mode": "native",
+            "update": "full",
+            "minIntervalMs": 800,
+            "groupMinIntervalMs": 1000,
+            "maxUpdates": 200,
+            "maxDurationSec": 540,
+            "idleExpireSec": 0
+          },
+          "deliveryReceipts": "confirmed",
+          "ackDeadlineMs": 5000,
+          "typing": false,
+          "edit": true,
+          "delete": false,
+          "replyTo": true,
+          "reactions": false,
+          "buttons": {
+            "callback": true,
+            "maxPerRow": 3
+          },
+          "media": {
+            "inbound": ["image", "file", "audio", "video"],
+            "outbound": ["image", "file"],
+            "maxUploadBytes": 20971520,
+            "maxDownloadBytes": 20971520
+          },
+          "voice": "platform-transcript",
+          "mentions": true,
+          "proactive": "any",
+          "replyWindowSec": 0
+        },
+        "localized": {
+          "zh-CN": {
+            "title": "企业微信",
+            "description": "通过企业微信智能机器人长连接接入 Bot，支持原生流式回复、模板卡片审批与加密媒体收发。"
+          }
+        }
+      }
+    ]
+  }
+}

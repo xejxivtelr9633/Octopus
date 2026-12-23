@@ -13,6 +13,9 @@ namespace Octopus.Agents.Sessions;
 /// <param name="Model">The model of the last assistant message, as the agent names it; null when unknown.</param>
 /// <param name="GitBranch">The branch recorded with the session; null when none.</param>
 /// <param name="FilePath">The transcript file.</param>
+/// <param name="WorkingDirectory">The working directory recorded for the session; null when unknown.</param>
+/// <param name="Summary">Short preview of the latest reply or message; null when unavailable.</param>
+/// <param name="SummaryRole">Role that produced <paramref name="Summary"/> (<c>assistant</c> or <c>user</c>); null when unspecified.</param>
 public sealed record AgentSessionInfo(
     string AgentId,
     string AccountDirectory,
@@ -23,7 +26,10 @@ public sealed record AgentSessionInfo(
     int MessageCount,
     string? Model,
     string? GitBranch,
-    string FilePath);
+    string FilePath,
+    string? WorkingDirectory = null,
+    string? Summary = null,
+    string? SummaryRole = null);
 
 public enum SessionTurnRole
 {
@@ -66,6 +72,13 @@ public interface ISessionSource
     /// account folder, newest first. Files that cannot be read are skipped; a missing folder gives an empty list.
     /// </summary>
     Task<IReadOnlyList<AgentSessionInfo>> ListAsync(string accountDirectory, string projectPath, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Lists sessions across all workspaces kept under <paramref name="accountDirectory"/>, newest first.
+    /// Sources that do not implement cross-workspace enumeration return an empty list by default.
+    /// </summary>
+    Task<IReadOnlyList<AgentSessionInfo>> ListAllAsync(string accountDirectory, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<AgentSessionInfo>>([]);
 
     /// <summary>The whole conversation of a session listed by <see cref="ListAsync"/>.</summary>
     Task<SessionTranscript> ReadAsync(AgentSessionInfo session, CancellationToken cancellationToken = default);

@@ -2,6 +2,825 @@
 
 版本号规则与发布流程见 `.agents/skills/publish-release/SKILL.md`。每个版本的说明会同步到对应的 GitHub Release。
 
+## 1.1.1000-preview.14 — 2026-12-22
+
+### 新功能与改进
+
+- **智能体委派支持跨设备与隔离运行**：
+  - `delegate_task` 可把任务派到另一台电脑或 Octopus Cloud：自动在对方设备上从你最近一次提交建立独立的 Git 工作树，对话在本机实时跟进，断线后自动续接，完成后默认把提交取回本机的 `octopus/device/…` 分支（不会自动合并）；
+  - 新增共享、独立工作树、只读（计划模式）三种隔离方式，设置里的默认隔离方式现在真正生效；
+  - 新增 `workspace_status`、`fetch_workspace`、`remove_workspace` 工具，仍有会话在运行、有未提交改动或未取回提交时默认保留工作树；
+  - 设备列表新增 `@` 开关，只有你允许的设备才能被提及和委派。
+- **被委派的会话显示在分配者下方**：侧栏恢复二级嵌套，第二行显示运行设备、来源与模型，并带有只读 / 工作树和会话间协作（⇄）标记；手机端同步支持父子会话。
+- **子智能体展示统一**：活动托盘、右侧面板与侧栏使用同一套状态、耗时与交互。
+- **模型选择器按服务商分组并保留置顶模型**（#461），新增内置 `/sessions` 斜杠命令打开历史会话（#463）。
+- **云设备与远端项目体验完善**：
+  - 切换设备时会话、筛选、文件树与 Git 改动按设备隔离，远端文件、差异与 Git 操作均走远端主机，不再误读或误写本机磁盘；
+  - 远端 Bot 与远端项目隐藏只适用于本机的操作，云主机休眠时显示明确的状态提示。
+- **启动器与标签页**：启动器在底部时向上展开，展开二级面板时一级列表不再位移；关闭顶部的智能体或终端标签后，会话继续保留在侧栏并在后台运行，从侧栏关闭才会结束。
+- **移动端标签页切换更快**：访问过的标签页保持挂载，切回时不再重建；远程桌面页新增流量计费说明。
+- **升级 UI 框架依赖**：`AwAUI` 升级至 `0.3.8`，`AwAUI.Arc` 升级至 `0.3.4`。
+
+### 修复
+
+- **修复 `@设备` 委派在本机启动的问题**：之前会忽略指定的智能体与设备，直接在本机启动默认智能体。
+- **修复桌面标签未接入正在运行的无头协作会话、状态不同步的问题**（#454）。
+- **修复权限模式重启后丢失的问题**（#443），并补充代码块滚动校验（#436）。
+- **修复关闭模型选择器后未提交的服务商预览残留、推理强度预览与模型名不一致的问题**（#450）。
+- **修复切换项目后侧栏项目分组展开状态不同步的问题**（#451）。
+- **修复流式输出中的 Markdown 文件链接悬停时缺少打开、复制、定位操作的问题**（#409）。
+- **启动较慢的智能体最长可等待 3 分钟**（#465），不再过早报超时。
+- **修复后台连接智能体时可能与界面线程互相等待而卡死的问题**。
+
+## 1.1.1000-preview.13 — 2026-12-22
+
+### 新功能与改进
+
+- **桌面端 Avalonia 完整工作流与面板能力补齐**：
+  - 还原项目定时任务调度（`ProjectScheduler`）、工作区检查与自动清理弹窗（勾选、徽章、建议项、强制警告、删除前复核），以及智能体发送与协作委派的用量预算熔断（超限暂停入队并保留用户输入）；
+  - 还原隧道创建/编辑表单与面板、团队配置信任提示横幅与侧栏导出入口、Git 分支图与 Amend 预填、会话迁移弹窗、会话全文导出（Markdown / JSON / HTML + 密钥与主目录脱敏）以及右侧子智能体检查面板。
+- **Agent 任务队列、发布源检测与服务商工作台升级**：新增 Agent 任务队列（Job Queue）、CLI 发布源与配置面板，完善服务商工作台（Providers Workbench）与配置物化流程。
+- **Agent 对话、远端工作区与插件 UI 体验增强**：
+  - 支持消息引用卡片（Quote Cards）发送与展示，优化时间线滚动稳定性，新增通用弹层 `AwArcPopupSurface` 并完善启动器、提示与终端视图；
+  - 补齐远端项目标签创建、空分屏拆分与远端终端桥接；优化插件多行 Tabs、Tooltip 容器布局与说明文本配色。
+- **移动端 Conversations 重构与 `@` 提及支持**：重做移动端对话页（输入栏、附件、图片选择器与底部面板），新增 `ConversationMentionService` 与输入栏 `@` 提及选择器。
+- **升级 UI 框架依赖**：`AwAUI` 升级至 `0.3.6`，`AwAUI.Arc` 升级至 `0.3.3`，并同步更新 AOT `AwAUI.UI.DesignMode` 裁剪开关。
+
+### 修复
+
+- **修复本地化格式化与占位符裸露问题**：修正本地化生成器 `Format` 重载匹配根因，清理全量冗余 `(object)` 强转及多处未格式化 `{0}` 占位符，并补齐自动化测试校验。
+- **修复侧栏入口与会话排序/拖拽一致性**：接通侧栏子智能体状态/点击/耗时、回合取消状态复位、历史会话范围切换与分页加载、文件差异、PR 链接与退出登录等入口；对齐 `ProjectItemOrder` 与侧栏拖拽排序逻辑。
+- **修复切换与关闭会话后的焦点残留与 GC 泄漏**：工作区隐藏或 `AwAgentComposerView` 卸载时主动失焦并释放回调引用，消除多项目高频流式压测中关闭标签后控制器残留的问题。
+- **修复时间线流式 Markdown 光标显示**：禁用时间线消息行中的流式 Markdown 光标，避免回答输出阶段出现多余光标闪烁。
+
+## 1.1.1000-preview.12 — 2026-12-22
+
+### 新功能与改进
+
+- **老会话切换与历史消息加载性能优化**：
+  - ACP `session/load` 历史回放（`FinishHistoryReplay`）以及本地记录/持久化时间线水合改为在后台线程完成对象构建与 diff 解析，再通过单次 `BeginMessageBatch()` / `EndMessageBatch()` 批量提交到 UI 线程，消除回放期间的 O(N²) 字符串拼接、线性工具查找与逐条 `ImpactedFiles` 重建；
+  - 桌面端打开/恢复老会话时将 `@` 文件/技能目录扫描与 `timeline.json` 读取异步化并加入 15 秒缓存，`RefreshExplorerCollab` 改为 O(1) 读取待处理审批，避免切换会话时阻塞 UI 线程；
+  - 时间线消息行右键菜单改为打开时按需懒计算，消除加载与滚动阶段的同步文件路径 `stat()` 风暴；首次置底跳转期间跳过顶部非尾部行的同步 Markdown 解析，并修复 `VirtualizerHost` 高度测量后的底部对齐偏差。
+- **新增原生 `rpi` 智能体 ACP 与服务商覆盖支持**（#444）。
+- **内置模型目录与上下文窗口更新**：`claude`、`agy`、`cursor` 及服务商预设新增 Claude Opus 5.6 / Sonnet 5.6 支持，识别 5.6 系列与 `[1m]` 变体的 1M 上下文窗口，发动机/模型搜索同步匹配备注字段。
+- **Dock 标签栏溢出滚动与「全部标签」快速检索**：标签超出宽度时自动滚动展示当前活动标签，按需显示左右滚动控制、渐隐边缘与支持实时筛选、切换和关闭的「全部标签」弹层。
+- **云主机与远程 Bot 自动同步与错误恢复**：切换到 Octopus Cloud 或已连接远程设备时自动同步并合并远程 Bot，Bot 面板显示来源归属筛选与失败重试横幅。
+- **无头协作（Headless Collab）新增 `await_events` 工具**：支持 `after_seq` / 游标去重、按 `thread_id` 过滤与阻塞即时唤醒，并在委托任务回复及取消事件中补充 `task_id`。
+
+### 修复
+
+- **修复工作聚类耗时与回合总耗时相互覆盖的问题**（#439）：每个工作聚类独立记录起止时间并计算各自耗时。
+- **修复编辑历史消息并重发后编辑横幅未清除的问题**：无论会话空闲还是忙碌排队状态，提交编辑后立即清理编辑态横幅与关联状态；`AwAgentComposerView` 跨线程状态变更统一派发回 UI 线程。
+- **修复多问题用户交互卡片、长代码块溢出与时间线交互细节**：动态追加问题/选项时正确刷新审批卡片，约束长围栏代码块不撑破时间线宽度；对话顶栏图标按钮补齐底部 Tooltip，划选助手 Markdown 文本后可一键引用或发起 Side Quest。
+- **修复侧边栏项目分组展开标题与滚动条显示**：展开项目分组时显示完整分组名称并保留提示，区分多个同首字母展开分组，并隐藏项目轨道冗余滚动条。
+
+## 1.1.1000-preview.11 — 2026-12-22
+
+### 新功能与改进
+
+- **插件生态能力扩展**：新增 Composer 工具栏动作、插件斜杠命令、发送前拦截、时间线贡献、工具中间件、键绑定、模态对话框、保存路径选择器与 Composer 头/尾插槽；侧边栏支持插件徽章、装饰与上下文菜单，插件视图现在可直接打开为工作台标签页。
+- **插件 UI SDK 大幅增强**：补齐折叠 Section、卡片标题、Tabs、Table、图表、Markdown、相对时间、树/列表/菜单等组件能力与布局属性，改进弹出层、滚动容器、间距和主题圆角适配，并支持 Lucide 前缀图标解析。
+- **Git 与编辑器集成增强**：`octopus.git.stageHunk` 接入真实 Git 索引并支持单 Hunk 暂存；文件标签页 LSP attach 生命周期改为幂等复用，补齐 `didSave`、React/Shell 语言映射与 LSP 定义跳转，避免重复 attach 和竞态。
+- **Agent 输入区与时间线体验升级**：重做 `@` 提及选择器为两级分类、设备分组和全局搜索；支持插件斜杠命令与插件动作弹出层；提示建议设置按智能体区分原生支持状态；粘贴图片插入本地化占位符并保持输入焦点；编辑历史消息时保留附件。
+- **工作台与侧边栏交互完善**：会话列表支持拖拽排序（弹簧位移、取消回弹、固定区分层隔离）；项目分组展开/收起加入高度弹簧与交叉淡入；Dock 标签显示运行、完成与待处理活动状态；分离窗口打开时自动聚焦输入框并优化 macOS 红绿灯区域。
+- **升级 AwAUI 至 `0.3.5`**：移动端改用平台系统字体提供器，优化 Android / iOS / HarmonyOS 文本与渲染初始化；终端命令块状态徽标增加背板，避免换行文本影响可读性。
+
+### 修复
+
+- **修复文件树与 Git 面板刷新竞态**：项目切换和文件树扫描在后台执行并通过刷新代数丢弃过期结果，保留目录展开状态，避免旧项目数据覆盖新项目；文件树初始扫描深度降为 1 层以降低大型项目启动开销。
+- **修复内联补全抖动与整段替换问题**：幽灵补全请求快照切回 UI 线程采集，接受补全时改为编辑器增量插入，并补齐「下一个」候选提示本地化。
+- **修复审批卡片与队列区域显示细节**：权限审批完成后整条卡片平滑收起，用量弹层锚定上下文指示器，排队提示托盘正确显示可见行。
+- **修复 ACP 连接状态提前就绪的问题**：传输层启动完成前保持连接中状态，避免会话尚未可用时界面误认为已连接。
+- **修复已分离会话的侧边栏激活行为**：点击已分离会话时聚焦并展开既有独立窗口（包括迷你胶囊），不再误切换主窗口 Dock 或创建重复窗口；侧边栏同步显示分离状态。
+- **修复移动端通知回调线程问题**：iOS 通知代理安装改用主队列调度，避免主线程回调时序异常。
+
+## 1.1.1000-preview.10 — 2026-12-22
+
+### 新功能与改进
+
+- **桌面端云主机 Bot 右侧栏内嵌云桌面标签页**：在 `AwBotRightPanelView` 新增「云桌面（`desktop`）」标签页，直接内嵌 `AwCloudDesktopPaneView` 查看与操作云主机桌面，并支持一键展开/恢复右侧栏宽度（Bot 模式下右侧栏最大拖拽宽度提升至 `1100px`，展开云桌面自动扩宽至 `≥ 760px` 并记忆原宽度）；`CloudBotTargetResolver` 同步支持结合当前选中云设备（`ActiveDevice`）解析云主机目标。
+
+## 1.1.1000-preview.9 — 2026-12-22
+
+### 修复
+
+- **修复 Android Release 构建 `CA1416` 编译错误**：在 `AndroidMediaCodecH264Decoder` 中为 `MediaFormat.KeyLowLatency` 增加 `OperatingSystem.IsAndroidVersionAtLeast(30)` 版本守卫，补发包含完整 Android APK 的预览版。
+
+## 1.1.1000-preview.8 — 2026-12-22
+
+### 新功能与改进
+
+- **云桌面 ODP（Octopus Desktop Protocol）与跨端 H.264 硬件解码**：
+  - 新增自研 ODP 远程桌面协议（`OdpProtocol` / `OdpEncoder` / `OdpClient` / `OdpTileCache`）与 X11 采集编码通道（`X11OdpCaptureAttachment` / `FfmpegH264Encoder`），并扩展 RFB Tight 解码器与像素路径；
+  - 桌面端与移动端全面接入平台原生 H.264 硬件解码器：macOS `AppleVideoToolboxH264Decoder`、Windows `WindowsMediaFoundationH264Decoder`、Android `AndroidMediaCodecH264Decoder`、HarmonyOS `OhosAvCodecH264Decoder` 及 FFmpeg 回退管线，大幅提升云桌面流畅度与带宽利用率。
+- **新增 DeepSeek Harness（`dsh`）内置智能体**：支持原生 ACP 方言（`deepseek-harness`）与 `deepseekHarnessHomeOverlay` 多协议模型提供商配置隔离，补齐图标与目录元数据。
+- **移动端 Bot 设置与编辑体验升级**：
+  - Bot 设置页新增智能体切换（`bot-agent-picker`），切换智能体时与桌面端一致自动清理旧提供商/模型覆盖，模型提供商列表与可选模型列表同步跟随所选智能体自动过滤并刷新；
+  - 新增 `MobileScrollableTextArea` 触摸滚动多行编辑器，修复 `SOUL.md` / `MEMORY.md`、文件编辑及弹窗多行输入在移动端长段落自动换行时无法滚动的问题，并补齐 `BotDetailPage` / `FileViewerPage` 软键盘避让。
+- **SSH 密码认证与智能体 CLI 更新检测**：新增 `SshPasswordAuth` 与设置页密码认证支持（`AwSshPageView`）；新增 `AgentCliUpdates` / `AgentUpgradeSource` 支持在智能体设置页检查与升级各智能体 CLI。
+- **ACP 空闲会话自动回收与多屏分屏上限策略**：新增 `AwAcpIdleReaper` 定期挂起超时无活动的 ACP 子进程释放资源（#431）；新增 `SplitScreenPolicy` 约束单屏/多屏同时分屏的 Dock 分组上限（#376）；移动端 Teams 国际化与 Wallet 账单页面性能同步优化。
+
+### 修复
+
+- **修复 Bot 群组交接将接口报错误判为已完成的问题**（#426）：新增 `BotGroupReplyClassifier`，准确识别地区限制、配额不足及 HTTP 401/403/429/5xx 等提供商错误回复，避免将异常回合标记为成功完成；同步完善 Bot 定时任务 MCP 服务与远程 Bot 对话视图。
+- **修复移动端远程会话、Bot 同步与登录提示问题**：修复 `LiveRemoteWorkspace.UpsertBotLocked` 未同步更新 `RemoteBot.AgentId` 的问题，完善移动端远程连接桥、会话详情与设备页状态同步。
+- **修复文件路径检测与时间线消息展示细节**：增强 `FilePathDetector` 路径识别，优化 `AwAgentTimelineMessageRow` 与多处对话框交互。
+
+## 1.1.1000-preview.7 — 2026-12-22
+
+### 新功能与改进
+
+- **跨端云桌面（RFB/VNC）原生查看与交互**：新增 `Octopus.RemoteDesktop.AwAUI`（`RemoteDesktopSurface` / `RemoteDesktopSession`）及原生 RFB/ZRLE 协议客户端，在无头宿主（`CloudDesktopManager`）、桌面端（`AwCloudDesktopPaneView`）与移动端（`CloudDesktopPage`）支持直接连接并操控云主机远程桌面；同步更新云主机镜像启动脚本与桌面环境配置。
+- **升级 AwAUI 至 `0.3.3`、AwAUI.Arc 至 `0.3.2`**：同步优化移动端视觉与组件体系，接入官方 `AwA.Arc.Special.GlassTabBar` 浮动底部导航栏，重构「我的」「欢迎页」「动态」「Bots」「电脑」与「系统设置」界面（补齐 CoWork 钱包卡片、2×2 快捷入口、全局快捷搜索与快速派发关闭按钮及 16px 对齐规范）。
+- **移动端全链路渲染与运行时性能优化**：
+  - Android 端启动自动探测 `GL_RENDERER`：真机 GPU（Adreno/Mali/Immortalis 等）保持 OpenGL ES 3 硬件加速；在 SwiftShader / llvmpipe 等软件模拟 GLES 模拟器上自动切换至原生 `PartialRaster` + `FramebufferShift` 渲染路径并联动降低透明模糊与弹簧帧数，单帧耗时从 2.4s+（持续 ANR）降至 14~30ms；Debug 构建关闭慢速 IL 解释器改走原生 JIT，Release 开启 Profiled AOT 与速度优化；
+  - iOS 端由纯 CPU 软件渲染切换为 `AwAUI.Rhi.Metal` 硬件 GPU 渲染（失败自动回退软件渲染）；
+  - 全移动端（Android / iOS / HarmonyOS / Desktop 预览）统一配置 `RenderCacheOptions` 缓存上限与后台 `TrimMemory` 回收，裁剪启动期未使用的 Arc 样式表，并缓存 `GlassTabBar` 页签数据、合并工作区高频刷新事件。
+- **桌面端钱包计费界面与 CoWork 网关代理增强**：重构 `AwWalletPageView` 钱包与计费面板，扩展 `RelayBillingClient` 与 `CoWorkIntegrationService` / `CoWorkGatewayProxy` 代理及计费能力。
+- **Copilot CLI 推理强度（Effort）与协作 MCP 支持**：在 `copilot.json` 与 `CollabCliMcpInjector` 中补齐 Copilot CLI effort 参数与协作 MCP 注入。
+
+### 修复
+
+- **修复移动端「我的 → 系统设置」等二级页面无法点击进入的问题**：`MobileAwShell.ResetRoot()` 为每代 `MobileNavigationStack` 分配递增 `Key`，避免从欢迎页进入主界面后 AwAUI 复用旧栈实例导致后续 `PushPage` 静默失效。
+- **修复移动端底部导航栏切换失同步与弹窗无法关闭的问题**：消除旧版 `Tabbar` CSS 过渡冻结及 `BotsTabView` 实例复用问题；为 `Page.Overlay` 内的 `Sheet` / `ActionSheet` / `Dialog` 恢复 `pointer-events: auto` 并补充关闭按钮，确保全局快捷搜索与快速派发弹窗点击遮罩或关闭按钮均可即时关闭。
+- **修复 Android 35+ 顶部状态栏与页面标题栏重叠的问题**：在 `MobileAwShell` 顶层使用安全区占位条（`mob-safe-top-spacer`）并在 `MainActivity` 同步系统栏安全区与图标反色，规避 `AwAUI.Layout` 中 `Page` header `padding-top` 的负偏移问题。
+- **修复桌面端侧边栏折叠丢失中间工作区、插件溢出与远程 Bot 链接问题**：折叠侧边栏时保留当前中间工作区上下文，修复右侧插件栏溢出显示与远程 Bot 链接跳转。
+- **修复智能体回合结束后进行中工作流任务持续旋转的问题**（#434）：在 `AwWorkflowTaskItem` / `AwActivityTrayState` / `AwAgentTurnBridge` 新增「已暂停」状态并在回合结束或历史回放时收敛未完成任务。
+
+## 1.1.1000-preview.6 — 2026-12-21
+
+### 新功能与改进
+
+- **支持 `octopus://provider/import`（OPIP v1）跨端导入服务商配置**：桌面端新增 `CloudProviderImportHelper` 并升级 `AwProviderImportDialogView`，移动端新增 `ProviderImportPage`，支持通过 `octopus://provider/import` 深链将服务商配置导入本地、Octopus Cloud 云主机（自动唤醒休眠云机）或已配对远程主机。
+
+### 修复
+
+- **修复 macOS 隐藏到托盘（或从 Avalonia 老版本更新继承 `StartInTray`）后窗口闪现隐藏且无法再打开的问题**：新增 `IAppReopenHandler` 与 `MacAppReopenHandler`，通过 Objective-C runtime 为 `NSApplicationDelegate` 注册 `applicationShouldHandleReopen:hasVisibleWindows:` 回调，点击 Dock 图标或在访达/Spotlight 再次打开应用时可正常唤醒主窗口；`OctopusAwApplication` 启动时提前挂载 `PlatformBackend` 消除 `StartInTray` 闪窗，并在自动更新完成后的首次重启（`JustUpdatedTo`）忽略 `StartInTray` 直接展示主窗口。
+- **HarmonyOS HAP `main_pages.json` 移除遗留 `AvaloniaChildWindow` 页面**：在 `packaging/awaui/pack-ohos.sh` 的 staging 阶段覆写 `entry/src/main/resources/base/profile/main_pages.json` 仅保留 `pages/Index`，并消除 `awaui_ohos_bridge.cpp` 中 `LOG_TAG` / `LOG_DOMAIN` 宏重定义警告。
+
+## 1.1.1000-preview.5 — 2026-12-21
+
+### 修复
+
+- **HarmonyOS HAP 打包移除遗留 Avalonia 桥接依赖**：`packaging/awaui/pack-ohos.sh` 在 staging 阶段改用 `entry/oh-package.json5` 并附带 `types/libawaui_ohos_bridge` 类型声明目录，同时清理遗留的 `octopus_ohos_bridge` / `libavalonia_ohos_bridge` 引用，修复 `v1.1.1000-preview.4` 中 `ohpm install` 报错 `libavalonia_ohos_bridge does not exist` 导致 HarmonyOS 发布任务失败的问题。
+
+## 1.1.1000-preview.4 — 2026-12-21
+
+### 新功能与改进
+
+- **AgentGui 工作区与流式渲染对齐**：新增 `AwAssistantSegments`、`AwWorkTickerViewport` 与 `AwArcSpinner`，还原流式回合初始「准备中」聚类（纯文本回复时自动收起）、工具未结束前保留实时工作 ticker、正文开始输出时自动折叠、每 4 秒轮换状态文案与耗时递增，以及行退出快照与弹簧位移效果；切换 Bot 会话时保留各自时间线滚动位置。
+- **桌面端与移动端 Bot 接口平台及默认模型配置**：桌面端新建 Bot 对话框（`AwNewBotDialogView`）与右侧设置面板新增「接口平台（Provider）」与默认模型选择器；移动端 Bot 详情设置页新增接口平台切换与默认模型配置（支持选择可选模型或填写自定义模型 ID），无头宿主返回的可选模型标签同步附带接口平台名称。
+- **Codex 模型目录补充 GPT-6.3 Astra 音频输入声明**（#427）：在生成的 Codex catalog 中声明 GPT-6.3 Astra 支持音频输入。
+
+### 修复
+
+- **更新「安装并重启」与退出流程加固**：统一通过 `OctopusAwApplication.RequestExplicitQuit(0)` 处理关于页、更新卡片与主壳的「安装并重启」，关于页增加重启中状态防止重复触发；`AwAppHost` 退出刷盘增加超时保护并改进 `AwUiDispatcher` 调度，新增 `UpdateRestartShutdownTests`。
+- **右侧插件栏排序持久化与溢出按钮修复**（#416）：`AwExplorerPanelState.MovePluginPanel` 触发 `PluginOrderChanged` 供运行时持久化；修复标签栏裁剪与溢出按钮 `flex-shrink: 0` / `data-window-region="client"`，拖动或恢复右侧栏宽度时同步 `AvailableTabBarWidth`。
+- **Bot 关闭会话、链接打开与移动端失效云主机清理**：修复 Bot 面板与右侧栏关闭按钮点击事件冒泡，补齐远程 Bot 关闭会话时的远端同步通知；`AwSharedBotWorkspaceView` 转发并打开 Markdown 中的 HTTP(S)/`mailto:` 链接；移动端设备页支持移除失效的云主机。
+- **文件标签滚动位置与宿主可见性**：`AwFileTabState` 跟踪宿主可见性与 Markdown 滚动位置，`AwFileTabView` 与 `AwLspHostBridge` 同步优化。
+- **进程释放时关闭重定向 stdio 句柄**（#430）：修复 `Platform` 进程释放时未关闭重定向标准输入输出句柄的问题。
+
+## 1.1.1000-preview.3 — 2026-12-21
+
+### 新功能与改进
+
+- **升级 AwAUI.Arc 至 `0.3.0-preview.5` 与 AwAUI 至 `0.3.0-preview.2`**：同步适配原生输入框与实时会话状态能力，补齐 `AgentGui` 流式状态 ticker、内联提示建议与空回合错误提示（`AgentGuiEmptyTurnError`）。
+- **侧边栏活动指示器与流式渲染性能**：新增基于 `ArcCoalescedClock` 驱动的 GPU-SDF `AwCalmActivityIndicator`，替代 60Hz CSS 无限关键帧动画及 opacity 离屏层；`AwAgentTurnBridge` 改用 C# 15 非装箱 `[Union]` `QueuedUiPayload` 并优化单分片快速路径，减少流式输出时的堆分配；`TerminalControl` 改用共享 `TerminalTextMetrics.GetOrCreate` 缓存。
+- **启动器与目标分组体验**：空项目页「新建智能体」按钮支持在按钮旁锚定弹出启动器，靠右时自动向左展开；启动器新增扫描中、无智能体（含引导入口）及远程主机/SSH 状态提示；支持按默认界面（GUI / 终端）高亮启动按钮并保留模型/权限/提示词/MCP 参数启动 CLI 智能体终端，同时正确落入目标 Dock 分组。
+- **工作区与标签页操作**：Dock 支持向左/向上分屏、标签内联重命名、文件标签在外部打开 / 在文件管理器中显示 / 复制路径；欢迎页与空项目页补齐引导与 GitHub Star 快捷入口。
+- **桌面端设备切换器云主机状态与 Android Wi-Fi 优先局域网直连**：桌面端设备切换器接入云主机生命周期状态（休眠、唤醒中、开通中、停止中、异常、暂停）；Android 端接回 `WifiNetworkObserver`，恢复 Wi-Fi 环境下已配对电脑优先局域网直连与回退路由能力。
+
+### 修复
+
+- **远程设备中转连接误显示为「局域网」及相关状态修复**：修复桌面端迁移至 AwAUI 后未传递 `IsThroughRelay` 导致所有在线中转机器在设备切换器、侧边栏、远程主机页和设置设备列表均被错误显示为「局域网」的问题；同步修复仅开启局域网监听时账号栏误报「中转在线」、入站手机客户端混入可切换远程设备列表、`AwRemoteHostBridge` 构造漏订阅主机变更事件、设置窗口远程设备列表不实时刷新，以及移动端主机「连接中」状态被显示为「离线」的问题。
+- **桌面端与移动端多处 `{0}` 占位符裸露**：修复中转失败提示、云主机失败原因、SSH 测试失败、远程会话离线/连接中横幅以及移动端更新/钱包/登录/Bot/用量页未正确格式化 `{0}` 参数（含单 `string` 参数误匹配 `language` 重载）导致的占位符裸露或格式化异常。
+- **macOS NativeAOT Metal 着色器回退**：在发布配置中保留 `AwAUI.Rhi.Metal.RuntimeShaderCompilation.Enabled` 默认值（`true`），避免预编译 `.metallib` 与系统 macOS SDK 版本不匹配时静默回退到 CPU 软渲染。
+- **ACP 适配器安装与 macOS 更新注册**：`AcpAdapterInstaller` 遇到 npm 缓存权限错误时自动重试；macOS 更新安装完成后执行 `lsregister` 刷新应用注册信息。
+- **本地化与回归测试**：更新 `AppLangResourceKind` 预期计数，新增空项目锚定启动器与启动器空/扫描/远程状态测试。
+
+## 1.0.3063 — 2026-12-18
+
+### 新功能与改进
+
+- **自定义 Agent 与 Skill 文件路径**（#344）：支持在设置页配置项目级与用户级自定义 Agent / Skill 扫描目录（兼容 `.github/agents`、`.claude/agents`、`~/.copilot/agents` 等路径）并同步至各智能体目录；会话输入框新增自定义 Agent 选择器与快速新建入口，扫描与读取项目级 Agent 时拒绝软链及逃逸项目根目录的路径。
+- **Claude Code / ACP 后台异步任务收纳至统一 `ActivityTray`**：将输入框上方的裸露后台任务条整合进 `ActivityTray`，保留最近已结束任务的弱化记录、高亮展示失败状态，并支持单条关闭与全部清除。
+- **跨项目 `@` 会话提及与全局搜索**（#370、#372）：桌面端 `@` 提及面板可检索所有本地项目（排除 Bot 合成项目）的活跃会话并在副标题标注所属项目名（按当前项目 → 合并组 → 其它项目排序）；用户主动发送的跨项目提及与直接转发会双向建立临时可见授权直至会话关闭，agent 主动调用 `list_peers` 仍保持项目/合并组权限边界，同步统一桌面与无头宿主的 `<octopus-mentions>` 上下文格式并补全无头 `@` 候选项。
+- **远程/SSH 文件主动刷新与变更自动刷新**（#390）：为远程与 SSH 文件预览顶部新增「刷新」按钮；同时在主机侧文件监听中接入防抖、`HostConnection` 500ms 节流与路径合并下发（`ChangedPaths`），打开的远程文件标签页可按文件路径精准触发后台静默自动刷新，存在本地未保存修改时提示冲突横幅而不覆盖编辑。
+- **工作区多 Git 仓库同屏展示**（#362）：右侧源代码管理面板支持发现并同时展示当前项目下的多个 Git 仓库（按平台路径比较器去重，避免大小写差异导致同一仓库重复分组），并缓存非 Git 目录扫描结果以加速刷新。
+- **资源管理器拖拽文件/文件夹到会话**（#407）：支持将右侧资源管理器中的文件或文件夹直接拖拽至会话输入框作为引用或上下文。
+- **消息右键快速路径操作**（#379）：识别消息正文中的真实本地文件路径，提供复制路径、在文件管理器中显示及跳转到指定行号打开文件的快捷菜单项（远程会话与纯分隔符或根目录路径自动跳过）。
+- **右侧插件栏排序与溢出菜单**（#393）、**Web 预览放行用户主动输入地址**（#387）、**按项目隔离恢复标签状态**：支持自定义右侧插件标签顺序并收起溢出项；内置 Web 预览支持主动浏览 HTTP(S) 与本地 `file://`；重启后按项目独立记忆并恢复工作区标签状态。
+- **远程 Bot 渠道引导与授权目录后台建项**（#406、#373）：补齐远程主机上 Bot IM 渠道引导与旧版主机兼容守卫；插件与 Bot 支持在已授权根目录下创建后台项目并绑定默认上下文。
+- **插件 LSP 与编辑器菜单 API**：为插件开放 LSP 代码导航与编辑器上下文菜单接口（#356）。
+
+### 修复
+
+- **Windows 托盘与多屏任务栏窗口恢复**（#380）：使用原生窗口守卫恢复经 Show Desktop 或多屏任务栏最小化/被 DWM cloak 的主窗口与分离会话窗口，并对非最小化但被 cloak 的最大化窗口保持最大化状态（避免跨虚拟桌面恢复时误取消最大化）。
+- **Windows HTML 预览标签页菜单遮挡、黑屏与快捷文件操作**（#408）：在空域抑制期间显式隐藏 `NativeControlHost` 避免原生 WebView 遮挡弹出菜单及恢复后黑屏，并为 HTML 预览标签页右键菜单补齐复制路径、复制相对路径及在文件管理器中显示等文件操作。
+- **Android 按钮文字被截断为单个字**（#410）：修复移动端按钮在窄初始测量后布局未正确重新展开导致按钮文案被裁成单个字符的问题。
+- **ACP v2 / 尾随根会话事件不再生成孤立流式回合**（#405）：跟踪未归属的 ACP v2 根会话运行与空闲状态，丢弃回合结束后迟到的工具调用或终端增量通知，并在关闭滞留回合时立即停止实时计时器。
+- **自定义第三方 Anthropic 模型不再回退到内置 Opus**（#403）：在智能体配置、ACP 适配与桌面端尊重第三方 Anthropic 托管模型标识，避免被默认回退逻辑覆盖。
+- **LSP 文档 URI 对齐与 UI 同步上下文捕获**（#401）：捕获 UI `SynchronizationContext` 并规范跨平台文件路径 URI，修复部分情况下 LSP 文档同步与动作分发异常。
+- **多层符号链接路径逐跳解析**：`RealPath.Resolve` 改为逐跳解析符号链接目标并从根目录重解析（修复 macOS `/var` 与 `/private/var` 等嵌套链接与 Git 报告路径不一致的问题）。
+- **子进程启动时清空继承的信号掩码**：Unix 侧 `OwnedProcess` 在 `posix_spawn` 时补充 `POSIX_SPAWN_SETSIGMASK` 重置空信号掩码，防止调用线程（如系统/网络库线程）阻塞 `SIGPIPE` 被子进程继承。
+- **测试与稳定性加固**（#402）：将 Windows 驱动探测器、迁移、二维码解码、虚拟化滚动、触控审批及插件重扫等测试改为确定性同步机制，消除并发竞态并放宽移动端登录跳转 CI 超时边界。
+
+## 1.0.3062 — 2026-12-16
+
+### 新功能与改进
+
+- **@ 提及在消息中高亮**：已发送消息里写过的 @会话、@智能体 直接在正文中高亮显示，不再在气泡上方重复显示为标签；正文中没出现的提及仍保留标签。高亮后跨消息选中复制的文本保持不变。
+
+### 修复
+
+- **任务结束后「工作中」计时不停**（#400）：智能体在没有发送消息的情况下自行输出（例如 Claude Code 后台任务完成后的回复）时，这段回复的计时会一直累加。现在 Claude Code 自行发起的回合结束、成功或失败时会停止计时；其他智能体则在下一次发消息时结束遗留的回合。
+- **用量面板 5 小时重置时间显示不全**（#396）：1.0.3060 起重置时间改用大号倒计时，在面板窄列里被截断成「00 Days :」。现改回「2h05」「2 小时 05 分」这样的文字显示，悬停仍可查看完整重置时间。
+
+## 1.0.3061 — 2026-12-16
+
+### 新功能与改进
+
+- **Claude Code 后台任务**：输入框上方显示自动唤醒和其他后台任务的运行状态、唤醒原因与执行结果。并行任务分别更新，不会反复向对话追加进度消息。
+- **Claude Code 工具摘要**：时间线为定时唤醒、定时任务、监控和工作流提供专用图标与说明。安排唤醒时可查看时间或延迟及原因，工作流显示调用摘要和执行状态。
+- **输入框**：空闲时光标保持常亮，减少不必要的重绘（#374）。
+- **账号登录终端**：新增「粘贴到终端」按钮，将剪贴板内容以 bracketed paste 方式送入登录终端并自动聚焦，方便粘贴授权码等长文本。
+- **用量图表**：悬停卡片加入平滑的跟随与进出动画，移动鼠标时卡片不再生硬跳动。
+
+### 修复
+
+- 修复时间线选中文本时高亮和焦点丢失，以及跨 Markdown 内容拖选不连贯的问题（#385）。
+- 修复 Codex CLI 连接 HTTP MCP 服务时未收到自定义请求头的问题（#386）。
+- 修复用量插件的预算告警和最高用量百分比未使用插件专属上下文键的问题，校正插件 SDK 中头像组件的名称和尺寸参数声明。
+- **Bot 会话关闭后不再自动复活**（#391）：主机端被动挂载（远程视图重连、快照刷新等）不再重新打开已关闭的 Bot 会话；显式用户意图（点击会话行、发送消息）仍会重开，桌面主机与云主机行为一致。
+- **云主机已删除 Bot 重启后不再重建**（#394）：删除 Bot 时同步清理磁盘上的 manifest 镜像，且 orphan 恢复仅在注册表文件本身丢失时才运行，避免用户主动删除的默认 Bot 在每次主机重启后复活。
+- **移动端 Bot 模型列表显示供应商**（#389）：补齐 #353 遗漏的 Bot 设置模型列表，同名模型按「供应商 · 模型」区分，远程客户端不再收到无法分辨的裸模型名。
+- **Linux 无边框窗口支持边缘拖拽缩放**（#384）：扩展客户端区域窗口在 Linux（Wayland/Mutter）上没有 WM 绘制的缩放边框，新增仅 Linux 启用的边缘命中处理，主窗口与分离会话窗口均可拖动边缘及四角调整大小。
+- **云主机热更新失败自动回滚并保持 relay 身份**：热更新后原设备未能在期限内重连 relay 时自动回滚到更新前版本，避免云主机更新后失联。
+
+## 1.0.3060 — 2026-12-15
+
+### 新功能与改进
+
+- **内置插件升级至 `1.1.0` 并完善 SDK 类型定义**：
+  - `octopus.git-gutter`（`1.1.0`）：新增编辑器文件头操作插槽、上/下一个变更块键盘导航、预览/撤销/暂存变更块与 `HEAD` / `INDEX` 基准切换命令，支持将变更块上下文发送到 AI 讨论；
+  - `octopus.agent-usage`（`1.1.0`）：导出账单弹窗支持按智能体折叠分组与关键词搜索筛选，补齐预算上下文同步与跨插件导出能力；
+  - `octopus.session-telemetry`（`1.1.0`）：状态栏新增上下文窗口占用百分比开关、Token 组成条与「复制会话性能遥测诊断信息」命令，同步补齐 `octopus.d.ts` 树节点等类型声明。
+
+### 修复
+
+- **新建本地 Bot 支持自定义聚合平台模型与自定义模型 ID**（#371）：当 Bot 供应商选择「跟随智能体」时自动解析该智能体默认绑定的自定义托管供应商并展示其模型列表（含 ACP 发现类智能体），同时为本地 Bot 开放「自定义模型…」手动输入入口。
+- **移除 Agoragentic 已下线的全局 npm 安装提示与 ACP 适配器**（#375）：按 Agoragentic 维护者撤包公告清理 `agoragentic.json` 中的 `agoragentic-mcp` 安装提示与 ACP adapter，并将 README 与测试中的 ACP 计数同步调整为 49 款。
+
+## 1.0.3059 — 2026-12-15
+
+### 新功能与改进
+
+- **流式文本入场动效升级（`TKCode.Arc` `1.3.5-preview.2`）与实时预览优化**：升级 `TKCode.Arc.*` 至 `1.3.5-preview.2`，补全外观设置页完整三句灯塔预览文案并区分中英文推送节奏（约 2 秒完整播放），新增实时预览视觉区分度回归测试。
+- **插件引擎升级至 `2.8.0` 并下沉调试/解决方案能力**：升级插件引擎至 `2.8.0`（支持 `contributes.panels[].when` 响应 `context.*`、可点击预留编辑器槽列与 `arrow` 标记、`workspace.openFile` 行列跳转、项目 `runConfigurations` 及增强 `ui.tree`），同步移除内置 DAP 调试面板与 Solution Explorer，将相关能力交由插件生态按需承载。
+
+### 修复
+
+- **折行流式入场动效漏刷与样式雷同修复**：修复 `TKCode.Arc.StreamMark` 折行到第 2 行及以后 `DesiredSize` 未变化时跳过 `TailFade` 刷新的问题，并重调 `SoftEdge`、`Decode`、`PixelTrail`、`BlurIn`、`Rise` 五种入场动效的染色、双环高斯核、粒子轨迹与浮升曲线，确保浅/深色主题与中英文下差异清晰可辨。
+- **图片附件按文件头嗅探真实 MIME 类型**：新增 `ImageMimeSniffer`，在桌面端粘贴/拖入图片、无头会话与 ACP 协议编码及远端 Markdown 图片加载时优先按字节头/Base64 魔数识别 PNG/JPEG/GIF/WebP/BMP，避免扩展名与真实格式不一致被严格智能体拒绝。
+- **代码编辑器 Inline AI Diff 与插件槽列线程安全修复**：修复 `CodeViewerView` 延迟加载 `InlineAiDiff` 无法从模板子树查找到 `DiffEditor` 导致审阅浮层失效的问题；`PluginTextEditorService` 改为使用线程安全的 `ImmutablePen`，消除插件在后台线程编译槽列箭头/圆环/下划线装饰后在 UI 渲染线程触发跨线程访问异常的风险。
+
+## 1.0.3058 — 2026-12-15
+
+### 新功能与改进
+
+- **可续读的智能体生命周期事件与最小只读插件权限**（#367）：新增独立 SQLite WAL 持久化事件日志（`<DataDirectory>/events/lifecycle.db`，私有文件权限、7 天 / 10,000 条保留淘汰与 `v1:<epoch>:<seq>` 游标续读），按项目默认关闭（Opt-in）并在关闭开关或删除项目时立即清库；覆盖 GUI（含 `PlanApproval` / `ToolApproval` / `UserInput` / `UrlElicitation` 四类结构化等待原因）、终端与远端会话的隐私最小化事件，开放低风险只读权限 `agents.sessions.lifecycle` 及 `sessions.readLifecycleEvents` / `sessions.lifecycleSnapshot` / `sessions.onDidEmitLifecycleEvent` SDK 接口。
+- **流式文本入场动效、`.NET` 解决方案浏览器与 `TKCode.Arc` 升级**：升级 `TKCode.Arc.*` 至 `1.3.5-preview.1` 并引入 `TKCode.Arc.StreamMark.RaTeX` 数学公式渲染；外观设置新增可自定义的流式输出动效与推进粒度（按字/按词/按短语），支持实时预览与 Agent GUI 同步生效；新增 `.NET` Solution Explorer 面板（支持 `.sln` / `.slnx` 与 MSBuild/NuGet 项目解析）、代码编辑器 LSP Action Host 及远程主机 LSP 支持。
+- **Android 局域网优先漫游与远程对等能力**（#368）：Android 移动端优先探测并切换已验证的局域网直连路由，不可达时平滑回退到已配置线路；移动端对话输入框权限切换改为紧凑图标并收起至模型选择器右侧；补齐远程 Bot 对等体验、远程更新协调器、云数据迁移与智能体升级规划器。
+- **长对话重开、流式输入与侧边栏全链路性能优化**（#352、#348、#369）：引入 `AssistantSegmentVirtualizingPanel` 虚拟化长回合片段与 `WarmAgentDocking` 暖标签切换，大幅缩短重开长对话耗时；优化流式输出期间的打字延迟（跳过无状态变化的发送/建议绑定通知，并在 macOS 上接入原生图层合并重绘）；本地插入新会话时原地复用已有侧边栏行视图；同步优化远端协议 v2 帧池化、终端渲染、存储与文件系统性能。
+
+### 修复
+
+- **侧边栏复用行插件装饰同步**：本地插入会话复用既有侧边栏行时，同步刷新 `PluginBadge`、`PluginBadgeBrush`、`PluginDot` 与悬停提示，避免插件角标状态滞后。
+- **移动端局域网地址校验与缓存写入守卫**：在 Android `WifiNetworkObserver` 中过滤链路本地（`169.254.x.x`）及非私网 IPv4 并校验前缀长度；在 `RemoteHostConnections` 拒绝接管连接时校验连接仍符合漫游资格后再更新 `verifiedLanAddress` 缓存，避免写入失效局域网地址。
+
+## 1.0.3057 — 2026-12-14
+
+### 修复
+
+- **远程 Bot 删除会话残留标签与全量空白**（#354）：程序化移除远程 Bot 会话标签前先释放内容并恢复 `DockPane.CanClose`，同时在挂载/重置对话视图前清理残留父级引用，修复删除或关闭会话后标签滞留并导致同 Bot 及其他 Bot 会话全部空白的问题。
+- **远程 Bot 输入框周期性失焦**（#358）：`SharedBotWorkspaceView` 仅在活动标签实际切换时调用 `DockLayout.Activate`，并过滤无头宿主 `HeadlessHostWorkspace` 的低噪 Bot/群组状态变更广播，避免周期性刷新夺走输入框焦点。
+- **插件列表不可见与宽表格列宽挤压**（#359）：在 `AppStyles.axaml` 补齐 `ListBox.plugin-list` 与 `ListBoxItem` 模板并应用于插件 `ui.list` 及选择器，修复 `octopus.db-viewer` 等插件列表内容空白问题；`TableComponent` 对未指定列宽的宽多列表格自动估算带上限列宽并启用横向滚动，避免长 JSON 列挤占其它列。
+- **移动端新建会话未携带模型供应商**（#353）：移动端 `AgentOption`、`NewSessionViewModel` 与 `HostPage` 完整保留并展示主机 `DefaultBackend` 与结构化 `Providers`（按「供应商 · 模型」区分同名模型），发起会话时透传显式 `BackendRef` 与 `ModelId`，供应商或模型失效时直接提示错误而非静默回退默认供应商。
+- **Codex 单栏树模式缺少会话关闭入口**（#363）：为 Codex 单栏树模式的项目会话行与「最近」会话行补齐右侧悬停关闭按钮及右键「关闭」菜单。
+- **代码编辑器切换标签页后 LSP 断开**（#356）：`CodeViewerView.OnAttachedToVisualTree` 补齐 `SyncLanguageServer()`，修复切走再切回标签页后语言服务与语义高亮不再重连的问题。
+
+## 1.0.3056 — 2026-12-14
+
+### 新功能与改进
+
+- **Orca 与 T3 Code 一键导入**：新增只读、幂等的一键迁移引擎与桌面端预览导入弹窗，支持跨平台自动探测本机 Orca（含多 Profile 及 `profile_state_document_parts` 增量分片优先合并）与 T3 Code（兼容 V1 `state.sqlite` 与 V2 `statev2.sqlite`），一键迁入本地项目、项目分组、已有 Git Worktree（原位接管并自动反查分支）、运行脚本（`hookSettings` / `orca.yaml` / `scripts_json` / `t3.json`）、近 14 天带原生会话 ID 的活跃智能体会话（侧边栏懒加载续聊）、Orca Bot（含 `SOUL.md` / `MEMORY.md` / `memory/`）及可选偏好设置；同步接入 **设置 → 通用**、**设置搜索**、**首次启动引导**、**Classic/Codex 侧边栏** 及 CLI 命令 `octopus import detect|orca|t3code`。
+- **云主机基础镜像与发布流程维护**：更新云主机基础镜像至 `2026.12.14` 并固定最新 Claude Code / Codex 版本；云主机发布工作流跳过已发布 Release 包的重复上传。
+
+## 1.0.3055 — 2026-12-14
+
+### 新功能与改进
+
+- **按会话 MCP 服务管理与智能体分配**：MCP 设置页支持按已安装筛选、搜索及一键全选/清空为智能体分配服务；新建会话面板与 ACP GUI 会话内新增会话级 MCP 自定义覆写、加载状态/来源展示、工具探测与应用重连。
+- **桌面端与移动端多段引用回复**：支持在对话中引用多段内容并统一展示行数、截断标记、折叠/展开与一键清空，覆盖本地对话、远端会话与移动端对话页。
+- **团队协作收件箱与宿主审计能力**：扩展桌面端、移动端、CLI 与宿主侧的团队协作能力，支持自托管主机列表、成员在线态、共享会话、待审批工具调用/预算申请聚合与一键审批，以及宿主审计日志采集。
+- **macOS 原生系统通知增强**：增强 macOS 原生通知后端与任务完成提醒交互。
+
+### 修复
+
+- **Windows 11 文件夹选择器卡在「正在读取目录...」**：将 `LocalFolderBrowser` 与无头宿主 `HeadlessHostWorkspace` 的 Windows 盘符探测改为并行短超时（400ms）与结果缓存，避免离线网络驱动器、网盘/WebDAV 虚拟盘或休眠设备阻塞目录列表；同时加固 `FolderBrowserView` 异常捕获与取消逻辑，防止未预期异常或取消操作导致加载遮罩永久卡住。
+- **桌面端主窗口与界面布局修复**：修复主窗口、会话页队列托盘与布局展示相关问题。
+
+## 1.0.3054 — 2026-12-14
+
+### 新功能与改进
+
+- **插件引擎原语体系完备化（Engine `2.5.0` → `2.7.0`）**：全面升级插件底层正交扩展能力，保持 `engines.api: 0` 向后零破坏兼容，并同步更新 `octopus.js` SDK、类型定义（`octopus.d.ts`）与参考文档：
+  - **代码编辑器与 Git 原语（`2.5.0`）**：新增 `textEditor.*`（行号前后侧边栏装饰、行/范围高亮与波浪线、概览标尺、内联 `ViewZone`、带版本乐观锁与撤销栈支持的结构化编辑）、`git.show` / `git.diffHunks`（LRU 基准缓存）/ `git.onDidChange` 与受控暂存命令 `octopus.git.stageHunk`，并打通文件树/侧边栏/项目角标的 `decorations.*` 装饰体系。
+  - **沙箱 WebView、交互画布、统一 UI 插槽、自定义编辑器与实时终端（`2.6.0`）**：新增基于 loopback HTTP + WS 桥接的沙箱 `webview` 渲染器；新增零分配可交互 `ui.canvas` 及通用布局属性；新增 `<plugins:PluginSlot />` 统一插槽（覆盖编辑器/Diff 标题栏、Explorer、侧边栏底部与终端顶部）；接通自定义文件编辑器 `editors.register` 与 `document.*` 流式读写；新增实时终端 `terminals.*`（轻量 `TapLiveOutput` 无额外 1 MiB 历史环分配 + 100ms 输出合并）。
+  - **响应式上下文、内置命令目录、快捷键、熔断管线拦截器与跨插件互操作（`2.7.0`）**：新增命名空间隔离的 `context.*` 与 `when` 表达式求值；开放 11 个内置 `octopus.*` 宿主命令与 `O(1)` 查找的 `contributes.keybindings`；新增带硬超时与 3 次熔断保护的 `textEditor.onWillSave`（500ms）、`composer.onWillSendPrompt`（300ms）与 `agents.registerToolMiddleware`（300ms）拦截器；支持 `plugins.exports` 跨插件 RPC 与 `extensionDependencies` 拓扑激活（含环检测与最大深度保护）。
+- **内置 Git 编辑器行变更指示器插件（`octopus.git-gutter`）**：默认启用、通过 `onEditor` 按需懒激活，在代码编辑器行号右侧实时显示绿色新增竖条、蓝色修改竖条、红色行间删除标记与概览标尺标记；点击标记可原地展开 `ViewZone` 预览基准旧代码，支持一键「撤销此块」（纳入编辑器 `Ctrl/Cmd+Z` 撤销栈）或「暂存此块」，并在插件设置中支持切换 `HEAD` / `INDEX` 对比基准与未跟踪文件高亮。
+
+## 1.0.3053 — 2026-12-14
+
+### 新功能与改进
+
+- **Bot 定时巡检自动压缩上下文与超时保护**（#351）：补齐无头会话（`HeadlessAcpConversation`）的上下文用量与压缩事件追踪；在 Bot「计划」设置中新增「自动压缩上下文」开关与「自动压缩阈值」（默认 80%，支持 50%～95%）；定时巡检前达阈值自动 `/compact` 压缩，遇到上下文超限报错自动紧急压缩并重试一次，`/compact` 不可用/失败/超时时自动回退重置新会话，同时为单次巡检增加超时中止保护，避免后续定时任务堆积卡死。
+- **桌面端任务完成系统通知、外部程序打开文件与终端行间距**（#349）：新增桌面端系统通知抽象与 macOS 原生通知后端，支持项目智能体任务完成提醒（`Working → Idle` / `Done`）与托盘/未聚焦状态提醒，并在 **设置 → 通用 → 通知** 新增完整开关；文件树右键、文件顶部栏与文件标签页右键新增「使用外部程序打开」入口；新增终端 **行间距**（`LineHeight`，默认 `1.0`，范围 `0.8`～`2.5`）配置项。
+
+### 修复
+
+- **Windows 内置 WebView2 原生子窗口创建失败**（#350）：新增 `src/Octopus.App/app.manifest` 声明 Windows 10/11 `supportedOS` 与 `longPathAware` 并接入 `<ApplicationManifest>`，修复 Windows DirectComposition 顶层窗口下内嵌 WebView2 及原生视频控件无法创建子窗口的问题。
+- **云主机/无头远程终端交互式命令卡住**（#346）：在 `HeadlessTerminalSession` 宿主侧新增 `HeadlessVtResponder` 实时跟踪光标并应答 DSR（`CSI 6 n`/`5 n`）、DA1/DA2、OSC 10/11、Kitty 键盘与 DECRQM 查询，修复 `gh auth login` 等交互式 CLI 无响应问题；同步串行化 PTY 写入并修复环形缓冲起始位置偏移。
+- **远程文件树 Git 状态未生效**（#347）：新增 OS 无关跨平台路径归一化匹配 `RealPath.RelativeCrossPlatform`，修复远程/云主机项目在跨 OS 或符号链接根路径下的 Git 状态着色与父目录标记失效，并补齐 `RemoteGitService` 云主机 `ConnectCloudAsync` 回退。
+
+## 1.0.3052 — 2026-12-14
+
+### 新功能与改进
+
+- **输入框 `@` 功能面板两级重构**：本地对话与远端桌面对话统一采用共享 `MentionPickerView` 两级菜单——刚输入 `@` 时仅展示高频「常用推荐」（运行中会话优先 + 工作区文件）与按「会话 → 文件 → 本机智能体 → 远程设备 → 插件上下文」排序的分类目录，支持 `Enter` / `Tab` / `→` 钻入二级分类、`←` / `Backspace` 返回以及远程设备按设备名二次分组；输入关键词后自动切换为跨分类分组全局搜索，并统一补齐中英文徽章与分类视觉区分。
+- **桌面端与移动端视频文件预览**：新增内置视频文件查看器（`VideoViewerView` / `VideoViewerModel`），支持桌面端流式播放、自动识别同目录 `.vtt`/`.srt` 外挂字幕、循环播放开关与分辨率/时长/体积信息栏；移动端同步新增 Android / iOS 原生视频播放后端与远端视频下载预览。
+- **Relay 实时在线状态流与断线重连加固**：新增基于 SSE 的 `RelayPresenceStream`（`GET /v1/presence`）实时推送宿主上下线状态，优化 `RelayClient`、`RemoteHostConnections` 与移动端前台切回的快速重连机制，并在 macOS 上引入 `MacAppNapInhibitor` 防止菜单栏后台驻留时网络与定时器被系统节流。
+
+### 修复
+
+- **ACP 会话 `session/fork` 与 `session/resume` 写入锁冲突**：`session/fork` 创建分支后及时关闭当前进程内多余的分支句柄以释放单写入锁（如 `codex-acp`），`session/resume` 遇到会话忙碌错误时自动退避重试。
+- **输入框插件上下文 `@` 引用**：修复插件上下文建议条目构造参数错位（错误将详情传入 `AgentId`）以及插入附件时 `Kind` 固定为 `"file"` 导致插件上下文未生效的问题。
+
+## 1.0.3051 — 2026-12-13
+
+### 新功能与改进
+
+- **移动端与远端会话原生输入框建议提示词**：远端 ACP 协议新增 `AcpComposerMessage.PromptSuggestion` 透传字段，桌面端宿主与无头/云端宿主同步导出 Codex、Claude Code、Grok、Qwen Code 等智能体的原生后续建议；移动端普通与展开多行输入框均支持以占位提示词展示建议，并提供触控“填入”胶囊按钮与外接键盘 `Tab` 一键填入；桌面端远端/云端会话页同步支持。
+
+### 修复
+
+- **频道会话横幅开关样式**（#345）：将频道会话横幅中未应用主题的原生 `ToggleSwitch` 替换为 `arc:Switch`，保持与桌面主题样式一致。
+
+## 1.0.3050 — 2026-12-13
+
+### 新功能与改进
+
+- **移动端 iOS 控制中心与 Android / 小米桌面工具卡片**：新增 iOS 18+ 控制中心工具（快速派活、语音派活、实时动态/待审批、扫一扫、通知静音开关）以及桌面/锁屏小组件（基于 App Group 零明文快照与自动化 `Metadata.appintents` 构建）；Android 与小米 HyperOS 新增 4×1 紧凑状态条、2×2 快捷工具箱、4×2 舰队仪表盘三套自适应日夜主题与系统圆角的桌面卡片，并补齐下拉控制中心 `TileService`、静态/动态 App Shortcuts、语音/扫码深链及设置页一键添加到桌面/控制中心引导。
+- **多智能体子代理追踪与 Gemini 本地任务读取**：增强 ACP 方言与协议解析层的跨智能体子代理生命周期与工作流状态追踪，新增 `GeminiTrackerReader` 读取 Gemini CLI 本地任务追踪与计划文件并同步至桌面时间线与无头对话。
+- **Codex `gpt-6.3-astra` 与 `ultra` / `persistent` 推理强度**：Codex 模型目录、推理强度推断、提供商配置与用量计费目录新增 `gpt-6.3-astra` 模型及 `ultra`、`persistent` 两档推理强度选项。
+
+### 修复
+
+- **会话遥测 TPS 统计精度**：`SessionTelemetryService` 追踪活跃工具调用窗口并剔除工具等待耗时对生成速度（TPS）的稀释，同时在 `octopus.session-telemetry` 浮层中避免首轮未完成时展示失真的会话平均速率。
+
+## 1.0.3049 — 2026-12-13
+
+### 新功能与改进
+
+- **大仓库全文搜索三字符索引**（#342）：为大型工作区建立有上限的内存三字符（trigram）索引，索引就绪时跳过 250 ms 防抖直接查询并按文件编辑增量刷新；同步规范化路径大小写与分隔符、修复 macOS FSEvents 原地编辑误触发整库失效，并加固快照 TTL 过期重建与异常恢复。
+- **任意回合分支对话（Fork from Turn）**（#341）：对话时间线每条回合新增分支入口，支持从历史任意节点派生新会话，原生支持 `cursorId` 分支并在通用智能体下自动携带前缀上下文交接。
+- **重启后自动恢复被中断的对话**（#334）：新增设置项持久化记录中断态快照；若中断在纯思考/文本流阶段则重启重连后自动续跑，若存在进行中的工具调用（tool-in-flight）则降级为顶部人工确认恢复条，避免重复执行有副作用的操作。
+- **文件树 Git 状态与 Diff / 源文件联动**（#337）：文件树头部新增 Git 状态开关，支持按变更状态为文件名着色与父目录聚合；已变更文件右键支持 `Show Diff`，Git 变更列表右键支持 `Open Source File` 一键跳转源文件。
+- **插件远程会话与能力完善**（#330）：远程主机镜像会话的生命周期事件现已转发至插件桥接，`agents.list` 支持列出远端会话/智能体，并在插件 API 与类型定义中暴露 `supportsPluginTools` 能力标识。
+
+### 修复
+
+- **远程主机子任务与子代理可见性**（#319）：远程主机上的会话、Worktree 子任务及子代理端到端同步至本地侧边栏、远程 GUI 活动托盘与右侧 Explorer 协作/Subagent 面板（协议字段增量向后兼容，并通过 `acp.subagents` 能力协商）。
+- **Codex 原生子代理输出隔离**（#327）：补齐 ACP v2/v1 下 Codex 原生 subagent 生命周期事件解析与 dialect 规范化，将子代理子会话输出隔离路由到独立 `SubagentRunViewModel` 卡片，不再泄漏回主对话正文。
+- **Windows 100% DPI 左侧边栏文字发虚**（#338）：移除左侧边栏 `ScrollArea` 透明渐隐遮罩（`FadeLength=0`）、整数化字体与排版 Token、补齐 `UseLayoutRounding` 并启用 Windows 不透明场景下的 `SubpixelAntialias` 文本渲染。
+- **本地同类智能体委派配置继承**（#340）：未显式指定覆写参数时，本地同类 Agent 委派子会话自动继承父会话当前激活的 Backend（提供商）、Model 与 Effort（推理强度），并在委派回执中附带解析元数据。
+- **Codex 第三方提供商 `web_search` 默认行为**（#336）：尊重 Codex 的 `web_search` 配置，使用第三方提供商时默认禁用 `web_search`，避免触发上游不兼容报错。
+- **Codex 技能标签可见性与输入框焦点保持**（#343）：已选 Codex 技能在输入框区域保持可见，并避免选择技能后丢失输入焦点。
+
+## 1.0.3048 — 2026-12-12
+
+### 新功能与改进
+
+- **Bot 日历视图重构**：重写桌面端 Bot 日历（`BotCalendarView`），采用弧形标签布局与更丰富的排程模型，检查器面板与视图模型全面升级，移除旧的 `TimelineBarTrackPanel`。
+- **跨平台睡眠抑制**：新增 macOS / Windows / Linux 三平台 `ISleepInhibitor` 实现与 `SleepPreventionService`，设置页提供开关，防止宿主机器在 Bot 运行期间进入睡眠。
+- **权限分段面板重设计**：重做 `PermissionSegmentedPanel` 的交互与视觉效果，并补充单元测试。
+- **移动端推送端到端打通（Phase 5）**：iOS 原生 SwiftUI ActivityKit 灵动岛实时活动、APNs/ActivityKit token 桥接；Android 无头推送分发器、分享面板与桌面小部件、Android 16 ProgressStyle 超级岛支持；新增零明文云端推送桥与宿主上报器。
+- **移动端协作体验**：Bots 与 Groups 合并为紧凑 IM 列表并支持一键会话切换；审批高风险守卫、低风险批量放行、触觉反馈与 Agent 异常雷达；自定义免打扰时段、按宿主通知静音与 QuickDispatch 离线发件箱。
+
+### 修复
+
+- **移动端性能**：缓存不可变画刷、消除 Activity/chip 界面树抖动，并加固审批轮询。
+- **远程审批元数据**：宿主侧填充审批风险/摘要/创建时间与 Bot 工作项排程字段。
+
+## 1.0.3047 — 2026-12-11
+
+### 新功能与改进
+
+- **Windows 原生 WebView2 预览后端**（#68）：新增 NativeAOT 兼容的 Windows WebView2 预览后端，并强化运行时探测与生命周期管理。
+- **插件支持云端项目启动智能体**（#331, #321）：`agents.launch` 异步支持在云端/远端项目启动智能体并返回镜像条目 ID；允许云端/SSH 项目传入项目自身路径作为 `workingDirectory`，并完善远端启动错误提示与目录匹配校验。
+
+### 修复
+
+- **Codex 等 ACP 智能体 stdio MCP 绝对路径校验**：本地 ACP 会话启动前自动展开 `~/` 与相对路径，并结合登录 `PATH` 与 `AgentSearchPaths` 将 `npx`/`uvx` 等裸命令解析为绝对路径；若命令未安装导致 Agent 返回非绝对路径错误，自动剔除未解析条目并重试，避免单个失效 MCP 阻断整个会话。
+- **Android WebSocket TLS 根证书信任**：为 Android 端 `ClientWebSocket` 延迟构建融合系统、用户与内置根证书的 `CertificateChainPolicy`，避免在 Android 8.1/9 上因使用 `RemoteCertificateValidationCallback` 触发异常。
+- **agy ACP 完全访问权限切换**（#328）：支持 agy ACP 经客户端审批切换至完全访问权限，并完善 `auto` 到 `full` 权限模式切换。
+- **Doubao MCP 启动超时与 Windows 更新重启**（#329, #332）：支持 Doubao `mcp_start_timeout` 精确降级重试；避免 Windows 更新重启触发 `RedirectionGuard` 并补充重启诊断日志。
+- **输入框图文一体复制与剪切**（#325, #326）：本地与远端输入框包含图片附件时，复制/剪切同时写入纯文本、带内联 `data:` 图片的 HTML 与首图位图，剪切同步移除对应附件。
+- **插件长文本通知弹窗查看**（#322, #323）：超过 6 行或 320 字符的插件通知在 Toast 中截断预览，并通过可滚动只读弹窗查看完整文本（保留插件原有动作）。
+
+## 1.0.3046 — 2026-12-11
+
+### 修复
+
+- **设置页切换至远端设备卡死与内存暴涨**：修复在设置页切换到在线远端设备（默认「智能体」页）时，无托管供应商选项的智能体行 `arc:Select` 将 `SelectedValue` 回写为 `null` 导致并发触发 `UpdateHostSettingsAsync` 与全量行重建的指数级死循环；同步为所有远端设置行增加 `Detach()` 与已提交状态比对、忽略 `SelectingItemsControl` 空值回写，并在快照应用时对数值范围做边界钳位，防止未加载/卸载/切换语言期间触发多余远程写回。
+
+## 1.0.3045 — 2026-12-11
+
+### 新功能与改进
+
+- **Grok CLI 会话识别与恢复**：新增 `GrokSessionSource` 读取本地 `~/.grok/sessions/`（支持 `summary.json`、`updates.jsonl` 与 `.cwd` 长路径分组，过滤隐藏/子智能体及空会话），接入会话面板、ACP 会话历史元数据补全与本地转录兜底，并支持 `grok --resume {id}` 按 ID 恢复与跨账户迁移。
+- **引擎与权限选择器重设计**：重构 `EnginePickerView` 与分级权限面板（`PermissionSegmentedPanel`）及行内推理强度条（`InlineEffortBars`），支持收藏分组、统一智能体/模型切换与会话中途切换供应商；启动器、设置页、Bot 与无头宿主同步支持云主机模型供应商选择（#297）。
+- **Linux X11 渲染调优与诊断**：新增 `LinuxRenderingOptions`（支持 `OCTOPUS_LINUX_RENDERER`、`OCTOPUS_LINUX_PARTIAL_PRESENTATION`、`OCTOPUS_LINUX_XSHM` 环境变量与运行时图形探针），补充中英文 README 平台说明。
+- **Bot 委派对话与无头宿主发布**：支持将委派的 Bot 子对话嵌套展示并绑定本地项目；CI 支持将 Linux `Octopus-Host` 运行时包随 GitHub Releases 一起发布（#317）。
+- **移动端 4 标签壳与协作体验升级**：重构四标签主壳（Activity / Bots / Devices / Account）；Activity 新增审批风险分级、合并收件箱、深链高亮、全局快速派单悬浮按钮（QuickDispatch）与日历页（`BotCalendarPage`）；变更页支持按风险汇总与行级反馈，新增三档通知预设与免打扰时段。
+
+### 修复
+
+- **ACP 断连可见性与自动重连**（#318）：保持断连提示可见并在桌面端、移动端与无头宿主侧自动重连。
+- **插件引擎故障预算与启动串行化**（#289）：为插件内部引擎故障分配独立重启预算，并串行化 `agents.launch` 界面稳定等待。
+- **无头宿主退出与 Bot 目录健壮性**：改进 `Octopus.Host` 退出时的异步服务释放保护，确保 Bot 根目录不可访问时 `BotService.Load` 不崩溃。
+- **移动端图片压缩与图标缓存写入**：防止缩放后的图片被原图发送，并串行化项目图标磁盘缓存写入。
+
+## 1.0.3044 — 2026-12-10
+
+### 新功能与改进
+
+- **可调面板分隔条与输入框高度**（#286）：为全局 `GridSplitter` 增加加宽命中区、VS Code 风格延迟悬停高亮与键盘焦点提示；聊天输入框顶部支持拖拽调整高度并持久化（双击恢复自适应，随窗口缩放按 60% 上限约束）；独立会话窗口右侧抽屉支持列宽拖拽与开关记忆。
+- **聊天输入框右键菜单**（#304）：本机、远端与共享会话输入框新增右键菜单（剪切、复制、粘贴、全选），异步检测剪贴板非空文本与图片状态（空剪贴板与只读态自动置灰，支持右键粘贴图片附件）。
+- **插件对话框自定义尺寸**（#287）：`ui.showDialog` 新增 `width`（320–1600 px）、`height`（240–1600 px）与 `maxHeight`（240–1600 px，默认 640 px）参数；插件引擎升至 `2.4.0` 并同步 SDK 与 `octopus.d.ts`。
+- **Grok 与 Qwen Code 后续提示建议**：为 `GrokAcpDialect` 实现回合后拉取式提示建议（`_x.ai/suggestPrompt`，支持代际与取消控制），为 `QwenCodeAcpDialect` 接入推送式提示建议通知，并统一以 `SupportsPromptSuggestions` 判定能力。
+- **依赖更新**：升级 `Jaunt` 至 `1.0.5`。
+
+### 修复
+
+- **会话结束后后台终端误报「运行中」**（#314）：回合结束（`end_turn` / 取消 / 报错）或会话断连/关闭时自动收敛未汇报退出的后台终端状态并停表，不再保留无法真正终止进程的红色「终止」按钮，改为诚实的「从列表移除」且不再伪造退出码 143 或假日志。
+- **Windows 最小化后单击任务栏无法一次还原**（#291）：捕获原生还原后的 `WM_SIZE(SIZE_RESTORED / SIZE_MAXIMIZED)` 与 `WM_SHOWWINDOW` 信号同步托管 `WindowState`，按 `IsZoomed` 保留最大化状态且不影响正常窗口系统菜单与缩放性能。
+- **富文本复制纯文本残留 Markdown 标记**（#303）：默认复制的纯文本槽采用分段提取，去除 `**`、`` ` ``、代码围栏与 `[文字](url)` 标记，同时完整保留代码块首/中/尾空行以及跨消息选区中用户纯文本的原始空行与字面符号；「复制为 Markdown」保持输出源码。
+
+## 1.0.3043 — 2026-12-10
+
+### 新功能与改进
+
+- **插件通知 API 增强**（#288, #307）：`notifications.show` 支持 `kind`/`duration`（0 为常驻）/按插件命名空间的去重 `id` 与动作按钮，新增 `notifications.dismiss` 按 id 关闭；插件引擎升至 2.3.0 并同步 SDK、`octopus.d.ts` 与权限文档。
+- **侧栏会话行改进**（#292, #301）：长标题悬停显示完整提示（智能体会话附模型与工作目录）；「关闭」提到右键菜单顶部紧跟「重命名」，置顶/排序项收进「排序」子菜单；新增「在文件管理器中显示」与「复制路径」（远程/沙箱目录自动禁用）。
+- **文件标签页右键菜单**（#293, #298）：新增「在文件管理器中显示」与「复制路径」，SSH 远端文件复制远端路径并禁用揭示。
+- **远程宿主模型供应商管理**：宿主设置快照与更新携带结构化模型条目（显示名/启用/tier），远程设备设置页可直接编辑，无头宿主应用配置，输入框模型列表隐藏被禁用的模型。
+- **添加模型提供商页布局**（#302, #310）：模型 ID/显示名独占一行不再被按钮挤压，effort 按钮换行自适应，截断时悬停显示完整 ID。
+
+### 修复
+
+- **插件引擎被宿主异常击穿**（#289, #290）：宿主处理插件消息抛出的 .NET 异常不再穿透 Jaunt 边界导致引擎 fault（`Arg_IndexOutOfRangeException` 三连停用插件），降级为插件日志警告。
+- **终端命令装饰重启后残留**（#295, #309）：程序化 `Reset`/`Restore`/清屏快捷键不触发 `FullReset` 导致 ✓/✗ 装饰块按已失效行号残留；现在重启、镜像 Reset/快照与清屏都会清空装饰块与内联图片，并同步滚动条偏移。
+- **控制台设备版本不更新**（#299, #311）：token 刷新与 Relay 注册可携带当前版本/平台，设备升级后控制台版本号不再停留在首次连接时的值（服务端配套已部署）。
+- **Doubao GUI 模式 stdio MCP 启动失败**（#294, #313）：MCP 启动失败时按失败的服务器精确降级、保留健康条目，不再让整个 GUI 会话无法连接；仅影响 doubao 方言，其他智能体行为不变。
+- **agy fallback token 未随凭据快照**：保存 agy 帐户时同步快照 fallback token 与 keyring 凭据。
+- **新增帐户时丢失未保存的全局登录**：再添加一个帐户时保留当前已登录/未保存的全局帐户状态。
+
+## 1.0.3042 — 2026-12-10
+
+### 新功能与改进
+
+- **云端无头宿主能力对齐桌面端**：将 Bot、Bot 群组、IM 渠道、协作编排、插件、会话活动统计、项目图标与预览 URL 策略等非 UI 能力下沉至 `Octopus.Runtime`；云端 `octopus-host` 现在内置 Jaunt 插件运行时、官方 IM 渠道桥与完整 Bot/协作/调度能力（除原生界面截图外与桌面端能力一致）。
+- **云端宿主启动与内存优化**：Relay 连接前仅执行快速初始化，完整智能体扫描、插件激活、IM 渠道、Bot/项目调度与待投递恢复改为后台并行启动；启用 Workstation GC、释放未使用虚拟内存并在启动后压缩堆，降低云容器冷启动与常驻内存。
+- **云端 Bot 文件与模型管理**：无头宿主支持 Bot 创建/导入/更新、头像、SOUL/MEMORY 条件写入（SHA-256 防并发覆盖）、默认模型发现、跨重启持久化与跨主机 Bot 群组。
+- **设置页与下拉选择性能**：设置页按需创建设备选择器、同步弹窗与具体设置页；智能体详情、未安装列表和 `SearchableSelect` 弹层改为展开/打开时才构建视觉树，并缓存系统字体与自定义智能体 ID 扫描结果，减少设置页打开卡顿与内存占用。
+- **云端密钥读取缓存**：`CloudSecretStore` 增加读写穿透内存缓存，避免 IM 渠道、Bot 连接器、模型 Provider 与 Relay 会话校验高频重复读取磁盘。
+
+### 修复
+
+- **非默认设置页打开时的多余加载**：打开“通用”“Providers”等指定设置页时不再先创建默认智能体页，避免大型页面被无意义实例化。
+- **高频文件扫描开销**：自定义智能体定义按文件修改时间与长度缓存 ID 解析结果，避免设置页与扫描流程反复解析全部 JSON 文件。
+
+## 1.0.3041 — 2026-12-09
+
+### 新功能与改进
+
+- **项目定时任务（Schedules）**：新增项目级定时任务调度，支持在资源管理器新增 Schedules 面板查看与管理计划任务，`octopus` CLI 新增 schedule 命令组，配套 JSON 持久化存储与完整测试覆盖。
+- **编辑器内联补全与 AI 对话**：编辑器支持 Tab 键接受幽灵文本（ghost-text）内联补全，并可针对当前文件发起 AI 对话（#73）。
+- **可配置发送/换行快捷键**：输入框发送与换行快捷键可自定义（#284）。
+- **原生 Doubao 智能体**：新增原生豆包 CLI 与 ACP 支持（#283）。
+- **远程 Markdown 图片渲染**：远程会话中的 Markdown 图片可正确解析与渲染。
+- **远程设备可读路径设置**：宿主端新增可读路径与 Provider 设置辅助，远程设备设置界面同步更新。
+
+### 修复
+
+- **搜索结果定位**：打开内容匹配项时跳转至匹配行列、选中匹配文本并聚焦编辑器（#276, #277）。
+
+## 1.0.3040 — 2026-12-09
+
+### 新功能与改进
+
+- **插件系统 Phase 2 能力扩展**：新增插件浮层渲染层（`PluginOverlayLayer`）、输入框扩展与时间线贡献点、插件定时任务调度器（`PluginTimerScheduler`）、运行看门狗（`PluginWatchdog`）及性能面板展示，并同步更新内置插件开发文档与 `octopus.d.ts` 类型声明。
+- **云端无头运行时解耦（`Octopus.Runtime`）**：拆分无界面 `Octopus.Runtime` 核心运行时层，使云端 `Octopus.Host` 脱离 `Octopus.App` / Avalonia / Skia UI 依赖并显著降低容器内存与镜像体积；同步将 `ISettingsStore` 下沉至 `Octopus.Core`，彻底切断移动端 `Octopus.Mobile` 对 SQLite 的传递依赖。
+- **性能与内存治理**：优化 `TerminalHistoryRing` 环形缓冲与终端内联图片缓存回收、重构 SQLite 会话扫描查询与 `PRAGMA` 重连配置、优化移动端大图单次缩放解码与切后台缓存清理、修复多处静态事件与 `Bitmap` 释放遗漏，以及渲染热路径分配。
+- **依赖更新**：升级 `TKCode.Arc.*` 至 `1.3.4-preview.3`，同步更新 `Jaunt`（`1.0.4`）、`Microsoft.Data.Sqlite`（`10.0.16`）、`Microsoft.Extensions.DependencyInjection`（`11.0.1`）、`Microsoft.NET.Test.Sdk`（`18.13.0`）与 `Microsoft.Windows.Console.ConPTY`（`1.25.261109001`）。
+
+### 修复
+
+- **Markdown 表格打开与窗口缩放崩溃卡死**：通过升级 `TKCode.Arc.StreamMark` 至 `1.3.4-preview.3`，修复 `TextRunCache` 中引用计数 `ShapedTextRun` 二次释放导致的 `ShapedBuffer.SplitAscending` `IndexOutOfRangeException`（打开含右对齐表格的 Markdown 文档或缩放窗口时崩溃）。
+- **布局异常恢复后窗口永久冻结**：在 `CrashLog.OnDispatcherUnhandledException` 恢复布局阶段异常时，自动重置 Avalonia `LayoutManager._queued` 卡死标志，避免单次布局异常导致整个窗口永久停止排版与响应。
+- **桌面端 NativeAOT 发布与并发产物上传**：修复 `PluginComposerService` 与 `PluginTimelineService` 中 `JsonArray` 集合表达式触发的 `IL3050` AOT 编译错误，并为 `publish-release-server.py` 增加草稿转发布瞬间的 `409 already_published` 资产上传重试（补齐 `v1.0.3039` 缺失的桌面端与 CLI 包）。
+
+## 1.0.3039 — 2026-12-09
+
+### 新功能与改进
+
+- **插件系统 Phase 2 能力扩展**：新增插件浮层渲染层（`PluginOverlayLayer`）、输入框扩展与时间线贡献点、插件定时任务调度器（`PluginTimerScheduler`）、运行看门狗（`PluginWatchdog`）及性能面板展示，并同步更新内置插件开发文档与 `octopus.d.ts` 类型声明。
+- **云端无头运行时解耦（`Octopus.Runtime`）**：拆分无界面 `Octopus.Runtime` 核心运行时层，使云端 `Octopus.Host` 脱离 `Octopus.App` / Avalonia / Skia UI 依赖并显著降低容器内存与镜像体积；同步将 `ISettingsStore` 下沉至 `Octopus.Core`，彻底切断移动端 `Octopus.Mobile` 对 SQLite 的传递依赖。
+- **性能与内存治理**：优化 `TerminalHistoryRing` 环形缓冲与终端内联图片缓存回收、重构 SQLite 会话扫描查询与 `PRAGMA` 重连配置、优化移动端大图单次缩放解码与切后台缓存清理、修复多处静态事件与 `Bitmap` 释放遗漏，以及渲染热路径分配。
+- **依赖更新**：升级 `TKCode.Arc.*` 至 `1.3.4-preview.3`，同步更新 `Jaunt`（`1.0.4`）、`Microsoft.Data.Sqlite`（`10.0.16`）、`Microsoft.Extensions.DependencyInjection`（`11.0.1`）、`Microsoft.NET.Test.Sdk`（`18.13.0`）与 `Microsoft.Windows.Console.ConPTY`（`1.25.261109001`）。
+
+### 修复
+
+- **Markdown 表格打开与窗口缩放崩溃卡死**：通过升级 `TKCode.Arc.StreamMark` 至 `1.3.4-preview.3`，修复 `TextRunCache` 中引用计数 `ShapedTextRun` 二次释放导致的 `ShapedBuffer.SplitAscending` `IndexOutOfRangeException`（打开含右对齐表格的 Markdown 文档或缩放窗口时崩溃）。
+- **布局异常恢复后窗口永久冻结**：在 `CrashLog.OnDispatcherUnhandledException` 恢复布局阶段异常时，自动重置 Avalonia `LayoutManager._queued` 卡死标志，避免单次布局异常导致整个窗口永久停止排版与响应。
+
+## 1.0.3037 — 2026-12-09
+
+### 改进
+
+- **跨端 `@` 提及与智能体排序**：将 `agy` 提前至内置智能体列表前列，桌面端、远端与移动端 `@` 提及不再截断已安装智能体，并支持按别名精确/前缀匹配排序。
+- **分离窗口统一聚焦唤醒**：从项目侧边栏（含子会话与幽灵条目）、Codex 侧栏、快速跳转、系统通知、协作诊断、会话面板、Bot 渠道列表与主工作区点击已分离到独立窗口的会话时，直接聚焦并展开对应独立窗口（含 Windows 最小化恢复防抖处理）。
+
+### 修复
+
+- **分叉对话默认回退 CoWork 与参数丢失（#279）**：修复分叉对话、在终端继续及跨项目打开历史会话时未继承 `BackendRef`（含已连接的第三方托管提供商）、`BackendPinned`、`ModelPinned`、`EffortPinned`、`Permission`、`Env` 与活跃隧道信息的问题；在 Bot 对话内执行分叉或终端继续时正确创建在当前 Bot 下，不再误入无关项目。
+- **云主机 Bot 会话参数丢失与旧对话恢复失败**：为 `BotChat` 持久化后端引用、账号、模型、推理强度、Fast 与权限覆盖（过滤临时 `tunnel:*` 与匿名 `account:default` 回退，切换智能体时同步更新）；恢复 Claude / Codex 历史会话命中托管 `provider-homes` 目录时，通过 `IAgentBackendResolver` 重新物化最新环回地址与密钥并跳过失效 `tunnel_*` 目录，回退原生目录时清理残留托管环境变量。
+- **移动端 & 桌面远程 Bot `ACP transport closed.` 无法恢复**：移动端打开会话、点击「重新载入对话」、错误态重连，以及桌面远程 Bot 打开、手动重连与主机重上线时统一发送 `reconnect: true`，确保云主机侧已退出的 ACP 子进程可靠重建，并修复远端通道在线但主机 ACP 报错时隐藏重连按钮的问题。
+- **移动端空回复残留「工作区」与双耗时显示**：补齐 `IsStreaming` 对 `ShowLegacyWorkArea` 的属性变更通知并在回合结束时刷新状态，修复无正文回合结束后仍残留「工作区」行与重复耗时的问题。
+- **Markdown 表格悬浮复制与选区工具条定位**：修复鼠标经过表格单元格缝隙及顶部操作条时悬浮复制按钮闪烁、复制后位置未刷新与选区工具条尺寸测量偏差的问题。
+
+## 1.0.3035 — 2026-12-08
+
+### 新功能与改进
+
+- **自动更新延迟与推迟提醒（桌面端 & 移动端）**：
+  - 设置页新增「延迟更新」周期选项（立即更新 / 每 3 天 / 每 7 天 / 每 14 天 / 每 30 天），支持桌面端关于页、远程设备设置以及移动端设置页（Android）；冷却期内跳过自动检查并展示下次自动检查日期，避免频繁打扰。
+  - 更新卡片、更新说明弹窗与移动端更新横幅新增「推迟」操作（推迟 1 天 / 3 天 / 7 天），与「稍后（本次关闭）」并存；显式推迟期间取消进行中的自动下载，并阻止未批准的自动更新包在退出时静默安装，到期或手动点击「检查更新」时立即恢复。
+
+## 1.0.3034 — 2026-12-08
+
+### 改进
+
+- **远端 / Cloud 统一引擎胶囊**：将远端与 Cloud 会话的智能体切换器合并进模型胶囊左侧，与本机会话输入框交互保持一致。
+
+### 修复
+
+- **Cloud 隧道提供商持久化与重连恢复**：新增项目级 `RemoteItemBackends` 持久化远端/Cloud 会话的反向隧道绑定，修复桌面端重启或升级后远端镜像重建导致自定义提供商绑定丢失并回退到未登录默认账号的问题；为 `acp/attach` 增加向后兼容的重连标志，修复点击「重新连接」或隧道刷新后宿主侧报错/需认证会话未重启 ACP 进程的问题。
+- **远端 / Cloud 会话无法切换智能体**：修复 `HostConnection` 转发快照与增量更新时遗漏 `AgentId`、`AgentName`、`SwitchableAgents` 与 `PendingHandoffBanner` 字段的问题，并在宿主智能体扫描完成后主动向已连接客户端补推可切换智能体列表。
+- **Claude Code ACP 第三方提供商模型选择无效**：修复 `ProviderMaterializer` 将 `opus` / `sonnet` / `haiku` 等内置别名原样写入第三方网关 `ANTHROPIC_MODEL` 及档位环境变量的问题；为 `ClaudeAdapterDialect` 开启自定义模型切换重连并兼容适配层静默拒切，自动以新 `ANTHROPIC_MODEL` 重连并同步 UI 选中状态。
+
+## 1.0.3033 — 2026-12-08
+
+### 新功能与改进
+
+- **资源管理器文件上传与终端拖拽**：支持本地、远程宿主与 SSH 流式上传文件/目录（带冲突策略、符号链接越权防护与传输完整性校验），支持向终端与远程智能体输入框拖拽文件自动上传并安全转义插入路径。
+- **主题雪花特效**：新增基于 Skia 静态层缓存的输入框雪花与冰霜特效（`composerSnow`），支持 `#RRGGBBAA` 透明色调、窗口失焦/最小化自动暂停与减弱动态效果偏好。
+- **可搜索等宽终端字体选择器**：终端设置新增可搜索等宽字体下拉器，通过 Skia 探查本机与 Windows Terminal 字体（支持 Nerd Font / CJK 等宽与内置 Geist Mono 映射）（#243）。
+- **侧边栏条目悬停关闭**：侧边栏会话条目悬停与键盘聚焦时显示快捷关闭按钮，与弹出窗口及子会话展开按钮共存并防拖拽/双击误触发（#237）。
+- **鸿蒙（OHOS）应用图标**：切换至脚本生成的 PNG `app_icon` 与 `start_icon`。
+
+### 修复
+
+- **ACP 底层进程与会话生命周期加固**：新增 `OwnedProcess`（Unix 进程组 + Windows Job Object）安全回收、消除 PGID 复用竞态与内核句柄 UAF；修复启动取消、关闭事件顺序、ACP v2 重复取消与认证态保留，并扩充 Google 登录链接脱敏覆盖（#254）。
+- **多 Agent 协作重启恢复**：恢复重启中断的持久化收件箱事件与延迟父唤醒/批次结算，修复并发测试竞态、投影阻塞重放与 Human Fan-Out 孤儿事件（#257）。
+- **内存与显存占用治理**：新增失活窗口轻度裁剪、Skia GPU 缓存清理（唤醒自动取消防首帧重绘抖动）与 AgentGui 历史工具输出安全压缩（#264）。
+- **Pi 会话恢复与 Windows ConPTY 握手**：支持 `pi --session <id>` 按 ID 恢复会话，引入独立 `Microsoft.Windows.Console.ConPTY` 保留 DA1 与终端颜色查询（#240）。
+- **插件与多 Bot 协作收口**：`projects.select` 改为非阻塞异步等待切换完成（#273）；补齐 `ui.toast` 命名空间隔离与上限清理、`turnFinished` 取消路径及 Bot 委派边界加固（#262, #270, #271, #274）。
+- **自动更新与发布流水线**：更新源跳过尚未就绪目标平台的版本并支持忽略大小写查找；加固 GitHub Release 并发 `update.json` 合并与 OpenSSL 签名一致性校验；优化行内重命名焦点与样式。
+
+## 1.0.3032 — 2026-12-08
+
+### 新功能与改进
+
+- **本地 Bot 委派新会话**：支持在同主机已开启授权的本地 Bot 之间委派全新独立会话（`bot:<id>`），遵循目标 Bot 自身的智能体、模型、权限与工作区边界（#262）。
+- **插件能力增强**：`ui.toast` 支持常驻（`persistent`）、自定义时长与按插件命名空间隔离的 `id`（#271）；`process.run` 工作目录允许同级 `<project>-worktrees` 目录（#270）。
+
+### 修复
+
+- **Android 打包构建**：修复 `AndroidNotificationPlatform` 中的可空 `NotificationManagerCompat.From` 与冗余 `using` 导致的 Android Release 严格编译失败，补齐 Android APK 发布包。
+- **插件失败回合通知**：修复智能体回合异常失败时未向插件派发失败事件的问题（#274）。
+
+## 1.0.3031 — 2026-12-08
+
+### 新功能与改进
+
+- **多设备统一设置与无头宿主配置同步**：重构桌面端设置界面为多设备双域导航（左侧设备切换器 + 远端设备配置视图），补齐 `Octopus.Cli` 远程宿主设置能力与 `host.configSync` 选择性无密钥配置快照推送（#242）。
+- **桌面会话状态筛选与移动端近期完成**：解耦会话持久完成时间（`LastCompletedAt`/`LastOutcome`）与未读绿点；PC 侧栏新增「全部 / 工作中 / 已完成」快捷筛选并按项目记忆（#266）；手机端项目会话默认按最新活动倒序，首页新增跨主机「进行中 / 近期完成」卡片与未读跟踪（#197）。
+- **移动端后台本地通知与深链**：新增 Android / iOS 后台本地系统通知、`octopus://session` 深链直达与强制过期审批重校验（#138）。
+- **项目级共享配置 `.octopus/team.json`**：支持仓库内非密钥团队配置（Agent 默认值、MCP、运行配置）按 `BuiltIn < Global < Team < Local` 合并，带共享密钥扫描与 SHA-256 Workspace Trust 可执行项门禁（#81）。
+- **编辑器行内 AI 改写（`Cmd/Ctrl+K`）**：在 `CodeEditor` 中支持选中代码 `Cmd/Ctrl+K` 改写与提问，通过 `DiffEditor` 内联审阅并以可撤销 `ExecuteEdits` 原子应用（#73）。
+- **多 Agent 协作上层体验**：新增人类发起的 Fan-out 并行分派弹窗（支持源码快照一致起点）、融合任务状态/用量/成本的批验收收敛视图，以及右侧栏协作运行时诊断面板（#105）。
+- **内置网页预览（Phase 1）**：新增 `WebPreview` 标签页、严格 `localhost`/`*.preview.octoterm.si` 白名单策略、本地回环 HTML 预览服务器与 macOS 原生 `WKWebView` 支持（#68）。
+- **本地 DAP 调试（P0）**：基于 `netcoredbg --interpreter=vscode` 新增 AOT 兼容 DAP 客户端、编辑器行号槽断点与停靠行高亮，以及右侧栏 Debug 面板（调用栈、局部变量与调试控制台）（#72）。
+
+### 修复
+
+- **云主机重启覆写默认设置**：为 `Octopus.Host` 首次启动默认值设置增加首启标记守卫，修复云容器重启后覆盖用户远程修改的默认界面与权限模式的问题（#242）。
+- **CLI 宿主启动权限对齐**：修复 `HeadlessHostWorkspace.PlanItemLaunch` 忽略已配置智能体默认权限与档案的问题（#242）。
+
+## 1.0.3030 — 2026-12-08
+
+### 新功能与改进
+
+- **ACP v2 行内斜杠命令**：会话启动（`session/new` / `load` / `resume` / `fork`）响应中内联返回的 `availableCommands` 现在按各方言正确解析，斜杠命令无需等待后续通知即可用。
+- **文件行号跳转**：新增 `FileLineNavigation`，支持 deep-link 直接定位到代码查看器指定行。
+- **新手引导轨道动画**：Onboarding 新增 `AgentOrbitShowcase` 智能体轨道展示，引导项全面刷新。
+- **依赖升级**：Arc 组件库升级至 1.3.3-preview.13，Microsoft.Data.Sqlite 升级至 10.0.15。
+
+### 修复
+
+- **侧边栏右键菜单**：去掉人为的 300px 滚动高度上限，菜单条目完整展示无需滚动；「关闭」条目标记为危险样式。
+- **Windows 窗口恢复**：新增 `WindowsMinimizeRestoreGuard`，修复 Windows 下最小化 / 恢复的异常行为；改进 Windows 文件打开器与分离进程处理。
+
+## 1.0.3029 — 2026-12-07
+
+### 修复
+
+- **Codex 自定义提供商强制登录**：修复为 Codex CLI 选择第三方 OpenAI 兼容提供商（如 OpenAIChat 协议或尚未配置模型列表的提供商）时，因生成的隔离 `config.toml` 写入已移除的 `wire_api = "chat"` 或空 `catalog.json` 导致 Codex 丢弃配置并回退到官方 OpenAI 认证的问题；现统一输出 `wire_api = "responses"` 与 `requires_openai_auth = false`，无模型时省略 `model_catalog_json` 并清理残留 `catalog.json`，同时修复原生配置节头含行尾注释时可能泄漏旧节区及 TOML 换行未转义的问题。
+
+## 1.0.3028 — 2026-12-07
+
+### 新功能与改进
+
+- **移动端 Bots 与跨设备调度**：重构移动端 Bots 液态玻璃界面，新增多分类 `@` 跨设备调度与无头 ACP 会话支持。
+- **行内多技能输入**：桌面端、远程与移动端输入区新增行内多技能触发与选择（#252）。
+- **Android 自建中继**：支持通过 Tailscale IP 访问自建 HTTP 中继（#256）。
+
+### 修复
+
+- **权限生命周期与恢复**：完善启动权限竞争、Bot 覆盖边界、移动端「立即发送」恢复与协作快照符号链接校验（#253, #255）。
+
+## 1.0.3027 — 2026-12-06
+
+### 新功能与改进
+
+- **统一引擎胶囊**：Agent 切换器与模型 / 推理强度选择合并为输入区三段式胶囊（Agent 标志 ｜ 模型与推理 ｜ 一键循环 Effort），两个弹层互斥开合，切换中与待交接状态以加载指示和角标清晰呈现。
+- **Arc 组件库升级至 1.3.3-preview.11**：桌面与移动端全面改用官方裁剪安全的选择性注册（`UseArcBlocksApp` / `UseArcSpecial` / `UseArcSpecialAi` / `UseArcControls`），移除全部 `UnsafeAccessor` 私有反射 workaround，并新增 `TKCode.Arc.RichTextEditor` 用于 Markdown 文档编辑。
+- **远程会话权限**：远程启动智能体会话现在正确携带用户选择的权限模式。
+
+### 修复
+
+- **启动权限竞争**：会话启动期间 Agent 上报的默认 mode / config_option（如 Devin 的 accept-edits）不再覆盖用户配置的权限模式，初始权限应用通过 FIFO 屏障按序释放。
+- **Codex 提示建议**：支持 Codex 行内提示建议（Tab 接受）与 ACP v2 提示建议协商，终端输出不再误入工具活动通知（#247）。
+
+## 1.0.3026 — 2026-12-06
+
+### 新功能与改进
+
+- **Octopus.Cli 无头工具**：新增 headless host / client 命令行工具并纳入发布产物，支持桌面守护进程接管、trust-account 配置与密钥校验。
+- **移动端打磨**：界面样式与人机工学优化、应用内语言切换、iOS / Android 加固，修复导航、worktree 安全、云端唤醒与深链等一系列 P0 问题，Composer、流式 Markdown 与语音输入全面加固。
+
+### 修复
+
+- **鸿蒙（OHOS）**：接入真实 MobileRemote、深链、下载与诊断；修复 OHOS 返回手势与异步长按测试。
+- **发布流水线**：仅文件类平台可在没有 update.json 条目时发布。
+
+## 1.0.3025 — 2026-12-06
+
+### 新功能与改进
+
+- **HarmonyOS 支持**：新增 Octopus.Mobile.Ohos 鸿蒙端，端到端 HAP 构建流水线（musl libcrypto / libghostty-vt 打包、华为证书签名、syscall 拦截模拟 ENOSYS），并纳入发布流水线。
+- **Linux arm64**：补齐 linux-arm64 发布打包。
+
+## 1.0.3024 — 2026-12-05
+
+### 新功能与改进
+
+- **MiniMax Code 智能体**：新增 MiniMax Code agent，含 ACP 方言与服务商支持；服务商设置暴露显式模型厂商。
+- **协作裁判可靠性**：独立裁判需持久化证据方可确认；插件视图在 provider 消失时可恢复，启动时正确还原插件标签页。
+
+### 修复
+
+- **移动端登出**：丢弃登出后迟到的设备刷新，避免陈旧设备数据回流。
+
+## 1.0.3023 — 2026-12-05
+
+### 新功能与改进
+
+- **内存回收策略细化**：窗口隐藏后的轻度回收现在保留当前前台 Agent GUI 视图，唤醒时即刻恢复；后台 Agent 视图被驱逐或闲置 detach 后会安排防抖的非阻塞后台 GC，避免大内存主机上失效视觉树堆积；启动完成后自动执行一次压缩 GC。
+- **CoWork 服务商同步加固**：登录后自动重试同步 CoWork 服务商列表（指数退避，最多 6 次），首次启动不再因同步未完成而缺失模型；原生协议模型（Anthropic / OpenAI）排序优先于国内多协议模型，未显式指定模型的智能体默认落到原生模型。
+- **服务商导入与设置**：改进 Provider 导入链接解析与落地逻辑，完善 Providers 设置页模型选择体验。
+
+### 修复
+
+- **Windows 可执行文件定位**：改进 Windows 下可执行文件查找与登录环境变量解析，修复部分会话环境下找不到智能体 CLI 的问题，并补充回归测试。
+- **内部质量**：全库采用 `with(capacity:)` 集合表达式语法分配列表，减少大型工作区下的瞬时分配；补充后台内存回收、云端服务商选择等回归测试。
+
+## 1.0.3022 — 2026-12-04
+
+### 修复
+
+- **OSC 52 剪贴板桥接**：本地与远程终端的 OSC 52 写入现在会桥接到系统剪贴板，终端内复制的内容可直接粘贴到宿主应用（#232）。
+- **Windows Markdown 文件链接**：修复 Windows 上带前导斜杠的 Markdown 文件链接无法解析的问题，文件不存在时给出明确反馈（#234）。
+- **MCP 序列化兼容性**：保留 v1 stdio MCP 的线协议形状，加固 MCP 序列化，避免多版本客户端解析失败（#233）。
+- **会话加载回退**：修复过期会话 / 加载失败时的回退逻辑，以及机器人组预启动失败后的恢复能力（#233）。
+- **wire-log 密钥脱敏**：补齐 wire-log 中密钥脱敏的遗漏路径，避免敏感令牌写入日志。
+
+## 1.0.3021 — 2026-12-04
+
+### 新功能与改进
+
+- **后台内存回收**：窗口隐藏到托盘或最小化后分两阶段回收瞬态界面内存，清理 Markdown 位图、终端内联图片、离屏 Agent GUI、常驻 Dock 布局、文件索引与 Skia 缓存，并在深度回收时执行压缩 GC 和操作系统级内存修剪；恢复窗口时立即取消回收并重新加载可见内容。
+- **托盘静默启动**：通用设置新增“启动时仅驻留托盘”，应用可在登录后后台启动，直到用户从托盘、Dock、二次启动或深链打开主窗口。
+- **独立会话窗口**：支持将本地或远程智能体会话分离为独立窗口，关闭后可重新吸附回主工作区，并保留会话内容与宿主可见性状态。
+- **大型工作区响应能力**：Dock 内容按需延迟加载，离屏智能体视图自动 detach，隐藏窗口中的干净文件标签页可释放回占位状态，降低大型工作区恢复、切换和驻留托盘时的内存占用。
+- **界面排版与密度**：完善界面密度、字体资源和 Agent GUI 输入区响应式布局，窄宽度下工具栏、提示与页脚不再互相挤压。
+- **项目定位文档**：README 更新为开源 ADE（Agentic Development Environment）定位，并更新微信交流群二维码。
+
+### 修复
+
+- **服务商后端解析**：完善本地 CoWork loopback 代理与按协议注入 base URL / 临时令牌的能力，提升多智能体后端兼容性。
+- **插件与启动稳定性**：改进插件启动与连接器更新恢复能力，补充窗口访问、托盘恢复、文件索引与远程会话生命周期回归测试。
+
+## 1.0.3020 — 2026-12-04
+
+### 修复
+
+- **NativeAOT Dock 标签属性**：修复 NativeAOT 发布后 Dock 标签页属性丢失的问题，确保裁剪后的桌面构建仍能保持布局与会话状态。
+
+## 1.0.3019 — 2026-12-04
+
+### 新功能与改进
+
+- **会话命名与自动标题**：桌面端支持会话 / 聊天手动重命名，并提升首轮自动标题生成可靠性（#230）。
+- **独立代码块复制与边缘滚动**：独立代码块支持一键复制，拖拽时靠近边缘可自动滚动（#218, #217）。
+- **会话历史元数据**：升级会话历史元数据补充与展示体验（#213）。
+- **插件运行时**：插件支持托管二进制分发，并提升连接器更新恢复能力。
+
+### 修复
+
+- **立即发送竞争条件**：修复 ACP 取消到后续提示词之间在“立即发送”场景下的竞态（#229）。
+- **会话复制与滚动细节**：处理独立复制、边缘自动滚动和会话历史补充中的代码审查发现（#213, #217, #218）。
+
+## 1.0.3018 — 2026-12-04
+
+### 新功能与改进
+
+- **多智能体切换与远程 GUI 对齐**：新增多智能体切换、排队提示词托盘和任务列表，并补齐远程智能体 GUI 能力一致性。
+
+### 修复
+
+- **macOS 13 启动崩溃**：修复系统缺少 `libunwind::findDynamicUnwindSections` 导致的 macOS 13 启动崩溃。
+
+## 1.0.3017 — 2026-12-04
+
+### 修复
+
+- **渠道插件 NativeAOT 兼容性**：修复渠道插件调用中与 NativeAOT 不兼容的 `JsonArray.Add<T>` 用法。
+
+## 1.0.3016 — 2026-12-04
+
+### 新功能与改进
+
+- **Bot 消息渠道（Channels）**：
+  - 新增 Channels 右侧面板、渠道设置向导、详情页与会话视图，覆盖配对、启停、审批、消息收发与生命周期管理。
+  - 新增渠道运行时、回合桥接、审批桥接、消息模型、投递规划、Markdown 转换、长消息分块与渠道 MCP 工具。
+  - 新增内置 Telegram 与飞书消息渠道插件；插件运行时补充 Channels、Socket、Media、Crypto 等能力，支持无头启动并对 Markdown 网络主机访问进行授权约束。
+- **跨设备工作区与协作**：
+  - 新增自主跨设备工作区生命周期管理、默认远程完整访问能力，以及 MCP 优先的内部唤醒通道。
+  - 新增跨设备工作区管理工具与状态信号，改进远程协作宿主发现、账户协作和移动端 CoWork 工作流。
+- **移动端账号、钱包与登录体验**：
+  - 新增 CoWork 钱包页，支持余额明细、计费团队切换、Stripe 充值档位、多币种换算与订单轮询；桌面端同步新增钱包设置页。
+  - 重构移动端欢迎、登录、主机、项目、文件、终端、语音与设置页面体验，补充 Apple 登录能力和第三方登录深链回调。
+- **云主机热更新**：`octopus-host` 新增隔离式零重启热更新器与更新通知；云主机镜像通过 supervisor 管理进程，设备页可展示并触发更新。
+- **Agent GUI 编辑与复制体验**：
+  - 支持编辑并重发用户消息（#215, #211），替换对应回合并补充回归测试。
+  - 支持用户/助手时间线的统一文本选择与富文本复制（#206, #207），回复与输入框可填满可用宽度（#182）。
+- **侧栏与外观个性化**：顶层会话支持手动拖拽排序、置顶与恢复自动排序（#205）；新增自定义界面字体族与字号（8–24），隔离 CodeView 字体并加固排版控件（#189）。
+- **Bot 工作项管理**：支持在界面、服务层、远程 RPC 与 `octopus-bot` MCP 中管理 Bot 工作项，并支持远程群组跨主机刷新与成员工具（#195）。
+- **群组聊天历史体验**：打开群组聊天时直接定位到最新消息，并支持向上滚动加载更早历史（#212）。
+- **移动端群组审批可达性**：审批区长内容可换行并限制最大高度，长审批请求在键盘弹出时仍可通过触摸完成操作（#214）。
+
+### 修复
+
+- **消息渠道安全性与稳定性**：加固渠道运行时线程安全、安全边界、NativeAOT 兼容性、敏感信息脱敏与持久化；删除渠道时清理密钥，并修复渠道界面生命周期与回归测试。
+- **Telegram / 飞书插件**：修复 Telegram Token URL、线程、Webhook 与按钮处理；修复飞书 CardKit、WebSocket 与 Token 刷新。
+- **Jaunt 插件运行时**：销毁正忙的运行时不再把主动中断误报为插件崩溃，避免覆盖 `activate()` 的真实错误。
+- **协作终端状态**：如实上报终端退出状态，并加固 Antigravity CLI Hooks 的端到端信号传递（#210）。
+- **侧栏排序可靠性**：保留远程项目排序元数据，保护过滤后的子节点，并避免无操作或循环排序导致的回归（#205）。
+- **界面细节**：清理 AXAML 反模式并新增输入栏遥测悬浮说明。
+
 ## 1.0.3005 — 2026-12-01
 
 ### 新功能与改进

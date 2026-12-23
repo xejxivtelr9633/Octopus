@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Octopus.Core.Mcp;
+using Octopus.Platform;
 
 namespace Octopus.Agents.Mcp;
 
@@ -113,7 +114,7 @@ public sealed class McpJsonRpcClient : IMcpClient, IDisposable
             return new McpProbeResult(McpServerStatus.Failed, "Command is required for stdio MCP server.", []);
         }
 
-        using var process = StartStdioProcess(server);
+        var process = StartStdioProcess(server);
         try
         {
             var initResp = await SendStdioRpcAsync(process, BuildInitializeRequest(1), 1, ct);
@@ -140,6 +141,7 @@ public sealed class McpJsonRpcClient : IMcpClient, IDisposable
         finally
         {
             TryKill(process);
+            ProcessDisposal.Dispose(process);
         }
     }
 
@@ -150,7 +152,7 @@ public sealed class McpJsonRpcClient : IMcpClient, IDisposable
             throw new InvalidOperationException("Command is required for stdio MCP server.");
         }
 
-        using var process = StartStdioProcess(server);
+        var process = StartStdioProcess(server);
         try
         {
             _ = await SendStdioRpcAsync(process, BuildInitializeRequest(1), 1, ct);
@@ -160,6 +162,7 @@ public sealed class McpJsonRpcClient : IMcpClient, IDisposable
         finally
         {
             TryKill(process);
+            ProcessDisposal.Dispose(process);
         }
     }
 

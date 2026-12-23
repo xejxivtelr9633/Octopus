@@ -39,9 +39,12 @@ public static class AgentCliMcpModes
     /// <summary>A private Cursor plugin directory passed with <c>--plugin-dir</c>.</summary>
     public const string CursorPlugin = "cursorPlugin";
 
+    /// <summary>A private JSON file passed with Copilot CLI's <c>--additional-mcp-config @&lt;path&gt;</c>.</summary>
+    public const string CopilotConfig = "copilotConfig";
+
     /// <summary>Declared so an unsupported route can explain itself; never injected.</summary>
     public const string Unsupported = "unsupported";
 
     public static bool IsSupported(string? mode) =>
-        mode is ClaudeConfig or CodexConfig or CursorPlugin;
+        mode is ClaudeConfig or CodexConfig or CursorPlugin or CopilotConfig;
 }

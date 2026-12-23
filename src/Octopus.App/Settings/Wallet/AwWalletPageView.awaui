@@ -1,0 +1,1500 @@
+@using System.Globalization
+@using global::Octopus.App.Platform
+@using global::Octopus.App.Remote
+@using global::Octopus.Remote.Relay
+@using global::Octopus.Storage
+
+<div class="octo-settings-page" data-slot="settings-wallet-page" data-lang="@LangVersion" data-rev="@Revision">
+    <!-- Page Header -->
+    <div class="octo-settings-page-header">
+        <div class="octo-col" style="gap: 4px; flex: 1; min-width: 0;">
+            <div class="octo-settings-title-row">
+                <Icon Document="@ArcIcons.CreditCard" Size="20px" />
+                <text class="octo-settings-title">@AwSettingsText.Bi("账单与钱包", "Billing & Wallet")</text>
+                @if (IsSignedIn && LiveBilling is { } headerBilling)
+                {
+                    <AwA.Arc.Badge Variant="@(headerBilling.IsPaidPlan ? BadgeVariant.Accent : BadgeVariant.Secondary)">@headerBilling.EffectivePlanName</AwA.Arc.Badge>
+                }
+                @if (IsSignedIn && !string.IsNullOrWhiteSpace(StatusBadgeText))
+                {
+                    <AwA.Arc.Badge Variant="@StatusBadgeVariant">@StatusBadgeText</AwA.Arc.Badge>
+                }
+            </div>
+            <text class="octo-settings-subtitle">
+                @AwSettingsText.Bi("管理套餐 Credits 额度、超额按量付费、CoWork 钱包余额与周期模型用量。", "Manage plan Credits, pay-as-you-go overage, CoWork wallet balance, and cycle model usage.")
+            </text>
+        </div>
+        @if (IsSignedIn)
+        {
+            <div class="octo-row-inline">
+                <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" IsLoading="@IsBusy" Disabled="@IsBusy" OnClick="OnRefresh">
+                    <Icon Document="@ArcIcons.RefreshCw" Size="13px" />
+                    <span>@AwSettingsText.Bi("刷新", "Refresh")</span>
+                </AwA.Arc.Button>
+                <AwA.Arc.Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" OnClick="OnOpenPricing">
+                    <span>@AwSettingsText.Bi("升级套餐", "Upgrade Plan")</span>
+                    <Icon Document="@ArcIcons.ExternalLink" Size="12px" />
+                </AwA.Arc.Button>
+                <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="OnOpenTopUp">
+                    <span>@AwSettingsText.Bi("前往 CoWork", "Open CoWork")</span>
+                    <Icon Document="@ArcIcons.ExternalLink" Size="12px" />
+                </AwA.Arc.Button>
+            </div>
+        }
+    </div>
+
+    @if (!string.IsNullOrWhiteSpace(ErrorText))
+    {
+        <AwA.Arc.Alert Tone="AlertTone.Danger" Title="@ErrorText" Dismissible="true" OnDismiss="@(() => ErrorText = "")" />
+    }
+
+    @if (!string.IsNullOrWhiteSpace(NoticeText))
+    {
+        <AwA.Arc.Alert Tone="AlertTone.Info" Title="@NoticeText" Dismissible="true" OnDismiss="@(() => NoticeText = "")" />
+    }
+
+    @if (ShowSignedOutState)
+    {
+        <!-- Signed-out state -->
+        <div class="octo-settings-card-muted" data-slot="wallet-signed-out-card">
+            <text style="font-weight: 600; font-size: var(--arc-type-sm); color: var(--arc-foreground);">
+                @AwSettingsText.Bi("请先登录 Octopus 账号", "Please sign in to your Octopus account")
+            </text>
+            <text class="octo-settings-row-desc">
+                @AwSettingsText.Bi("登录 Octopus 账号后即可查看套餐 Credits、模型用量与 CoWork 钱包余额并直接充值。", "Sign in via the top-right account menu to view your plan Credits, model usage, and CoWork wallet balance.")
+            </text>
+        </div>
+    }
+    else
+    {
+        @if (IsSignedIn && !HasExplicitOverride)
+        {
+            <div class="octo-row-between" style="flex-wrap: wrap; gap: 8px;">
+                <AwA.Arc.SegmentedControl Value="@ActiveTab" ValueChanged="OnTabChanged" Options="@TabOptions" Size="ControlSize.Small" />
+                @if (LiveBilling is { } rateBilling)
+                {
+                    <text class="octo-settings-row-desc">
+                        @AwSettingsText.Bi(
+                            $"换算标准：1 USD = {rateBilling.CreditsPerUsd:N0} Credits",
+                            $"Rate: 1 USD = {rateBilling.CreditsPerUsd:N0} Credits")
+                    </text>
+                }
+            </div>
+        }
+
+        @if (ActiveTab == "usage" && IsSignedIn && !HasExplicitOverride)
+        {
+            <!-- Usage & Quotas View -->
+            <div class="octo-settings-card" style="gap: 12px;" data-slot="wallet-sandbox-quota-card">
+                <div class="octo-row-between">
+                    <text style="font-weight: 600; font-size: var(--arc-type-sm);">@AwSettingsText.Bi("沙箱资源配额", "Sandbox Resource Quotas")</text>
+                    @if (LiveUsage is { } quotaUsage)
+                    {
+                        <text class="octo-settings-row-desc">@FormatPeriodRange(quotaUsage.PeriodStart, quotaUsage.PeriodEnd)</text>
+                    }
+                </div>
+
+                @if (LiveUsage is { SandboxQuota: { } quota })
+                {
+                    <div class="octo-col" style="gap: 10px;">
+                        <div class="octo-col" style="gap: 4px;">
+                            <div class="octo-row-between">
+                                <text class="octo-settings-row-desc">@AwSettingsText.Bi("CPU 核数", "CPU Cores")</text>
+                                <text style="font-size: var(--arc-type-xs); font-weight: 600;">
+                                    @string.Create(CultureInfo.InvariantCulture, $"{quota.CpuUsedCores:0.#} / {quota.CpuTotalCores:0.#}") @AwSettingsText.Bi("核", "cores")
+                                </text>
+                            </div>
+                            <div style="height: 6px; border-radius: 999px; background: var(--arc-muted); overflow: hidden;">
+                                <div style="@($"height: 100%; width: {FormatPercentWidth(quota.CpuUsedCores, quota.CpuTotalCores)}; background: var(--arc-accent); border-radius: 999px;")"></div>
+                            </div>
+                        </div>
+
+                        <div class="octo-col" style="gap: 4px;">
+                            <div class="octo-row-between">
+                                <text class="octo-settings-row-desc">@AwSettingsText.Bi("硬盘空间 (SSD)", "Disk Storage (SSD)")</text>
+                                <text style="font-size: var(--arc-type-xs); font-weight: 600;">
+                                    @string.Create(CultureInfo.InvariantCulture, $"{quota.DiskUsedGiB:0.#} / {quota.DiskTotalGiB:0.#} GiB")
+                                </text>
+                            </div>
+                            <div style="height: 6px; border-radius: 999px; background: var(--arc-muted); overflow: hidden;">
+                                <div style="@($"height: 100%; width: {FormatPercentWidth(quota.DiskUsedGiB, quota.DiskTotalGiB)}; background: var(--arc-accent); border-radius: 999px;")"></div>
+                            </div>
+                        </div>
+
+                        <div class="octo-col" style="gap: 4px;">
+                            <div class="octo-row-between">
+                                <text class="octo-settings-row-desc">@AwSettingsText.Bi("内存", "Memory")</text>
+                                <text style="font-size: var(--arc-type-xs); font-weight: 600;">
+                                    @string.Create(CultureInfo.InvariantCulture, $"{quota.MemoryUsedGiB:0.#} / {quota.MemoryTotalGiB:0.#} GiB")
+                                </text>
+                            </div>
+                            <div style="height: 6px; border-radius: 999px; background: var(--arc-muted); overflow: hidden;">
+                                <div style="@($"height: 100%; width: {FormatPercentWidth(quota.MemoryUsedGiB, quota.MemoryTotalGiB)}; background: var(--arc-accent); border-radius: 999px;")"></div>
+                            </div>
+                        </div>
+                    </div>
+                }
+                else
+                {
+                    <text class="octo-settings-row-desc">@AwSettingsText.Bi("暂无用量数据，点击右上角刷新同步最新周期统计。", "No usage data yet. Click Refresh to sync the latest cycle metrics.")</text>
+                }
+            </div>
+
+            @if (LiveUsage is { Overview: { } overview })
+            {
+                <div class="octo-settings-option-grid" data-slot="wallet-usage-overview">
+                    <div class="octo-settings-card-muted" style="flex: 1; min-width: 140px; padding: 10px 12px; gap: 2px;">
+                        <text class="octo-settings-row-desc">@AwSettingsText.Bi("总输入 Tokens", "Total Input Tokens")</text>
+                        <text style="font-weight: 600;">@FormatInteger(overview.TotalInputTokens)</text>
+                    </div>
+                    <div class="octo-settings-card-muted" style="flex: 1; min-width: 140px; padding: 10px 12px; gap: 2px;">
+                        <text class="octo-settings-row-desc">@AwSettingsText.Bi("总输出 Tokens", "Total Output Tokens")</text>
+                        <text style="font-weight: 600;">@FormatInteger(overview.TotalOutputTokens)</text>
+                    </div>
+                    <div class="octo-settings-card-muted" style="flex: 1; min-width: 140px; padding: 10px 12px; gap: 2px;">
+                        <text class="octo-settings-row-desc">@AwSettingsText.Bi("平均缓存命中率", "Avg Cache Hit Rate")</text>
+                        <text style="font-weight: 600;">@string.Create(CultureInfo.InvariantCulture, $"{overview.AverageCacheHitRate * 100.0:0.#}%")</text>
+                    </div>
+                    <div class="octo-settings-card-muted" style="flex: 1; min-width: 140px; padding: 10px 12px; gap: 2px;">
+                        <text class="octo-settings-row-desc">@AwSettingsText.Bi("总推理 Tokens", "Total Reasoning Tokens")</text>
+                        <text style="font-weight: 600;">@FormatInteger(overview.TotalReasoningTokens)</text>
+                    </div>
+                </div>
+
+                <div class="octo-settings-card" style="gap: 10px;" data-slot="wallet-usage-models-card">
+                    <div class="octo-row-between">
+                        <text style="font-weight: 600; font-size: var(--arc-type-sm);">@AwSettingsText.Bi("本计费周期模型用量", "Period Model Usage")</text>
+                        <text class="octo-settings-row-desc">
+                            @AwSettingsText.Bi($"共 {overview.TotalRequests:N0} 次调用", $"{overview.TotalRequests:N0} requests")
+                        </text>
+                    </div>
+
+                    @if (LiveUsage.Models.Count == 0)
+                    {
+                        <text class="octo-settings-row-desc">@AwSettingsText.Bi("本周期尚未产生 AI 模型调用记录。", "No AI model usage recorded in this billing cycle yet.")</text>
+                    }
+                    else
+                    {
+                        <div class="octo-col" style="gap: 6px;">
+                            <div class="octo-row-between" style="padding: 4px 8px; opacity: 0.7;">
+                                <text style="flex: 2; font-size: var(--arc-type-xs); font-weight: 600;">@AwSettingsText.Bi("模型", "Model")</text>
+                                <text style="flex: 1; text-align: right; font-size: var(--arc-type-xs); font-weight: 600;">@AwSettingsText.Bi("输入 / 媒体", "Input / Media")</text>
+                                <text style="flex: 1; text-align: right; font-size: var(--arc-type-xs); font-weight: 600;">@AwSettingsText.Bi("输出", "Output")</text>
+                                <text style="flex: 1; text-align: right; font-size: var(--arc-type-xs); font-weight: 600;">@AwSettingsText.Bi("套餐内 Credits", "Plan Credits")</text>
+                                <text style="flex: 1; text-align: right; font-size: var(--arc-type-xs); font-weight: 600;">@AwSettingsText.Bi("超额 Credits", "Overage Credits")</text>
+                            </div>
+                            @foreach (var row in LiveUsage.Models)
+                            {
+                                <div @key="@row.ModelId" class="octo-settings-card-muted octo-row-between" style="padding: 8px 10px;">
+                                    <div class="octo-row-inline" style="flex: 2; gap: 6px; min-width: 0;">
+                                        <text style="font-weight: 600; font-size: var(--arc-type-xs);">@row.ModelId</text>
+                                        @if (!string.Equals(row.ModalityKind, "chat", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            <AwA.Arc.Badge Variant="BadgeVariant.Outline">@row.ModalityKind</AwA.Arc.Badge>
+                                        }
+                                    </div>
+                                    <text style="flex: 1; text-align: right; font-size: var(--arc-type-xs);">@FormatUsageInput(row)</text>
+                                    <text style="flex: 1; text-align: right; font-size: var(--arc-type-xs);">@FormatInteger(row.OutputTokens)</text>
+                                    <text style="flex: 1; text-align: right; font-size: var(--arc-type-xs); font-weight: 600;">@FormatCredits(row.PlanCredits)</text>
+                                    <text style="flex: 1; text-align: right; font-size: var(--arc-type-xs);">@FormatCredits(row.OverageCredits)</text>
+                                </div>
+                            }
+                        </div>
+                    }
+                </div>
+            }
+        }
+        else
+        {
+            <!-- Billing & Credits Hero (shown whenever signed in and server supports Credits) -->
+            @if (LiveBilling is { } billing && !HasExplicitOverride)
+            {
+                <div class="octo-settings-option-grid" data-slot="wallet-credits-hero">
+                    <div class="octo-settings-card" style="flex: 1.4; min-width: 240px; gap: 10px;">
+                        <div class="octo-row-between">
+                            <text class="octo-settings-row-desc">@AwSettingsText.Bi("套餐剩余额度", "Plan Credits Remaining")</text>
+                            @if (billing.EffectiveDiscountRate < 1.0000m)
+                            {
+                                <AwA.Arc.Badge Variant="BadgeVariant.Success">
+                                    @AwSettingsText.Bi(
+                                        $"{Math.Round(billing.EffectiveDiscountRate * 10m, 1):0.#} 折优惠",
+                                        $"{Math.Round((1m - billing.EffectiveDiscountRate) * 100m, 0):0}% off")
+                                </AwA.Arc.Badge>
+                            }
+                        </div>
+                        <text style="font-size: 24px; font-weight: 700; color: var(--arc-foreground);">
+                            @($"{FormatCreditsNumber(billing.RemainingCredits)} / {FormatCreditsNumber(billing.TotalCredits)} Credits")
+                        </text>
+                        <div style="height: 6px; border-radius: 999px; background: var(--arc-muted); overflow: hidden;">
+                            <div style="@($"height: 100%; width: {FormatPercentWidth((double)billing.RemainingCredits, (double)Math.Max(billing.TotalCredits, 1m))}; background: var(--arc-accent); border-radius: 999px;")"></div>
+                        </div>
+                        <div class="octo-row-between">
+                            <text class="octo-settings-row-desc">@FormatResetDate(billing.PeriodEnd)</text>
+                            @if (billing.ReservedCredits > 0m)
+                            {
+                                <text class="octo-settings-row-desc">
+                                    @AwSettingsText.Bi($"进行中预留 {FormatCredits(billing.ReservedCredits)}", $"Reserved {FormatCredits(billing.ReservedCredits)}")
+                                </text>
+                            }
+                        </div>
+                    </div>
+
+                    <div class="octo-settings-card" style="flex: 1; min-width: 200px; gap: 10px; justify-content: space-between;">
+                        <div class="octo-col" style="gap: 4px;">
+                            <div class="octo-row-inline" style="gap: 8px;">
+                                <text style="font-size: 20px; font-weight: 700; color: var(--arc-foreground);">@billing.EffectivePlanName</text>
+                                <AwA.Arc.Badge Variant="@(billing.IsPaidPlan ? BadgeVariant.Accent : BadgeVariant.Secondary)">
+                                    @(billing.IsPaidPlan ? AwSettingsText.Bi("已订阅", "Active") : AwSettingsText.Bi("免费", "Free"))
+                                </AwA.Arc.Badge>
+                            </div>
+                            <text class="octo-settings-row-desc">
+                                @(billing.IsPaidPlan
+                                    ? AwSettingsText.Bi("每月自动发放套餐 Credits 与云主机配额。", "Monthly Credits allowance and Cloud host quotas included.")
+                                    : AwSettingsText.Bi("免费开始，随时升级解锁更高额度与旗舰模型。", "Start free and upgrade anytime for higher Credits and flagship models."))
+                            </text>
+                        </div>
+                        <div>
+                            <AwA.Arc.Button Variant="ButtonVariant.Secondary" Size="ControlSize.Small" OnClick="OnOpenPricing">
+                                <span>@AwSettingsText.Bi("升级套餐", "Upgrade Plan")</span>
+                                <Icon Document="@ArcIcons.ExternalLink" Size="12px" />
+                            </AwA.Arc.Button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Overage & Redeem Controls Card -->
+                <div class="octo-settings-card" style="gap: 12px;" data-slot="wallet-overage-card">
+                    <div class="octo-row-between">
+                        <text class="octo-settings-row-desc">@AwSettingsText.Bi("本周期套餐已用 / 超额用量", "Cycle Plan / Overage Usage")</text>
+                        <text style="font-weight: 600; font-size: var(--arc-type-sm);">
+                            @($"{FormatCredits(billing.PeriodPlanUsageCredits)} / {FormatCredits(billing.PeriodOverageUsageCredits)}")
+                        </text>
+                    </div>
+
+                    <div class="octo-row-between" style="gap: 12px;">
+                        <div class="octo-col" style="gap: 2px; flex: 1; min-width: 0;">
+                            <text style="font-weight: 600; font-size: var(--arc-type-sm);">
+                                @AwSettingsText.Bi("允许超额（按量付费）", "Allow Overage (Pay-as-you-go)")
+                            </text>
+                            <text class="octo-settings-row-desc">
+                                @AwSettingsText.Bi(
+                                    "超出套餐额度或调用高阶模型时，系统将从 CoWork 钱包余额按量扣费；免费账户默认开启，付费订阅默认关闭。",
+                                    "When plan Credits run out or higher-tier models are used, charge your CoWork wallet balance. Defaults on for Free accounts, off for paid plans.")
+                            </text>
+                        </div>
+                        <AwA.Arc.Switch Checked="@billing.EffectiveAllowOverage"
+                                        CheckedChanged="OnAllowOverageChanged"
+                                        Disabled="@IsUpdatingOverage" />
+                    </div>
+
+                    <div class="octo-row-between" style="flex-wrap: wrap; gap: 8px;">
+                        <text style="font-weight: 600; font-size: var(--arc-type-sm);">@AwSettingsText.Bi("兑换码", "Redeem Code")</text>
+                        <div class="octo-row-inline" style="gap: 8px;">
+                            <div style="width: 200px;">
+                                <AwA.Arc.Input Value="@RedeemCodeInput"
+                                               ValueChanged="@(v => RedeemCodeInput = v)"
+                                               Placeholder="@AwSettingsText.Bi("输入 Credits 兑换码", "Enter Credits code")"
+                                               Size="ControlSize.Small" />
+                            </div>
+                            <AwA.Arc.Button Variant="ButtonVariant.Secondary"
+                                            Size="ControlSize.Small"
+                                            IsLoading="@IsRedeeming"
+                                            Disabled="@(IsRedeeming || string.IsNullOrWhiteSpace(RedeemCodeInput))"
+                                            OnClick="OnRedeemCode">
+                                <span>@AwSettingsText.Bi("兑换", "Redeem")</span>
+                            </AwA.Arc.Button>
+                        </div>
+                    </div>
+                </div>
+            }
+
+            @if (ShowNotBoundState)
+            {
+                <!-- Signed-in but CoWork not bound -->
+                <div class="octo-settings-card-muted" data-slot="wallet-not-bound-card">
+                    <div class="octo-row-between" style="flex-wrap: wrap;">
+                        <div class="octo-col" style="gap: 4px; flex: 1; min-width: 200px;">
+                            <text style="font-weight: 600; font-size: var(--arc-type-sm);">
+                                @AwSettingsText.Bi("尚未绑定 CoWork 计费账号", "CoWork billing account not linked")
+                            </text>
+                            <text class="octo-settings-row-desc">
+                                @AwSettingsText.Bi("套餐 Credits 可直接使用；绑定 CoWork 后可在超额时按量扣费、实时查看美元余额并直接充值。", "Plan Credits work out of the box; link CoWork to pay for overage, view live USD balance, and top up directly.")
+                            </text>
+                        </div>
+                        <AwA.Arc.Button Variant="ButtonVariant.Primary" Size="ControlSize.Small" OnClick="OnOpenBindPage">
+                            <Icon Document="@ArcIcons.ExternalLink" Size="13px" />
+                            <span>@AwSettingsText.Bi("绑定 CoWork 账号", "Link CoWork Account")</span>
+                        </AwA.Arc.Button>
+                    </div>
+                </div>
+            }
+            else
+            {
+                <!-- Active CoWork Wallet Hero & Breakdown -->
+                <div class="octo-settings-card" style="gap: 14px;" data-slot="wallet-balance-card">
+                    <div class="octo-row-between" style="align-items: flex-start; flex-wrap: wrap;">
+                        <div class="octo-col" style="gap: 4px;">
+                            <text class="octo-settings-row-desc">@AwSettingsText.Bi("CoWork 可用余额", "CoWork Available Balance")</text>
+                            <text style="font-size: 28px; font-weight: 700; color: var(--arc-foreground);">@EffectiveBalanceText</text>
+                            <text class="octo-settings-row-desc">@EffectiveAccountIdentity</text>
+                        </div>
+                        @if (TeamOptions.Count > 1)
+                        {
+                            <div class="octo-col" style="gap: 4px; align-items: flex-end;">
+                                <text class="octo-settings-row-desc">@AwSettingsText.Bi("计费团队", "Billing Team")</text>
+                                <div style="width: 200px;">
+                                    <AwA.Arc.Select Value="@SelectedTeamId" ValueChanged="OnTeamChanged" Options="@TeamOptions" Disabled="@IsBusy" Size="ControlSize.Small" />
+                                </div>
+                            </div>
+                        }
+                    </div>
+
+                    @if (LiveWallet is { } wallet)
+                    {
+                        <div class="octo-settings-option-grid">
+                            <div class="octo-settings-card-muted" style="flex: 1; min-width: 130px; padding: 10px 12px; gap: 2px;">
+                                <text class="octo-settings-row-desc">@AwSettingsText.Bi("现金余额", "Cash Balance")</text>
+                                <text style="font-weight: 600;">@FormatMoney(wallet.Currency, wallet.CashBalance)</text>
+                            </div>
+                            <div class="octo-settings-card-muted" style="flex: 1; min-width: 130px; padding: 10px 12px; gap: 2px;">
+                                <text class="octo-settings-row-desc">@AwSettingsText.Bi("赠送额度", "Gift Credits")</text>
+                                <text style="font-weight: 600;">@FormatMoney(wallet.Currency, wallet.GiftBalance)</text>
+                            </div>
+                            <div class="octo-settings-card-muted" style="flex: 1; min-width: 130px; padding: 10px 12px; gap: 2px;">
+                                <text class="octo-settings-row-desc">@AwSettingsText.Bi("冻结金额", "Frozen")</text>
+                                <text style="font-weight: 600;">@FormatMoney(wallet.Currency, wallet.FrozenAmount)</text>
+                            </div>
+                            <div class="octo-settings-card-muted" style="flex: 1; min-width: 130px; padding: 10px 12px; gap: 2px;">
+                                <text class="octo-settings-row-desc">@AwSettingsText.Bi("累计消费", "Total Consumed")</text>
+                                <text style="font-weight: 600;">@FormatMoney(wallet.Currency, wallet.TotalConsumed)</text>
+                            </div>
+                        </div>
+                    }
+
+                    @if (!string.IsNullOrWhiteSpace(TrafficText))
+                    {
+                        <div class="octo-settings-option-grid">
+                            <AwA.Arc.MetricCard Label="@AwSettingsText.Bi("本月云流量", "Cloud Traffic")"
+                                                Value="@TrafficText"
+                                                Subtext="@EffectiveTrafficSubtext" />
+                        </div>
+                    }
+                </div>
+
+                <!-- Direct Recharge Card -->
+                <div class="octo-settings-card" style="gap: 12px;" data-slot="wallet-recharge-card">
+                    <div class="octo-row-between" style="flex-wrap: wrap; gap: 8px;">
+                        <div class="octo-col" style="gap: 2px;">
+                            <div class="octo-row-inline">
+                                <Icon Document="@ArcIcons.CreditCard" Size="15px" />
+                                <text style="font-weight: 600; font-size: var(--arc-type-sm);">@AwSettingsText.Bi("快捷充值", "Direct Recharge")</text>
+                            </div>
+                            <text class="octo-settings-row-desc">
+                                @AwSettingsText.Bi("选择充值金额与支付币种，通过安全收银台完成支付并自动入账。", "Choose an amount and payment currency to top up via secure checkout with automatic balance refresh.")
+                            </text>
+                        </div>
+                        @if (CurrencyOptions.Count > 1)
+                        {
+                            <div style="width: 140px;">
+                                <AwA.Arc.Select Value="@SelectedPayCurrency"
+                                                ValueChanged="OnPayCurrencyChanged"
+                                                Options="@CurrencyOptions"
+                                                Disabled="@IsCheckingOut"
+                                                Size="ControlSize.Small" />
+                            </div>
+                        }
+                    </div>
+
+                    @if (_rechargeOptions is { CanRecharge: false } blockedOpts)
+                    {
+                        <AwA.Arc.Alert Tone="AlertTone.Warning"
+                                       Title="@(string.IsNullOrWhiteSpace(blockedOpts.BlockedReason) ? AwSettingsText.Bi("当前团队暂不支持快捷充值。", "Direct recharge is unavailable for this team.") : blockedOpts.BlockedReason)" />
+                    }
+
+                    @if (_rechargeOptions is { Amounts.Count: > 0 } opts)
+                    {
+                        <div class="octo-row-inline" style="flex-wrap: wrap; gap: 8px;">
+                            @foreach (var amount in opts.Amounts)
+                            {
+                                var capturedAmt = amount;
+                                var isSelected = string.IsNullOrWhiteSpace(CustomAmountText) && SelectedAmount == capturedAmt;
+                                <AwA.Arc.Button @key="@capturedAmt"
+                                                Variant="@(isSelected ? ButtonVariant.Primary : ButtonVariant.Secondary)"
+                                                Size="ControlSize.Small"
+                                                Disabled="@IsCheckingOut"
+                                                OnClick="@(_ => SelectPresetAmount(capturedAmt))">
+                                    @FormatMoney(opts.Currency, capturedAmt)
+                                </AwA.Arc.Button>
+                            }
+                        </div>
+                    }
+
+                    <div class="octo-row-inline" style="flex-wrap: wrap; gap: 8px;">
+                        <div style="width: 180px;">
+                            <AwA.Arc.Input Value="@CustomAmountText"
+                                           ValueChanged="OnCustomAmountChanged"
+                                           Placeholder="@AwSettingsText.Bi($"自定义金额 ({EffectiveWalletCurrency})", $"Custom amount ({EffectiveWalletCurrency})")"
+                                           Size="ControlSize.Small" />
+                        </div>
+                        <AwA.Arc.Button Variant="ButtonVariant.Primary"
+                                        Size="ControlSize.Small"
+                                        IsLoading="@IsCheckingOut"
+                                        Disabled="@(IsCheckingOut || !CanSubmitRecharge)"
+                                        OnClick="OnStartRecharge">
+                            <span>@RechargeButtonLabel</span>
+                            <Icon Document="@ArcIcons.ExternalLink" Size="13px" />
+                        </AwA.Arc.Button>
+                        @if (!string.IsNullOrWhiteSpace(EstimatedPayText))
+                        {
+                            <text class="octo-settings-row-desc">@EstimatedPayText</text>
+                        }
+                    </div>
+
+                    @if (!string.IsNullOrWhiteSpace(ActiveOrderNo))
+                    {
+                        <div class="octo-settings-card-muted" style="gap: 8px;" data-slot="wallet-order-status-card">
+                            <div class="octo-row-between" style="flex-wrap: wrap; gap: 8px;">
+                                <div class="octo-row-inline" style="gap: 8px;">
+                                    <text style="font-weight: 600; font-size: var(--arc-type-sm);">
+                                        @AwSettingsText.Bi($"订单 {ActiveOrderNo}", $"Order {ActiveOrderNo}")
+                                    </text>
+                                    <AwA.Arc.Badge Variant="@OrderBadgeVariant">@OrderStatusDisplay</AwA.Arc.Badge>
+                                    @if (IsPollingOrder)
+                                    {
+                                        <text class="octo-settings-row-desc">@AwSettingsText.Bi("自动轮询中…", "Polling payment status…")</text>
+                                    }
+                                </div>
+                                <div class="octo-row-inline" style="gap: 6px;">
+                                    <AwA.Arc.Button Variant="ButtonVariant.Secondary"
+                                                    Size="ControlSize.Small"
+                                                    IsLoading="@IsCheckingOrderNow"
+                                                    Disabled="@IsCheckingOrderNow"
+                                                    OnClick="OnCheckOrderNow">
+                                        <Icon Document="@ArcIcons.RefreshCw" Size="12px" />
+                                        <span>@AwSettingsText.Bi("检查支付状态", "Check Payment")</span>
+                                    </AwA.Arc.Button>
+                                    @if (!string.IsNullOrWhiteSpace(ActiveCheckoutUrl))
+                                    {
+                                        <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="@(_ => OpenExternalUrl(ActiveCheckoutUrl))">
+                                            <Icon Document="@ArcIcons.ExternalLink" Size="12px" />
+                                            <span>@AwSettingsText.Bi("重新打开收银台", "Reopen Checkout")</span>
+                                        </AwA.Arc.Button>
+                                    }
+                                    <AwA.Arc.Button Variant="ButtonVariant.Ghost" Size="ControlSize.Small" OnClick="OnDismissOrder">
+                                        <Icon Document="@ArcIcons.X" Size="12px" />
+                                    </AwA.Arc.Button>
+                                </div>
+                            </div>
+                        </div>
+                    }
+                </div>
+            }
+
+            @if (!HasExplicitOverride && (LiveBatches.Count > 0 || LiveTransactions.Count > 0))
+            {
+                <div class="octo-settings-card" style="gap: 10px;" data-slot="wallet-ledger-card">
+                    <div class="octo-row-between" style="flex-wrap: wrap; gap: 8px;">
+                        <text style="font-weight: 600; font-size: var(--arc-type-sm);">@AwSettingsText.Bi("资金与 Credits 明细", "Credits & Ledger")</text>
+                        <AwA.Arc.SegmentedControl Value="@LedgerView" ValueChanged="@(v => LedgerView = v)" Options="@LedgerOptions" Size="ControlSize.Small" />
+                    </div>
+
+                    @if (LedgerView == "batches")
+                    {
+                        @if (LiveBatches.Count == 0)
+                        {
+                            <text class="octo-settings-row-desc">@AwSettingsText.Bi("暂无 Credits 批次记录。", "No credit batches yet.")</text>
+                        }
+                        else
+                        {
+                            <div class="octo-col" style="gap: 6px;">
+                                @foreach (var batch in LiveBatches.Take(10))
+                                {
+                                    <div @key="@batch.Id" class="octo-settings-card-muted octo-row-between" style="padding: 8px 10px;">
+                                        <div class="octo-col" style="gap: 2px;">
+                                            <div class="octo-row-inline" style="gap: 6px;">
+                                                <text style="font-weight: 600; font-size: var(--arc-type-xs);">@(string.IsNullOrWhiteSpace(batch.Label) ? batch.SourceType : batch.Label)</text>
+                                                <AwA.Arc.Badge Variant="@(batch.Status == "active" ? BadgeVariant.Success : BadgeVariant.Secondary)">@batch.Status</AwA.Arc.Badge>
+                                            </div>
+                                            <text class="octo-settings-row-desc">
+                                                @AwSettingsText.Bi($"有效期至 {batch.ExpiresAt.LocalDateTime:yyyy/M/d}", $"Expires {batch.ExpiresAt.LocalDateTime:yyyy-MM-dd}")
+                                            </text>
+                                        </div>
+                                        <text style="font-weight: 600; font-size: var(--arc-type-xs);">
+                                            @($"{FormatCreditsNumber(batch.AvailableCredits)} / {FormatCreditsNumber(batch.TotalCredits)} Credits")
+                                        </text>
+                                    </div>
+                                }
+                            </div>
+                        }
+                    }
+                    else
+                    {
+                        @if (LiveTransactions.Count == 0)
+                        {
+                            <text class="octo-settings-row-desc">@AwSettingsText.Bi("暂无交易流水记录。", "No transactions yet.")</text>
+                        }
+                        else
+                        {
+                            <div class="octo-col" style="gap: 6px;">
+                                @foreach (var tx in LiveTransactions.Take(15))
+                                {
+                                    <div @key="@tx.Id" class="octo-settings-card-muted octo-row-between" style="padding: 8px 10px;">
+                                        <div class="octo-col" style="gap: 2px;">
+                                            <text style="font-weight: 600; font-size: var(--arc-type-xs);">@(string.IsNullOrWhiteSpace(tx.Description) ? tx.Type : tx.Description)</text>
+                                            <text class="octo-settings-row-desc">@($"{tx.OccurredAt.LocalDateTime:yyyy/M/d HH:mm} · {tx.Source}")</text>
+                                        </div>
+                                        <text style="font-weight: 600; font-size: var(--arc-type-xs);">
+                                            @($"{(tx.Amount > 0m ? "+" : "")}{FormatCreditsNumber(tx.Amount)} {tx.Unit}")
+                                        </text>
+                                    </div>
+                                }
+                            </div>
+                        }
+                    }
+                </div>
+            }
+        }
+    }
+</div>
+
+@code {
+    public ISettingsStore? Settings { get; set; }
+
+    public ICoWorkWalletService? WalletService { get; set; }
+
+    public RelayAccess? RelayAccess { get; set; }
+
+    public string? BalanceText { get; set; }
+
+    public string? TrafficText { get; set; }
+
+    public string? TrafficRemainingText { get; set; }
+
+    public Action? OnOpenWalletRequested { get; set; }
+
+    public void SelectTab(string tab) => ActiveTab = tab;
+
+    [State]
+    private int _langVersion;
+
+    [State]
+    private string _activeTab = "billing";
+
+    [State]
+    private string _ledgerView = "transactions";
+
+    [State]
+    private bool _isBusy;
+
+    [State]
+    private bool _isUpdatingOverage;
+
+    [State]
+    private bool _isRedeeming;
+
+    [State]
+    private string _redeemCodeInput = "";
+
+    [State]
+    private bool _isCheckingOut;
+
+    [State]
+    private bool _isCheckingOrderNow;
+
+    [State]
+    private bool _isPollingOrder;
+
+    [State]
+    private string _selectedTeamId = "";
+
+    [State]
+    private decimal _selectedAmount;
+
+    [State]
+    private string _customAmountText = "";
+
+    [State]
+    private string _selectedPayCurrency = "";
+
+    [State]
+    private string _activeOrderNo = "";
+
+    [State]
+    private string _activeCheckoutUrl = "";
+
+    [State]
+    private string _activeOrderStatus = "";
+
+    [State]
+    private string _errorText = "";
+
+    [State]
+    private string _noticeText = "";
+
+    [State]
+    private int _revision;
+
+    private CoWorkRechargeOptionsInfo? _rechargeOptions;
+    private ICoWorkWalletService? _subscribedWallet;
+    private CancellationTokenSource? _opCts;
+    private CancellationTokenSource? _pollCts;
+    private bool _mounted;
+
+    private ICoWorkWalletService? EffectiveWallet => AwSettingsServices.Resolve(WalletService);
+
+    private RelayAccess? EffectiveRelay => AwSettingsServices.Resolve(RelayAccess);
+
+    private bool HasExplicitOverride => !string.IsNullOrWhiteSpace(BalanceText) || !string.IsNullOrWhiteSpace(TrafficText);
+
+    private bool IsSignedIn => EffectiveWallet?.IsSignedIn == true || EffectiveRelay?.Account is not null;
+
+    private bool IsBound => EffectiveWallet?.IsBound == true;
+
+    private bool ShowSignedOutState => !HasExplicitOverride && !IsSignedIn;
+
+    private bool ShowNotBoundState => !HasExplicitOverride && IsSignedIn && !IsBound;
+
+    private CoWorkWalletInfo? LiveWallet => EffectiveWallet?.Status?.Wallet;
+
+    private BillingSummaryInfo? LiveBilling => EffectiveWallet?.BillingSummary;
+
+    private UsageSummaryInfo? LiveUsage => EffectiveWallet?.UsageSummary;
+
+    private IReadOnlyList<CreditBatchInfo> LiveBatches => EffectiveWallet?.CreditBatches ?? [];
+
+    private IReadOnlyList<BillingTransactionInfo> LiveTransactions => EffectiveWallet?.BillingTransactions ?? [];
+
+    private IReadOnlyList<SegmentedOption> TabOptions =>
+    [
+        new("billing", AwSettingsText.Bi("账单与额度", "Billing & Credits")),
+        new("usage", AwSettingsText.Bi("用量与配额", "Usage & Quotas")),
+    ];
+
+    private IReadOnlyList<SegmentedOption> LedgerOptions =>
+    [
+        new("transactions", AwSettingsText.Bi("资金明细", "Transactions")),
+        new("batches", AwSettingsText.Bi("Credits 批次", "Credit Batches")),
+    ];
+
+    private string EffectiveWalletCurrency =>
+        _rechargeOptions?.Currency ?? LiveWallet?.Currency ?? "USD";
+
+    private decimal EffectiveRechargeAmount
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(CustomAmountText)
+                && decimal.TryParse(CustomAmountText.Trim(), NumberStyles.Number, CultureInfo.InvariantCulture, out var parsed)
+                && parsed > 0m)
+            {
+                return parsed;
+            }
+
+            return SelectedAmount;
+        }
+    }
+
+    private bool CanSubmitRecharge =>
+        (_rechargeOptions is null || _rechargeOptions.CanRecharge)
+        && (EffectiveWallet is not { IsBound: true } || EffectiveRechargeAmount > 0m);
+
+    private string RechargeButtonLabel => EffectiveRechargeAmount > 0m
+        ? AwSettingsText.Bi(
+            $"充值 {FormatMoney(EffectiveWalletCurrency, EffectiveRechargeAmount)}",
+            $"Top Up {FormatMoney(EffectiveWalletCurrency, EffectiveRechargeAmount)}")
+        : AwSettingsText.Bi("前往充值", "Top Up Credits");
+
+    private string EstimatedPayText
+    {
+        get
+        {
+            if (_rechargeOptions is not { PayCurrencies.Count: > 0 } opts
+                || string.IsNullOrWhiteSpace(SelectedPayCurrency)
+                || string.Equals(SelectedPayCurrency, opts.Currency, StringComparison.OrdinalIgnoreCase)
+                || EffectiveRechargeAmount <= 0m)
+            {
+                return "";
+            }
+
+            var pay = opts.PayCurrencies.FirstOrDefault(c => string.Equals(c.Currency, SelectedPayCurrency, StringComparison.OrdinalIgnoreCase));
+            if (pay is null || pay.Rate <= 0m)
+            {
+                return "";
+            }
+
+            var converted = Math.Round(EffectiveRechargeAmount * pay.Rate, 2, MidpointRounding.AwayFromZero);
+            return AwSettingsText.Bi(
+                $"约合 {FormatMoney(pay.Currency, converted)} ({pay.Currency})",
+                $"Est. {FormatMoney(pay.Currency, converted)} ({pay.Currency})");
+        }
+    }
+
+    private IReadOnlyList<SelectOption> CurrencyOptions
+    {
+        get
+        {
+            var baseCurrency = EffectiveWalletCurrency;
+            var list = new List<SelectOption> { new(baseCurrency, baseCurrency) };
+            if (_rechargeOptions is { PayCurrencies.Count: > 0 } opts)
+            {
+                foreach (var pay in opts.PayCurrencies)
+                {
+                    if (!list.Any(o => string.Equals(o.Value, pay.Currency, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        list.Add(new SelectOption(pay.Currency, pay.Currency));
+                    }
+                }
+            }
+
+            return list;
+        }
+    }
+
+    private string EffectiveBalanceText
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(BalanceText))
+            {
+                return BalanceText;
+            }
+
+            if (LiveWallet is { } w)
+            {
+                return FormatMoney(w.Currency, w.AvailableBalance);
+            }
+
+            return "—";
+        }
+    }
+
+    private string EffectiveAccountIdentity
+    {
+        get
+        {
+            if (EffectiveWallet?.Status is { } status)
+            {
+                var identity = status.CoWorkEmail ?? status.CoWorkDisplayName ?? "";
+                if (!string.IsNullOrWhiteSpace(status.SelectedTeamName))
+                {
+                    return string.IsNullOrWhiteSpace(identity)
+                        ? status.SelectedTeamName
+                        : $"{identity} · {status.SelectedTeamName}";
+                }
+
+                if (!string.IsNullOrWhiteSpace(identity))
+                {
+                    return identity;
+                }
+            }
+
+            return "octoterm.si";
+        }
+    }
+
+    private string EffectiveTrafficSubtext => string.IsNullOrWhiteSpace(TrafficRemainingText)
+        ? AwSettingsText.Bi("云主机流量配额", "Cloud traffic quota")
+        : TrafficRemainingText;
+
+    private string StatusBadgeText => EffectiveWallet?.Status?.Status switch
+    {
+        "active" => AwSettingsText.Bi("CoWork 已绑定", "CoWork Linked"),
+        "reauth_required" => AwSettingsText.Bi("需重新授权", "Re-auth Required"),
+        _ => IsBound ? AwSettingsText.Bi("CoWork 已绑定", "CoWork Linked") : "",
+    };
+
+    private BadgeVariant StatusBadgeVariant => EffectiveWallet?.Status?.Status switch
+    {
+        "active" => BadgeVariant.Success,
+        "reauth_required" => BadgeVariant.Warning,
+        _ => BadgeVariant.Secondary,
+    };
+
+    private BadgeVariant OrderBadgeVariant => ActiveOrderStatus.ToLowerInvariant() switch
+    {
+        "paid" or "completed" => BadgeVariant.Success,
+        "failed" or "expired" or "cancelled" => BadgeVariant.Danger,
+        _ => BadgeVariant.Warning,
+    };
+
+    private string OrderStatusDisplay => ActiveOrderStatus.ToLowerInvariant() switch
+    {
+        "paid" or "completed" => AwSettingsText.Bi("已到账", "Paid"),
+        "failed" => AwSettingsText.Bi("支付失败", "Failed"),
+        "expired" => AwSettingsText.Bi("已过期", "Expired"),
+        "cancelled" => AwSettingsText.Bi("已取消", "Cancelled"),
+        _ => string.IsNullOrWhiteSpace(ActiveOrderStatus) ? AwSettingsText.Bi("待支付", "Pending") : ActiveOrderStatus,
+    };
+
+    private IReadOnlyList<SelectOption> TeamOptions =>
+        EffectiveWallet?.Teams is { Count: > 0 } teams
+            ? [.. teams.Select(static t => new SelectOption(t.Id, t.Name))]
+            : [];
+
+    protected override void OnMount()
+    {
+        _mounted = true;
+        _opCts = new CancellationTokenSource();
+        AwSettingsStyles.EnsureRegistered();
+        _subscribedWallet = EffectiveWallet;
+        if (_subscribedWallet is not null)
+        {
+            _subscribedWallet.Changed += OnWalletChanged;
+            SyncFromWallet(_subscribedWallet);
+            if (!HasExplicitOverride && IsSignedIn)
+            {
+                _ = RefreshWalletAsync(_subscribedWallet);
+            }
+        }
+
+        AppLangResources.LanguageChanged += OnLanguageChanged;
+    }
+
+    protected override void OnUnmount()
+    {
+        _mounted = false;
+        AppLangResources.LanguageChanged -= OnLanguageChanged;
+        if (_subscribedWallet is not null)
+        {
+            _subscribedWallet.Changed -= OnWalletChanged;
+            _subscribedWallet = null;
+        }
+
+        StopOrderPolling();
+        if (_opCts is not null)
+        {
+            _opCts.Cancel();
+            _opCts.Dispose();
+            _opCts = null;
+        }
+    }
+
+    private void SyncFromWallet(ICoWorkWalletService wallet)
+    {
+        SelectedTeamId = wallet.Status?.SelectedTeamId ?? "";
+        _rechargeOptions = wallet.CachedRechargeOptions ?? _rechargeOptions;
+        if (_rechargeOptions is { } opts)
+        {
+            if (opts.Amounts.Count > 0 && SelectedAmount <= 0)
+            {
+                SelectedAmount = opts.Amounts[0];
+            }
+
+            if (string.IsNullOrWhiteSpace(SelectedPayCurrency) && !string.IsNullOrWhiteSpace(opts.Currency))
+            {
+                SelectedPayCurrency = opts.Currency;
+            }
+        }
+
+        Revision++;
+    }
+
+    private void OnWalletChanged(object? sender, EventArgs e) =>
+        AwSettingsUiThread.Post(() =>
+        {
+            if (_mounted && EffectiveWallet is { } wallet)
+            {
+                SyncFromWallet(wallet);
+            }
+        });
+
+    private void OnLanguageChanged(object? sender, string _) => LangVersion++;
+
+    private void OnTabChanged(string tab)
+    {
+        ActiveTab = tab;
+    }
+
+    private void OnAllowOverageChanged(bool value)
+    {
+        if (IsUpdatingOverage || EffectiveWallet is not { } wallet)
+        {
+            return;
+        }
+
+        _ = UpdateAllowOverageAsync(wallet, value);
+    }
+
+    private async Task UpdateAllowOverageAsync(ICoWorkWalletService wallet, bool value)
+    {
+        IsUpdatingOverage = true;
+        ErrorText = "";
+        try
+        {
+            var ct = _opCts?.Token ?? CancellationToken.None;
+            var (succeeded, _) = await wallet.SetAllowOverageAsync(value, ct).ConfigureAwait(false);
+            AwSettingsUiThread.Post(() =>
+            {
+                if (!_mounted)
+                {
+                    return;
+                }
+
+                IsUpdatingOverage = false;
+                if (succeeded)
+                {
+                    NoticeText = value
+                        ? AwSettingsText.Bi("已开启超额按量付费（超出套餐额度后使用 CoWork 钱包余额）。", "Pay-as-you-go overage enabled.")
+                        : AwSettingsText.Bi("已关闭超额按量付费（套餐额度耗尽后将暂停扣费）。", "Pay-as-you-go overage disabled.");
+                }
+                else
+                {
+                    ErrorText = AwSettingsText.Bi("更新超额设置失败，请稍后重试。", "Failed to update overage setting.");
+                }
+
+                Revision++;
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            AwSettingsUiThread.Post(() =>
+            {
+                if (_mounted)
+                {
+                    IsUpdatingOverage = false;
+                }
+            });
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or HttpRequestException or RelayException)
+        {
+            AwSettingsUiThread.Post(() =>
+            {
+                if (_mounted)
+                {
+                    ErrorText = ex.Message;
+                    IsUpdatingOverage = false;
+                }
+            });
+        }
+    }
+
+    private void OnRedeemCode(global::AwAUI.UI.PointerEvent e)
+    {
+        if (IsRedeeming || string.IsNullOrWhiteSpace(RedeemCodeInput) || EffectiveWallet is not { } wallet)
+        {
+            return;
+        }
+
+        _ = RedeemCodeAsync(wallet, RedeemCodeInput.Trim());
+    }
+
+    private async Task RedeemCodeAsync(ICoWorkWalletService wallet, string code)
+    {
+        IsRedeeming = true;
+        ErrorText = "";
+        try
+        {
+            var ct = _opCts?.Token ?? CancellationToken.None;
+            var result = await wallet.RedeemCodeAsync(code, ct).ConfigureAwait(false);
+            AwSettingsUiThread.Post(() =>
+            {
+                if (!_mounted)
+                {
+                    return;
+                }
+
+                IsRedeeming = false;
+                if (result.Succeeded && result.Batch is { } batch)
+                {
+                    RedeemCodeInput = "";
+                    NoticeText = AwSettingsText.Bi(
+                        $"兑换成功！已到账 {FormatCredits(batch.TotalCredits)}。",
+                        $"Redeemed! Added {FormatCredits(batch.TotalCredits)}.");
+                    Revision++;
+                }
+                else
+                {
+                    ErrorText = result.Error switch
+                    {
+                        "invalid_redeem_code" or "code_not_found" => AwSettingsText.Bi("兑换码无效或不存在，请检查后重试。", "Invalid or unknown redeem code."),
+                        "redeem_code_expired" or "code_expired" => AwSettingsText.Bi("该兑换码已过期。", "Redeem code has expired."),
+                        "redeem_code_exhausted" or "code_exhausted" => AwSettingsText.Bi("该兑换码已达到使用上限。", "Redeem code has reached its usage limit."),
+                        "redeem_code_already_claimed" or "code_already_redeemed" => AwSettingsText.Bi("您已兑换过该兑换码。", "You have already redeemed this code."),
+                        "redeem_code_scope_mismatch" => AwSettingsText.Bi("该兑换码不适用于当前账户类型（个人/团队）。", "This redeem code is not valid for this account scope."),
+                        _ => result.Error ?? AwSettingsText.Bi("兑换失败，请稍后重试。", "Failed to redeem code."),
+                    };
+                }
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            AwSettingsUiThread.Post(() =>
+            {
+                if (_mounted)
+                {
+                    IsRedeeming = false;
+                }
+            });
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or HttpRequestException or RelayException)
+        {
+            AwSettingsUiThread.Post(() =>
+            {
+                if (_mounted)
+                {
+                    ErrorText = ex.Message;
+                    IsRedeeming = false;
+                }
+            });
+        }
+    }
+
+    private void SelectPresetAmount(decimal amount)
+    {
+        SelectedAmount = amount;
+        CustomAmountText = "";
+    }
+
+    private void OnCustomAmountChanged(string value)
+    {
+        CustomAmountText = value;
+    }
+
+    private void OnPayCurrencyChanged(string currency)
+    {
+        SelectedPayCurrency = currency;
+    }
+
+    private void OnRefresh(global::AwAUI.UI.PointerEvent e)
+    {
+        if (EffectiveWallet is { } wallet)
+        {
+            _ = RefreshWalletAsync(wallet);
+        }
+    }
+
+    private async Task RefreshWalletAsync(ICoWorkWalletService wallet)
+    {
+        if (IsBusy)
+        {
+            return;
+        }
+
+        AwSettingsUiThread.Post(() =>
+        {
+            if (_mounted)
+            {
+                IsBusy = true;
+                ErrorText = "";
+            }
+        });
+
+        try
+        {
+            var ct = _opCts?.Token ?? CancellationToken.None;
+            await Task.WhenAll(
+                wallet.RefreshStatusAsync(autoSyncProviders: false, cancellationToken: ct),
+                wallet.RefreshBillingAsync(ct)).ConfigureAwait(false);
+            CoWorkRechargeOptionsInfo? loadedOptions = null;
+            if (wallet.IsBound)
+            {
+                var opts = await wallet.GetRechargeOptionsAsync(ct).ConfigureAwait(false);
+                if (opts.Succeeded && opts.Options is not null)
+                {
+                    loadedOptions = opts.Options;
+                }
+            }
+
+            AwSettingsUiThread.Post(() =>
+            {
+                if (!_mounted)
+                {
+                    return;
+                }
+
+                if (loadedOptions is not null)
+                {
+                    _rechargeOptions = loadedOptions;
+                }
+
+                SyncFromWallet(wallet);
+                IsBusy = false;
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            AwSettingsUiThread.Post(() =>
+            {
+                if (_mounted)
+                {
+                    IsBusy = false;
+                }
+            });
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or HttpRequestException or RelayException)
+        {
+            AwSettingsUiThread.Post(() =>
+            {
+                if (_mounted)
+                {
+                    ErrorText = ex.Message;
+                    IsBusy = false;
+                }
+            });
+        }
+    }
+
+    private void OnTeamChanged(string teamId)
+    {
+        SelectedTeamId = teamId;
+        if (EffectiveWallet is { } wallet)
+        {
+            _ = SwitchTeamAsync(wallet, teamId);
+        }
+    }
+
+    private async Task SwitchTeamAsync(ICoWorkWalletService wallet, string teamId)
+    {
+        IsBusy = true;
+        ErrorText = "";
+        try
+        {
+            var ct = _opCts?.Token ?? CancellationToken.None;
+            var (succeeded, error) = await wallet.SelectTeamAsync(teamId, ct).ConfigureAwait(false);
+            if (succeeded)
+            {
+                var opts = await wallet.GetRechargeOptionsAsync(ct).ConfigureAwait(false);
+                await wallet.RefreshBillingAsync(ct).ConfigureAwait(false);
+                AwSettingsUiThread.Post(() =>
+                {
+                    if (_mounted)
+                    {
+                        if (opts.Succeeded && opts.Options is not null)
+                        {
+                            _rechargeOptions = opts.Options;
+                            SelectedPayCurrency = opts.Options.Currency;
+                        }
+
+                        SyncFromWallet(wallet);
+                        IsBusy = false;
+                    }
+                });
+                return;
+            }
+
+            AwSettingsUiThread.Post(() =>
+            {
+                if (_mounted)
+                {
+                    if (!string.IsNullOrWhiteSpace(error))
+                    {
+                        ErrorText = error;
+                    }
+
+                    IsBusy = false;
+                }
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            AwSettingsUiThread.Post(() =>
+            {
+                if (_mounted)
+                {
+                    IsBusy = false;
+                }
+            });
+        }
+    }
+
+    private void OnOpenBindPage(global::AwAUI.UI.PointerEvent _)
+    {
+        var url = EffectiveWallet?.GetBindPageUrl() ?? "https://octoterm.si";
+        OpenExternalUrl(url);
+    }
+
+    private void OnOpenPricing(global::AwAUI.UI.PointerEvent _)
+    {
+        var url = EffectiveWallet?.GetPricingPageUrl() ?? "https://octoterm.si/pricing";
+        OpenExternalUrl(url);
+    }
+
+    private void OnOpenTopUp(global::AwAUI.UI.PointerEvent _)
+    {
+        if (OnOpenWalletRequested is not null)
+        {
+            OnOpenWalletRequested.Invoke();
+            return;
+        }
+
+        OpenExternalUrl("https://octoterm.si");
+    }
+
+    private void OnStartRecharge(global::AwAUI.UI.PointerEvent e)
+    {
+        var amount = EffectiveRechargeAmount;
+        if (EffectiveWallet is { IsBound: true } wallet && amount > 0m)
+        {
+            var payCurrency = string.IsNullOrWhiteSpace(SelectedPayCurrency) ? null : SelectedPayCurrency;
+            _ = StartCheckoutAsync(wallet, amount, payCurrency);
+            return;
+        }
+
+        OnOpenTopUp(e);
+    }
+
+    private async Task StartCheckoutAsync(ICoWorkWalletService wallet, decimal amount, string? payCurrency)
+    {
+        IsCheckingOut = true;
+        ErrorText = "";
+        try
+        {
+            var ct = _opCts?.Token ?? CancellationToken.None;
+            var result = await wallet.CreateRechargeCheckoutAsync(amount, payCurrency, ct).ConfigureAwait(false);
+            AwSettingsUiThread.Post(() =>
+            {
+                if (!_mounted)
+                {
+                    return;
+                }
+
+                IsCheckingOut = false;
+                if (result.Succeeded && result.Checkout is { CheckoutUrl.Length: > 0 } checkout)
+                {
+                    OpenExternalUrl(checkout.CheckoutUrl);
+                    ActiveOrderNo = checkout.OrderNo;
+                    ActiveCheckoutUrl = checkout.CheckoutUrl;
+                    ActiveOrderStatus = "Pending";
+                    NoticeText = AwSettingsText.Bi(
+                        $"已在浏览器打开支付页面（订单号 {checkout.OrderNo}），正在自动监测入账状态…",
+                        $"Checkout opened in browser (Order {checkout.OrderNo}). Polling for settlement…");
+                    StartOrderPolling(wallet, checkout.OrderNo);
+                }
+                else if (!string.IsNullOrWhiteSpace(result.Error))
+                {
+                    ErrorText = result.Error;
+                }
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            AwSettingsUiThread.Post(() =>
+            {
+                if (_mounted)
+                {
+                    IsCheckingOut = false;
+                }
+            });
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or RelayException)
+        {
+            AwSettingsUiThread.Post(() =>
+            {
+                if (_mounted)
+                {
+                    ErrorText = ex.Message;
+                    IsCheckingOut = false;
+                }
+            });
+        }
+    }
+
+    private void StartOrderPolling(ICoWorkWalletService wallet, string orderNo)
+    {
+        StopOrderPolling();
+        var cts = new CancellationTokenSource();
+        _pollCts = cts;
+        IsPollingOrder = true;
+        _ = PollOrderLoopAsync(wallet, orderNo, cts.Token);
+    }
+
+    private void StopOrderPolling()
+    {
+        if (_pollCts is not null)
+        {
+            _pollCts.Cancel();
+            _pollCts.Dispose();
+            _pollCts = null;
+        }
+
+        IsPollingOrder = false;
+    }
+
+    private async Task PollOrderLoopAsync(ICoWorkWalletService wallet, string orderNo, CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(3));
+        var attempts = 0;
+        try
+        {
+            while (attempts < 120 && await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+            {
+                attempts++;
+                var finished = await CheckOrderStatusOnceAsync(wallet, orderNo, ct).ConfigureAwait(false);
+                if (finished)
+                {
+                    break;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            AwSettingsUiThread.Post(() =>
+            {
+                if (_mounted)
+                {
+                    IsPollingOrder = false;
+                }
+            });
+        }
+    }
+
+    private void OnCheckOrderNow(global::AwAUI.UI.PointerEvent e)
+    {
+        if (IsCheckingOrderNow || string.IsNullOrWhiteSpace(ActiveOrderNo) || EffectiveWallet is not { } wallet)
+        {
+            return;
+        }
+
+        IsCheckingOrderNow = true;
+        _ = CheckOrderManualAsync(wallet, ActiveOrderNo);
+    }
+
+    private async Task CheckOrderManualAsync(ICoWorkWalletService wallet, string orderNo)
+    {
+        try
+        {
+            var ct = _opCts?.Token ?? CancellationToken.None;
+            _ = await CheckOrderStatusOnceAsync(wallet, orderNo, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            AwSettingsUiThread.Post(() =>
+            {
+                if (_mounted)
+                {
+                    IsCheckingOrderNow = false;
+                }
+            });
+        }
+    }
+
+    private async Task<bool> CheckOrderStatusOnceAsync(ICoWorkWalletService wallet, string orderNo, CancellationToken ct)
+    {
+        try
+        {
+            var res = await wallet.GetRechargeOrderAsync(orderNo, ct).ConfigureAwait(false);
+            if (!res.Succeeded || res.Order is not { } order)
+            {
+                return false;
+            }
+
+            AwSettingsUiThread.Post(() =>
+            {
+                if (!_mounted)
+                {
+                    return;
+                }
+
+                ActiveOrderStatus = order.Status;
+                if (order.IsSettled)
+                {
+                    StopOrderPolling();
+                    NoticeText = AwSettingsText.Bi(
+                        $"充值成功！订单 {order.OrderNo} 已入账 {FormatMoney(order.Currency, order.ActualAmount)}。",
+                        $"Top-up settled! Order {order.OrderNo} credited {FormatMoney(order.Currency, order.ActualAmount)}.");
+                    _ = RefreshWalletAsync(wallet);
+                }
+                else if (order.IsTerminal)
+                {
+                    StopOrderPolling();
+                    NoticeText = AwSettingsText.Bi(
+                        $"订单 {order.OrderNo} 状态：{OrderStatusDisplay}。",
+                        $"Order {order.OrderNo} status: {OrderStatusDisplay}.");
+                }
+            });
+
+            return order.IsTerminal;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or RelayException)
+        {
+            return false;
+        }
+    }
+
+    private void OnDismissOrder(global::AwAUI.UI.PointerEvent _)
+    {
+        StopOrderPolling();
+        ActiveOrderNo = "";
+        ActiveCheckoutUrl = "";
+        ActiveOrderStatus = "";
+    }
+
+    private static void OpenExternalUrl(string url)
+    {
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            && AwSettingsServices.Resolve<AwPlatformServices>(null) is { Launcher.IsSupported: true } platform)
+        {
+            _ = platform.Launcher.LaunchUriAsync(uri);
+        }
+    }
+
+    private static string FormatMoney(string? currency, decimal amount)
+    {
+        var symbol = currency?.ToUpperInvariant() switch
+        {
+            "CNY" or "JPY" => "¥",
+            "EUR" => "€",
+            "GBP" => "£",
+            "HKD" => "HK$",
+            _ => "$",
+        };
+        return string.Create(CultureInfo.InvariantCulture, $"{symbol}{amount:0.00}");
+    }
+
+    private static string FormatCreditsNumber(decimal value) =>
+        value == decimal.Truncate(value)
+            ? string.Create(CultureInfo.InvariantCulture, $"{value:N0}")
+            : string.Create(CultureInfo.InvariantCulture, $"{value:N2}");
+
+    private static string FormatCredits(decimal value) => $"{FormatCreditsNumber(value)} Credits";
+
+    private static string FormatInteger(long value) => string.Create(CultureInfo.InvariantCulture, $"{value:N0}");
+
+    private static string FormatPercentWidth(double used, double total)
+    {
+        if (total <= 0)
+        {
+            return "0%";
+        }
+
+        var pct = Math.Clamp(used / total * 100.0, 0.0, 100.0);
+        return string.Create(CultureInfo.InvariantCulture, $"{pct:0.#}%");
+    }
+
+    private static string FormatResetDate(DateTimeOffset? periodEnd)
+    {
+        if (periodEnd is null)
+        {
+            return AwSettingsText.Bi("按周期重置", "Resets each cycle");
+        }
+
+        var local = periodEnd.Value.LocalDateTime;
+        return AwSettingsText.Bi($"{local:yyyy/M/d} 重置", $"Resets {local:yyyy-MM-dd}");
+    }
+
+    private static string FormatPeriodRange(DateTimeOffset start, DateTimeOffset end) =>
+        string.Create(CultureInfo.InvariantCulture, $"{start.LocalDateTime:yyyy/M/d} - {end.LocalDateTime:yyyy/M/d}");
+
+    private static string FormatUsageInput(UsageModelRowInfo row)
+    {
+        if (row.VideoSeconds > 0m)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{row.VideoSeconds:0.#}s video");
+        }
+
+        if (row.AudioSeconds > 0m)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{row.AudioSeconds:0.#}s audio");
+        }
+
+        if (row.ImageCount > 0)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{row.ImageCount:N0} img");
+        }
+
+        return FormatInteger(row.InputTokens);
+    }
+}

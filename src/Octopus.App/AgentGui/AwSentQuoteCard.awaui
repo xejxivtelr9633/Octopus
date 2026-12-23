@@ -1,0 +1,89 @@
+@using Octopus.App.Localization
+
+@{
+    var displayText = _isExpanded || !Quote.CanExpandSent
+        ? Quote.Text
+        : Quote.CollapsedSentText;
+    var toggleLabel = _isExpanded
+        ? AppLangResources.Get(AppLangResourceKind.AgentGuiQuoteCollapseLabel)
+        : AppLangResources.Get(AppLangResourceKind.AgentGuiQuoteExpandLabel);
+    var toggleTooltip = _isExpanded
+        ? AppLangResources.Get(AppLangResourceKind.AgentGuiQuoteCollapseTip)
+        : AppLangResources.Get(AppLangResourceKind.AgentGuiQuoteExpandTip);
+}
+
+<div class="aw-sent-quote-card"
+     data-slot="timeline-sent-quote-card"
+     data-quote-id="@Quote.Id"
+     data-source-role="@Quote.SourceRole"
+     data-expanded="@(_isExpanded ? "true" : "false")">
+    <div class="aw-sent-quote-body">
+        <div class="aw-sent-quote-main">
+            <span class="aw-sent-quote-icon">
+                <Icon Document="@ArcIcons.Quote" Size="11px" />
+            </span>
+            <text class="aw-sent-quote-text" data-slot="timeline-sent-quote-text">@displayText</text>
+        </div>
+        @if (Quote.CanExpandSent)
+        {
+            <div class="aw-sent-quote-footer" data-slot="timeline-sent-quote-footer">
+                @if (Quote.HasMultipleLines)
+                {
+                    <text class="aw-sent-quote-lines">@Quote.LineCountLabel</text>
+                }
+                <span class="aw-text-link accent aw-sent-quote-toggle"
+                      data-slot="timeline-sent-quote-toggle"
+                      title="@toggleTooltip"
+                      @onclick="HandleToggleExpanded">
+                    <text class="aw-sent-quote-toggle-label">@toggleLabel</text>
+                    <span class="@(_isExpanded ? "aw-sent-quote-chevron open" : "aw-sent-quote-chevron")">
+                        <Icon Document="@ArcIcons.ChevronDown" Size="10px" />
+                    </span>
+                </span>
+            </div>
+        }
+    </div>
+</div>
+
+@code {
+    public AwQuoteChip Quote { get; set; } = new("empty", string.Empty, string.Empty);
+
+    private bool _isExpanded;
+
+    protected override bool PropsEqual(global::AwAUI.UI.Component other)
+    {
+        if (other is not AwSentQuoteCard next)
+        {
+            return false;
+        }
+
+        return Equals(Quote, next.Quote);
+    }
+
+    protected override void AdoptProps(global::AwAUI.UI.Component other)
+    {
+        var next = (AwSentQuoteCard)other;
+        if (!string.Equals(Quote.Id, next.Quote.Id, StringComparison.Ordinal))
+        {
+            _isExpanded = false;
+        }
+
+        Quote = next.Quote;
+    }
+
+    protected override void OnMount()
+    {
+        AwAgentGuiStyles.EnsureRegistered();
+    }
+
+    private void HandleToggleExpanded(PointerEvent e)
+    {
+        if (!Quote.CanExpandSent)
+        {
+            return;
+        }
+
+        _isExpanded = !_isExpanded;
+        Invalidate();
+    }
+}

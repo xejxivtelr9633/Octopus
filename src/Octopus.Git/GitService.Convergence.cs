@@ -51,7 +51,7 @@ public sealed partial class GitService
             }
         }
 
-        var kinds = new Dictionary<string, (GitChangeKind Kind, string? OriginalPath)>(StringComparer.Ordinal);
+        Dictionary<string, (GitChangeKind Kind, string? OriginalPath)> kinds = [with(StringComparer.Ordinal)];
         if (nameStatus is { Succeeded: true })
         {
             foreach (var rawLine in nameStatus.StandardOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries))
@@ -75,7 +75,7 @@ public sealed partial class GitService
         var files = new List<GitBranchDiffFile>();
         var totalAdded = 0;
         var totalDeleted = 0;
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seen = [with(StringComparer.Ordinal)];
 
         if (numstat is { Succeeded: true })
         {

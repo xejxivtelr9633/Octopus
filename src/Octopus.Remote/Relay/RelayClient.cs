@@ -73,10 +73,22 @@ public sealed class RelayException(RelayFailure failure, string message, Excepti
 
     /// <summary>The relay's own code for a <see cref="RelayFailure.Rejected"/> request, such as <c>avatar_too_large</c>.</summary>
     public string? Code { get; init; }
+
+    /// <summary>Seconds until the caller may retry (for <c>too_many_requests</c>).</summary>
+    public int? RetryAfter { get; init; }
+
+    /// <summary>Remaining verification attempts (for <c>invalid_code</c>).</summary>
+    public int? AttemptsLeft { get; init; }
 }
 
 /// <summary>Progress reported while a hibernated Octopus Cloud host is waking up for a tunnel request.</summary>
 public sealed record CloudWakeProgress(string? MachineId, string Stage, int RetryAfterSeconds);
+
+/// <summary>Isolated hot-update command pushed from the relay to a cloud host over the control channel.</summary>
+public sealed record RelayHostUpdateRequest(string Version, string DownloadUrl, string Sha256, long? Size = null);
+
+/// <summary>Remote update trigger pushed from the web console through the relay to an opted-in desktop/CLI device.</summary>
+public sealed record RelayDeviceUpdateRequest(string RequestId, string Action, string? Channel = null);
 
 internal sealed class RelayControlMessage
 {
@@ -89,12 +101,44 @@ internal sealed class RelayControlMessage
     public string? Tunnel { get; set; }
     /// <summary>What a host offers besides being reached by paired devices (<see cref="RelayHostFeatures"/>); in "register" and "features".</summary>
     public List<string>? Features { get; set; }
+    public string? Platform { get; set; }
+    public string? AppVersion { get; set; }
     /// <summary>Whether an agent turn is actively running on this cloud host (<c>type == "activity"</c>).</summary>
     public bool? Busy { get; set; }
     /// <summary>Unix timestamp in seconds of the most recent user input (<c>type == "activity"</c>).</summary>
     public long? LastInputAt { get; set; }
+    /// <summary>Running octopus-host semantic version (<c>type == "activity"</c>).</summary>
+    public string? HostVersion { get; set; }
+    /// <summary>Whether this cloud host is running under the isolated PID 1 supervisor and supports hot updates (<c>type == "activity"</c>).</summary>
+    public bool? HotUpdateSupported { get; set; }
+    /// <summary>Container base OS/toolchain version (<c>type == "activity"</c>).</summary>
+    public string? BaseImageVersion { get; set; }
+    /// <summary>Process CPU architecture of octopus-host (<c>x64</c> or <c>arm64</c>, <c>type == "activity"</c>).</summary>
+    public string? HostArch { get; set; }
     /// <summary>Seconds remaining before auto-hibernation (<c>type == "idle-warning"</c>).</summary>
     public int? SecondsRemaining { get; set; }
+    /// <summary>Target host version (<c>type == "host-update"</c> or <c>type == "host-update-status"</c>).</summary>
+    public string? Version { get; set; }
+    /// <summary>Download URL of the isolated octopus-host archive (<c>type == "host-update"</c>).</summary>
+    public string? DownloadUrl { get; set; }
+    /// <summary>Expected SHA-256 hex digest of the archive (<c>type == "host-update"</c>).</summary>
+    public string? Sha256 { get; set; }
+    /// <summary>Expected archive byte size (<c>type == "host-update"</c>).</summary>
+    public long? Size { get; set; }
+    /// <summary>Hot-update progress state (<c>type == "host-update-status"</c>: downloading | restarting | failed).</summary>
+    public string? UpdateState { get; set; }
+    /// <summary>Optional error detail when <see cref="UpdateState"/> is <c>failed</c>.</summary>
+    public string? UpdateError { get; set; }
+    /// <summary>Team id for <c>type == "team-member-revoked"</c>.</summary>
+    public string? TeamId { get; set; }
+    /// <summary>Account id for <c>type == "team-member-revoked"</c>.</summary>
+    public string? AccountId { get; set; }
+    /// <summary>Correlation id for <c>type == "device-update"</c> and <c>type == "host-update-status"</c>.</summary>
+    public string? RequestId { get; set; }
+    /// <summary>Requested remote update action (<c>download</c> or <c>install</c>).</summary>
+    public string? Action { get; set; }
+    /// <summary>Optional update channel hint (<c>stable</c> or <c>preview</c>).</summary>
+    public string? Channel { get; set; }
 }
 
 /// <summary>Names of what a host tells the relay it offers, for the account's device list.</summary>
@@ -108,6 +152,8 @@ public static class RelayHostFeatures
     public const string Quic = "quic";
     /// <summary>Host supports WebRTC P2P ICE UDP upgrade and live transport migration.</summary>
     public const string P2p = "p2p";
+    /// <summary>Host has opted in to accepting remote update triggers from the web console.</summary>
+    public const string RemoteUpdate = "remote-update";
 }
 
 internal sealed class RelayOpenTunnel
@@ -137,7 +183,10 @@ internal sealed class RelayQuicJoinResponse
     public string? Error { get; set; }
 }
 
-[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSourceGenerationOptions(
+    GenerationMode = JsonSourceGenerationMode.Metadata,
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(RelayControlMessage))]
 [JsonSerializable(typeof(RelayOpenTunnel))]
 [JsonSerializable(typeof(RelayOpenedTunnel))]
@@ -490,6 +539,13 @@ internal static class RelaySockets
                 Trace.TraceWarning(diagnostic);
                 QuicTlsDiagnostic?.Invoke(diagnostic);
             }
+            else if (e is OperationCanceledException or System.Net.Sockets.SocketException)
+            {
+                var endpointKey = QuicTlsFailureCache.NormalizeEndpointKey(quicEndpoint);
+                var diagnostic = $"QUIC relay timed out or UDP unreachable for {endpointKey}; falling back to WebSocket for {(int)QuicTlsFailures.Ttl.TotalMinutes}m.";
+                QuicTlsFailures.RecordFailure(quicEndpoint, RelayHttp.WebSocketCertificateValidationCallback, diagnostic);
+                Trace.TraceWarning(diagnostic);
+            }
             return null;
         }
     }
@@ -614,8 +670,7 @@ internal static class RelaySockets
         try
         {
             var target = relay.WebSocket(path);
-            RelayHttp.ConfigureWebSocket(socket.Options, target);
-            await socket.ConnectAsync(target, cancellationToken).ConfigureAwait(false);
+            await RelayHttp.ConnectWebSocketAsync(socket, target, cancellationToken).ConfigureAwait(false);
             return socket;
         }
         catch (Exception e) when (e is WebSocketException or IOException or HttpRequestException or InvalidOperationException)
@@ -678,7 +733,15 @@ public static class RelayDialer
             HttpResponseMessage response;
             try
             {
-                response = await Http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                // Bound each individual POST /v1/tunnels attempt to 10s so a half-open HTTP connection never stalls
+                // for HttpClient's 100s default; Cloud hosts still get up to 60s across 202 starting retries.
+                using var requestLimit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                requestLimit.CancelAfter(TimeSpan.FromSeconds(10));
+                response = await Http.SendAsync(request, requestLimit.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new RelayException(RelayFailure.Unreachable, "The relay did not answer the tunnel request in time.");
             }
             catch (Exception e) when (e is HttpRequestException or IOException)
             {
@@ -733,7 +796,16 @@ public static class RelayDialer
                 if (quicTransport is not null) return quicTransport;
             }
         }
-        return new WebSocketTransport(await RelaySockets.ConnectAsync(relay, $"v1/tunnel/{tunnel}?role=device", cancellationToken).ConfigureAwait(false));
+        using var wsLimit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        wsLimit.CancelAfter(TimeSpan.FromSeconds(10));
+        try
+        {
+            return new WebSocketTransport(await RelaySockets.ConnectAsync(relay, $"v1/tunnel/{tunnel}?role=device", wsLimit.Token).ConfigureAwait(false));
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new RelayException(RelayFailure.Unreachable, "Timed out connecting to the relay tunnel.");
+        }
     }
 }
 
@@ -755,6 +827,9 @@ public sealed class RelayHostLink : IAsyncDisposable
     private static readonly TimeSpan[] Pauses = [TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30)];
     /// <summary>After what does not get better by trying soon: a refused token, the same device connected from elsewhere.</summary>
     private static readonly TimeSpan LongPause = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan DefaultHeartbeatInterval = TimeSpan.FromSeconds(25);
+    private static readonly ReadOnlyMemory<byte> PingFrameBytes = """{"type":"ping"}"""u8.ToArray();
     private const int BadRegistrationCloseCode = 4401;
     private const int SignedOutCloseCode = 4403;
     private const int ReplacedCloseCode = 4409;
@@ -766,10 +841,13 @@ public sealed class RelayHostLink : IAsyncDisposable
     private readonly Func<string> _name;
     private readonly Func<IMessageTransport, Task> _serve;
     private readonly CancellationTokenSource _stop = new();
+    private readonly Lock _nudgeGate = new();
+    private CancellationTokenSource _nudge = new();
     private readonly SemaphoreSlim _sending = new(1, 1);
     private ClientWebSocket? _socket;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<IMessageTransport, bool> _serving = new();
     private Task? _running;
+    private int _disposed;
 
     /// <param name="endpoint">
     /// Asked before every connection for the relay and a token that is good right now; with true, for a token made
@@ -792,13 +870,25 @@ public sealed class RelayHostLink : IAsyncDisposable
     public RelayServerInfo? ServerInfo { get; private set; }
     /// <summary>The state changed. Raised on a background thread.</summary>
     public event Action? Changed;
+    /// <summary>Optional diagnostic log sink for host control-channel lifecycle events.</summary>
+    public event Action<string>? Diagnostic;
     /// <summary>Raised when the relay notifies this cloud host that an account device was removed (design/cloud/01 §7.2).</summary>
     public event Action<string>? DeviceRemoved;
+    /// <summary>Raised when the relay notifies this team host that a member was offboarded (<c>(teamId, accountId)</c>).</summary>
+    public event Action<string, string>? TeamMemberRevoked;
     /// <summary>Raised when the relay warns this cloud host that auto-hibernation is imminent (design/cloud/01 §8.2).</summary>
     public event Action<int>? IdleWarning;
+    /// <summary>Raised when the relay instructs this cloud host to perform an isolated in-place hot update.</summary>
+    public event Action<RelayHostUpdateRequest>? HostUpdateRequested;
+    /// <summary>Raised when the web console triggers a remote update on this opted-in device.</summary>
+    public event Action<RelayDeviceUpdateRequest>? DeviceUpdateRequested;
 
     /// <summary>How long is waited before trying again; shortened in tests.</summary>
     internal TimeSpan? RetryPause { get; set; }
+    /// <summary>Connect handshake timeout for <c>/v1/host</c>; shortened in tests.</summary>
+    internal TimeSpan ConnectTimeout { get; set; } = DefaultConnectTimeout;
+    /// <summary>Application-level upstream keepalive interval for <c>/v1/host</c>; shortened in tests.</summary>
+    internal TimeSpan HeartbeatInterval { get; set; } = DefaultHeartbeatInterval;
 
     /// <summary>What this host offers besides paired devices (<see cref="RelayHostFeatures"/>), asked at every registration.</summary>
     public Func<IReadOnlyList<string>>? Features { get; init; }
@@ -809,11 +899,15 @@ public sealed class RelayHostLink : IAsyncDisposable
     /// </summary>
     public async Task AnnounceFeaturesAsync()
     {
+        if (Volatile.Read(ref _disposed) != 0) return;
         if (Volatile.Read(ref _socket) is not { State: WebSocketState.Open } socket) return;
         var message = new RelayControlMessage { Type = "features", Features = [.. Features?.Invoke() ?? []] };
-        await _sending.WaitAsync().ConfigureAwait(false);
+        var acquired = false;
         try
         {
+            await _sending.WaitAsync().ConfigureAwait(false);
+            acquired = true;
+            if (Volatile.Read(ref _disposed) != 0) return;
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
             limit.CancelAfter(TimeSpan.FromSeconds(10));
             await socket.SendAsync((ReadOnlyMemory<byte>)JsonSerializer.SerializeToUtf8Bytes(message, RelayJsonContext.Default.RelayControlMessage), WebSocketMessageType.Text, true, limit.Token).ConfigureAwait(false);
@@ -824,15 +918,26 @@ public sealed class RelayHostLink : IAsyncDisposable
         }
         finally
         {
-            _sending.Release();
+            if (acquired)
+            {
+                try { _sending.Release(); }
+                catch (ObjectDisposedException) { }
+            }
         }
     }
 
     /// <summary>
-    /// Reports cloud host user input and agent turn busy state to the relay (<c>{"type":"activity","busy":…,"lastInputAt":…}</c>,
-    /// design/cloud/01 §4.4) so the server's <c>IdleReaper</c> knows when it is safe to hibernate the machine.
+    /// Reports cloud host user input, agent turn busy state, and runtime version metadata to the relay
+    /// (<c>{"type":"activity","busy":…,"lastInputAt":…}</c>, design/cloud/01 §4.4).
     /// </summary>
-    public async Task ReportActivityAsync(bool busy, DateTimeOffset lastInputAt, CancellationToken cancellationToken = default)
+    public async Task ReportActivityAsync(
+        bool busy,
+        DateTimeOffset lastInputAt,
+        CancellationToken cancellationToken = default,
+        string? hostVersion = null,
+        bool? hotUpdateSupported = null,
+        string? baseImageVersion = null,
+        string? hostArch = null)
     {
         if (Volatile.Read(ref _socket) is not { State: WebSocketState.Open } socket) return;
         var message = new RelayControlMessage
@@ -840,10 +945,43 @@ public sealed class RelayHostLink : IAsyncDisposable
             Type = "activity",
             Busy = busy,
             LastInputAt = lastInputAt.ToUnixTimeSeconds(),
+            HostVersion = hostVersion,
+            HotUpdateSupported = hotUpdateSupported,
+            BaseImageVersion = baseImageVersion,
+            HostArch = hostArch,
         };
-        await _sending.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await SendControlBestEffortAsync(socket, message, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Reports update progress (<c>checking</c> / <c>downloading</c> / <c>ready</c> / <c>restarting</c> / <c>up_to_date</c> / <c>failed</c>) to the relay.</summary>
+    public async Task ReportHostUpdateStatusAsync(
+        string state,
+        string? version = null,
+        string? error = null,
+        CancellationToken cancellationToken = default,
+        string? requestId = null)
+    {
+        if (Volatile.Read(ref _socket) is not { State: WebSocketState.Open } socket) return;
+        var message = new RelayControlMessage
+        {
+            Type = "host-update-status",
+            UpdateState = state,
+            Version = version,
+            UpdateError = error,
+            RequestId = string.IsNullOrWhiteSpace(requestId) ? null : requestId.Trim(),
+        };
+        await SendControlBestEffortAsync(socket, message, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task SendControlBestEffortAsync(ClientWebSocket socket, RelayControlMessage message, CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        var acquired = false;
         try
         {
+            await _sending.WaitAsync(cancellationToken).ConfigureAwait(false);
+            acquired = true;
+            if (Volatile.Read(ref _disposed) != 0) return;
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);
             limit.CancelAfter(TimeSpan.FromSeconds(10));
             await socket.SendAsync((ReadOnlyMemory<byte>)JsonSerializer.SerializeToUtf8Bytes(message, RelayJsonContext.Default.RelayControlMessage), WebSocketMessageType.Text, true, limit.Token).ConfigureAwait(false);
@@ -854,11 +992,112 @@ public sealed class RelayHostLink : IAsyncDisposable
         }
         finally
         {
-            _sending.Release();
+            if (acquired)
+            {
+                try { _sending.Release(); }
+                catch (ObjectDisposedException) { }
+            }
         }
     }
 
     public void Start() => _running ??= Task.Run(RunAsync);
+
+    /// <summary>
+    /// Wakes the reconnect loop immediately (cancelling any backoff sleep) and, when currently online, sends an
+    /// immediate liveness probe—aborting a stalled/half-open socket so reconnection starts right away.
+    /// Call on OS network changes or system wake from sleep.
+    /// </summary>
+    public void NudgeReconnect()
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        CancellationTokenSource oldNudge;
+        lock (_nudgeGate)
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            oldNudge = _nudge;
+            _nudge = new CancellationTokenSource();
+        }
+        try { oldNudge.Cancel(); }
+        catch (ObjectDisposedException) { }
+        finally { oldNudge.Dispose(); }
+
+        if (Volatile.Read(ref _socket) is { } active)
+        {
+            _ = ProbeActiveSocketAsync(active);
+        }
+    }
+
+    private async Task ProbeActiveSocketAsync(ClientWebSocket socket)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || socket.State != WebSocketState.Open) return;
+        try
+        {
+            if (!await SendPingAsync(socket, TimeSpan.FromSeconds(5), _stop.Token).ConfigureAwait(false))
+            {
+                Log("Host control socket failed liveness probe after network/wake event; aborting to reconnect.");
+                try { socket.Abort(); }
+                catch (ObjectDisposedException) { }
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private async Task<bool> SendPingAsync(ClientWebSocket socket, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _disposed) != 0) return false;
+        var acquired = false;
+        try
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);
+            limit.CancelAfter(timeout);
+            await _sending.WaitAsync(limit.Token).ConfigureAwait(false);
+            acquired = true;
+            if (Volatile.Read(ref _disposed) != 0 || socket.State != WebSocketState.Open) return false;
+            await socket.SendAsync(PingFrameBytes, WebSocketMessageType.Text, true, limit.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception e) when (e is WebSocketException or IOException or OperationCanceledException or ObjectDisposedException or InvalidOperationException)
+        {
+            return false;
+        }
+        finally
+        {
+            if (acquired)
+            {
+                try { _sending.Release(); }
+                catch (ObjectDisposedException) { }
+            }
+        }
+    }
+
+    private async Task HeartbeatLoopAsync(ClientWebSocket socket, CancellationToken cancellationToken)
+    {
+        var interval = HeartbeatInterval;
+        if (interval <= TimeSpan.Zero || interval == Timeout.InfiniteTimeSpan) return;
+        using var timer = new PeriodicTimer(interval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (!await SendPingAsync(socket, TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false))
+                {
+                    Log("Host control heartbeat ping failed; aborting socket to trigger reconnect.");
+                    try { socket.Abort(); }
+                    catch (ObjectDisposedException) { }
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private void Log(string message)
+    {
+        try { Diagnostic?.Invoke(message); }
+        catch { }
+    }
 
     private async Task RunAsync()
     {
@@ -869,33 +1108,77 @@ public sealed class RelayHostLink : IAsyncDisposable
         {
             var pause = Pauses[Math.Min(failures, Pauses.Length - 1)];
             var askedFresh = fresh;
+            var nudged = false;
             try
             {
                 Set(RelayLinkState.Connecting, Error);
-                var relay = await _endpoint(fresh, _stop.Token).ConfigureAwait(false)
+                using var connectLimit = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                connectLimit.CancelAfter(ConnectTimeout);
+                var relay = await _endpoint(fresh, connectLimit.Token).ConfigureAwait(false)
                             ?? throw new RelayException(RelayFailure.Unauthorized, "This computer is not signed in to the relay.");
                 fresh = false;
-                using var socket = await RelaySockets.ConnectAsync(relay, "v1/host", _stop.Token).ConfigureAwait(false);
+                using var socket = await RelaySockets.ConnectAsync(relay, "v1/host", connectLimit.Token).ConfigureAwait(false);
                 await RegisterAsync(socket).ConfigureAwait(false);
                 ServerInfo = await RelayCapabilitiesCache.GetAsync(relay.Url, _stop.Token).ConfigureAwait(false);
                 failures = 0;
                 pause = Pauses[0];
                 Volatile.Write(ref _socket, socket);
                 Set(RelayLinkState.Online, null);
+                Log($"Relay host online at {relay.Url}.");
+                using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                var heartbeat = HeartbeatLoopAsync(socket, sessionCts.Token);
                 try
                 {
                     while (await ReceiveAsync(socket, _stop.Token).ConfigureAwait(false) is { } message)
                     {
-                        if (message.Type == "connect" && RelaySockets.IsTunnelId(message.Tunnel)) _ = MeetAsync(message.Tunnel!);
-                        else if (message.Type == "device-removed" && !string.IsNullOrWhiteSpace(message.DeviceId)) DeviceRemoved?.Invoke(message.DeviceId);
-                        else if (message.Type == "idle-warning" && message.SecondsRemaining is { } seconds) IdleWarning?.Invoke(seconds);
+                        if (message.Type == "connect" && RelaySockets.IsTunnelId(message.Tunnel))
+                        {
+                            _ = MeetAsync(message.Tunnel!);
+                        }
+                        else if (message.Type == "device-removed" && !string.IsNullOrWhiteSpace(message.DeviceId))
+                        {
+                            SafeInvoke(() => DeviceRemoved?.Invoke(message.DeviceId));
+                        }
+                        else if (message.Type == "team-member-revoked"
+                            && !string.IsNullOrWhiteSpace(message.TeamId)
+                            && !string.IsNullOrWhiteSpace(message.AccountId))
+                        {
+                            SafeInvoke(() => TeamMemberRevoked?.Invoke(message.TeamId.Trim(), message.AccountId.Trim()));
+                        }
+                        else if (message.Type == "idle-warning" && message.SecondsRemaining is { } seconds)
+                        {
+                            SafeInvoke(() => IdleWarning?.Invoke(seconds));
+                        }
+                        else if (message.Type == "host-update"
+                            && !string.IsNullOrWhiteSpace(message.Version)
+                            && !string.IsNullOrWhiteSpace(message.DownloadUrl)
+                            && !string.IsNullOrWhiteSpace(message.Sha256))
+                        {
+                            SafeInvoke(() => HostUpdateRequested?.Invoke(new RelayHostUpdateRequest(
+                                message.Version.Trim(),
+                                message.DownloadUrl.Trim(),
+                                message.Sha256.Trim(),
+                                message.Size)));
+                        }
+                        else if (message.Type == "device-update")
+                        {
+                            var requestId = string.IsNullOrWhiteSpace(message.RequestId) ? "" : message.RequestId.Trim();
+                            var action = string.IsNullOrWhiteSpace(message.Action) ? "download" : message.Action.Trim().ToLowerInvariant();
+                            var channel = string.IsNullOrWhiteSpace(message.Channel) ? null : message.Channel.Trim().ToLowerInvariant();
+                            SafeInvoke(() => DeviceUpdateRequested?.Invoke(new RelayDeviceUpdateRequest(requestId, action, channel)));
+                        }
                     }
                 }
                 finally
                 {
+                    sessionCts.Cancel();
                     Volatile.Write(ref _socket, null);
+                    try { await heartbeat.ConfigureAwait(false); }
+                    catch { }
                 }
-                switch ((int?)socket.CloseStatus)
+                var closeCode = (int?)socket.CloseStatus;
+                Log($"Relay host connection ended: closeStatus={closeCode?.ToString() ?? "none"} ({socket.CloseStatusDescription ?? ""}).");
+                switch (closeCode)
                 {
                     case ReplacedCloseCode:
                         pause = LongPause;
@@ -910,7 +1193,9 @@ public sealed class RelayHostLink : IAsyncDisposable
             {
                 return;
             }
-            catch (Exception e) when (e is IOException or WebSocketException or JsonException or OperationCanceledException or InvalidOperationException or FormatException)
+            catch (Exception e) when (e is IOException or WebSocketException or System.Net.Sockets.SocketException or HttpRequestException
+                or JsonException or OperationCanceledException or InvalidOperationException or FormatException
+                or System.Security.Cryptography.CryptographicException or UnauthorizedAccessException)
             {
                 failures++;
                 if (e is RelayException { Failure: RelayFailure.Unauthorized })
@@ -919,11 +1204,29 @@ public sealed class RelayHostLink : IAsyncDisposable
                     fresh = !askedFresh;
                     pause = askedFresh ? LongPause : Pauses[0];
                 }
-                Set(RelayLinkState.Failed, e is OperationCanceledException ? "The relay did not answer in time." : e.Message);
+                var detail = e is OperationCanceledException ? "The relay did not answer in time." : e.Message;
+                Log($"Relay host attempt failed (#{failures}, next pause {pause.TotalSeconds:0}s): {e.GetType().Name}: {detail}");
+                Set(RelayLinkState.Failed, detail);
             }
-            try { await Task.Delay(RetryPause ?? pause, _stop.Token).ConfigureAwait(false); }
-            catch (OperationCanceledException) { return; }
+            CancellationToken nudgeToken;
+            lock (_nudgeGate) nudgeToken = _nudge.Token;
+            using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, nudgeToken);
+            try { await Task.Delay(RetryPause ?? pause, waitCts.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException)
+            {
+                if (_stop.IsCancellationRequested) return;
+                nudged = true;
+                failures = 0;
+                Log("Relay host backoff interrupted by network/wake nudge; reconnecting immediately.");
+            }
+            if (nudged) continue;
         }
+    }
+
+    private void SafeInvoke(Action action)
+    {
+        try { action(); }
+        catch (Exception e) { Log($"Relay host event subscriber threw {e.GetType().Name}: {e.Message}"); }
     }
 
     private async Task RegisterAsync(ClientWebSocket socket)
@@ -943,6 +1246,8 @@ public sealed class RelayHostLink : IAsyncDisposable
             Name = _name(),
             Signature = Convert.ToBase64String(_identity.Sign(RelaySockets.RegistrationHash(nonce))),
             Features = Features?.Invoke() is { Count: > 0 } features ? [.. features] : null,
+            Platform = RelayClientInfo.Platform,
+            AppVersion = RelayClientInfo.AppVersion,
         };
         await socket.SendAsync((ReadOnlyMemory<byte>)JsonSerializer.SerializeToUtf8Bytes(register, RelayJsonContext.Default.RelayControlMessage), WebSocketMessageType.Text, true, limit.Token).ConfigureAwait(false);
         var answer = await ReceiveAsync(socket, limit.Token).ConfigureAwait(false) ?? throw (int?)socket.CloseStatus switch
@@ -964,16 +1269,7 @@ public sealed class RelayHostLink : IAsyncDisposable
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
             limit.CancelAfter(TimeSpan.FromSeconds(15));
             if (await _endpoint(false, limit.Token).ConfigureAwait(false) is not { } relay) return;
-            IMessageTransport? transport = null;
-            if (RelaySockets.IsQuicAvailable)
-            {
-                var info = ServerInfo ?? await RelayCapabilitiesCache.GetAsync(relay.Url, limit.Token).ConfigureAwait(false);
-                if (info?.TryGetQuicUri() is { } quicUri)
-                {
-                    transport = await RelaySockets.TryConnectQuicTunnelAsync(quicUri, tunnel, "host", relay.Token, limit.Token).ConfigureAwait(false);
-                }
-            }
-            transport ??= new WebSocketTransport(await RelaySockets.ConnectAsync(relay, $"v1/tunnel/{tunnel}?role=host", limit.Token).ConfigureAwait(false));
+            var transport = await JoinHostTunnelAsync(relay, tunnel, limit.Token).ConfigureAwait(false);
             _serving[transport] = true;
             try
             {
@@ -987,8 +1283,38 @@ public sealed class RelayHostLink : IAsyncDisposable
         }
         catch (Exception e) when (e is IOException or WebSocketException or OperationCanceledException or ObjectDisposedException)
         {
-            // The device gave up, or the relay did: it asks again if it still wants in.
+            Log($"Relay host failed to join tunnel {tunnel}: {e.GetType().Name}: {e.Message}");
         }
+    }
+
+    private async Task<IMessageTransport> JoinHostTunnelAsync(RelayEndpoint relay, string tunnel, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await ConnectHostTunnelTransportAsync(relay, tunnel, cancellationToken).ConfigureAwait(false);
+        }
+        catch (RelayException e) when (e.Failure == RelayFailure.Unauthorized)
+        {
+            // The standing /v1/host socket only checked the Bearer token at upgrade time; refresh once if stale.
+            Log($"Relay tunnel {tunnel} returned 401; refreshing access token and retrying once.");
+            var refreshed = await _endpoint(true, cancellationToken).ConfigureAwait(false)
+                ?? throw new RelayException(RelayFailure.Unauthorized, "This computer is not signed in to the relay.");
+            return await ConnectHostTunnelTransportAsync(refreshed, tunnel, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<IMessageTransport> ConnectHostTunnelTransportAsync(RelayEndpoint relay, string tunnel, CancellationToken cancellationToken)
+    {
+        IMessageTransport? transport = null;
+        if (RelaySockets.IsQuicAvailable)
+        {
+            var info = ServerInfo ?? await RelayCapabilitiesCache.GetAsync(relay.Url, cancellationToken).ConfigureAwait(false);
+            if (info?.TryGetQuicUri() is { } quicUri)
+            {
+                transport = await RelaySockets.TryConnectQuicTunnelAsync(quicUri, tunnel, "host", relay.Token, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        return transport ?? new WebSocketTransport(await RelaySockets.ConnectAsync(relay, $"v1/tunnel/{tunnel}?role=host", cancellationToken).ConfigureAwait(false));
     }
 
     /// <summary>The next control message; null when the relay closed the connection.</summary>
@@ -1012,12 +1338,14 @@ public sealed class RelayHostLink : IAsyncDisposable
     {
         if (State == state && Error == error) return;
         (State, Error) = (state, error);
-        Changed?.Invoke();
+        SafeInvoke(() => Changed?.Invoke());
     }
 
     public async ValueTask DisposeAsync()
     {
-        _stop.Cancel();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { _stop.Cancel(); }
+        catch (ObjectDisposedException) { }
         if (_running is { } running)
         {
             try { await running.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
@@ -1025,5 +1353,10 @@ public sealed class RelayHostLink : IAsyncDisposable
         }
         // Who came in through the relay leaves with it: turning relay access off ends their connections.
         foreach (var transport in _serving.Keys) await transport.DisposeAsync().ConfigureAwait(false);
+        CancellationTokenSource nudge;
+        lock (_nudgeGate) nudge = _nudge;
+        nudge.Dispose();
+        _sending.Dispose();
+        _stop.Dispose();
     }
 }

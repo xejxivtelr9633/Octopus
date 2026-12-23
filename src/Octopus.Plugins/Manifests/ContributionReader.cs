@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Octopus.Core.Bots.Channels;
 using Octopus.Core.Plugins;
 
 namespace Octopus.Plugins.Manifests;
@@ -13,17 +14,25 @@ internal sealed class ContributionReader(string pluginId, string? packageDirecto
     private static readonly string[] KnownKinds =
     [
         "themes", "iconThemes", "agents", "agentFeatures", "prompts", "agentPresets", "terminalProfiles", "terminalLinks",
-        "keybindings", "menus", "configuration", "languages", "layoutPresets", "skills",
+        "keybindings", "menus", "configuration", "languages", "layoutPresets", "skills", "binaries",
         "commands", "views", "editors", "panels", "sidebarSections", "sidebarLayouts", "statusBar", "indicators",
         "usageProviders", "taskProviders", "statusProviders",
-        "mcpTools", "mcpServers", "contextProviders", "launchContributors", "approvalHooks",
+        "mcpTools", "mcpServers", "contextProviders", "launchContributors", "approvalHooks", "channels",
+        "composerActions", "slashCommands", "timelineActions", "timelineCards", "slots",
+    ];
+
+    /// <summary>Named UI slots hosted by <c>&lt;plugins:PluginSlot /&gt;</c> across the workbench.</summary>
+    private static readonly string[] KnownSlots =
+    [
+        "file.header.actions", "editor.banner", "diff.header.actions", "terminal.header.actions",
+        "explorer.header.actions", "sidebar.footer", "composer.header", "composer.footer", "home.widgets",
     ];
 
     /// <summary>Menu locations (design/plugins/08-扩展点总览.md §2).</summary>
     private static readonly string[] MenuLocations =
     [
         "launcher", "toolbar", "explorer/context", "explorer/title", "search/context", "git/change/context", "git/title",
-        "sidebar/item/context", "sidebar/project/context", "editor/title", "terminal/context", "emptyProject", "tab/context",
+        "sidebar/item/context", "sidebar/project/context", "editor/title", "editor/context", "terminal/context", "emptyProject", "tab/context",
     ];
 
     private readonly HashSet<string> _ids = new(StringComparer.Ordinal);
@@ -40,7 +49,7 @@ internal sealed class ContributionReader(string pluginId, string? packageDirecto
         var commands = Each(c, "commands", item => new CommandContribution(
             item.String("id", true)!, item.String("title", true)!, item.String("icon"), item.String("category"), item.Localized()),
             "id", "title", "icon", "category", "localized");
-        var views = Each(c, "views", ReadView, "id", "title", "icon", "launcher", "singleton", "restore", "localized");
+        var views = Each(c, "views", ReadView, "id", "title", "icon", "launcher", "singleton", "restore", "renderer", "entry", "localized");
         _commands.UnionWith(commands.Select(command => command.Id));
         _commands.UnionWith(views.Select(view => $"{view.Id}.open"));
         var prompts = Each(c, "prompts", item => new PromptContribution(
@@ -68,10 +77,11 @@ internal sealed class ContributionReader(string pluginId, string? packageDirecto
             LayoutPresets = Each(c, "layoutPresets", ReadLayoutPreset,
                 "id", "title", "description", "showActivityBar", "sidebarMode", "showRightPanel", "showStatusBar", "sidebarSections", "localized"),
             Skills = Each(c, "skills", ReadSkill, "id", "name", "description", "path", "localized"),
+            Binaries = ReadBinaries(c),
             Commands = commands,
             Views = views,
-            Editors = Each(c, "editors", ReadEditor, "id", "title", "icon", "selector", "priority", "access", "maxSize", "binary", "localized"),
-            Panels = Each(c, "panels", ReadPanel, "id", "title", "icon", "scope", "when", "order", "localized"),
+            Editors = Each(c, "editors", ReadEditor, "id", "title", "icon", "selector", "priority", "access", "maxSize", "binary", "renderer", "entry", "localized"),
+            Panels = Each(c, "panels", ReadPanel, "id", "title", "icon", "scope", "when", "order", "renderer", "entry", "localized"),
             SidebarSections = Named(c, "sidebarSections"),
             SidebarLayouts = Each(c, "sidebarLayouts", ReadSidebarLayout, "id", "title", "description", "icon", "hideActivityBar", "localized"),
             StatusBar = Each(c, "statusBar", ReadStatusBar, "id", "title", "icon", "alignment", "order", "localized"),
@@ -84,8 +94,77 @@ internal sealed class ContributionReader(string pluginId, string? packageDirecto
             ContextProviders = Each(c, "contextProviders", ReadContextProvider, "id", "trigger", "title", "description", "icon", "localized"),
             LaunchContributors = Named(c, "launchContributors"),
             ApprovalHooks = Named(c, "approvalHooks"),
+            Channels = ReadChannels(c),
+            ComposerActions = Each(c, "composerActions", ReadComposerAction, "id", "title", "icon", "tooltip", "order", "localized"),
+            SlashCommands = Each(c, "slashCommands", ReadSlashCommand, "id", "name", "title", "description", "icon", "localized"),
+            TimelineActions = Each(c, "timelineActions", ReadTimelineAction, "id", "title", "icon", "tooltip", "role", "order", "localized"),
+            TimelineCards = Each(c, "timelineCards", ReadTimelineCard, "id", "title", "icon", "role", "order", "localized"),
+            Slots = Each(c, "slots", ReadSlot, "id", "slot", "when", "order", "localized"),
         };
         return result;
+    }
+
+    private static TimelineActionContribution ReadTimelineAction(ManifestObject item) =>
+        new(
+            item.String("id", true)!,
+            item.String("title", true)!,
+            item.String("icon"),
+            item.String("tooltip"),
+            ReadTimelineRole(item),
+            (int)(item.Integer("order") ?? 100),
+            item.Localized());
+
+    private static TimelineCardContribution ReadTimelineCard(ManifestObject item) =>
+        new(
+            item.String("id", true)!,
+            item.String("title", true)!,
+            item.String("icon"),
+            ReadTimelineRole(item),
+            (int)(item.Integer("order") ?? 100),
+            item.Localized());
+
+    private static TimelineActionRole ReadTimelineRole(ManifestObject item)
+    {
+        var raw = item.String("role")?.Trim().ToLowerInvariant();
+        return raw switch
+        {
+            null or "" or "assistant" => TimelineActionRole.Assistant,
+            "user" => TimelineActionRole.User,
+            "any" or "all" => TimelineActionRole.Any,
+            _ => InvalidTimelineRole(item, raw),
+        };
+    }
+
+    private static TimelineActionRole InvalidTimelineRole(ManifestObject item, string raw)
+    {
+        item.Log.Error(item.At("role"), $"\"{raw}\" must be \"assistant\", \"user\", or \"any\"");
+        return TimelineActionRole.Assistant;
+    }
+
+    private static ComposerActionContribution ReadComposerAction(ManifestObject item) =>
+        new(
+            item.String("id", true)!,
+            item.String("title", true)!,
+            item.String("icon"),
+            item.String("tooltip"),
+            (int)(item.Integer("order") ?? 100),
+            item.Localized());
+
+    private static SlashCommandContribution ReadSlashCommand(ManifestObject item)
+    {
+        var id = item.String("id", true)!;
+        var rawName = (item.String("name", true) ?? "").Trim().TrimStart('/');
+        if (string.IsNullOrWhiteSpace(rawName) || rawName.Any(ch => !char.IsLetterOrDigit(ch) && ch is not ('-' or '_' or ':')))
+        {
+            item.Log.Error(item.At("name"), "must be a slash command name of letters, digits, '-', '_' or ':'");
+        }
+        return new SlashCommandContribution(
+            id,
+            rawName,
+            item.String("title", true)!,
+            item.String("description"),
+            item.String("icon"),
+            item.Localized());
     }
 
     /// <summary>Warns when a keybinding or menu entry names a command this plugin does not declare (it may belong to another plugin).</summary>
@@ -132,14 +211,49 @@ internal sealed class ContributionReader(string pluginId, string? packageDirecto
         Each(c, kind, item => new NamedContribution(item.String("id", true)!, item.String("title"), item.String("icon"), item.Localized()),
             "id", "title", "icon", "localized");
 
-    private static PanelContribution ReadPanel(ManifestObject item)
+    private PanelContribution ReadPanel(ManifestObject item)
     {
         var id = item.String("id", true)!;
         var title = item.String("title") ?? id;
         var scope = Choice(item, "scope", PanelScope.Device,
             ("project", PanelScope.Project), ("device", PanelScope.Device), ("global", PanelScope.Global));
         var order = (int)(item.Integer("order") ?? 100);
-        return new PanelContribution(id, title, item.String("icon"), scope, item.String("when"), order, item.Localized());
+        var (renderer, entry) = ReadRenderer(item);
+        return new PanelContribution(id, title, item.String("icon"), scope, item.String("when"), order, item.Localized(), renderer, entry);
+    }
+
+    private static SlotContribution ReadSlot(ManifestObject item)
+    {
+        var id = item.String("id", true)!;
+        var slot = item.String("slot", true)?.Trim() ?? "";
+        if (slot.Length > 0 && !KnownSlots.Contains(slot, StringComparer.Ordinal))
+        {
+            item.Log.Warn(item.At("slot"), $"\"{slot}\" is not a slot known to this version of Octopus");
+        }
+        var order = (int)(item.Integer("order") ?? 100);
+        return new SlotContribution(id, slot, item.String("when"), order, item.Localized());
+    }
+
+    private (ViewRendererKind Renderer, string? Entry) ReadRenderer(ManifestObject item)
+    {
+        var renderer = Choice(item, "renderer", ViewRendererKind.Ui,
+            ("ui", ViewRendererKind.Ui), ("webview", ViewRendererKind.Webview));
+        if (renderer == ViewRendererKind.Webview)
+        {
+            var entry = File(item, "entry");
+            if (entry is not null && (Path.IsPathRooted(entry) || entry.StartsWith('/') || entry.Contains('\\')
+                || entry.Split('/').Any(seg => seg is ".." or "")))
+            {
+                item.Log.Error(item.At("entry"), $"\"{entry}\" must be a relative file path inside the plugin package");
+                entry = null;
+            }
+            return (renderer, entry);
+        }
+        if (item.Has("entry"))
+        {
+            item.Log.Warn(item.At("entry"), "\"entry\" is only used when \"renderer\" is \"webview\"");
+        }
+        return (ViewRendererKind.Ui, null);
     }
 
     private static SidebarLayoutContribution ReadSidebarLayout(ManifestObject item)
@@ -251,6 +365,175 @@ internal sealed class ContributionReader(string pluginId, string? packageDirecto
         var trigger = (item.String("trigger", true) ?? "").Trim().TrimStart('@');
         var title = item.String("title") ?? trigger;
         return new ContextProviderContribution(id, trigger, title, item.String("description"), item.String("icon"), item.Localized());
+    }
+
+    private IReadOnlyList<ChannelContribution> ReadChannels(ManifestObject c)
+    {
+        var list = new List<ChannelContribution>();
+        foreach (var item in c.Objects("channels"))
+        {
+            item.WarnUnknown("id", "title", "icon", "description", "auth", "settings", "capabilities", "localized");
+            var before = ErrorCount(item);
+            var id = item.String("id", required: true);
+            if (id is not null)
+            {
+                if (string.IsNullOrWhiteSpace(id))
+                {
+                    item.Log.Error(item.At("id"), "channel id must not be empty");
+                    continue;
+                }
+                var qualified = id == pluginId || id.StartsWith(pluginId + ".", StringComparison.Ordinal)
+                    ? id
+                    : $"{pluginId}/{id}";
+                if (!_ids.Add(qualified))
+                {
+                    item.Log.Error(item.At("id"), $"\"{id}\" is used by another contribution of this plugin");
+                    continue;
+                }
+            }
+
+            var title = item.String("title", required: true) ?? id ?? "";
+            var auth = ReadChannelAuth(item);
+            var settings = ReadChannelSettings(item);
+            var caps = ReadChannelCapabilities(item.Object("capabilities"));
+            if (ErrorCount(item) == before)
+            {
+                list.Add(new ChannelContribution(
+                    id!,
+                    title,
+                    item.String("icon"),
+                    item.String("description"),
+                    auth,
+                    settings,
+                    caps,
+                    item.Localized()));
+            }
+        }
+        return list;
+    }
+
+    private static ChannelAuthContribution ReadChannelAuth(ManifestObject item)
+    {
+        if (item.Object("auth") is not { } auth)
+        {
+            return new ChannelAuthContribution("form", []);
+        }
+        auth.WarnUnknown("kind", "fields");
+        var kind = (auth.String("kind") ?? "form").Trim().ToLowerInvariant();
+        if (kind is not ("form" or "qr"))
+        {
+            auth.Log.Error(auth.At("kind"), $"\"{kind}\" must be \"form\" or \"qr\"");
+            kind = "form";
+        }
+        var fields = new List<ChannelAuthFieldContribution>();
+        foreach (var field in auth.Objects("fields"))
+        {
+            field.WarnUnknown("key", "type", "label", "placeholder", "help", "helpUrl", "localized");
+            var before = ErrorCount(field);
+            var key = field.String("key", required: true);
+            var type = (field.String("type") ?? "string").Trim().ToLowerInvariant();
+            if (type is not ("string" or "secret"))
+            {
+                field.Log.Error(field.At("type"), $"\"{type}\" must be \"string\" or \"secret\"");
+            }
+            var label = field.String("label", required: true);
+            if (ErrorCount(field) == before)
+            {
+                fields.Add(new ChannelAuthFieldContribution(
+                    key!,
+                    type,
+                    label!,
+                    field.String("placeholder"),
+                    field.String("help"),
+                    field.String("helpUrl"),
+                    field.Localized()));
+            }
+        }
+        return new ChannelAuthContribution(kind, fields);
+    }
+
+    private static IReadOnlyList<ChannelSettingContribution> ReadChannelSettings(ManifestObject item)
+    {
+        var list = new List<ChannelSettingContribution>();
+        foreach (var s in item.Objects("settings"))
+        {
+            s.WarnUnknown("key", "type", "label", "description", "default", "options", "localized");
+            var before = ErrorCount(s);
+            var key = s.String("key", required: true);
+            var type = (s.String("type") ?? "string").Trim().ToLowerInvariant();
+            var label = s.String("label", required: true);
+            if (ErrorCount(s) == before)
+            {
+                list.Add(new ChannelSettingContribution(
+                    key!,
+                    type,
+                    label!,
+                    s.String("description"),
+                    s.Raw("default")?.GetRawText(),
+                    s.Strings("options"),
+                    s.Localized()));
+            }
+        }
+        return list;
+    }
+
+    private static ChannelCapabilities ReadChannelCapabilities(ManifestObject? obj)
+    {
+        var caps = new ChannelCapabilities();
+        if (obj is not { } cap) return caps;
+        cap.WarnUnknown(
+            "conversations", "ingress", "text", "streaming", "deliveryReceipts", "ackDeadlineMs",
+            "typing", "edit", "delete", "replyTo", "reactions", "buttons", "media",
+            "voice", "mentions", "proactive", "replyWindowSec");
+
+        var convs = cap.Strings("conversations");
+        if (convs.Count > 0) caps.Conversations = [.. convs];
+        if (cap.String("ingress") is { } ingress) caps.Ingress = ingress;
+        if (cap.Object("text") is { } text)
+        {
+            text.WarnUnknown("format", "maxLength");
+            if (text.String("format") is { } format) caps.Text.Format = ChannelTextFormats.Normalize(format);
+            if (text.Integer("maxLength", min: 64) is { } maxLen) caps.Text.MaxLength = (int)Math.Min(maxLen, 1_000_000);
+        }
+        if (cap.Object("streaming") is { } streaming)
+        {
+            streaming.WarnUnknown("mode", "update", "minIntervalMs", "groupMinIntervalMs", "maxUpdates", "maxDurationSec", "idleExpireSec");
+            if (streaming.String("mode") is { } mode) caps.Streaming.Mode = mode.Trim().ToLowerInvariant();
+            if (streaming.String("update") is { } update) caps.Streaming.Update = update.Trim().ToLowerInvariant();
+            if (streaming.Integer("minIntervalMs", min: 50) is { } minMs) caps.Streaming.MinIntervalMs = (int)minMs;
+            if (streaming.Integer("groupMinIntervalMs", min: 50) is { } groupMinMs) caps.Streaming.GroupMinIntervalMs = (int)groupMinMs;
+            if (streaming.Integer("maxUpdates", min: 1) is { } maxUpd) caps.Streaming.MaxUpdates = (int)maxUpd;
+            if (streaming.Integer("maxDurationSec", min: 1) is { } maxDur) caps.Streaming.MaxDurationSec = (int)maxDur;
+            if (streaming.Integer("idleExpireSec", min: 0) is { } idleSec) caps.Streaming.IdleExpireSec = (int)idleSec;
+        }
+        if (cap.String("deliveryReceipts") is { } receipts) caps.DeliveryReceipts = receipts.Trim().ToLowerInvariant();
+        if (cap.Integer("ackDeadlineMs", min: 0) is { } ackMs) caps.AckDeadlineMs = (int)ackMs;
+        caps.Typing = cap.Bool("typing", caps.Typing);
+        caps.Edit = cap.Bool("edit", caps.Edit);
+        caps.Delete = cap.Bool("delete", caps.Delete);
+        caps.ReplyTo = cap.Bool("replyTo", caps.ReplyTo);
+        caps.Reactions = cap.Bool("reactions", caps.Reactions);
+        if (cap.Object("buttons") is { } buttons)
+        {
+            buttons.WarnUnknown("callback", "maxPerRow");
+            caps.Buttons.Callback = buttons.Bool("callback", caps.Buttons.Callback);
+            if (buttons.Integer("maxPerRow", min: 1) is { } maxPerRow) caps.Buttons.MaxPerRow = (int)maxPerRow;
+        }
+        if (cap.Object("media") is { } media)
+        {
+            media.WarnUnknown("inbound", "outbound", "maxUploadBytes", "maxDownloadBytes");
+            var inbound = media.Strings("inbound");
+            if (inbound.Count > 0) caps.Media.Inbound = [.. inbound];
+            var outbound = media.Strings("outbound");
+            if (outbound.Count > 0) caps.Media.Outbound = [.. outbound];
+            if (media.Integer("maxUploadBytes", min: 0) is { } maxUp) caps.Media.MaxUploadBytes = maxUp;
+            if (media.Integer("maxDownloadBytes", min: 0) is { } maxDown) caps.Media.MaxDownloadBytes = maxDown;
+        }
+        if (cap.String("voice") is { } voice) caps.Voice = voice.Trim().ToLowerInvariant();
+        caps.Mentions = cap.Bool("mentions", caps.Mentions);
+        if (cap.String("proactive") is { } proactive) caps.Proactive = proactive.Trim().ToLowerInvariant();
+        if (cap.Integer("replyWindowSec", min: 0) is { } replyWindow) caps.ReplyWindowSec = (int)replyWindow;
+        return caps;
     }
 
     private bool CheckId(ManifestObject item, string id)
@@ -405,23 +688,28 @@ internal sealed class ContributionReader(string pluginId, string? packageDirecto
         return new KeybindingContribution(Command(item)!, mac, other, item.String("when"));
     }
 
-    private static ViewContribution ReadView(ManifestObject item) => new(
-        item.String("id", true)!, item.String("title", true)!, item.String("icon"), item.Bool("launcher"),
-        Choice(item, "singleton", ViewSingleton.None, ("none", ViewSingleton.None), ("project", ViewSingleton.Project), ("app", ViewSingleton.App)),
-        item.Bool("restore", fallback: true), item.Localized());
+    private ViewContribution ReadView(ManifestObject item)
+    {
+        var (renderer, entry) = ReadRenderer(item);
+        return new ViewContribution(
+            item.String("id", true)!, item.String("title", true)!, item.String("icon"), item.Bool("launcher"),
+            Choice(item, "singleton", ViewSingleton.None, ("none", ViewSingleton.None), ("project", ViewSingleton.Project), ("app", ViewSingleton.App)),
+            item.Bool("restore", fallback: true), item.Localized(), renderer, entry);
+    }
 
-    private static EditorContribution ReadEditor(ManifestObject item)
+    private EditorContribution ReadEditor(ManifestObject item)
     {
         var selector = item.Strings("selector").Where(s => s.Trim().Length > 0).ToList();
         if (selector.Count == 0)
         {
             item.Log.Error(item.At("selector"), "must list at least one file pattern, e.g. \"*.csv\"");
         }
+        var (renderer, entry) = ReadRenderer(item);
         return new EditorContribution(
             item.String("id", true)!, item.String("title", true)!, item.String("icon"), selector,
             Choice(item, "priority", EditorPriority.Default, ("default", EditorPriority.Default), ("option", EditorPriority.Option)),
             Choice(item, "access", FileAccessKind.Read, ("read", FileAccessKind.Read), ("readwrite", FileAccessKind.ReadWrite)),
-            item.Integer("maxSize", min: 1), item.Bool("binary"), item.Localized());
+            item.Integer("maxSize", min: 1), item.Bool("binary"), item.Localized(), renderer, entry);
     }
 
     private IReadOnlyDictionary<string, IReadOnlyList<MenuEntryContribution>> ReadMenus(ManifestObject c)
@@ -506,4 +794,165 @@ internal sealed class ContributionReader(string pluginId, string? packageDirecto
         ConfigurationType.Enum => value.ValueKind == JsonValueKind.String && options.Contains(value.GetString()!),
         _ => value.ValueKind == JsonValueKind.String,
     };
+
+    private static readonly HashSet<string> SupportedBinaryPlatforms = new(StringComparer.Ordinal)
+    {
+        "darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64", "win32-arm64",
+    };
+
+    private static readonly Regex BinaryIdPattern = new(@"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", RegexOptions.CultureInvariant);
+
+    private IReadOnlyList<BinaryContribution> ReadBinaries(ManifestObject c)
+    {
+        var list = new List<BinaryContribution>();
+        foreach (var item in c.Objects("binaries"))
+        {
+            item.WarnUnknown("id", "title", "description", "source", "localized");
+            var before = ErrorCount(item);
+            var id = item.String("id", required: true)?.Trim();
+            if (id is not null)
+            {
+                if (!BinaryIdPattern.IsMatch(id) || id.Contains("..", StringComparison.Ordinal))
+                {
+                    item.Log.Error(item.At("id"), $"\"{id}\" is not a valid binary id (letters, digits, '.', '-', '_' only)");
+                    continue;
+                }
+                var qualified = $"binary:{id}";
+                if (!_ids.Add(qualified))
+                {
+                    item.Log.Error(item.At("id"), $"binary \"{id}\" is already declared by this plugin");
+                    continue;
+                }
+            }
+
+            var title = item.String("title") ?? id ?? "";
+            var sourceObj = item.Object("source");
+            if (sourceObj is null)
+            {
+                item.Log.Error(item.At("source"), "is required");
+                continue;
+            }
+            var source = ReadBinarySource(sourceObj.Value);
+            if (ErrorCount(item) == before && source is not null)
+            {
+                list.Add(new BinaryContribution(id!, title, item.String("description"), source, item.Localized()));
+            }
+        }
+        return list;
+    }
+
+    private static BinarySourceSpec? ReadBinarySource(ManifestObject source)
+    {
+        source.WarnUnknown("type", "baseUrl", "versionUrl", "versionField", "version", "checksumFile", "targets", "maxArchiveBytes", "maxUnpackedBytes");
+        var type = (source.String("type") ?? "static").Trim().ToLowerInvariant();
+        if (type is not ("static" or "version-manifest"))
+        {
+            source.Log.Error(source.At("type"), $"\"{type}\" must be \"static\" or \"version-manifest\"");
+            return null;
+        }
+
+        var baseUrl = source.String("baseUrl")?.Trim() ?? "";
+        if (baseUrl.Length > 0 && (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri) || !string.Equals(baseUri.Scheme, "https", StringComparison.OrdinalIgnoreCase)))
+        {
+            source.Log.Error(source.At("baseUrl"), "must be an https:// URL");
+        }
+
+        var versionUrl = source.String("versionUrl")?.Trim();
+        var versionField = source.String("versionField")?.Trim();
+        var version = source.String("version")?.Trim();
+        var checksumFile = source.String("checksumFile")?.Trim();
+
+        if (type == "version-manifest")
+        {
+            if (string.IsNullOrEmpty(versionUrl) || !Uri.TryCreate(versionUrl, UriKind.Absolute, out var vUri) || !string.Equals(vUri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+            {
+                source.Log.Error(source.At("versionUrl"), "version-manifest source requires an https:// versionUrl");
+            }
+            if (string.IsNullOrEmpty(versionField))
+            {
+                source.Log.Error(source.At("versionField"), "version-manifest source requires versionField (e.g. \"data.latest_version\")");
+            }
+            if (string.IsNullOrEmpty(baseUrl))
+            {
+                source.Log.Error(source.At("baseUrl"), "version-manifest source requires an https:// baseUrl");
+            }
+            if (string.IsNullOrEmpty(checksumFile))
+            {
+                source.Log.Error(source.At("checksumFile"), "version-manifest source requires checksumFile for mandatory SHA-256 verification");
+            }
+        }
+        else if (string.IsNullOrEmpty(version))
+        {
+            source.Log.Error(source.At("version"), "static binary source requires version");
+        }
+
+        Dictionary<string, BinaryTargetSpec> targets = [with(StringComparer.Ordinal)];
+        if (source.Object("targets") is not { } targetsObj)
+        {
+            source.Log.Error(source.At("targets"), "must declare at least one platform target");
+            return null;
+        }
+
+        foreach (var (platform, _) in targetsObj.Properties())
+        {
+            if (!SupportedBinaryPlatforms.Contains(platform))
+            {
+                targetsObj.Log.Warn(targetsObj.At(platform), $"unknown platform target \"{platform}\"");
+                continue;
+            }
+            if (targetsObj.Object(platform) is not { } t) continue;
+            t.WarnUnknown("archive", "format", "entry", "sha256", "url");
+            var archive = t.String("archive")?.Trim() ?? "";
+            var url = t.String("url")?.Trim();
+            if (string.IsNullOrEmpty(archive) && string.IsNullOrEmpty(url))
+            {
+                t.Log.Error(t.Path, "requires \"archive\" (combined with baseUrl) or \"url\"");
+                continue;
+            }
+            if (!string.IsNullOrEmpty(url) && (!Uri.TryCreate(url, UriKind.Absolute, out var tUri) || !string.Equals(tUri.Scheme, "https", StringComparison.OrdinalIgnoreCase)))
+            {
+                t.Log.Error(t.At("url"), "must be an https:// URL");
+                continue;
+            }
+            if (string.IsNullOrEmpty(url) && string.IsNullOrEmpty(baseUrl))
+            {
+                t.Log.Error(t.At("archive"), "requires source.baseUrl when target.url is omitted");
+                continue;
+            }
+            var format = (t.String("format") ?? "raw").Trim().ToLowerInvariant();
+            if (format is not ("tar.gz" or "zip" or "raw"))
+            {
+                t.Log.Error(t.At("format"), $"\"{format}\" must be \"tar.gz\", \"zip\", or \"raw\"");
+                continue;
+            }
+            var entry = t.String("entry", required: true)?.Trim();
+            if (string.IsNullOrEmpty(entry) || entry.StartsWith('/') || entry.Contains('\\') || entry.Split('/').Any(s => s is "" or "." or ".."))
+            {
+                t.Log.Error(t.At("entry"), "must be a safe relative executable path inside the archive");
+                continue;
+            }
+            var sha256 = t.String("sha256")?.Trim().ToLowerInvariant();
+            if (type == "static" && string.IsNullOrEmpty(checksumFile) && (string.IsNullOrEmpty(sha256) || sha256.Length != 64 || !sha256.All(Uri.IsHexDigit)))
+            {
+                t.Log.Error(t.At("sha256"), "static binary target requires a 64-char hex sha256 (or source.checksumFile)");
+                continue;
+            }
+            if (!string.IsNullOrEmpty(sha256) && (sha256.Length != 64 || !sha256.All(Uri.IsHexDigit)))
+            {
+                t.Log.Error(t.At("sha256"), "must be a 64-character hexadecimal SHA-256 digest");
+                continue;
+            }
+            targets[platform] = new BinaryTargetSpec(archive, format, entry, sha256, url);
+        }
+
+        if (targets.Count == 0)
+        {
+            source.Log.Error(source.At("targets"), "must declare at least one valid platform target");
+            return null;
+        }
+
+        var maxArchive = Math.Clamp(source.Integer("maxArchiveBytes", min: 1024) ?? (128L * 1024 * 1024), 1024, 256L * 1024 * 1024);
+        var maxUnpacked = Math.Clamp(source.Integer("maxUnpackedBytes", min: 1024) ?? (256L * 1024 * 1024), 1024, 512L * 1024 * 1024);
+        return new BinarySourceSpec(type, baseUrl, versionUrl, versionField, version, checksumFile, targets, maxArchive, maxUnpacked);
+    }
 }

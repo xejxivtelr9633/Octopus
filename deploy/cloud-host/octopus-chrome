@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Launches the built-in visible Chromium browser inside Octopus Cloud with sandbox-safe flags,
+# persistent profile under /home/octo/.octopus/browser-profile, and local-only CDP on 127.0.0.1:9222.
+set -euo pipefail
+
+export DISPLAY="${DISPLAY:-:1}"
+PROFILE_DIR="${OCTOPUS_BROWSER_PROFILE_DIR:-${HOME}/.octopus/browser-profile}"
+mkdir -p "${PROFILE_DIR}"
+
+CHROME_BIN="${OCTOPUS_CHROME_BIN:-}"
+if [ -z "${CHROME_BIN}" ]; then
+    PLAYWRIGHT_ROOT="${PLAYWRIGHT_BROWSERS_PATH:-/usr/local/share/octo-tools/playwright}"
+    if [ -d "${PLAYWRIGHT_ROOT}" ]; then
+        CHROME_BIN="$(find "${PLAYWRIGHT_ROOT}" -maxdepth 4 -type f \( -name chrome -o -name headless_shell \) ! -path '*headless_shell*' 2>/dev/null | sort -V | tail -1 || true)"
+    fi
+fi
+if [ -z "${CHROME_BIN}" ]; then
+    for candidate in /usr/bin/google-chrome-stable /usr/bin/google-chrome /usr/bin/chromium /usr/bin/chromium-browser; do
+        if [ -x "${candidate}" ]; then
+            CHROME_BIN="${candidate}"
+            break
+        fi
+    done
+fi
+
+if [ -z "${CHROME_BIN}" ] || [ ! -x "${CHROME_BIN}" ]; then
+    echo "[octopus-chrome] No Chromium/Chrome binary found." >&2
+    exit 1
+fi
+
+exec "${CHROME_BIN}" \
+    --no-sandbox \
+    --disable-setuid-sandbox \
+    --disable-dev-shm-usage \
+    --disable-gpu \
+    --no-first-run \
+    --no-default-browser-check \
+    --disable-background-networking \
+    --disable-sync \
+    --remote-debugging-address=127.0.0.1 \
+    --remote-debugging-port=9222 \
+    --user-data-dir="${PROFILE_DIR}" \
+    --start-maximized \
+    "$@"

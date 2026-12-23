@@ -21,6 +21,29 @@ public sealed class AcpAdapterInstaller(IAppPaths paths, AcpRegistryClient regis
     public string AdapterRoot(string agentId) =>
         Path.Combine(paths.CacheDirectory, "acp-adapters", SanitizeSegment(agentId));
 
+    /// <summary>
+    /// Deletes the cached companion ACP adapter directory for <paramref name="agentId"/> so the next ACP GUI session
+    /// downloads a fresh adapter version aligned with an upgraded CLI. Running sessions keep using their active process.
+    /// </summary>
+    public bool ClearCachedAdapter(string agentId)
+    {
+        var root = AdapterRoot(agentId);
+        if (!Directory.Exists(root))
+        {
+            return false;
+        }
+
+        try
+        {
+            Directory.Delete(root, recursive: true);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>Returns an already-installed managed adapter executable if present and intact; null otherwise.</summary>
     public string? FindCachedExecutable(string agentId, AgentAcpAdapterSpec adapter)
     {
@@ -87,61 +110,42 @@ public sealed class AcpAdapterInstaller(IAppPaths paths, AcpRegistryClient regis
 
             try
             {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = npmExecutable,
-                    WorkingDirectory = tempDir,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                };
-                psi.ArgumentList.Add("install");
-                if (omitOptional)
-                {
-                    psi.ArgumentList.Add("--omit=optional");
-                }
-                psi.ArgumentList.Add("--no-audit");
-                psi.ArgumentList.Add("--no-fund");
-                psi.ArgumentList.Add("--loglevel=error");
-                psi.ArgumentList.Add("--prefix");
-                psi.ArgumentList.Add(tempDir);
-                psi.ArgumentList.Add(adapter.NpxPackage);
+                var (exitCode, stderr) = await RunNpmInstallAsync(
+                    npmExecutable,
+                    tempDir,
+                    adapter,
+                    environment,
+                    omitOptional,
+                    cacheDir: null,
+                    cancellationToken).ConfigureAwait(false);
 
-                psi.Environment.Clear();
-                foreach (var (k, v) in environment)
+                // Shared ~/.npm/_cacache can contain root-owned entries from an earlier `sudo npm`/`sudo npx` run,
+                // which npm surfaces as EACCES or a misleading EEXIST. Retry once with an isolated temporary cache.
+                if (exitCode != 0 && IsNpmCachePermissionError(stderr))
                 {
-                    psi.Environment[k] = v;
-                }
-
-                using var proc = new System.Diagnostics.Process { StartInfo = psi };
-                if (!proc.Start())
-                {
-                    throw new InvalidOperationException($"Failed to start '{npmExecutable}' to install '{adapter.NpxPackage}'.");
-                }
-
-                var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
-                var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
-
-                using var installTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                installTimeout.CancelAfter(TimeSpan.FromMinutes(4));
-                try
-                {
-                    await proc.WaitForExitAsync(installTimeout.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    try { proc.Kill(entireProcessTree: true); } catch { }
-                    if (cancellationToken.IsCancellationRequested) throw;
-                    throw new TimeoutException($"Installing ACP adapter '{adapter.NpxPackage}' via npm timed out.");
+                    onProgress?.Invoke($"Retrying {adapter.NpxPackage} with an isolated npm cache…");
+                    var tempCacheDir = Path.Combine(root, $"npm-cache.tmp.{Guid.NewGuid():N}");
+                    try
+                    {
+                        Directory.CreateDirectory(tempCacheDir);
+                        (exitCode, stderr) = await RunNpmInstallAsync(
+                            npmExecutable,
+                            tempDir,
+                            adapter,
+                            environment,
+                            omitOptional,
+                            tempCacheDir,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        try { if (Directory.Exists(tempCacheDir)) Directory.Delete(tempCacheDir, recursive: true); } catch { }
+                    }
                 }
 
-                var stderr = (await stderrTask.ConfigureAwait(false)).Trim();
-                _ = await stdoutTask.ConfigureAwait(false);
-
-                if (proc.ExitCode != 0)
+                if (exitCode != 0)
                 {
-                    var detail = string.IsNullOrWhiteSpace(stderr) ? $"exit code {proc.ExitCode}" : TailLines(stderr, 8);
+                    var detail = string.IsNullOrWhiteSpace(stderr) ? $"exit code {exitCode}" : TailLines(stderr, 8);
                     throw new InvalidOperationException($"Failed to install ACP adapter '{adapter.NpxPackage}': {detail}");
                 }
 
@@ -325,6 +329,110 @@ public sealed class AcpAdapterInstaller(IAppPaths paths, AcpRegistryClient regis
         }
         catch { }
         return null;
+    }
+
+    public static bool IsIncompatibleNativeExecutableError(string message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return false;
+        }
+
+        return message.Contains("CLAUDE_CODE_EXECUTABLE", StringComparison.OrdinalIgnoreCase)
+            && message.Contains("too old", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsNpmCachePermissionError(string stderr)
+    {
+        if (string.IsNullOrWhiteSpace(stderr))
+        {
+            return false;
+        }
+
+        if (!stderr.Contains("_cacache", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return stderr.Contains("EACCES", StringComparison.OrdinalIgnoreCase)
+            || stderr.Contains("EPERM", StringComparison.OrdinalIgnoreCase)
+            || stderr.Contains("permission denied", StringComparison.OrdinalIgnoreCase)
+            || stderr.Contains("EEXIST", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static async Task<(int ExitCode, string Stderr)> RunNpmInstallAsync(
+        string npmExecutable,
+        string tempDir,
+        AgentAcpAdapterSpec adapter,
+        IReadOnlyDictionary<string, string> environment,
+        bool omitOptional,
+        string? cacheDir,
+        CancellationToken cancellationToken)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = npmExecutable,
+            WorkingDirectory = tempDir,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        psi.ArgumentList.Add("install");
+        if (omitOptional)
+        {
+            psi.ArgumentList.Add("--omit=optional");
+        }
+        if (!string.IsNullOrWhiteSpace(cacheDir))
+        {
+            psi.ArgumentList.Add("--cache");
+            psi.ArgumentList.Add(cacheDir);
+        }
+        psi.ArgumentList.Add("--no-audit");
+        psi.ArgumentList.Add("--no-fund");
+        psi.ArgumentList.Add("--loglevel=error");
+        psi.ArgumentList.Add("--prefix");
+        psi.ArgumentList.Add(tempDir);
+        psi.ArgumentList.Add(adapter.NpxPackage ?? "");
+
+        psi.Environment.Clear();
+        foreach (var (k, v) in environment)
+        {
+            psi.Environment[k] = v;
+        }
+
+        var proc = new System.Diagnostics.Process { StartInfo = psi };
+        try
+        {
+            if (!proc.Start())
+            {
+                throw new InvalidOperationException($"Failed to start '{npmExecutable}' to install '{adapter.NpxPackage}'.");
+            }
+
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
+            var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
+
+            using var installTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            installTimeout.CancelAfter(TimeSpan.FromMinutes(4));
+            try
+            {
+                await proc.WaitForExitAsync(installTimeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                if (cancellationToken.IsCancellationRequested) throw;
+                throw new TimeoutException($"Installing ACP adapter '{adapter.NpxPackage}' via npm timed out.");
+            }
+
+            var stderr = (await stderrTask.ConfigureAwait(false)).Trim();
+            _ = await stdoutTask.ConfigureAwait(false);
+            return (proc.ExitCode, stderr);
+        }
+        finally
+        {
+            ProcessDisposal.Dispose(proc);
+        }
     }
 
     private static string SanitizeSegment(string id) =>

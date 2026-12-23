@@ -44,6 +44,8 @@ def main() -> int:
     parser.add_argument("--key", default=os.environ.get("UPDATE_SIGNING_KEY_FILE"), help="PEM private key to sign with")
     parser.add_argument("--published-at", default=None, help="ISO 8601 time; now by default")
     parser.add_argument("--merge-with", default=None, help="an earlier update.json of this release whose other targets are kept")
+    parser.add_argument("--allow-empty", action="store_true", default=os.environ.get("OCTOPUS_ALLOW_EMPTY_MANIFEST", "") not in ("", "0", "false"),
+                        help="a dist with no update packages is not an error (platforms that never self-update, e.g. the HarmonyOS hap)")
     args = parser.parse_args()
 
     if not VERSION.match(args.tag):
@@ -54,6 +56,7 @@ def main() -> int:
     download_base = (args.download_base_url or f"https://github.com/{args.repo}/releases/download/{tag}").rstrip("/")
 
     pattern = re.compile(r"^Octopus-" + re.escape(version) + r"-(?P<os>win|osx|linux)-(?P<arch>[a-z0-9]+)(?P<kind>-update\.zip|-setup\.exe|\.zip|\.run)$")
+    cli_pattern = re.compile(r"^Octopus-Cli-" + re.escape(version) + r"-(?P<os>win|osx|linux)-(?P<arch>[a-z0-9]+)(?P<kind>\.tar\.gz|\.zip)$")
     # The phone app: one APK for every ABI. CI names it so only when it is signed with the release keystore (a
     # debug-signed APK could not install over the previous release, so it must never be offered as an update).
     android = re.compile(r"^Octopus-" + re.escape(version) + r"-android\.apk$")
@@ -61,6 +64,13 @@ def main() -> int:
     for name in sorted(os.listdir(args.dist)):
         if android.match(name):
             candidates["android"] = (0, name)
+            continue
+        cli_match = cli_pattern.match(name)
+        if cli_match:
+            os_name, arch, kind = cli_match["os"], cli_match["arch"], cli_match["kind"]
+            expected_kind = ".zip" if os_name == "win" else ".tar.gz"
+            if kind == expected_kind:
+                candidates[f"cli-{os_name}-{arch}"] = (0, name)
             continue
         match = pattern.match(name)
         if not match:
@@ -85,9 +95,11 @@ def main() -> int:
             "size": os.path.getsize(path),
             "sha256": sha256(path),
         }
-    if not assets:
+    if not assets and not args.allow_empty:
         print(f"no update packages for {version} in {args.dist}", file=sys.stderr)
         return 1
+    if not assets:
+        print(f"no update packages for {version} in {args.dist} (--allow-empty: only files are published, no manifest entries merge in)")
 
     published = args.published_at or datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     if args.merge_with:

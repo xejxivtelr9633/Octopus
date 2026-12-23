@@ -12,6 +12,8 @@ public enum SshTestOutcome
     AuthenticationNeeded,
     /// <summary>A mosh host whose server has no <c>mosh-server</c> program installed.</summary>
     MoshServerMissing,
+    /// <summary>SSH connected and authenticated, but the remote host rejected or failed the test command.</summary>
+    CommandRejected,
     /// <summary>The host could not be reached, or refused the connection.</summary>
     Failed,
 }
@@ -24,6 +26,10 @@ public sealed record SshTestResult(SshTestOutcome Outcome, string Detail = "");
 public interface ISshHostTester
 {
     Task<SshTestResult> TestAsync(SshHostDraft draft, CancellationToken cancellationToken = default);
+
+    /// <summary>Tests an SSH host using password / keyboard-interactive authentication via <c>SSH_ASKPASS</c> (#437).</summary>
+    Task<SshTestResult> TestWithPasswordAsync(SshHostDraft draft, string password, CancellationToken cancellationToken = default) =>
+        TestAsync(draft, cancellationToken);
 }
 
 /// <summary>
@@ -46,7 +52,7 @@ public sealed class SshHostTester(IProcessRunner runner) : ISshHostTester
         {
             return draft.Protocol == SshHostProtocol.Telnet
                 ? await TestTelnetAsync(draft, cancellationToken)
-                : await TestSshAsync(draft, cancellationToken);
+                : await TestSshAsync(draft, password: null, cancellationToken);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -59,12 +65,38 @@ public sealed class SshHostTester(IProcessRunner runner) : ISshHostTester
         }
     }
 
+    public async Task<SshTestResult> TestWithPasswordAsync(SshHostDraft draft, string password, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrEmpty(password))
+        {
+            return new SshTestResult(SshTestOutcome.AuthenticationNeeded, "Password is required.");
+        }
+
+        try
+        {
+            return draft.Protocol == SshHostProtocol.Telnet
+                ? await TestTelnetAsync(draft, cancellationToken)
+                : await TestSshAsync(draft, password, cancellationToken);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return new SshTestResult(SshTestOutcome.Failed, "Timed out");
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            return new SshTestResult(SshTestOutcome.Failed, e.Message);
+        }
+    }
+
     /// <summary>The arguments of the ssh run that tests a host, as they are given to the program (nothing is quoted for a shell).</summary>
-    public static IReadOnlyList<string> Arguments(SshHostDraft draft)
+    public static IReadOnlyList<string> Arguments(SshHostDraft draft) => Arguments(draft, allowPasswordAuth: false);
+
+    /// <summary>Builds ssh test arguments, enabling <c>SSH_ASKPASS</c> password auth when <paramref name="allowPasswordAuth"/> is true (#437).</summary>
+    public static IReadOnlyList<string> Arguments(SshHostDraft draft, bool allowPasswordAuth)
     {
         var args = new List<string>
         {
-            "-o", "BatchMode=yes",
+            "-o", allowPasswordAuth ? "BatchMode=no" : "BatchMode=yes",
             "-o", "ConnectTimeout=" + (int)Timeout.TotalSeconds,
             // A test must leave nothing behind: a host key that is not known yet is not written to the known hosts.
             "-o", "StrictHostKeyChecking=no",
@@ -73,13 +105,22 @@ public sealed class SshHostTester(IProcessRunner runner) : ISshHostTester
             "-o", "ControlMaster=no",
             "-o", "ControlPath=none",
         };
+        if (allowPasswordAuth)
+        {
+            args.AddRange(["-o", "NumberOfPasswordPrompts=1"]);
+        }
         AddOption(args, "-p", draft.Port);
         AddOption(args, "-l", draft.User);
         AddOption(args, "-i", draft.IdentityFile);
         AddOption(args, "-J", draft.ProxyJump);
         var host = string.IsNullOrWhiteSpace(draft.HostName) ? draft.Alias.Trim() : draft.HostName.Trim();
         // mosh starts its server through ssh, and needs the program on the host.
-        args.AddRange(["--", host, draft.Protocol == SshHostProtocol.Mosh ? "command -v mosh-server" : "exit 0"]);
+        var command = draft.Protocol == SshHostProtocol.Mosh
+            ? "command -v mosh-server"
+            : string.IsNullOrWhiteSpace(draft.TestCommand)
+                ? "exit 0"
+                : draft.TestCommand.Trim();
+        args.AddRange(["--", host, command]);
         return args;
     }
 
@@ -91,19 +132,42 @@ public sealed class SshHostTester(IProcessRunner runner) : ISshHostTester
         }
     }
 
-    private async Task<SshTestResult> TestSshAsync(SshHostDraft draft, CancellationToken cancellationToken)
+    private async Task<SshTestResult> TestSshAsync(SshHostDraft draft, string? password, CancellationToken cancellationToken)
     {
-        var result = await runner.RunAsync("ssh", Arguments(draft), timeout: Timeout + TimeSpan.FromSeconds(5), cancellationToken: cancellationToken);
+        ProcessResult result;
+        if (!string.IsNullOrEmpty(password))
+        {
+            using var askPass = new SshAskPassSession(password);
+            result = await runner.RunAsync(
+                "ssh",
+                Arguments(draft, allowPasswordAuth: true),
+                environment: askPass.BuildEnvironment(),
+                timeout: Timeout + TimeSpan.FromSeconds(5),
+                cancellationToken: cancellationToken);
+        }
+        else
+        {
+            result = await runner.RunAsync(
+                "ssh",
+                Arguments(draft, allowPasswordAuth: false),
+                timeout: Timeout + TimeSpan.FromSeconds(5),
+                cancellationToken: cancellationToken);
+        }
+
         if (result.TimedOut)
         {
             return new SshTestResult(SshTestOutcome.Failed, "Timed out");
         }
         var detail = LastLine(result.StandardError);
+        if (detail.Length == 0)
+        {
+            detail = LastLine(result.StandardOutput);
+        }
         if (result.ExitCode == 0)
         {
             return new SshTestResult(SshTestOutcome.Connected);
         }
-        if (detail.Contains("Permission denied", StringComparison.Ordinal))
+        if (SshAuthErrorDetector.IsAuthenticationFailure(detail) || SshAuthErrorDetector.IsAuthenticationFailure(result.StandardError))
         {
             return new SshTestResult(SshTestOutcome.AuthenticationNeeded, detail);
         }
@@ -111,6 +175,12 @@ public sealed class SshHostTester(IProcessRunner runner) : ISshHostTester
         if (draft.Protocol == SshHostProtocol.Mosh && result.ExitCode == 1 && detail.Length == 0)
         {
             return new SshTestResult(SshTestOutcome.MoshServerMissing);
+        }
+        // OpenSSH itself exits 255 on transport/handshake/auth errors; any other non-zero exit code means SSH
+        // authenticated and the remote command (or a server forced-command wrapper) returned failure.
+        if (draft.Protocol == SshHostProtocol.Ssh && result.ExitCode is > 0 and not 255)
+        {
+            return new SshTestResult(SshTestOutcome.CommandRejected, detail.Length > 0 ? detail : $"exit {result.ExitCode}");
         }
         return new SshTestResult(SshTestOutcome.Failed, detail.Length > 0 ? detail : $"ssh exited with {result.ExitCode}");
     }

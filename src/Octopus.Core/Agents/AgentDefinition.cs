@@ -25,6 +25,8 @@ public sealed class AgentDefinition
     public AgentAccountsCapability? Accounts { get; set; }
     /// <summary>How this agent consumes Octopus-managed API model providers; null when unsupported.</summary>
     public AgentProviderCapability? ProviderSupport { get; set; }
+    /// <summary>Explicit upstream model vendor for the agent's native/default backend (for example anthropic, openai, google, cognition); never inferred from a model label.</summary>
+    public string? ModelVendor { get; set; }
     /// <summary>How this agent runs via the Agent Client Protocol (ACP) for GUI mode; null when unsupported (terminal only).</summary>
     public AgentAcpDefinition? Acp { get; set; }
     /// <summary>How this CLI accepts a private per-session MCP server; null when it has no such route.</summary>
@@ -79,6 +81,18 @@ public sealed class AgentDetect
     public List<string> ExtraDirs { get; set; } = [];
     public Dictionary<string, string> ProbeEnv { get; set; } = [];
     public List<AgentInstallHint> InstallHints { get; set; } = [];
+    /// <summary>
+    /// Where the versions a script installs are published. Only for a script whose downloads are known to be exactly
+    /// these releases: an agent's npm package can lag behind or belong to another release line.
+    /// </summary>
+    public AgentReleaseFeed? Latest { get; set; }
+}
+
+/// <summary>A public list of releases: <c>github</c> (<c>owner/repo</c>), <c>npm</c>, <c>pypi</c> or <c>crates</c> (a package).</summary>
+public sealed class AgentReleaseFeed
+{
+    public string Kind { get; set; } = "";
+    public string Package { get; set; } = "";
 }
 
 public sealed class AgentInstallHint

@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "id": "deepseek-harness",
+  "name": "DeepSeek Harness",
+  "icon": "deepseek-harness",
+  "homepage": "https://github.com/deepseek-ai/deepseek-harness",
+  "verified": true,
+  "detect": {
+    "executables": ["dsh"],
+    "versionArgs": ["--version"],
+    "versionRegex": "(\\d+\\.\\d+\\.\\d+(?:-[\\w.]+)?)",
+    "installHints": [
+      { "kind": "npm", "command": "npm install -g @deepseek-ai/dsh" }
+    ]
+  },
+  "capabilities": {
+    "extraArgs": true,
+    "env": {
+      "known": [
+        { "name": "DSH_HOME", "label": "Harness home directory", "localized": { "zh-CN": { "label": "Harness 配置目录" } } },
+        { "name": "DEEPSEEK_API_KEY", "label": "DeepSeek API key", "secret": true, "localized": { "zh-CN": { "label": "DeepSeek API 密钥" } } },
+        { "name": "DEEPSEEK_BASE_URL", "label": "DeepSeek base URL", "localized": { "zh-CN": { "label": "DeepSeek 接口地址" } } }
+      ],
+      "allowCustom": true
+    }
+  },
+  "providerSupport": {
+    "protocols": ["openaiChat", "anthropic", "openaiResponses", "gemini", "geminiOfficialKey"],
+    "strategy": "deepseekHarnessHomeOverlay",
+    "unsetEnv": [
+      "DEEPSEEK_API_KEY",
+      "DEEPSEEK_BASE_URL",
+      "OPENAI_API_KEY",
+      "ANTHROPIC_API_KEY"
+    ]
+  },
+  "acp": {
+    "mode": "native",
+    "args": ["--profile", "acp"],
+    "dialect": "deepseek-harness"
+  }
+}

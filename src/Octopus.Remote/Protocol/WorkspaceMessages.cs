@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Octopus.Remote.Protocol;
 
 /// <summary>The methods and events of a host's workspace (design/12-远程操作.md §6.2). The device calls, the host answers; events go from the host.</summary>
@@ -43,6 +45,10 @@ public static class RemoteMethods
     public const string WorkspaceExport = "workspace/export";
     /// <summary>Streams a bundle made by <see cref="WorkspaceExport"/> to the client, then deletes it.</summary>
     public const string RepoBundleRead = "repo/bundleRead";
+    /// <summary>Records on the execution host that the originating device has fetched up to a commit SHA (design/29 anti-loss cleanup).</summary>
+    public const string WorkspaceMarkFetched = "workspace/markFetched";
+    /// <summary>Asks a controller host (e.g. from Mobile) to fetch a remote device workspace back into its local repository (design/29).</summary>
+    public const string WorkspaceFetchBack = "workspace/fetchBack";
     public const string AgentCatalog = "agent/catalog";
     public const string AgentCatalogChanged = "agent/catalogChanged";
     public const string SessionAttach = "session/attach";
@@ -96,6 +102,29 @@ public static class RemoteMethods
     public const string SystemSignalProcess = "system/signalProcess";
     public const string ProcessRun = "process/run";
 
+    // Remote Language Server Protocol (stdio bridged over a binary stream channel).
+    public const string LspStart = "lsp/start";
+    public const string LspStop = "lsp/stop";
+
+    // Cloud remote desktop (XFCE4 + Xvnc + visible Chromium bridged over an encrypted RFB binary stream).
+    public const string DesktopStatus = "desktop/status";
+    public const string DesktopEnsure = "desktop/ensure";
+    public const string DesktopAttach = "desktop/attach";
+    public const string DesktopDetach = "desktop/detach";
+    public const string DesktopStop = "desktop/stop";
+    public const string DesktopOpenUrl = "desktop/open-url";
+
+    // Team authentication & short-lived ticket renewal inside the encrypted E2E channel (design/team/02 §5).
+    public const string TeamAuthenticate = "team/authenticate";
+    public const string TeamRefreshTicket = "team/refreshTicket";
+
+    // Team M2 session collaboration: ownership, live spectate presence, sharing, and single-driver handoff (design/team/05 §3).
+    public const string TeamSessionMeta = "team/sessionMeta";
+    public const string TeamSessionShareUpdate = "team/sessionShareUpdate";
+    public const string TeamSessionPresence = "team/sessionPresence";
+    public const string TeamSessionHandoffRequest = "team/sessionHandoffRequest";
+    public const string TeamSessionHandoffRespond = "team/sessionHandoffRespond";
+
     // Bots management & multi-chat sessions.
     public const string BotList = "bot/list";
     public const string BotAvatar = "bot/avatar";
@@ -108,11 +137,28 @@ public static class RemoteMethods
     public const string BotChatCreate = "bot/chat/create";
     public const string BotChatOpen = "bot/chat/open";
     public const string BotChatClose = "bot/chat/close";
+    public const string BotChatClear = "bot/chat/clear";
     public const string BotChatRename = "bot/chat/rename";
     public const string BotChatDelete = "bot/chat/delete";
+    public const string BotChatContinueInTerminal = "bot/chat/continueInTerminal";
+    public const string BotItemCreate = "bot/item/create";
+    public const string BotItemUpdate = "bot/item/update";
+    public const string BotItemDelete = "bot/item/delete";
     public const string BotItemResolve = "bot/item/resolve";
     public const string BotConnectorToggle = "bot/connector/toggle";
     public const string BotConnectorConfigure = "bot/connector/configure";
+    public const string BotConnectorRemove = "bot/connector/remove";
+    public const string BotConnectorProbe = "bot/connector/probe";
+    public const string BotChannelProviders = "bot/channel/providers";
+    public const string BotChannelVerify = "bot/channel/verify";
+    public const string BotChannelQrStart = "bot/channel/qr/start";
+    public const string BotChannelQrPoll = "bot/channel/qr/poll";
+    public const string BotChannelCreate = "bot/channel/create";
+    public const string BotChannelUpdate = "bot/channel/update";
+    public const string BotChannelReconnect = "bot/channel/reconnect";
+    public const string BotChannelRemove = "bot/channel/remove";
+    public const string BotChannelPairingDecide = "bot/channel/pairing/decide";
+    public const string BotChannelDetailGet = "bot/channel/detail";
 
     // Bot Groups (multi-bot collaborative rooms).
     public const string BotGroupCandidates = "botGroup/candidates";
@@ -137,6 +183,10 @@ public static class RemoteMethods
     public const string AcpCancel = "acp/cancel";
     public const string AcpRespond = "acp/respond";
     public const string AcpSetOption = "acp/setOption";
+    public const string AcpSwitchAgent = "acp/switchAgent";
+    public const string AcpFork = "acp/fork";
+    public const string AcpSessionList = "acp/sessionList";
+    public const string AcpSessionLoad = "acp/sessionLoad";
     public const string AcpQueueAction = "acp/queueAction";
     public const string AcpMentionTargets = "acp/mentionTargets";
     /// <summary>Enumerates all unresolved permission/plan approval cards across open GUI conversations on this host.</summary>
@@ -160,6 +210,12 @@ public static class RemoteMethods
     public const string HostSettingsGet = "host/settings/get";
     public const string HostSettingsUpdate = "host/settings/update";
     public const string HostCleanupRun = "host/cleanup/run";
+
+    // Selective secret-free configuration snapshot push (host.configSync).
+    public const string HostConfigUploadStream = "host/config/uploadStream";
+    public const string HostConfigUploadFinish = "host/config/uploadFinish";
+    public const string HostConfigPreviewImport = "host/config/previewImport";
+    public const string HostConfigApply = "host/config/apply";
 
     /// <summary>Event: projects or their items changed; the device reads the lists again.</summary>
     public const string WorkspaceChanged = "workspace/changed";
@@ -186,6 +242,13 @@ public static class RemoteMethods
     public const string CapabilityAcpV2 = "acp.v2";
     /// <summary>The host answers <see cref="AcpMentionTargets"/> and reads <c>AcpPromptMessage.Mentions</c>.</summary>
     public const string CapabilityAcpMentions = "acp.mentions";
+    /// <summary>The host supports mid-session agent switching via <see cref="AcpSwitchAgent"/> and <see cref="AcpEntryKinds.AgentSwitch"/>.</summary>
+    public const string CapabilityAcpSwitchAgent = "acp.switchAgent";
+    /// <summary>
+    /// The host also lists the accounts / providers each agent can run on and applies a backend, model and effort chosen
+    /// together with an <see cref="AcpSwitchAgent"/> request (<c>acp.switchBackend</c>).
+    /// </summary>
+    public const string CapabilityAcpSwitchBackend = "acp.switchBackend";
     /// <summary>The host honors optional collaboration identity fields on <see cref="AcpCancel"/> and skips cancellation when another turn runs.</summary>
     public const string CapabilityAcpCollabCancel = "acp.collabCancel";
     /// <summary>
@@ -215,6 +278,8 @@ public static class RemoteMethods
     public const string CapabilitySystemSignal = "system.signal";
     /// <summary>The host answers <see cref="ProcessRun"/>.</summary>
     public const string CapabilityProcessRun = "process.run";
+    /// <summary>The host bridges stdio Language Server Protocol sessions over binary stream channels (<c>lsp/*</c>).</summary>
+    public const string CapabilityLsp = "lsp";
     /// <summary>The peer speaks protocol v2 extensions (negotiation, ping/pong, priority frames).</summary>
     public const string CapabilityProtocolV2 = "protocol.v2";
     /// <summary>The peer supports adaptive frame payload compression (<see cref="FrameFlags.Compressed"/>).</summary>
@@ -239,6 +304,10 @@ public static class RemoteMethods
     public const string CapabilityAgentModelDiscovery = "agent.model-discovery";
     public const string CapabilityBotAvatars = "bot.avatars";
     public const string CapabilityConditionalBotFileWrite = "bot.file.write-conditional";
+    /// <summary>The host supports creating, editing, status-changing, and deleting Bot work items (<c>bot/item/*</c>).</summary>
+    public const string CapabilityBotWorkItems = "bot.items";
+    /// <summary>The host supports discovering, creating, configuring, pairing, and managing IM Bot channels (<c>bot/channel/*</c>).</summary>
+    public const string CapabilityBotChannels = "bot.channels";
     /// <summary>The host exposes multi-bot Group Rooms (<c>botGroup/*</c>).</summary>
     public const string CapabilityCrossHostBotGroups = "bot.groups.crossHost";
     public const string CapabilityBotGroups = "bot.groups";
@@ -250,8 +319,14 @@ public static class RemoteMethods
     public const string CapabilityUsageSummary = "usage.summary";
     /// <summary>The host exposes SSH hosts and port-forwarding tunnel management (<c>ssh/*</c>, <c>tunnel/*</c>).</summary>
     public const string CapabilitySshTunnels = "ssh.tunnels";
+    /// <summary>The host enforces team-scoped ECDSA P-256 ticket authentication (<c>team/authenticate</c>, <c>team/refreshTicket</c>).</summary>
+    public const string CapabilityTeamAuth = "team.auth";
     /// <summary>The host exposes remote Desktop settings &amp; workspace cleanup controls (<c>host/settings/*</c>).</summary>
     public const string CapabilityHostSettings = "host.settings";
+    /// <summary>The host exposes spawned subagent runs on items (<see cref="ItemMessage.Subagents"/>) and ACP snapshots/updates (<see cref="AcpSnapshotMessage.Subagents"/>).</summary>
+    public const string CapabilitySubagents = "acp.subagents";
+    /// <summary>The host accepts selective secret-free configuration snapshot uploads, previews, and applies (<c>host/config/*</c>).</summary>
+    public const string CapabilityHostConfigSync = "host.configSync";
 
     // Encrypted reverse LLM API tunnel (remote host -> controller -> upstream provider, design/20 §6).
     public const string LlmProxyOpen = "llm/proxy/open";
@@ -275,6 +350,8 @@ public static class RemoteMethods
 
     /// <summary>The most bytes of one git bundle sent with <see cref="RepoBundleStream"/>.</summary>
     public const long BundleMaxBytes = 2L * 1024 * 1024 * 1024;
+    /// <summary>The most bytes of one configuration snapshot archive sent with <see cref="HostConfigUploadStream"/> (16 MiB).</summary>
+    public const long ConfigSnapshotMaxBytes = 16L * 1024 * 1024;
 
     public const int NotFound = -33010;
     public const int NotAllowed = -33002;
@@ -300,6 +377,14 @@ public static class ItemActivities
     public const string Working = "working";
     public const string Waiting = "waiting";
     public const string Error = "error";
+}
+
+/// <summary>Outcome of the latest finished or cancelled turn (<see cref="ItemMessage.LastOutcome"/>).</summary>
+public static class ItemOutcomes
+{
+    public const string Completed = "completed";
+    public const string Error = "error";
+    public const string Cancelled = "cancelled";
 }
 
 public static class ItemKinds
@@ -361,6 +446,12 @@ public sealed class ProjectMessage
     public string? RepoKey { get; set; }
     /// <summary>The <c>origin</c> URL without any user name or password in it (workspaces.v2).</summary>
     public string? OriginUrl { get; set; }
+    /// <summary>Sidebar sort mode (<c>"auto"</c> or <c>"manual"</c>); null from older hosts defaults to auto.</summary>
+    public string? ItemSortMode { get; set; }
+    /// <summary>Top-level session item ids pinned to the top of the sidebar in pinned order.</summary>
+    public List<string>? PinnedItemIds { get; set; }
+    /// <summary>Persisted manual order of top-level session item ids when <see cref="ItemSortMode"/> is <c>"manual"</c>.</summary>
+    public List<string>? ManualItemOrder { get; set; }
 }
 
 /// <summary>One isolated git worktree workspace of a project on the host.</summary>
@@ -381,6 +472,23 @@ public sealed class WorkspaceMessage
     public bool IsDelegated { get; set; }
     /// <summary>The device that asked for it, when another computer did (workspaces.v2).</summary>
     public string? OriginDevice { get; set; }
+    /// <summary>Immutable device id of the originating device (design/29).</summary>
+    public string? OriginDeviceId { get; set; }
+    /// <summary>Originating session label that delegated this workspace (design/29).</summary>
+    public string? OriginSession { get; set; }
+    /// <summary>
+    /// Non-null when this workspace belongs to a local project on this host but executes on another paired/cloud device
+    /// (design/29: allows third-party observers such as Mobile to show cross-device workspaces transparently).
+    /// </summary>
+    public string? DeviceHostId { get; set; }
+    public string? DeviceHostName { get; set; }
+    public bool DeviceIsCloud { get; set; }
+    /// <summary>Lifecycle sync state key (<c>preparing</c>, <c>active</c>, <c>unfetched</c>, <c>fetched</c>, <c>conflict</c>, <c>merged</c>, <c>remote_missing</c>).</summary>
+    public string? SyncState { get; set; }
+    /// <summary>Local branch ref on the controller where commits were fetched, when known.</summary>
+    public string? FetchedLocalBranch { get; set; }
+    /// <summary>Most recent commit SHA confirmed fetched by the originating device (on execution hosts).</summary>
+    public string? OriginFetchedHeadSha { get; set; }
     public DateTimeOffset? CreatedAt { get; set; }
 }
 
@@ -435,6 +543,11 @@ public sealed class RemoveWorkspaceMessage
     public bool Force { get; set; }
     /// <summary>Also deletes the branch when it is merged (never one still checked out elsewhere).</summary>
     public bool DeleteBranch { get; set; }
+    /// <summary>
+    /// Force-deletes the branch (<c>git branch -D</c>) even when unmerged on this host. Used for delegated workspaces
+    /// whose commits have already been fetched back to the controller (design/27 P4); ignored by older hosts.
+    /// </summary>
+    public bool ForceDeleteBranch { get; set; }
 }
 
 public sealed class RemoveWorkspaceResultMessage
@@ -555,6 +668,32 @@ public sealed class RepoImportResultMessage
     public ProjectMessage? Project { get; set; }
 }
 
+/// <summary>Tells an execution host that the originating controller fetched up to <see cref="HeadSha"/> (design/29).</summary>
+public sealed class WorkspaceMarkFetchedMessage
+{
+    public string ProjectId { get; set; } = "";
+    public string WorkspaceId { get; set; } = "";
+    public string HeadSha { get; set; } = "";
+}
+
+/// <summary>Asks a controller host (e.g. from Mobile) to fetch a cross-device workspace back to the controller's local git repo.</summary>
+public sealed class WorkspaceFetchBackMessage
+{
+    public string ProjectId { get; set; } = "";
+    public string WorkspaceId { get; set; } = "";
+    public bool CommitDirty { get; set; }
+}
+
+public sealed class WorkspaceFetchBackResultMessage
+{
+    public bool Succeeded { get; set; }
+    public string? LocalBranch { get; set; }
+    public string? HeadSha { get; set; }
+    public string? DiffStat { get; set; }
+    public int LeftUncommitted { get; set; }
+    public string? Error { get; set; }
+}
+
 public sealed class CreateWorkspaceMessage
 {
     public string ProjectId { get; set; } = "";
@@ -574,7 +713,11 @@ public sealed class CreateWorkspaceMessage
     public bool IsDelegated { get; set; }
     /// <summary>The device and session that asked for it, shown on the host (workspaces.v2).</summary>
     public string? OriginDevice { get; set; }
+    /// <summary>Immutable device id of the caller computer (design/29).</summary>
+    public string? OriginDeviceId { get; set; }
     public string? OriginSession { get; set; }
+    /// <summary>Item id of the delegating session on the caller computer (design/29).</summary>
+    public string? OriginSessionId { get; set; }
 }
 
 /// <summary>One Desktop project group synced over the remote protocol (<see cref="RemoteMethods.CapabilityProjectGroups"/>).</summary>
@@ -674,8 +817,47 @@ public sealed class ItemMessage
     public string? ParentItemId { get; set; }
     /// <summary>Set when another computer's agent delegated this session: that device's name (see <see cref="CreateItemMessage.OriginDevice"/>).</summary>
     public string? OriginDevice { get; set; }
+    /// <summary>Immutable device id of <see cref="OriginDevice"/> so self-device suppression never relies on mutable display names (design/29).</summary>
+    public string? OriginDeviceId { get; set; }
     /// <summary>The delegating session on <see cref="OriginDevice"/>, as that device labels it.</summary>
     public string? OriginSession { get; set; }
+    /// <summary>The item id of the delegating session on <see cref="OriginDevice"/>, when known.</summary>
+    public string? OriginSessionId { get; set; }
+    /// <summary>
+    /// Set when this item belongs to a cross-device workspace hosted on another computer (design/29):
+    /// allows third-party observers (e.g. Mobile) to transparently attach directly to the executing host.
+    /// </summary>
+    public string? ExecutionHostId { get; set; }
+    public string? ExecutionHostName { get; set; }
+    public bool ExecutionHostIsCloud { get; set; }
+    /// <summary>True when this top-level session is pinned to the top of its project's sidebar.</summary>
+    public bool IsPinned { get; set; }
+    /// <summary>When the item was created on the host; null from older hosts.</summary>
+    public DateTimeOffset? CreatedAt { get; set; }
+    /// <summary>Latest activity timestamp used for automatic sorting; null when not recorded.</summary>
+    public DateTimeOffset? LastActivityAt { get; set; }
+    /// <summary>Latest UTC timestamp when a turn finished (completed or errored); null when never finished or from older hosts.</summary>
+    public DateTimeOffset? LastCompletedAt { get; set; }
+    /// <summary>One of <see cref="ItemOutcomes"/>; null when never finished or from older hosts.</summary>
+    public string? LastOutcome { get; set; }
+    /// <summary>Subagents tracked for this session on the host (ACP GUI subagents or terminal hook subagents); null when empty or from older hosts.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<ItemSubagentMessage>? Subagents { get; set; }
+}
+
+/// <summary>Compact sidebar/status summary of one subagent running under a session item on the host.</summary>
+public sealed class ItemSubagentMessage
+{
+    public string Id { get; set; } = "";
+    public string Type { get; set; } = "general-purpose";
+    public string? Description { get; set; }
+    /// <summary><c>running</c>, <c>done</c>, <c>failed</c>, or <c>interrupted</c>.</summary>
+    public string Status { get; set; } = "running";
+    public DateTimeOffset StartedAt { get; set; }
+    public DateTimeOffset? EndedAt { get; set; }
+    public int ToolCount { get; set; }
+    public string? LastAction { get; set; }
+    public bool IsBackground { get; set; }
 }
 
 public sealed class ItemListMessage
@@ -705,13 +887,18 @@ public sealed class CreateItemMessage
     /// Hosts that predate it ignore it.
     /// </summary>
     public string? OriginDevice { get; set; }
+    /// <summary>Immutable device id of the caller device (design/29).</summary>
+    public string? OriginDeviceId { get; set; }
     /// <summary>The delegating session as its device labels it (<c>Claude Code · Lead</c>); with <see cref="OriginDevice"/>.</summary>
     public string? OriginSession { get; set; }
+    /// <summary>Item id of the delegating session on the caller device (design/29).</summary>
+    public string? OriginSessionId { get; set; }
     /// <summary>Optional non-secret tunnel provider descriptor when forwarding local controller API keys into this remote session.</summary>
     public LlmTunnelProviderMessage? TunnelProvider { get; set; }
+    /// <summary>Optional explicit host-local backend ref (e.g. <c>provider:&lt;id&gt;</c>) when selecting a model provider configured on the host itself; ignored by older hosts.</summary>
+    public string? BackendRef { get; set; }
     /// <summary>Optional per-delivery collaboration identifier for the initial delegated prompt; ignored by older hosts.</summary>
     public string? CollabDeliveryId { get; set; }
-
     /// <summary>
     /// Optional unified permission mode id (<c>default</c>, <c>acceptEdits</c>, <c>plan</c>, <c>auto</c>, <c>dontAsk</c>,
     /// <c>full</c>); null keeps the host's default permission. Cross-device delegated agents default to <c>full</c>.
@@ -722,6 +909,20 @@ public sealed class CreateItemMessage
 public sealed class ItemRefMessage
 {
     public string ItemId { get; set; } = "";
+}
+
+/// <summary>
+/// Parameters for <see cref="RemoteMethods.SessionRestart"/>; wire-compatible with <see cref="ItemRefMessage"/>.
+/// Optionally supplies a fresh non-secret tunnel provider descriptor so restored or previously exited sessions
+/// re-inject the controller's local provider on restart.
+/// </summary>
+public sealed class RestartItemMessage
+{
+    public string ItemId { get; set; } = "";
+    /// <summary>Optional non-secret tunnel provider descriptor when forwarding local controller API keys into this remote session.</summary>
+    public LlmTunnelProviderMessage? TunnelProvider { get; set; }
+    /// <summary>Optional explicit host-local backend ref (e.g. <c>provider:&lt;id&gt;</c>) when selecting a model provider configured on the host itself; ignored by older hosts.</summary>
+    public string? BackendRef { get; set; }
 }
 
 public sealed class RenameItemMessage
@@ -756,6 +957,25 @@ public sealed class AgentMessage
     public bool SupportsAcp { get; set; }
     /// <summary>Effective default surface configured on the host (<see cref="ItemSurfaces.Gui"/> or <see cref="ItemSurfaces.Terminal"/>).</summary>
     public string? DefaultSurface { get; set; }
+    /// <summary>Configured host-side default backend ref (e.g. <c>provider:&lt;id&gt;</c>); null follows the agent default.</summary>
+    public string? DefaultBackend { get; set; }
+    /// <summary>Enabled managed model providers configured on the host that are compatible with this agent.</summary>
+    public List<AgentProviderChoiceMessage> Providers { get; set; } = [];
+}
+
+public sealed class AgentProviderModelChoiceMessage
+{
+    public string Id { get; set; } = "";
+    public string Label { get; set; } = "";
+    public string? Tier { get; set; }
+}
+
+public sealed class AgentProviderChoiceMessage
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Protocol { get; set; } = "";
+    public List<AgentProviderModelChoiceMessage> Models { get; set; } = [];
 }
 
 public sealed class AgentChoiceMessage
@@ -789,6 +1009,16 @@ public sealed class AttachMessage
     /// has everything from there in its ring buffer, it skips the snapshot and resumes from that position (v2).
     /// </summary>
     public ulong? ResumeFrom { get; set; }
+    /// <summary>
+    /// True when the attaching device handles OSC 52 clipboard writes from the terminal output stream.
+    /// Older clients omit this (defaults to false), so the host only advertises OSC 52 when a write channel exists.
+    /// </summary>
+    public bool SupportsClipboardWrite { get; set; }
+    /// <summary>
+    /// Optional non-secret tunnel provider descriptor when the attaching controller owns a local tunneled provider for
+    /// this item. Allows the host to restore tunnel injection when starting a restored or restarted remote session.
+    /// </summary>
+    public LlmTunnelProviderMessage? TunnelProvider { get; set; }
 }
 
 public sealed class AttachedMessage
@@ -841,6 +1071,11 @@ public sealed class ExitedMessage
 public sealed class PathMessage
 {
     public string Path { get; set; } = "";
+    /// <summary>
+    /// Optional debounced list of changed paths under <see cref="Path"/> carried by <c>fs/changed</c>.
+    /// Null on legacy hosts or when bursts exceeded tracking limits (broad change).
+    /// </summary>
+    public List<string>? ChangedPaths { get; set; }
 }
 
 public sealed class ResolvedMessage

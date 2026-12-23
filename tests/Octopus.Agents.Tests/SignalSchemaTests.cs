@@ -165,6 +165,10 @@ public class SignalSchemaTests
         Assert.Equal(["about", "--format", "json"], cursor.Probes!["account"].Args);
         Assert.Equal(["subscriptionTier"], cursor.Probes["account"].Select);
         Assert.Equal(86400, cursor.Probes["account"].MinIntervalSec);
+        var usage = cursor.Probes["usage"];
+        Assert.Equal(ProbeKinds.CursorUsage, usage.Kind);
+        Assert.Equal(15000, usage.TimeoutMs);
+        Assert.Equal(60, usage.MinIntervalSec);
 
         var opencode = Builtins.Get("opencode");
         Assert.Equal("{signalConfig}", opencode.Signals!.Attach.Single().Env!["OPENCODE_CONFIG_CONTENT"]);

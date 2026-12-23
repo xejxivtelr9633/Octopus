@@ -74,4 +74,55 @@ public class WindowsLoginEnvironmentTests
 
         Assert.Equal([shims], result);
     }
+
+    [Fact]
+    public async Task GetAsync_caches_snapshot_until_RefreshAsync_replaces_it()
+    {
+        var env = new WindowsLoginEnvironment();
+        var first = await env.GetAsync(TestContext.Current.CancellationToken);
+        var second = await env.GetAsync(TestContext.Current.CancellationToken);
+        Assert.Same(first, second);
+
+        var refreshed = await env.RefreshAsync(TestContext.Current.CancellationToken);
+        Assert.NotSame(first, refreshed);
+
+        var afterRefresh = await env.GetAsync(TestContext.Current.CancellationToken);
+        Assert.Same(refreshed, afterRefresh);
+    }
+
+    [Fact]
+    public void WindowsExecutableLocator_deduplicates_cached_PATH_and_handles_path_changes()
+    {
+        var dirA = Directory.CreateTempSubdirectory("octopus-winloc-a-").FullName;
+        var dirB = Directory.CreateTempSubdirectory("octopus-winloc-b-").FullName;
+        try
+        {
+            var exeA = Path.Combine(dirA, "demo.EXE");
+            var exeB = Path.Combine(dirB, "demo.CMD");
+            File.WriteAllText(exeA, "");
+            File.WriteAllText(exeB, "");
+
+            var locator = new WindowsExecutableLocator(".EXE;.CMD");
+            var path1 = $"\"{dirA}\";{dirA};{dirA}/";
+            var found1 = locator.FindAll("demo", path1);
+            Assert.Single(found1);
+            Assert.Equal(Path.GetFullPath(exeA), Path.GetFullPath(found1[0]), StringComparer.OrdinalIgnoreCase);
+
+            // Second lookup with same PATH hits cache and returns identical match.
+            var found2 = locator.FindAll("demo", path1);
+            Assert.Single(found2);
+            Assert.Equal(Path.GetFullPath(exeA), Path.GetFullPath(found2[0]), StringComparer.OrdinalIgnoreCase);
+
+            // Changing PATH updates the cached directories and finds the new executable.
+            var found3 = locator.FindAll("demo", $"{dirB};{dirA}");
+            Assert.Equal(2, found3.Count);
+            Assert.Equal(Path.GetFullPath(exeB), Path.GetFullPath(found3[0]), StringComparer.OrdinalIgnoreCase);
+            Assert.Equal(Path.GetFullPath(exeA), Path.GetFullPath(found3[1]), StringComparer.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            try { Directory.Delete(dirA, recursive: true); } catch (IOException) { }
+            try { Directory.Delete(dirB, recursive: true); } catch (IOException) { }
+        }
+    }
 }

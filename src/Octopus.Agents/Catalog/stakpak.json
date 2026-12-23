@@ -12,7 +12,8 @@
     "installHints": [
       { "kind": "script", "command": "curl -fsSL https://stakpak.dev/install.sh | bash" },
       { "kind": "brew", "command": "brew install stakpak/tap/stakpak" }
-    ]
+    ],
+    "latest": { "kind": "github", "package": "stakpak/agent" }
   },
   "capabilities": {
     "permission": {

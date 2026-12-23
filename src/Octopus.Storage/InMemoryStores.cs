@@ -1,5 +1,6 @@
 using Octopus.Core.Agents;
 using Octopus.Core.Bots;
+using Octopus.Core.Bots.Channels;
 using Octopus.Core.Projects;
 using Octopus.Core.Sandboxes;
 using Octopus.Core.Settings;
@@ -139,6 +140,77 @@ public sealed class InMemoryBotGroupStore(BotGroupsDocument? initial = null) : I
     public void DeleteRoom(string groupId) => _rooms.Remove(groupId);
 }
 
+/// <summary>An in-memory <see cref="IBotChannelStore"/> for unit and headless tests.</summary>
+public sealed class InMemoryBotChannelStore : IBotChannelStore
+{
+    private readonly Lock _gate = new();
+    private readonly Dictionary<string, BotChannelStateDocument> _docs = new(StringComparer.Ordinal);
+
+    public BotChannelStateDocument Read(string bindingId)
+    {
+        if (string.IsNullOrWhiteSpace(bindingId)) return new BotChannelStateDocument();
+        lock (_gate)
+        {
+            if (!_docs.TryGetValue(bindingId, out var doc))
+            {
+                doc = JsonBotChannelStore.Normalize(null, bindingId);
+                _docs[bindingId] = doc;
+            }
+            return doc.Copy();
+        }
+    }
+
+    public BotChannelStateDocument Update(string bindingId, Action<BotChannelStateDocument> mutate, bool immediate = false)
+    {
+        if (string.IsNullOrWhiteSpace(bindingId)) return new BotChannelStateDocument();
+        lock (_gate)
+        {
+            if (!_docs.TryGetValue(bindingId, out var doc))
+            {
+                doc = JsonBotChannelStore.Normalize(null, bindingId);
+            }
+            mutate(doc);
+            doc = JsonBotChannelStore.Normalize(doc, bindingId);
+            _docs[bindingId] = doc;
+            return doc.Copy();
+        }
+    }
+
+    public bool TryMarkSeen(string bindingId, string messageId, DateTimeOffset? now = null)
+    {
+        if (string.IsNullOrWhiteSpace(bindingId) || string.IsNullOrWhiteSpace(messageId)) return false;
+        var ts = now ?? DateTimeOffset.UtcNow;
+        lock (_gate)
+        {
+            if (!_docs.TryGetValue(bindingId, out var doc))
+            {
+                doc = JsonBotChannelStore.Normalize(null, bindingId, ts);
+                _docs[bindingId] = doc;
+            }
+            var cutoff = ts - JsonBotChannelStore.DedupWindow;
+            doc.DedupEntries.RemoveAll(d => d.SeenAt < cutoff);
+            if (doc.DedupEntries.Any(d => string.Equals(d.Id, messageId.Trim(), StringComparison.Ordinal)))
+            {
+                return false;
+            }
+            doc.DedupEntries.Add(new ChannelDedupEntry { Id = messageId.Trim(), SeenAt = ts });
+            if (doc.DedupEntries.Count > JsonBotChannelStore.MaxDedupEntries)
+            {
+                doc.DedupEntries.RemoveRange(0, doc.DedupEntries.Count - JsonBotChannelStore.MaxDedupEntries);
+            }
+            return true;
+        }
+    }
+
+    public void Delete(string bindingId)
+    {
+        lock (_gate)
+        {
+            _docs.Remove(bindingId);
+        }
+    }
+}
+
 /// <summary>A sandbox store that keeps <c>sandboxes.json</c> in memory (headless tests).</summary>
 public sealed class InMemorySandboxStore(SandboxesDocument? initial = null) : ISandboxStore
 {
@@ -153,6 +225,47 @@ public sealed class InMemorySandboxStore(SandboxesDocument? initial = null) : IS
         Current = JsonSandboxStore.Normalize(Current);
         Changed?.Invoke(this, EventArgs.Empty);
     }
+}
+
+/// <summary>An in-memory <see cref="IProjectScheduleStore"/> for headless tests.</summary>
+public sealed class InMemoryProjectScheduleStore(ProjectSchedulesDocument? initial = null) : IProjectScheduleStore
+{
+    private readonly Lock _gate = new();
+    private ProjectSchedulesDocument _current = JsonProjectScheduleStore.Normalize(initial);
+
+    public ProjectSchedulesDocument Current
+    {
+        get { lock (_gate) return _current; }
+    }
+
+    public event EventHandler? Changed;
+
+    public void Load() => Changed?.Invoke(this, EventArgs.Empty);
+
+    public void Update(Action<ProjectSchedulesDocument> mutate)
+    {
+        ArgumentNullException.ThrowIfNull(mutate);
+        TryUpdate(doc =>
+        {
+            mutate(doc);
+            return true;
+        });
+    }
+
+    public bool TryUpdate(Func<ProjectSchedulesDocument, bool> mutate)
+    {
+        ArgumentNullException.ThrowIfNull(mutate);
+        bool changed;
+        lock (_gate)
+        {
+            changed = mutate(_current);
+            if (changed) _current = JsonProjectScheduleStore.Normalize(_current);
+        }
+        if (changed) Changed?.Invoke(this, EventArgs.Empty);
+        return changed;
+    }
+
+    public void Flush() { }
 }
 
 /// <summary>An in-memory <see cref="ISessionStatsStore"/> for unit tests.</summary>
@@ -266,7 +379,7 @@ public sealed class InMemorySessionStatsStore(
 
     public IReadOnlyDictionary<string, SessionStatsRecord> GetBySessionIds(IEnumerable<string> sessionIds)
     {
-        var result = new Dictionary<string, SessionStatsRecord>(StringComparer.Ordinal);
+        Dictionary<string, SessionStatsRecord> result = [with(StringComparer.Ordinal)];
         lock (_gate)
         {
             foreach (var id in sessionIds)

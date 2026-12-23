@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using Octopus.Core.Sandboxes;
 using Octopus.Core.Terminals;
+using Octopus.Platform;
 using Octopus.Sandbox.Providers.Docker;
 using Octopus.Terminal;
 
@@ -244,6 +245,7 @@ public sealed class RemoteDockerSandboxProvider : DockerSandboxProvider
             {
                 return (-1, "", "Failed to launch ssh.");
             }
+            using var procStreams = new ProcessStreamLease(proc);
             var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
             var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
             await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);

@@ -35,6 +35,12 @@
         { "id": "gemini-3.8-flash-high", "label": "Gemini 3.8 Flash (High)" },
         { "id": "gemini-3.8-flash-medium", "label": "Gemini 3.8 Flash (Medium)" },
         { "id": "gemini-3.8-flash-low", "label": "Gemini 3.8 Flash (Low)" },
+        { "id": "claude-opus-5-6-high", "label": "Claude Opus 5.6 (High)" },
+        { "id": "claude-opus-5-6-medium", "label": "Claude Opus 5.6 (Medium)" },
+        { "id": "claude-opus-5-6-low", "label": "Claude Opus 5.6 (Low)" },
+        { "id": "claude-sonnet-5-6-high", "label": "Claude Sonnet 5.6 (High)" },
+        { "id": "claude-sonnet-5-6-medium", "label": "Claude Sonnet 5.6 (Medium)" },
+        { "id": "claude-sonnet-5-6-low", "label": "Claude Sonnet 5.6 (Low)" },
         { "id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)" },
         { "id": "claude-opus-5-5-medium", "label": "Claude Opus 5.5 (Medium)" },
         { "id": "claude-opus-5-5-low", "label": "Claude Opus 5.5 (Low)" },
@@ -117,7 +123,8 @@
       "account": "antigravity",
       "windowsTarget": "gemini:antigravity",
       "linuxUserAttribute": "username"
-    }
+    },
+    "credentialFiles": ["~/.gemini/antigravity-cli/antigravity-oauth-token"]
   },
   "providerSupport": {
     "protocols": ["geminiOfficialKey"],
@@ -132,6 +139,7 @@
   },
   "acp": {
     "mode": "native",
+    "minVersion": "1.5.15",
     "args": [
       "acp"
     ],
@@ -144,8 +152,7 @@
       "default": "default",
       "acceptEdits": "accept-edits",
       "auto": "auto",
-      "plan": "plan",
-      "full": "auto"
+      "plan": "plan"
     }
   }
 }

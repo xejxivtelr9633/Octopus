@@ -111,6 +111,49 @@ public sealed class WorkspaceFileIndex : IWorkspaceFileIndex
         slot?.MarkDirty();
     }
 
+    public void Trim(string? keepRoot = null)
+    {
+        var normalizedKeep = string.IsNullOrWhiteSpace(keepRoot) ? null : NormalizeRoot(keepRoot);
+        List<WorkspaceSlot>? toDispose = null;
+        lock (_cacheGate)
+        {
+            if (_disposed || _slots.Count == 0) return;
+            if (normalizedKeep is null)
+            {
+                toDispose = [.. _slots.Values];
+                _slots.Clear();
+            }
+            else
+            {
+                List<string>? keysToRemove = null;
+                foreach (var kv in _slots)
+                {
+                    if (!string.Equals(kv.Key, normalizedKeep, PathGlob.PlatformIgnoresCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                    {
+                        keysToRemove ??= [];
+                        keysToRemove.Add(kv.Key);
+                        toDispose ??= [];
+                        toDispose.Add(kv.Value);
+                    }
+                }
+                if (keysToRemove is not null)
+                {
+                    foreach (var key in keysToRemove)
+                    {
+                        _slots.Remove(key);
+                    }
+                }
+            }
+        }
+        if (toDispose is not null)
+        {
+            foreach (var slot in toDispose)
+            {
+                slot.Dispose();
+            }
+        }
+    }
+
     public void Dispose()
     {
         List<WorkspaceSlot> toDispose;
@@ -190,7 +233,7 @@ public sealed class WorkspaceFileIndex : IWorkspaceFileIndex
         if (!Directory.Exists(root)) return [];
 
         var ignore = GitIgnoreMatcher.Load(root);
-        var entries = new List<IndexedFileEntry>(512);
+        List<IndexedFileEntry> entries = [with(capacity: 512)];
         var primaryQueue = new Queue<(string FullPath, string RelativePath)>();
         var deferredDirs = new Queue<(string FullPath, string RelativePath)>();
         var deferredFiles = new List<string>();

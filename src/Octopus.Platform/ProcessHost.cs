@@ -74,7 +74,7 @@ public sealed class ProcessHost : IProcessHost
         }
         catch (Exception e) when (e is Win32Exception or InvalidOperationException or IOException)
         {
-            process.Dispose();
+            ProcessDisposal.Dispose(process);
             throw new ProcessStartException(e.Message, e);
         }
 
@@ -105,10 +105,24 @@ public sealed class ProcessHost : IProcessHost
         var running = new RunningProcess(process);
         _ = Task.Run(async () =>
         {
-            await process.WaitForExitAsync().ConfigureAwait(false);
+            try
+            {
+                await process.WaitForExitAsync().ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is ObjectDisposedException or InvalidOperationException)
+            {
+                running.Complete();
+                return;
+            }
             try { await Task.WhenAll(errors, output).WaitAsync(DrainGrace).ConfigureAwait(false); }
             catch (TimeoutException) { }
-            Invoke(() => onExited(process.ExitCode));
+            var exitCode = -1;
+            try { exitCode = process.ExitCode; }
+            catch (Exception e) when (e is InvalidOperationException or ObjectDisposedException) { }
+            // Release the redirected stdio pipes as soon as they are drained: a caller that keeps the handle and never
+            // disposes it must not pin two or three named-pipe handles for the life of the app.
+            running.Complete();
+            Invoke(() => onExited(exitCode));
         });
         return running;
     }
@@ -144,6 +158,9 @@ public sealed class ProcessHost : IProcessHost
     private sealed class RunningProcess : IRunningProcess
     {
         private readonly Process _process;
+        private readonly object _gate = new();
+        private bool _released;
+        private bool _completed;
 
         public RunningProcess(Process process)
         {
@@ -160,18 +177,49 @@ public sealed class ProcessHost : IProcessHost
         {
             get
             {
-                try { return _process.HasExited; }
+                lock (_gate)
+                {
+                    if (_completed || _released) return true;
+                }
+                try
+                {
+                    return _process.HasExited;
+                }
                 catch (Exception e) when (e is InvalidOperationException or ObjectDisposedException) { return true; }
             }
         }
 
         public void Kill()
         {
-            try { _process.Kill(entireProcessTree: true); }
-            catch (Exception e) when (e is InvalidOperationException or Win32Exception or ObjectDisposedException) { /* already gone */ }
+            lock (_gate)
+            {
+                if (_released) return;
+                try { _process.Kill(entireProcessTree: true); }
+                catch (Exception e) when (e is InvalidOperationException or Win32Exception or ObjectDisposedException) { /* already gone */ }
+            }
         }
 
-        public void Dispose() => _process.Dispose();
+        public void Dispose() => Release();
+
+        /// <summary>The process ended and its readers finished: remember that, then free the pipes and the process handle.</summary>
+        public void Complete()
+        {
+            lock (_gate)
+            {
+                _completed = true;
+            }
+            Release();
+        }
+
+        private void Release()
+        {
+            lock (_gate)
+            {
+                if (_released) return;
+                _released = true;
+                ProcessDisposal.Dispose(_process);
+            }
+        }
 
         private static DateTimeOffset TryStartTime(Process process)
         {

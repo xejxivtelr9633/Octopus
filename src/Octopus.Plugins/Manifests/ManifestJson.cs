@@ -145,7 +145,7 @@ internal readonly struct ManifestObject(JsonElement element, string path, IssueL
     /// <summary>A string → string map; non-string values are reported and skipped.</summary>
     public IReadOnlyDictionary<string, string> StringMap(string name)
     {
-        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> map = [with(StringComparer.Ordinal)];
         if (Object(name) is not { } obj) return map;
         foreach (var (key, value) in obj.Properties())
         {
@@ -167,7 +167,7 @@ internal readonly struct ManifestObject(JsonElement element, string path, IssueL
                 log.Warn(localized.At(language), "must be an object of texts; ignored");
                 continue;
             }
-            var fields = new Dictionary<string, string>(StringComparer.Ordinal);
+            Dictionary<string, string> fields = [with(StringComparer.Ordinal)];
             foreach (var field in value.EnumerateObject())
             {
                 if (field.Value.ValueKind == JsonValueKind.String) fields[field.Name] = field.Value.GetString()!;

@@ -14,6 +14,8 @@ internal sealed class RelaySessionData
     public string AccountName { get; set; } = "";
     public string? AccountEmail { get; set; }
     public string? AccountAvatarUrl { get; set; }
+    /// <summary>Monotonic rotation counter so a stale stored token (after a failed keychain write) is never mistaken for a newer one.</summary>
+    public long Generation { get; set; }
 }
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
@@ -27,6 +29,8 @@ public enum RelaySignInResult
     Denied,
     /// <summary>Nobody confirmed in time.</summary>
     Expired,
+    /// <summary>The account reached its device limit.</summary>
+    DeviceLimit,
     Cancelled,
 }
 
@@ -56,8 +60,14 @@ public interface IRelayGate
 {
     /// <summary>True when a relay is set up and this device is signed in to it. Asks for no token.</summary>
     Task<bool> IsUsableAsync();
-    /// <summary>See <see cref="RelaySession.GetAsync"/>.</summary>
+    /// <summary>See <see cref="RelaySession.GetAsync(bool, CancellationToken)"/>.</summary>
     Task<RelayEndpoint?> GetAsync(bool fresh = false, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Refreshes only when the cached access token still matches <paramref name="failedAccessToken"/>, preventing
+    /// concurrent 401 callers from triggering a cascade of redundant refresh-token rotations.
+    /// </summary>
+    Task<RelayEndpoint?> GetAsync(bool fresh, string? failedAccessToken, CancellationToken cancellationToken = default) =>
+        GetAsync(fresh, cancellationToken);
 }
 
 /// <summary>
@@ -74,6 +84,7 @@ public sealed class RelaySession(Func<string?> url, IRelaySessionStore store, Fu
 
     private readonly SemaphoreSlim _gate = new(1, 1);
     private bool _loaded;
+    private bool _lastKeepFailed;
     private RelaySessionData? _session;
     private string? _accessToken;
     private DateTimeOffset _accessExpiresAt;
@@ -113,7 +124,7 @@ public sealed class RelaySession(Func<string?> url, IRelaySessionStore store, Fu
         Changed?.Invoke();
     }
 
-    /// <summary>Reads the kept sign-in, once.</summary>
+    /// <summary>Reads the kept sign-in once; retries if a transient keystore error occurred.</summary>
     public async Task LoadAsync()
     {
         if (_loaded) return;
@@ -121,8 +132,12 @@ public sealed class RelaySession(Func<string?> url, IRelaySessionStore store, Fu
         try
         {
             if (_loaded) return;
-            _session = await ReadKeptAsync().ConfigureAwait(false);
-            _loaded = true;
+            var (session, readFailed) = await ReadKeptAsync().ConfigureAwait(false);
+            if (!readFailed)
+            {
+                _session = session;
+                _loaded = true;
+            }
         }
         finally
         {
@@ -135,7 +150,11 @@ public sealed class RelaySession(Func<string?> url, IRelaySessionStore store, Fu
     /// signed in. With <paramref name="fresh"/>, the token is made anew even when the one at hand has not run out (the
     /// relay refused it). Throws <see cref="RelayException"/> when a new token is needed and the relay cannot be reached.
     /// </summary>
-    public async Task<RelayEndpoint?> GetAsync(bool fresh = false, CancellationToken cancellationToken = default)
+    public Task<RelayEndpoint?> GetAsync(bool fresh = false, CancellationToken cancellationToken = default) =>
+        GetAsync(fresh, failedAccessToken: null, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<RelayEndpoint?> GetAsync(bool fresh, string? failedAccessToken, CancellationToken cancellationToken = default)
     {
         await LoadAsync().ConfigureAwait(false);
         if (RelayAccountClient.ParseUrl(Url) is not { } url || _session is null) return null;
@@ -145,18 +164,25 @@ public sealed class RelaySession(Func<string?> url, IRelaySessionStore store, Fu
         {
             // One refresh at a time: a refresh token works once, and two requests with the same one would end the sign-in.
             if (_session is not { } session) return null;
-            if (!fresh && _accessToken is { } current && DateTimeOffset.UtcNow < _accessExpiresAt - Margin) return new RelayEndpoint(url, current);
+            if (_accessToken is { } current
+                && DateTimeOffset.UtcNow < _accessExpiresAt - Margin
+                && (!fresh || (failedAccessToken is not null && !string.Equals(current, failedAccessToken, StringComparison.Ordinal))))
+            {
+                return new RelayEndpoint(url, current);
+            }
             using (await store.LockAsync(cancellationToken).ConfigureAwait(false))
             {
                 // Another process of the app may have spent the token this one holds since it was read: the one it kept
                 // in its place is the live one. Presenting the old one again would read to the relay as theft.
                 session = await NewerKeptAsync(session).ConfigureAwait(false) ?? session;
-                var tokens = await RelayAccountClient.RefreshAsync(url, session.RefreshToken, cancellationToken).ConfigureAwait(false);
+                // Do not abort an in-flight token rotation on a short caller CancellationToken: once the server
+                // rotates the refresh token, dropping the response would leave us holding a spent token.
+                var tokens = await RelayAccountClient.RefreshAsync(url, session.RefreshToken, CancellationToken.None).ConfigureAwait(false);
                 if (tokens is null && await NewerKeptAsync(session).ConfigureAwait(false) is { } newer)
                 {
                     // Spent by a process that did not wait for the lock (an older build): try the one it kept.
                     session = newer;
-                    tokens = await RelayAccountClient.RefreshAsync(url, session.RefreshToken, cancellationToken).ConfigureAwait(false);
+                    tokens = await RelayAccountClient.RefreshAsync(url, session.RefreshToken, CancellationToken.None).ConfigureAwait(false);
                 }
                 if (tokens is null)
                 {
@@ -165,7 +191,7 @@ public sealed class RelaySession(Func<string?> url, IRelaySessionStore store, Fu
                     await KeepAsync(null).ConfigureAwait(false);
                     return null;
                 }
-                await AdoptAsync(url, tokens).ConfigureAwait(false);
+                await AdoptAsync(url, tokens, session.Generation).ConfigureAwait(false);
                 return new RelayEndpoint(url, tokens.AccessToken);
             }
         }
@@ -176,22 +202,38 @@ public sealed class RelaySession(Func<string?> url, IRelaySessionStore store, Fu
         }
     }
 
-    // The sign-in as kept now, when it is another refresh token of the same account at the same relay than the one in hand.
-    private async Task<RelaySessionData?> NewerKeptAsync(RelaySessionData session) =>
-        await ReadKeptAsync().ConfigureAwait(false) is { } kept && kept.AccountId == session.AccountId && kept.RefreshToken != session.RefreshToken ? kept : null;
+    // The sign-in as kept now, when another process rotated a newer refresh token for the same account and relay.
+    private async Task<RelaySessionData?> NewerKeptAsync(RelaySessionData session)
+    {
+        var (kept, readFailed) = await ReadKeptAsync().ConfigureAwait(false);
+        if (readFailed || kept is null || kept.AccountId != session.AccountId || kept.RefreshToken == session.RefreshToken)
+        {
+            return null;
+        }
+        // If our own last Keychain write failed, storage still holds an older token unless another process wrote a higher generation.
+        if (kept.Generation > session.Generation) return kept;
+        if (_lastKeepFailed || session.Generation > 0) return null;
+        // Legacy records (both Generation == 0) fall back to accepting a different stored token.
+        return kept;
+    }
 
     // The kept sign-in, when it is one for the relay set now: a sign-in is good at the relay it was made at, and nowhere else.
-    private async Task<RelaySessionData?> ReadKeptAsync()
+    private async Task<(RelaySessionData? Session, bool ReadFailed)> ReadKeptAsync()
     {
         try
         {
             var text = await store.LoadAsync().ConfigureAwait(false);
             var session = string.IsNullOrWhiteSpace(text) ? null : JsonSerializer.Deserialize(text, RelaySessionJsonContext.Default.RelaySessionData);
-            return session is { RefreshToken.Length: > 0, AccountId.Length: > 0 } && RelayAccountClient.ParseUrl(session.Url) is { } at && at == RelayAccountClient.ParseUrl(Url) ? session : null;
+            var valid = session is { RefreshToken.Length: > 0, AccountId.Length: > 0 } && RelayAccountClient.ParseUrl(session.Url) is { } at && at == RelayAccountClient.ParseUrl(Url) ? session : null;
+            return (valid, false);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException or JsonException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException)
         {
-            return null;
+            return (null, true);
+        }
+        catch (JsonException)
+        {
+            return (null, false);
         }
     }
 
@@ -238,6 +280,134 @@ public sealed class RelaySession(Func<string?> url, IRelaySessionStore store, Fu
         await LoadAsync().ConfigureAwait(false);
         await SignOutCoreAsync().ConfigureAwait(false);
         SignInEnded = false;
+    }
+
+    /// <summary>Queries the sign-in providers enabled on the current server (<c>GET /api/config</c>).</summary>
+    public async Task<RelayAuthProviders> GetAuthProvidersAsync(CancellationToken cancellationToken = default)
+    {
+        var url = RelayAccountClient.ParseUrl(Url) ?? throw new InvalidOperationException("No relay address is set.");
+        return await RelayAccountClient.GetAuthProvidersAsync(url, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Requests a 6-digit email sign-in code for <paramref name="email"/>.</summary>
+    public async Task<RelayEmailStartResult> StartEmailSignInAsync(string email, CancellationToken cancellationToken = default)
+    {
+        var url = RelayAccountClient.ParseUrl(Url) ?? throw new InvalidOperationException("No relay address is set.");
+        var device = await identity().ConfigureAwait(false);
+        return await RelayAccountClient.StartEmailLoginAsync(url, email, device, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Verifies a 6-digit email code and adopts the resulting device tokens.</summary>
+    public async Task VerifyEmailSignInAsync(string email, string code, string deviceName, CancellationToken cancellationToken = default)
+    {
+        var url = RelayAccountClient.ParseUrl(Url) ?? throw new InvalidOperationException("No relay address is set.");
+        var device = await identity().ConfigureAwait(false);
+        var tokens = await RelayAccountClient.VerifyEmailLoginAsync(url, email, code, device, deviceName, kind, cancellationToken).ConfigureAwait(false);
+        await AdoptTokensAsync(url, tokens, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Starts a direct third-party OAuth sign-in for this device.</summary>
+    public async Task<RelayOAuthLogin> BeginOAuthSignInAsync(string provider, string deviceName, CancellationToken cancellationToken = default)
+    {
+        var url = RelayAccountClient.ParseUrl(Url) ?? throw new InvalidOperationException("No relay address is set.");
+        var device = await identity().ConfigureAwait(false);
+        return await RelayAccountClient.StartOAuthLoginAsync(url, provider, device, deviceName, kind, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Waits for a third-party OAuth sign-in to complete, waking immediately if <paramref name="callbackSignal"/>
+    /// completes (e.g. from the <c>octopus://auth-callback</c> deep link) while still polling as a fallback.
+    /// </summary>
+    public async Task<RelaySignInResult> CompleteOAuthSignInAsync(RelayOAuthLogin login, Task? callbackSignal = null, CancellationToken cancellationToken = default)
+    {
+        var url = RelayAccountClient.ParseUrl(Url) ?? throw new InvalidOperationException("No relay address is set.");
+        var device = await identity().ConfigureAwait(false);
+        var interval = PollInterval ?? login.Interval;
+        var unreachable = 0;
+        var callbackObserved = false;
+        try
+        {
+            while (DateTimeOffset.UtcNow < login.ExpiresAt)
+            {
+                if (callbackSignal is not null && !callbackObserved)
+                {
+                    var delay = Task.Delay(interval, cancellationToken);
+                    var winner = await Task.WhenAny(delay, callbackSignal).ConfigureAwait(false);
+                    if (ReferenceEquals(winner, callbackSignal))
+                    {
+                        callbackObserved = true;
+                    }
+                    else
+                    {
+                        await delay.ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    await Task.Delay(interval, cancellationToken).ConfigureAwait(false);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                RelayLoginStatus status;
+                RelayTokens? tokens;
+                try
+                {
+                    (status, tokens) = await RelayAccountClient.PollOAuthLoginAsync(url, login, device, cancellationToken).ConfigureAwait(false);
+                    unreachable = 0;
+                }
+                catch (RelayException e) when (e.Failure == RelayFailure.Unreachable && ++unreachable < 5)
+                {
+                    continue;
+                }
+
+                switch (status)
+                {
+                    case RelayLoginStatus.SignedIn:
+                        await AdoptTokensAsync(url, tokens!, cancellationToken).ConfigureAwait(false);
+                        return RelaySignInResult.SignedIn;
+                    case RelayLoginStatus.Denied:
+                        return RelaySignInResult.Denied;
+                    case RelayLoginStatus.DeviceLimit:
+                        return RelaySignInResult.DeviceLimit;
+                    case RelayLoginStatus.Expired:
+                        return RelaySignInResult.Expired;
+                    case RelayLoginStatus.SlowDown:
+                        interval += TimeSpan.FromSeconds(PollInterval is null ? 5 : 0.05);
+                        break;
+                }
+            }
+
+            return RelaySignInResult.Expired;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return RelaySignInResult.Cancelled;
+        }
+    }
+
+    /// <summary>Signs this device in using a native iOS Sign in with Apple credential.</summary>
+    public async Task SignInWithAppleAsync(string identityToken, string? authorizationCode, string? fullName, string deviceName, CancellationToken cancellationToken = default)
+    {
+        var url = RelayAccountClient.ParseUrl(Url) ?? throw new InvalidOperationException("No relay address is set.");
+        var device = await identity().ConfigureAwait(false);
+        var tokens = await RelayAccountClient.SignInWithAppleAsync(url, identityToken, authorizationCode, fullName, device, deviceName, kind, cancellationToken).ConfigureAwait(false);
+        await AdoptTokensAsync(url, tokens, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task AdoptTokensAsync(Uri url, RelayTokens tokens, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await AdoptAsync(url, tokens).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        SignInEnded = false;
+        Changed?.Invoke();
     }
 
     /// <summary>
@@ -334,6 +504,8 @@ public sealed class RelaySession(Func<string?> url, IRelaySessionStore store, Fu
                         return RelaySignInResult.SignedIn;
                     case RelayLoginStatus.Denied:
                         return RelaySignInResult.Denied;
+                    case RelayLoginStatus.DeviceLimit:
+                        return RelaySignInResult.DeviceLimit;
                     case RelayLoginStatus.Expired:
                         return RelaySignInResult.Expired;
                     case RelayLoginStatus.SlowDown:
@@ -361,6 +533,38 @@ public sealed class RelaySession(Func<string?> url, IRelaySessionStore store, Fu
         Changed?.Invoke();
     }
 
+    /// <summary>Permanently deletes the signed-in account at the server (<c>DELETE /v1/me</c>) and clears local credentials.</summary>
+    public async Task DeleteAccountAsync(CancellationToken cancellationToken = default)
+    {
+        await LoadAsync().ConfigureAwait(false);
+        var endpoint = await GetAsync(fresh: false, cancellationToken).ConfigureAwait(false)
+            ?? throw new RelayException(RelayFailure.Unauthorized, "Not signed in.");
+        try
+        {
+            await RelayAccountClient.DeleteAccountAsync(endpoint, cancellationToken).ConfigureAwait(false);
+        }
+        catch (RelayException e) when (e.Failure == RelayFailure.Unauthorized)
+        {
+            var fresh = await GetAsync(fresh: true, cancellationToken).ConfigureAwait(false)
+                ?? throw new RelayException(RelayFailure.Unauthorized, "Sign-in has ended.");
+            await RelayAccountClient.DeleteAccountAsync(fresh, cancellationToken).ConfigureAwait(false);
+        }
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            (_session, _accessToken) = (null, null);
+            await KeepAsync(null).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        SignInEnded = false;
+        Changed?.Invoke();
+    }
+
     private async Task SignOutCoreAsync()
     {
         RelaySessionData? session;
@@ -379,8 +583,13 @@ public sealed class RelaySession(Func<string?> url, IRelaySessionStore store, Fu
     }
 
     // Under the gate. The new refresh token is kept before the access token is used: the one before it is dead already.
-    private async Task AdoptAsync(Uri url, RelayTokens tokens)
+    private async Task AdoptAsync(Uri url, RelayTokens tokens, long? previousGeneration = null)
     {
+        var nextGeneration = Math.Max(previousGeneration ?? _session?.Generation ?? 0, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        if (previousGeneration is { } prev && nextGeneration <= prev)
+        {
+            nextGeneration = prev + 1;
+        }
         var session = new RelaySessionData
         {
             Url = url.ToString(),
@@ -389,8 +598,9 @@ public sealed class RelaySession(Func<string?> url, IRelaySessionStore store, Fu
             AccountName = tokens.Account.Name,
             AccountEmail = tokens.Account.Email,
             AccountAvatarUrl = tokens.Account.AvatarUrl,
+            Generation = nextGeneration,
         };
-        (_session, _accessToken, _accessExpiresAt) = (session, tokens.AccessToken, tokens.AccessExpiresAt);
+        (_session, _accessToken, _accessExpiresAt, _loaded) = (session, tokens.AccessToken, tokens.AccessExpiresAt, true);
         await KeepAsync(session).ConfigureAwait(false);
     }
 
@@ -400,9 +610,11 @@ public sealed class RelaySession(Func<string?> url, IRelaySessionStore store, Fu
         try
         {
             await store.SaveAsync(session is null ? null : JsonSerializer.Serialize(session, RelaySessionJsonContext.Default.RelaySessionData)).ConfigureAwait(false);
+            _lastKeepFailed = false;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException)
         {
+            _lastKeepFailed = true;
         }
     }
 

@@ -1,29 +1,33 @@
-using Avalonia.Controls;
-using Octopus.Mobile.Diagnostics;
-using Octopus.Mobile.Terminals;
+using Octopus.Mobile.Conversations;
+using Octopus.Mobile.Localization;
 using PhotosUI;
 
 namespace Octopus.Mobile.iOS;
 
 /// <summary>
-/// The system photo picker on iOS. Avalonia's storage picker still uses <c>UIImagePickerController</c>, whose image URL
-/// is not reliable and whose delegate must close the picker itself; <see cref="PHPickerViewController"/> is the picker
-/// Apple provides for the photo library since iOS 14 and needs no photo-library permission prompt.
+/// The system photo picker on iOS. AwAUI's storage picker opens the Files app, where the photo library does not appear;
+/// <see cref="PHPickerViewController"/> shows it and needs no photo-library permission prompt.
 /// </summary>
 internal static class IosImagePicker
 {
+    private const long MaxReadBytes = 64L * 1024 * 1024;
     private static readonly Lock Gate = new();
     private static PickerDelegate? s_activeDelegate;
 
-    public static Task<PickedImage?> PickAsync(TopLevel? topLevel)
+    public static Task<PickedFile?> PickAsync(CancellationToken cancellationToken)
     {
-        var tcs = new TaskCompletionSource<PickedImage?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tcs = new TaskCompletionSource<PickedFile?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        cancellationToken.ThrowIfCancellationRequested();
         UIApplication.SharedApplication.BeginInvokeOnMainThread(() =>
         {
+            PickerDelegate? pickerDelegate = null;
             try
             {
                 var presenter = FindTopViewController();
-                if (presenter is null)
+                if (presenter is null
+                    || presenter.View?.Window is null
+                    || presenter.IsBeingDismissed
+                    || presenter.PresentedViewController is not null)
                 {
                     tcs.TrySetResult(null);
                     return;
@@ -36,7 +40,7 @@ internal static class IosImagePicker
                     PreferredAssetRepresentationMode = PHPickerConfigurationAssetRepresentationMode.Current,
                 };
                 var picker = new PHPickerViewController(configuration);
-                var pickerDelegate = new PickerDelegate(tcs);
+                pickerDelegate = new PickerDelegate(tcs);
                 lock (Gate)
                 {
                     if (s_activeDelegate is not null)
@@ -48,14 +52,15 @@ internal static class IosImagePicker
                 }
 
                 picker.Delegate = pickerDelegate;
-                presenter.PresentViewController(picker, animated: true, completionHandler: null);
                 if (picker.PresentationController is { } presentationController)
                     presentationController.Delegate = pickerDelegate.DismissalDelegate;
+                presenter.PresentViewController(picker, animated: true, completionHandler: null);
             }
             catch (Exception e)
             {
-                MobileDiagnostics.Error("IMAGE", "iOS photo picker could not open", e);
-                tcs.TrySetException(new IOException("The photo picker could not open.", e));
+                if (pickerDelegate is not null) ClearActive(pickerDelegate);
+                Report("The photo picker could not open", e);
+                tcs.TrySetException(new IOException(MobileLangResources.Get(MobileLangResourceKind.PhotoPickerOpenFailed), e));
             }
         });
         return tcs.Task;
@@ -69,7 +74,7 @@ internal static class IosImagePicker
         }
     }
 
-    private static async Task<PickedImage?> ReadAsync(PHPickerResult result)
+    private static async Task<PickedFile?> ReadAsync(PHPickerResult result)
     {
         var provider = result.ItemProvider;
         var loaded = await LoadAsync(provider).ConfigureAwait(false);
@@ -77,18 +82,11 @@ internal static class IosImagePicker
         var (type, data) = choice;
         using (data)
         {
-            if ((long)data.Length > ImagePicking.MaxReadBytes) throw new ImageTooLargeException();
+            if ((long)data.Length > MaxReadBytes) throw new AttachmentTooLargeException();
 
             var bytes = data.ToArray();
             var name = NameWithExtension(provider.SuggestedName, type);
-            if (GoesAsItIs(type)) return new PickedImage(name, bytes);
-
-            // A camera photo is commonly HEIC. UIKit reads it and writes a JPEG with its orientation in EXIF; the shared
-            // upload code then turns it upright and scales it like a picture picked anywhere else.
-            var jpeg = AsJpeg(bytes);
-            return jpeg is null
-                ? new PickedImage(name, bytes)
-                : new PickedImage(Path.ChangeExtension(name, ".jpg"), jpeg);
+            return new PickedFile(name, bytes);
         }
     }
 
@@ -110,7 +108,7 @@ internal static class IosImagePicker
                 error = e;
             }
         }
-        if (error is not null) throw new IOException("The chosen picture could not be read.", error);
+        if (error is not null) throw new IOException(MobileLangResources.Get(MobileLangResourceKind.PhotoPickerReadFailed), error);
         return null;
     }
 
@@ -120,25 +118,37 @@ internal static class IosImagePicker
         return uniformType?.ConformsTo(UniformTypeIdentifiers.UTTypes.Image) == true;
     }
 
-    /// <summary>The types the shared upload code and the host already understand byte for byte.</summary>
-    private static bool GoesAsItIs(string type) => type is "public.png" or "public.jpeg" or "com.compuserve.gif" or "org.webmproject.webp" or "org.webpproject.webp";
-
-    private static byte[]? AsJpeg(byte[] bytes)
+    /// <summary>The picture upright, its longer side at most <paramref name="maxEdge"/>, on white, as a JPEG; null when it cannot be read.</summary>
+    public static byte[]? Shrink(byte[] data, int maxEdge)
     {
         try
         {
-            using var input = NSData.FromArray(bytes);
+            using var input = NSData.FromArray(data);
             using var image = UIImage.LoadFromData(input, 1);
             if (image is null) return null;
-            using var output = image.AsJPEG((System.Runtime.InteropServices.NFloat)0.95);
-            return output?.ToArray();
+
+            // Size already accounts for the EXIF orientation, and drawing applies it.
+            var scale = Math.Min(1, maxEdge / Math.Max(image.Size.Width, image.Size.Height));
+            var size = new CGSize(Math.Max(1, Math.Round(image.Size.Width * scale)), Math.Max(1, Math.Round(image.Size.Height * scale)));
+            using var format = new UIGraphicsImageRendererFormat { Scale = 1, Opaque = true };
+            using var renderer = new UIGraphicsImageRenderer(size, format);
+            var bounds = new CGRect(CGPoint.Empty, size);
+            using var output = renderer.CreateJpeg((System.Runtime.InteropServices.NFloat)0.85, context =>
+            {
+                UIColor.White.SetFill();
+                context.FillRect(bounds);
+                image.Draw(bounds);
+            });
+            return output.ToArray();
         }
         catch (Exception e)
         {
-            MobileDiagnostics.Error("IMAGE", "iOS photo conversion to JPEG failed", e);
+            Report("The photo could not be made smaller", e);
             return null;
         }
     }
+
+    private static void Report(string message, Exception error) => Console.Error.WriteLine($"[Octopus.Photo] {message}: {error.Message}");
 
     private static string NameWithExtension(string? suggestedName, string type)
     {
@@ -189,10 +199,10 @@ internal static class IosImagePicker
         private const int Done = 1;
         private const int Reading = 2;
 
-        private readonly TaskCompletionSource<PickedImage?> _tcs;
+        private readonly TaskCompletionSource<PickedFile?> _tcs;
         private int _state;
 
-        public PickerDelegate(TaskCompletionSource<PickedImage?> tcs)
+        public PickerDelegate(TaskCompletionSource<PickedFile?> tcs)
         {
             _tcs = tcs;
             DismissalDelegate = new PresentationDismissalDelegate(Cancel);
@@ -227,21 +237,22 @@ internal static class IosImagePicker
                     {
                         Complete(await ReadAsync(result).ConfigureAwait(false));
                     }
-                    catch (Exception e) when (e is ImageTooLargeException or InvalidDataException or IOException)
+                    catch (Exception e) when (e is AttachmentTooLargeException or InvalidDataException or IOException)
                     {
                         Fail(e);
                     }
                     catch (Exception e)
                     {
-                        MobileDiagnostics.Error("IMAGE", "iOS picked photo could not be read", e);
-                        Fail(new IOException("The chosen picture could not be read.", e));
+                        Report("The picked photo could not be read", e);
+                        Fail(new IOException(MobileLangResources.Get(MobileLangResourceKind.PhotoPickerReadFailed), e));
                     }
                 });
             }
             catch (Exception e)
             {
-                MobileDiagnostics.Error("IMAGE", "iOS photo picker completion failed", e);
-                Cancel();
+                Report("The photo picker did not complete", e);
+                ClearActive(this);
+                if (Interlocked.Exchange(ref _state, Done) != Done) _tcs.TrySetResult(null);
             }
         }
 
@@ -251,7 +262,7 @@ internal static class IosImagePicker
             if (Interlocked.CompareExchange(ref _state, Done, Waiting) == Waiting) _tcs.TrySetResult(null);
         }
 
-        private void Complete(PickedImage? image)
+        private void Complete(PickedFile? image)
         {
             if (Interlocked.CompareExchange(ref _state, Done, Reading) == Reading) _tcs.TrySetResult(image);
         }

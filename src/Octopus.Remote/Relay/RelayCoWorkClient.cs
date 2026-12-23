@@ -60,6 +60,74 @@ public sealed record CoWorkDelegatedToken(
 /// <summary>Result of a delegated token request, distinguishing auth/binding errors from network failures.</summary>
 public sealed record CoWorkDelegateResult(bool Succeeded, CoWorkDelegatedToken? Token, string? Error);
 
+/// <summary>One alternative Stripe payment currency offered for a CoWork wallet recharge.</summary>
+public sealed record CoWorkPayCurrencyInfo(string Currency, decimal Rate);
+
+/// <summary>Live CoWork recharge configuration and permission state for the active billing Team.</summary>
+public sealed record CoWorkRechargeOptionsInfo(
+    string Currency,
+    IReadOnlyList<decimal> Amounts,
+    bool RechargeEnabled,
+    bool CanRecharge,
+    string? BlockedReason,
+    IReadOnlyList<CoWorkPayCurrencyInfo> PayCurrencies);
+
+/// <summary>Result of querying CoWork recharge options.</summary>
+public sealed record CoWorkRechargeOptionsResult(
+    bool Succeeded,
+    CoWorkRechargeOptionsInfo? Options,
+    string? Error,
+    string? Detail = null);
+
+/// <summary>Created Stripe Checkout session for a CoWork wallet top-up.</summary>
+public sealed record CoWorkRechargeCheckoutInfo(
+    string OrderNo,
+    string CheckoutUrl,
+    decimal Amount,
+    string Currency,
+    string? PayCurrency,
+    decimal? PayAmount,
+    DateTimeOffset? ExpiresAt);
+
+/// <summary>Result of creating a CoWork recharge Checkout session.</summary>
+public sealed record CoWorkRechargeCheckoutResult(
+    bool Succeeded,
+    CoWorkRechargeCheckoutInfo? Checkout,
+    string? Error,
+    string? Detail = null);
+
+/// <summary>Current payment/settlement status of a CoWork recharge order.</summary>
+public sealed record CoWorkRechargeOrderInfo(
+    string OrderNo,
+    string Status,
+    decimal Amount,
+    decimal ActualAmount,
+    decimal GiftAmount,
+    string Currency,
+    string? PayCurrency,
+    decimal? PayAmount,
+    DateTimeOffset? PaidAt,
+    DateTimeOffset? CompletedAt,
+    DateTimeOffset? ExpiresAt)
+{
+    public bool IsSettled =>
+        string.Equals(Status, "Paid", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(Status, "Completed", StringComparison.OrdinalIgnoreCase);
+
+    public bool IsTerminal =>
+        IsSettled
+        || string.Equals(Status, "Failed", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(Status, "Expired", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(Status, "Cancelled", StringComparison.OrdinalIgnoreCase);
+}
+
+/// <summary>Result of polling a CoWork recharge order.</summary>
+public sealed record CoWorkRechargeOrderResult(
+    bool Succeeded,
+    CoWorkRechargeOrderInfo? Order,
+    string? Error,
+    string? Detail = null);
+
 internal sealed class CoWorkWalletDto
 {
     public string? Currency { get; set; }
@@ -135,9 +203,62 @@ internal sealed class CoWorkDelegateResponseDto
 internal sealed class CoWorkErrorDto
 {
     public string? Error { get; set; }
+    public string? Detail { get; set; }
+    public string? Message { get; set; }
 }
 
-[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+internal sealed class CoWorkPayCurrencyDto
+{
+    public string? Currency { get; set; }
+    public decimal Rate { get; set; }
+}
+
+internal sealed class CoWorkRechargeOptionsDto
+{
+    public string? Currency { get; set; }
+    public List<decimal>? Amounts { get; set; }
+    public bool RechargeEnabled { get; set; }
+    public bool CanRecharge { get; set; }
+    public string? BlockedReason { get; set; }
+    public List<CoWorkPayCurrencyDto>? PayCurrencies { get; set; }
+}
+
+internal sealed class CoWorkRechargeCheckoutRequestDto
+{
+    public decimal Amount { get; set; }
+    public string? Currency { get; set; }
+}
+
+internal sealed class CoWorkRechargeCheckoutResponseDto
+{
+    public string? OrderNo { get; set; }
+    public string? CheckoutUrl { get; set; }
+    public decimal Amount { get; set; }
+    public string? Currency { get; set; }
+    public string? PayCurrency { get; set; }
+    public decimal? PayAmount { get; set; }
+    public DateTimeOffset? ExpiresAt { get; set; }
+}
+
+internal sealed class CoWorkRechargeOrderResponseDto
+{
+    public string? OrderNo { get; set; }
+    public string? Status { get; set; }
+    public decimal Amount { get; set; }
+    public decimal ActualAmount { get; set; }
+    public decimal GiftAmount { get; set; }
+    public string? Currency { get; set; }
+    public string? PayCurrency { get; set; }
+    public decimal? PayAmount { get; set; }
+    public DateTimeOffset? PaidAt { get; set; }
+    public DateTimeOffset? CompletedAt { get; set; }
+    public DateTimeOffset? ExpiresAt { get; set; }
+}
+
+[JsonSourceGenerationOptions(
+    GenerationMode = JsonSourceGenerationMode.Metadata,
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(CoWorkStatusDto))]
 [JsonSerializable(typeof(CoWorkTeamsDto))]
 [JsonSerializable(typeof(CoWorkSelectTeamRequestDto))]
@@ -145,6 +266,10 @@ internal sealed class CoWorkErrorDto
 [JsonSerializable(typeof(CoWorkDelegateRequestDto))]
 [JsonSerializable(typeof(CoWorkDelegateResponseDto))]
 [JsonSerializable(typeof(CoWorkErrorDto))]
+[JsonSerializable(typeof(CoWorkRechargeOptionsDto))]
+[JsonSerializable(typeof(CoWorkRechargeCheckoutRequestDto))]
+[JsonSerializable(typeof(CoWorkRechargeCheckoutResponseDto))]
+[JsonSerializable(typeof(CoWorkRechargeOrderResponseDto))]
 internal sealed partial class RelayCoWorkJsonContext : JsonSerializerContext;
 
 /// <summary>
@@ -153,7 +278,7 @@ internal sealed partial class RelayCoWorkJsonContext : JsonSerializerContext;
 /// </summary>
 public static class RelayCoWorkClient
 {
-    private static readonly Lazy<HttpClient> HttpClientLazy = new(static () => new HttpClient(RelayHttp.CreateRelayHandler())
+    private static readonly Lazy<HttpClient> HttpClientLazy = new(static () => new HttpClient(RelayHttp.SharedRelayHandler, disposeHandler: false)
     {
         Timeout = TimeSpan.FromSeconds(15),
     });
@@ -282,6 +407,115 @@ public static class RelayCoWorkClient
         return status is HttpStatusCode.NoContent or HttpStatusCode.OK;
     }
 
+    public static async Task<CoWorkRechargeOptionsResult> GetRechargeOptionsAsync(
+        Uri relay,
+        string accessToken,
+        CancellationToken cancellationToken = default,
+        HttpClient? httpClient = null)
+    {
+        var (status, bytes) = await SendAsync(httpClient ?? Http, HttpMethod.Get, new Uri(relay, "v1/integrations/cowork/recharge/options"), accessToken, null, cancellationToken).ConfigureAwait(false);
+        if (status == HttpStatusCode.OK)
+        {
+            var dto = Deserialize(bytes, RelayCoWorkJsonContext.Default.CoWorkRechargeOptionsDto);
+            if (dto is not null)
+            {
+                var amounts = (dto.Amounts ?? []).Where(a => a > 0m).ToList();
+                var payCurrencies = (dto.PayCurrencies ?? [])
+                    .Where(c => !string.IsNullOrWhiteSpace(c.Currency) && c.Rate > 0m)
+                    .Select(c => new CoWorkPayCurrencyInfo(c.Currency!.Trim().ToUpperInvariant(), c.Rate))
+                    .ToList();
+                var info = new CoWorkRechargeOptionsInfo(
+                    string.IsNullOrWhiteSpace(dto.Currency) ? "USD" : dto.Currency.Trim().ToUpperInvariant(),
+                    amounts,
+                    dto.RechargeEnabled,
+                    dto.CanRecharge,
+                    dto.BlockedReason,
+                    payCurrencies);
+                return new CoWorkRechargeOptionsResult(true, info, null);
+            }
+
+            return new CoWorkRechargeOptionsResult(false, null, "invalid_response");
+        }
+
+        var (error, detail) = ReadErrorInfo(bytes);
+        return new CoWorkRechargeOptionsResult(false, null, error ?? $"http_{(int)status}", detail);
+    }
+
+    public static async Task<CoWorkRechargeCheckoutResult> CreateRechargeCheckoutAsync(
+        Uri relay,
+        string accessToken,
+        decimal amount,
+        string? currency = null,
+        CancellationToken cancellationToken = default,
+        HttpClient? httpClient = null)
+    {
+        var payload = JsonSerializer.SerializeToUtf8Bytes(
+            new CoWorkRechargeCheckoutRequestDto
+            {
+                Amount = amount,
+                Currency = string.IsNullOrWhiteSpace(currency) ? null : currency.Trim().ToUpperInvariant(),
+            },
+            RelayCoWorkJsonContext.Default.CoWorkRechargeCheckoutRequestDto);
+        var (status, bytes) = await SendAsync(httpClient ?? Http, HttpMethod.Post, new Uri(relay, "v1/integrations/cowork/recharge/checkout"), accessToken, payload, cancellationToken).ConfigureAwait(false);
+        if (status == HttpStatusCode.OK)
+        {
+            var dto = Deserialize(bytes, RelayCoWorkJsonContext.Default.CoWorkRechargeCheckoutResponseDto);
+            if (dto is { OrderNo.Length: > 0, CheckoutUrl.Length: > 0 })
+            {
+                var info = new CoWorkRechargeCheckoutInfo(
+                    dto.OrderNo,
+                    dto.CheckoutUrl,
+                    dto.Amount > 0m ? dto.Amount : amount,
+                    string.IsNullOrWhiteSpace(dto.Currency) ? "USD" : dto.Currency.Trim().ToUpperInvariant(),
+                    dto.PayCurrency,
+                    dto.PayAmount,
+                    dto.ExpiresAt);
+                return new CoWorkRechargeCheckoutResult(true, info, null);
+            }
+
+            return new CoWorkRechargeCheckoutResult(false, null, "invalid_response");
+        }
+
+        var (error, detail) = ReadErrorInfo(bytes);
+        return new CoWorkRechargeCheckoutResult(false, null, error ?? $"http_{(int)status}", detail);
+    }
+
+    public static async Task<CoWorkRechargeOrderResult> GetRechargeOrderAsync(
+        Uri relay,
+        string accessToken,
+        string orderNo,
+        CancellationToken cancellationToken = default,
+        HttpClient? httpClient = null)
+    {
+        var safeOrder = Uri.EscapeDataString(orderNo?.Trim() ?? string.Empty);
+        var (status, bytes) = await SendAsync(httpClient ?? Http, HttpMethod.Get, new Uri(relay, $"v1/integrations/cowork/recharge/orders/{safeOrder}"), accessToken, null, cancellationToken).ConfigureAwait(false);
+        if (status == HttpStatusCode.OK)
+        {
+            var dto = Deserialize(bytes, RelayCoWorkJsonContext.Default.CoWorkRechargeOrderResponseDto);
+            if (dto is { OrderNo.Length: > 0 })
+            {
+                var info = new CoWorkRechargeOrderInfo(
+                    dto.OrderNo,
+                    string.IsNullOrWhiteSpace(dto.Status) ? "Pending" : dto.Status,
+                    dto.Amount,
+                    dto.ActualAmount,
+                    dto.GiftAmount,
+                    string.IsNullOrWhiteSpace(dto.Currency) ? "USD" : dto.Currency.Trim().ToUpperInvariant(),
+                    dto.PayCurrency,
+                    dto.PayAmount,
+                    dto.PaidAt,
+                    dto.CompletedAt,
+                    dto.ExpiresAt);
+                return new CoWorkRechargeOrderResult(true, info, null);
+            }
+
+            return new CoWorkRechargeOrderResult(false, null, "invalid_response");
+        }
+
+        var (error, detail) = ReadErrorInfo(bytes);
+        return new CoWorkRechargeOrderResult(false, null, error ?? $"http_{(int)status}", detail);
+    }
+
     private static async Task<(HttpStatusCode Status, byte[] Body)> SendAsync(
         HttpClient client,
         HttpMethod method,
@@ -326,5 +560,11 @@ public static class RelayCoWorkClient
     }
 
     private static string? ReadError(byte[] bytes) =>
-        Deserialize(bytes, RelayCoWorkJsonContext.Default.CoWorkErrorDto)?.Error;
+        ReadErrorInfo(bytes).Error;
+
+    private static (string? Error, string? Detail) ReadErrorInfo(byte[] bytes)
+    {
+        var dto = Deserialize(bytes, RelayCoWorkJsonContext.Default.CoWorkErrorDto);
+        return (dto?.Error, dto?.Detail ?? dto?.Message);
+    }
 }

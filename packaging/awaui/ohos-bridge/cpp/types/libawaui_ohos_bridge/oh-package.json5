@@ -1,0 +1,6 @@
+{
+  "name": "libawaui_ohos_bridge.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "AwAUI.HarmonyOS ArkUI XComponent and NAPI host bridge for Octopus Mobile."
+}

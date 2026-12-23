@@ -175,7 +175,7 @@ public sealed partial class ModelPriceCatalog : IDisposable
     /// <summary>The catalog → { key: prices }, each model priced by its vendor, else by the price most resellers agree on.</summary>
     public static Dictionary<string, ModelPrice> BuildIndex(JsonElement catalog)
     {
-        var vendor = new Dictionary<string, (int Rank, ModelPrice Price)>(StringComparer.Ordinal);
+        Dictionary<string, (int Rank, ModelPrice Price)> vendor = [with(StringComparer.Ordinal)];
         var votes = new Dictionary<string, Dictionary<ModelPrice, int>>(StringComparer.Ordinal);
         if (catalog.ValueKind != JsonValueKind.Object) return [];
         foreach (var provider in catalog.EnumerateObject())
@@ -198,7 +198,7 @@ public sealed partial class ModelPriceCatalog : IDisposable
                 }
             }
         }
-        var index = new Dictionary<string, ModelPrice>(StringComparer.Ordinal);
+        Dictionary<string, ModelPrice> index = [with(StringComparer.Ordinal)];
         foreach (var (key, tally) in votes)
         {
             // The most common price; a tie goes to the one listed first, so a sync is stable.
@@ -299,7 +299,7 @@ public sealed partial class ModelPriceCatalog : IDisposable
         try
         {
             if (!File.Exists(_file) || JsonNode.Parse(File.ReadAllText(_file)) is not JsonObject document || document["models"] is not JsonObject models) return;
-            var index = new Dictionary<string, ModelPrice>(StringComparer.Ordinal);
+            Dictionary<string, ModelPrice> index = [with(StringComparer.Ordinal)];
             foreach (var (key, value) in models)
             {
                 if (FromJson(value) is { } price) index[key] = price;
@@ -322,7 +322,7 @@ public sealed partial class ModelPriceCatalog : IDisposable
     [GeneratedRegex(@"-\d{8}$")]
     private static partial Regex DateSuffix();
 
-    [GeneratedRegex(@"-(?:low|medium|high|xhigh|max)$")]
+    [GeneratedRegex(@"-(?:low|medium|high|xhigh|max|ultra|persistent)$")]
     private static partial Regex EffortSuffix();
 
     [GeneratedRegex(@"-build(?:-fast)?$")]

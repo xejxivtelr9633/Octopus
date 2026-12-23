@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using Octopus.Core.Sandboxes;
 using Octopus.Core.Terminals;
+using Octopus.Platform;
 using Octopus.Terminal;
 
 namespace Octopus.Sandbox.Providers.AppleContainer;
@@ -217,6 +218,7 @@ public sealed class AppleContainerSandboxProvider(ITerminalConnectionFactory pty
             {
                 return (-1, "", $"Failed to start '{fileName}'.");
             }
+            using var procStreams = new ProcessStreamLease(proc);
             var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
             var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
             await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);

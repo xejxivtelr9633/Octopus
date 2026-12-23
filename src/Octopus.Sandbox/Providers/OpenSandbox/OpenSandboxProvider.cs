@@ -340,7 +340,7 @@ public sealed class OpenSandboxProvider : ISandboxProvider, IDisposable
 
     internal static OpenSandboxCreateRequest BuildCreatePayload(SandboxInstanceSpec spec)
     {
-        var limits = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> limits = [with(StringComparer.Ordinal)];
         if (spec.Resources.CpuMilli > 0)
         {
             limits["cpu"] = $"{spec.Resources.CpuMilli}m";
@@ -565,7 +565,7 @@ public sealed class OpenSandboxProvider : ISandboxProvider, IDisposable
         CancellationToken cancellationToken)
     {
         if (exposedPorts.Count == 0) return [];
-        var mappings = new List<SandboxPortMapping>(exposedPorts.Count);
+        List<SandboxPortMapping> mappings = [with(capacity: exposedPorts.Count)];
         foreach (var port in exposedPorts)
         {
             string? previewUrl = null;
@@ -601,7 +601,7 @@ public sealed class OpenSandboxProvider : ISandboxProvider, IDisposable
         CancellationToken cancellationToken)
     {
         if (exposedPorts.Count == 0) return [];
-        var mappings = new List<SandboxPortMapping>(exposedPorts.Count);
+        List<SandboxPortMapping> mappings = [with(capacity: exposedPorts.Count)];
         foreach (var port in exposedPorts)
         {
             string? previewUrl = null;

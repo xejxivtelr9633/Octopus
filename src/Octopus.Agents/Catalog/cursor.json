@@ -21,6 +21,8 @@
       "options": [
         { "id": "auto", "label": "Auto" },
         { "id": "composer-2.5", "label": "Composer 2.5" },
+        { "id": "claude-opus-5-6-high", "label": "Claude Opus 5.6 (High)" },
+        { "id": "claude-sonnet-5-6-high", "label": "Claude Sonnet 5.6 (High)" },
         { "id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)" },
         { "id": "gpt-5.3-codex", "label": "Codex 5.3" }
       ],
@@ -73,6 +75,11 @@
       "parse": "json",
       "select": ["subscriptionTier"],
       "minIntervalSec": 86400
+    },
+    "usage": {
+      "kind": "cursorUsage",
+      "timeoutMs": 15000,
+      "minIntervalSec": 60
     }
   },
   // A private --plugin-dir plugin: .cursor-plugin/plugin.json points at mcp.json, whose ${env:...} references are

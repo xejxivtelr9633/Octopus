@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
@@ -1301,7 +1302,7 @@ public class AcpRuntimeAndPermissionTests
                     });
                 }
 
-                // 5. session/fork
+                // 5. session/fork (runtime immediately closes the detached fork handle so another process can load it)
                 using (var forkDoc = JsonDocument.Parse((await reader.ReadLineAsync())!))
                 {
                     Assert.Equal("session/fork", forkDoc.RootElement.GetProperty("method").GetString());
@@ -1311,6 +1312,18 @@ public class AcpRuntimeAndPermissionTests
                         ["jsonrpc"] = "2.0",
                         ["id"] = forkDoc.RootElement.GetProperty("id").GetInt32(),
                         ["result"] = new JsonObject { ["sessionId"] = "v2-sess-fork-2" },
+                    });
+                }
+
+                using (var forkCloseDoc = JsonDocument.Parse((await reader.ReadLineAsync())!))
+                {
+                    Assert.Equal("session/close", forkCloseDoc.RootElement.GetProperty("method").GetString());
+                    Assert.Equal("v2-sess-fork-2", forkCloseDoc.RootElement.GetProperty("params").GetProperty("sessionId").GetString());
+                    await SendAsync(new JsonObject
+                    {
+                        ["jsonrpc"] = "2.0",
+                        ["id"] = forkCloseDoc.RootElement.GetProperty("id").GetInt32(),
+                        ["result"] = new JsonObject(),
                     });
                 }
 
@@ -1928,12 +1941,14 @@ public class AcpRuntimeAndPermissionTests
 
         try
         {
+            var exitedBeforeStart = session.ProcessExited;
             var started = await session.StartAsync(tmpDir, cancellationToken: ct);
             Assert.Equal("proc-exit-s1", started.SessionId);
-            Assert.False(session.ProcessExited.IsCompleted);
+            Assert.Same(exitedBeforeStart, session.ProcessExited);
+            Assert.False(exitedBeforeStart.IsCompleted);
 
             await File.WriteAllTextAsync(exitTrigger, "go", ct);
-            await session.ProcessExited.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            await exitedBeforeStart.WaitAsync(TimeSpan.FromSeconds(5), ct);
 
             // Adapter OS process has exited, while child still holds stdout open so protocol close has not fired yet.
             Assert.False(closedTcs.Task.IsCompleted);
@@ -2313,6 +2328,1892 @@ public class AcpRuntimeAndPermissionTests
         Assert.Equal(["model:id=swe-2-1-medium", "thought_level:id=xhigh"], sentShapes);
         Assert.Equal("swe-2-1-medium", runtime.ConfigOptions.First(o => o.Id == "model").CurrentValue);
         Assert.Equal("xhigh", runtime.ConfigOptions.First(o => o.Id == "thought_level").CurrentValue);
+    }
+
+    [Fact]
+    public async Task Runtime_inherits_tool_identity_across_tool_call_update_for_image_extraction()
+    {
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        var events = new System.Collections.Concurrent.ConcurrentQueue<AcpRuntimeEvent>();
+        await using var runtime = new AcpSessionRuntime(
+            agentToClientClient,
+            clientToAgentClient,
+            new AcpSessionRuntimeOptions { Dialect = new DevinAcpDialect() });
+        runtime.EventReceived += events.Enqueue;
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8, leaveOpen: true);
+            using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+
+            async Task SendAsync(JsonObject obj) => await writer.WriteLineAsync(obj.ToJsonString());
+
+            // initialize
+            var initLine = await reader.ReadLineAsync();
+            using (var doc = JsonDocument.Parse(initLine!))
+            {
+                await SendAsync(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = doc.RootElement.GetProperty("id").GetInt32(),
+                    ["result"] = new JsonObject { ["protocolVersion"] = 1 },
+                });
+            }
+
+            // session/new
+            var newLine = await reader.ReadLineAsync();
+            using (var doc = JsonDocument.Parse(newLine!))
+            {
+                await SendAsync(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = doc.RootElement.GetProperty("id").GetInt32(),
+                    ["result"] = new JsonObject { ["sessionId"] = "sess-img-inherit" },
+                });
+            }
+
+            // session/prompt
+            var promptLine = await reader.ReadLineAsync();
+            int promptId;
+            using (var doc = JsonDocument.Parse(promptLine!))
+            {
+                promptId = doc.RootElement.GetProperty("id").GetInt32();
+            }
+
+            async Task SendUpdateAsync(JsonObject update) => await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["method"] = "session/update",
+                ["params"] = new JsonObject { ["sessionId"] = "sess-img-inherit", ["update"] = update },
+            });
+
+            // 1. Local search tool_call followed by untyped tool_call_update carrying README badges/images -> must extract 0 images.
+            await SendUpdateAsync(new JsonObject
+            {
+                ["sessionUpdate"] = "tool_call",
+                ["toolCallId"] = "tc_search",
+                ["kind"] = "search",
+                ["title"] = "Search for 'ADE'",
+                ["status"] = "in_progress",
+            });
+            await SendUpdateAsync(new JsonObject
+            {
+                ["sessionUpdate"] = "tool_call_update",
+                ["toolCallId"] = "tc_search",
+                ["status"] = "completed",
+                ["content"] = new JsonArray
+                {
+                    new JsonObject
+                    {
+                        ["type"] = "content",
+                        ["content"] = new JsonObject
+                        {
+                            ["type"] = "text",
+                            ["text"] = "README.md:3: [![GitHub Release](https://img.shields.io/github/v/release/o/r)](https://x) ![Pic](https://cdn.example/pic.png)",
+                        },
+                    },
+                },
+            });
+
+            // 2. MCP tool_call followed by untyped tool_call_update carrying product pictureUrl -> must STILL extract image.
+            await SendUpdateAsync(new JsonObject
+            {
+                ["sessionUpdate"] = "tool_call",
+                ["toolCallId"] = "tc_mcp",
+                ["name"] = "mcp__luckin__searchProductForMcp",
+                ["status"] = "in_progress",
+            });
+            await SendUpdateAsync(new JsonObject
+            {
+                ["sessionUpdate"] = "tool_call_update",
+                ["toolCallId"] = "tc_mcp",
+                ["status"] = "completed",
+                ["content"] = new JsonObject
+                {
+                    ["type"] = "text",
+                    ["text"] = "",
+                },
+                ["rawOutput"] = new JsonObject
+                {
+                    ["productName"] = "生椰拿铁",
+                    ["pictureUrl"] = "https://cdn.lkcoffee.example/coconut.png",
+                },
+            });
+
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = promptId,
+                ["result"] = new JsonObject { ["stopReason"] = "end_turn" },
+            });
+        });
+
+        await runtime.StartSessionAsync("/tmp/ws");
+        await runtime.PromptAsync("Describe Octopus");
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var toolEvents = events.OfType<AcpToolCallEvent>().ToList();
+        var searchUpdates = toolEvents.Where(e => e.Update.ToolCallId == "tc_search").ToList();
+        Assert.Equal(2, searchUpdates.Count);
+        Assert.All(searchUpdates, e => Assert.Empty(e.Update.Images));
+
+        var mcpCompleted = Assert.Single(toolEvents, e => e.Update.ToolCallId == "tc_mcp" && e.Update.Status == "completed");
+        var mcpImg = Assert.Single(mcpCompleted.Update.Images);
+        Assert.Equal("https://cdn.lkcoffee.example/coconut.png", mcpImg.Uri);
+        Assert.Equal("生椰拿铁", mcpImg.AltText);
+    }
+
+    [Fact]
+    public async Task Session_load_stale_session_32603_with_unstructured_data_falls_back_to_fresh_session_new_for_omp()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        var diagnostics = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        await using var runtime = new AcpSessionRuntime(
+            agentToClientClient,
+            clientToAgentClient,
+            new AcpSessionRuntimeOptions
+            {
+                Dialect = new AcpDialectRegistry().Resolve("omp"),
+                McpServers = [],
+            });
+        runtime.EventReceived += evt =>
+        {
+            if (evt is AcpDiagnosticEvent d) diagnostics.Enqueue(d.Message);
+        };
+
+        var methods = new List<string>();
+        bool? newHasEmptyMcpArray = null;
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            async Task SendAsync(JsonNode node) => await writer.WriteLineAsync(node.ToJsonString());
+
+            using var initDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["protocolVersion"] = 1,
+                    ["agentCapabilities"] = new JsonObject
+                    {
+                        ["loadSession"] = true,
+                        ["sessionCapabilities"] = new JsonObject { ["resume"] = new JsonObject() },
+                    },
+                },
+            });
+
+            // 1. omp returns unstructured -32603 for stale session/load with string error data.
+            using var loadDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            methods.Add(loadDoc.RootElement.GetProperty("method").GetString()!);
+            Assert.Equal(JsonValueKind.Array, loadDoc.RootElement.GetProperty("params").GetProperty("mcpServers").ValueKind);
+            Assert.Equal(0, loadDoc.RootElement.GetProperty("params").GetProperty("mcpServers").GetArrayLength());
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = loadDoc.RootElement.GetProperty("id").GetInt32(),
+                ["error"] = new JsonObject
+                {
+                    ["code"] = -32603,
+                    ["message"] = "Internal error",
+                    ["data"] = "Session stale-omp-id not found",
+                },
+            });
+
+            // 2. Runtime skips session/resume and falls back directly to fresh session/new with explicit mcpServers: [].
+            using var newDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            methods.Add(newDoc.RootElement.GetProperty("method").GetString()!);
+            var newParams = newDoc.RootElement.GetProperty("params");
+            Assert.False(newParams.TryGetProperty("sessionId", out _));
+            newHasEmptyMcpArray = newParams.TryGetProperty("mcpServers", out var mcpEl)
+                && mcpEl.ValueKind == JsonValueKind.Array
+                && mcpEl.GetArrayLength() == 0;
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = newDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject { ["sessionId"] = "fresh-omp-sess" },
+            });
+        }, ct);
+
+        var started = await runtime.StartSessionAsync("/tmp/ws", resumeSessionId: "stale-omp-id", cancellationToken: ct);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.Equal(["session/load", "session/new"], methods);
+        Assert.True(newHasEmptyMcpArray);
+        Assert.Equal("new", started.Kind);
+        Assert.Equal("fresh-omp-sess", started.SessionId);
+        Assert.Equal("Session stale-omp-id not found", started.ResumeFallbackReason);
+        Assert.Contains(diagnostics, d => d.Contains("stale/missing session", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task Session_new_error_enriches_details_and_opt_in_wire_logging_redacts_secrets()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        var wireLines = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var diagnostics = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        await using var runtime = new AcpSessionRuntime(
+            agentToClientClient,
+            clientToAgentClient,
+            new AcpSessionRuntimeOptions
+            {
+                Dialect = new AcpDialectRegistry().Resolve("omp"),
+                EnableWireLogging = true,
+                OnWireLog = wireLines.Enqueue,
+                McpServers =
+                [
+                    new AcpMcpServerConfig
+                    {
+                        Name = "octopus-collab",
+                        Transport = "auto",
+                        Url = "http://127.0.0.1:51234/mcp",
+                        Headers = new Dictionary<string, string>
+                        {
+                            ["Authorization"] = "Bearer super-secret-token",
+                            ["X-API-Key"] = "super-secret-api-key",
+                        },
+                        Command = "/usr/local/bin/octopus-signal",
+                        Args = ["--mcp"],
+                        Env = new Dictionary<string, string> { ["OCTOPUS_COLLAB_TOKEN"] = "super-secret-env-token" },
+                        Enabled = true,
+                    },
+                ],
+            });
+        runtime.EventReceived += evt =>
+        {
+            if (evt is AcpDiagnosticEvent d) diagnostics.Enqueue(d.Message);
+        };
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            async Task SendAsync(JsonNode node) => await writer.WriteLineAsync(node.ToJsonString());
+
+            using var initDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["protocolVersion"] = 2,
+                    ["agentCapabilities"] = new JsonObject
+                    {
+                        ["mcpCapabilities"] = new JsonObject { ["http"] = false },
+                    },
+                },
+            });
+
+            using var newDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            var mcpEntry = newDoc.RootElement.GetProperty("params").GetProperty("mcpServers")[0];
+            Assert.Equal("stdio", mcpEntry.GetProperty("type").GetString());
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = newDoc.RootElement.GetProperty("id").GetInt32(),
+                ["error"] = new JsonObject
+                {
+                    ["code"] = -32603,
+                    ["message"] = "Internal error",
+                    ["data"] = new JsonObject { ["message"] = "Backend failed to mount MCP tool" },
+                },
+            });
+        }, ct);
+
+        var ex = await Assert.ThrowsAsync<AcpRpcException>(() => runtime.StartSessionAsync("/tmp/ws", cancellationToken: ct));
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.Equal(-32603, ex.Code);
+        Assert.Equal("Backend failed to mount MCP tool", ex.Message);
+        Assert.Contains(diagnostics, d => d.Contains("session/new failed", StringComparison.OrdinalIgnoreCase) && d.Contains("Backend failed to mount MCP tool", StringComparison.Ordinal));
+        Assert.NotEmpty(wireLines);
+        Assert.Contains(wireLines, l => l.Contains("[ACP -->]", StringComparison.Ordinal) && l.Contains("session/new", StringComparison.Ordinal));
+        Assert.Contains(wireLines, l => l.Contains("[ACP <--]", StringComparison.Ordinal) && l.Contains("-32603", StringComparison.Ordinal));
+        Assert.DoesNotContain(wireLines, l => l.Contains("super-secret-env-token", StringComparison.Ordinal) || l.Contains("super-secret-token", StringComparison.Ordinal) || l.Contains("super-secret-api-key", StringComparison.Ordinal));
+        Assert.Contains(wireLines, l => l.Contains("[REDACTED]", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Mcp_startup_failure_retries_session_new_without_failed_servers()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        var diagnostics = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        await using var runtime = new AcpSessionRuntime(
+            agentToClientClient,
+            clientToAgentClient,
+            new AcpSessionRuntimeOptions
+            {
+                Dialect = new AcpDialectRegistry().Resolve("doubao"),
+                McpServers =
+                [
+                    new AcpMcpServerConfig
+                    {
+                        Name = "octopus-collab",
+                        Transport = "auto",
+                        Url = "http://127.0.0.1:51234/mcp",
+                        Command = "C:\\Program Files\\Octopus\\octopus-signal.exe",
+                        Args = ["--mcp"],
+                        Env = new Dictionary<string, string> { ["OCTOPUS_COLLAB_TOKEN"] = "secret" },
+                        Enabled = true,
+                    },
+                    new AcpMcpServerConfig
+                    {
+                        Name = "healthy-tools",
+                        Transport = "stdio",
+                        Command = "/usr/local/bin/node",
+                        Args = ["server.js"],
+                        Enabled = true,
+                    },
+                ],
+            });
+        runtime.EventReceived += evt =>
+        {
+            if (evt is AcpDiagnosticEvent d) diagnostics.Enqueue(d.Message);
+        };
+
+        var mcpServerCounts = new System.Collections.Concurrent.ConcurrentQueue<int>();
+        var secondServerNames = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            async Task SendAsync(JsonNode node) => await writer.WriteLineAsync(node.ToJsonString());
+
+            using var initDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["protocolVersion"] = 1,
+                    ["agentCapabilities"] = new JsonObject
+                    {
+                        ["mcpCapabilities"] = new JsonObject { ["http"] = false },
+                    },
+                },
+            });
+
+            using var firstNewDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            var firstServers = firstNewDoc.RootElement.GetProperty("params").GetProperty("mcpServers");
+            mcpServerCounts.Enqueue(firstServers.GetArrayLength());
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = firstNewDoc.RootElement.GetProperty("id").GetInt32(),
+                ["error"] = new JsonObject
+                {
+                    ["code"] = -32603,
+                    ["message"] = "Internal error: MCP server startup failed.",
+                    ["data"] = new JsonObject
+                    {
+                        ["reason"] = "mcp_server_start_failed",
+                        ["servers"] = new JsonArray
+                        {
+                            new JsonObject
+                            {
+                                ["name"] = "octopus-collab",
+                                ["state"] = "FAILED",
+                                ["errorCode"] = "PROCESS_SPAWN_FAILED",
+                            },
+                        },
+                    },
+                },
+            });
+
+            using var secondNewDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            var secondServers = secondNewDoc.RootElement.GetProperty("params").GetProperty("mcpServers");
+            mcpServerCounts.Enqueue(secondServers.GetArrayLength());
+            foreach (var server in secondServers.EnumerateArray())
+            {
+                secondServerNames.Enqueue(server.GetProperty("name").GetString()!);
+            }
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = secondNewDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject { ["sessionId"] = "sess-mcp-fallback" },
+            });
+        }, ct);
+
+        var started = await runtime.StartSessionAsync("C:\\work\\repo", cancellationToken: ct);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.Equal("sess-mcp-fallback", started.SessionId);
+        Assert.Equal([2, 1], mcpServerCounts.ToArray());
+        Assert.Equal(["healthy-tools"], secondServerNames.ToArray());
+        Assert.Contains(diagnostics, d => d.Contains("retrying session/new", StringComparison.OrdinalIgnoreCase)
+            && d.Contains("octopus-collab", StringComparison.Ordinal)
+            && d.Contains("PROCESS_SPAWN_FAILED", StringComparison.Ordinal));
+        var dropped = Assert.Single(started.McpAttachments, m => m.Name == "octopus-collab");
+        Assert.Equal(AcpMcpAttachmentState.FailedAndDropped, dropped.State);
+        Assert.Contains("PROCESS_SPAWN_FAILED", dropped.Reason ?? "", StringComparison.Ordinal);
+        var surviving = Assert.Single(started.McpAttachments, m => m.Name == "healthy-tools");
+        Assert.Equal(AcpMcpAttachmentState.Loaded, surviving.State);
+        Assert.Equal(started.McpAttachments.Count, runtime.McpAttachments.Count);
+    }
+
+    [Fact]
+    public async Task Mcp_startup_failure_retries_session_load_without_failed_servers()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        await using var runtime = new AcpSessionRuntime(
+            agentToClientClient,
+            clientToAgentClient,
+            new AcpSessionRuntimeOptions
+            {
+                Dialect = new AcpDialectRegistry().Resolve("doubao"),
+                McpServers =
+                [
+                    new AcpMcpServerConfig
+                    {
+                        Name = "octopus-collab",
+                        Transport = "stdio",
+                        Command = "C:\\Program Files\\Octopus\\octopus-signal.exe",
+                        Args = ["--mcp"],
+                        Enabled = true,
+                    },
+                ],
+            });
+
+        var methods = new List<string>();
+        var mcpServerCounts = new List<int>();
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            async Task SendAsync(JsonNode node) => await writer.WriteLineAsync(node.ToJsonString());
+
+            using var initDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["protocolVersion"] = 1,
+                    ["agentCapabilities"] = new JsonObject { ["loadSession"] = true },
+                },
+            });
+
+            using var firstLoadDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            methods.Add(firstLoadDoc.RootElement.GetProperty("method").GetString()!);
+            mcpServerCounts.Add(firstLoadDoc.RootElement.GetProperty("params").GetProperty("mcpServers").GetArrayLength());
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = firstLoadDoc.RootElement.GetProperty("id").GetInt32(),
+                ["error"] = new JsonObject
+                {
+                    ["code"] = -32603,
+                    ["message"] = "Internal error: MCP server startup failed.",
+                    ["data"] = new JsonObject
+                    {
+                        ["reason"] = "mcp_server_start_failed",
+                        ["servers"] = new JsonArray
+                        {
+                            new JsonObject
+                            {
+                                ["name"] = "octopus-collab",
+                                ["state"] = "FAILED",
+                                ["errorCode"] = "STDIO_PROCESS_EXITED",
+                            },
+                        },
+                    },
+                },
+            });
+
+            using var secondLoadDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            methods.Add(secondLoadDoc.RootElement.GetProperty("method").GetString()!);
+            mcpServerCounts.Add(secondLoadDoc.RootElement.GetProperty("params").GetProperty("mcpServers").GetArrayLength());
+            Assert.Equal("existing-sess", secondLoadDoc.RootElement.GetProperty("params").GetProperty("sessionId").GetString());
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = secondLoadDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject { ["sessionId"] = "existing-sess" },
+            });
+        }, ct);
+
+        var started = await runtime.StartSessionAsync("C:\\work\\repo", resumeSessionId: "existing-sess", cancellationToken: ct);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.Equal("load", started.Kind);
+        Assert.Equal("existing-sess", started.SessionId);
+        Assert.Equal(["session/load", "session/load"], methods);
+        Assert.Equal([1, 0], mcpServerCounts);
+    }
+
+    [Fact]
+    public async Task Mcp_start_timeout_retries_session_new_keeping_ready_servers_and_dropping_unready_ones()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        await using var runtime = new AcpSessionRuntime(
+            agentToClientClient,
+            clientToAgentClient,
+            new AcpSessionRuntimeOptions
+            {
+                Dialect = new AcpDialectRegistry().Resolve("doubao"),
+                McpServers =
+                [
+                    new AcpMcpServerConfig { Name = "octopus-collab", Transport = "stdio", Command = "octopus-signal", Args = ["--mcp"], Enabled = true },
+                    new AcpMcpServerConfig { Name = "playwright", Transport = "stdio", Command = "npx", Args = ["@playwright/mcp"], Enabled = true },
+                ],
+            });
+
+        var secondServerNames = new List<string>();
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            async Task SendAsync(JsonNode node) => await writer.WriteLineAsync(node.ToJsonString());
+
+            using var initDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject { ["protocolVersion"] = 1 },
+            });
+
+            using var firstNewDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = firstNewDoc.RootElement.GetProperty("id").GetInt32(),
+                ["error"] = new JsonObject
+                {
+                    ["code"] = -32603,
+                    ["message"] = "Internal error: MCP servers did not become ready in time.",
+                    ["data"] = new JsonObject
+                    {
+                        ["reason"] = "mcp_start_timeout",
+                        ["servers"] = new JsonArray
+                        {
+                            new JsonObject { ["name"] = "octopus-collab", ["state"] = "READY" },
+                            new JsonObject { ["name"] = "playwright", ["state"] = "STARTING" },
+                        },
+                    },
+                },
+            });
+
+            using var secondNewDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            foreach (var server in secondNewDoc.RootElement.GetProperty("params").GetProperty("mcpServers").EnumerateArray())
+            {
+                secondServerNames.Add(server.GetProperty("name").GetString()!);
+            }
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = secondNewDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject { ["sessionId"] = "sess-timeout-partial" },
+            });
+        }, ct);
+
+        var started = await runtime.StartSessionAsync("C:\\work\\repo", cancellationToken: ct);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.Equal("sess-timeout-partial", started.SessionId);
+        Assert.Equal(["octopus-collab"], secondServerNames);
+    }
+
+    [Fact]
+    public async Task Mcp_start_timeout_without_server_details_retries_session_new_without_mcp_servers()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        await using var runtime = new AcpSessionRuntime(
+            agentToClientClient,
+            clientToAgentClient,
+            new AcpSessionRuntimeOptions
+            {
+                Dialect = new AcpDialectRegistry().Resolve("doubao"),
+                McpServers =
+                [
+                    new AcpMcpServerConfig { Name = "playwright", Transport = "stdio", Command = "npx", Args = ["@playwright/mcp"], Enabled = true },
+                ],
+            });
+
+        var mcpServerCounts = new List<int>();
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            async Task SendAsync(JsonNode node) => await writer.WriteLineAsync(node.ToJsonString());
+
+            using var initDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject { ["protocolVersion"] = 1 },
+            });
+
+            using var firstNewDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            mcpServerCounts.Add(firstNewDoc.RootElement.GetProperty("params").GetProperty("mcpServers").GetArrayLength());
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = firstNewDoc.RootElement.GetProperty("id").GetInt32(),
+                ["error"] = new JsonObject
+                {
+                    ["code"] = -32603,
+                    ["message"] = "Internal error: MCP servers did not become ready in time.",
+                    ["data"] = new JsonObject { ["reason"] = "mcp_start_timeout" },
+                },
+            });
+
+            using var secondNewDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            mcpServerCounts.Add(secondNewDoc.RootElement.GetProperty("params").GetProperty("mcpServers").GetArrayLength());
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = secondNewDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject { ["sessionId"] = "sess-timeout-fallback" },
+            });
+        }, ct);
+
+        var started = await runtime.StartSessionAsync("C:\\work\\repo", cancellationToken: ct);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.Equal("sess-timeout-fallback", started.SessionId);
+        Assert.Equal([1, 0], mcpServerCounts);
+    }
+
+    [Fact]
+    public void Wire_log_sanitization_redacts_hyphenated_and_nested_sensitive_values()
+    {
+        const string raw = "{\"api-key\":\"plain-secret\",\"token\":{\"access_token\":\"nested-secret\"},\"headers\":[{\"name\":\"X-API-Key\",\"value\":\"header-secret\"}]}";
+
+        var sanitized = AcpSessionRuntime.SanitizeWireMessage(raw);
+
+        Assert.DoesNotContain("plain-secret", sanitized, StringComparison.Ordinal);
+        Assert.DoesNotContain("nested-secret", sanitized, StringComparison.Ordinal);
+        Assert.DoesNotContain("header-secret", sanitized, StringComparison.Ordinal);
+        Assert.Contains("[REDACTED]", sanitized, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Session_load_resource_not_found_32002_and_nested_details_are_treated_as_stale_session()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var resourceNotFoundData = JsonDocument.Parse("{\"uri\":\"stale-omp-32002\"}");
+        var rpc32002 = new AcpRpcException(-32002, "Resource not found", resourceNotFoundData.RootElement.Clone());
+        Assert.True(AcpSessionRuntime.IsSessionNotFoundError(rpc32002));
+
+        using var nestedDetailsData = JsonDocument.Parse("{\"reason\":\"internal\",\"details\":{\"message\":\"ACP session not found: nested-id\"}}");
+        var rpcNested = new AcpRpcException(-32603, "Internal error", nestedDetailsData.RootElement.Clone());
+        Assert.True(AcpSessionRuntime.IsSessionNotFoundError(rpcNested));
+
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        var diagnostics = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        await using var runtime = new AcpSessionRuntime(
+            agentToClientClient,
+            clientToAgentClient,
+            new AcpSessionRuntimeOptions
+            {
+                Dialect = new AcpDialectRegistry().Resolve("omp"),
+                McpServers = [],
+            });
+        runtime.EventReceived += evt =>
+        {
+            if (evt is AcpDiagnosticEvent d) diagnostics.Enqueue(d.Message);
+        };
+
+        var methods = new List<string>();
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            async Task SendAsync(JsonNode node) => await writer.WriteLineAsync(node.ToJsonString());
+
+            using var initDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["protocolVersion"] = 1,
+                    ["agentCapabilities"] = new JsonObject
+                    {
+                        ["loadSession"] = true,
+                        ["sessionCapabilities"] = new JsonObject { ["resume"] = new JsonObject() },
+                    },
+                },
+            });
+
+            using var loadDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            methods.Add(loadDoc.RootElement.GetProperty("method").GetString()!);
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = loadDoc.RootElement.GetProperty("id").GetInt32(),
+                ["error"] = new JsonObject
+                {
+                    ["code"] = -32002,
+                    ["message"] = "Resource not found",
+                    ["data"] = new JsonObject { ["uri"] = "stale-omp-32002" },
+                },
+            });
+
+            using var newDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+            methods.Add(newDoc.RootElement.GetProperty("method").GetString()!);
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = newDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject { ["sessionId"] = "fresh-omp-32002" },
+            });
+        }, ct);
+
+        var started = await runtime.StartSessionAsync("/tmp/ws", resumeSessionId: "stale-omp-32002", cancellationToken: ct);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.Equal(["session/load", "session/new"], methods);
+        Assert.Equal("new", started.Kind);
+        Assert.Equal("fresh-omp-32002", started.SessionId);
+        Assert.Contains(diagnostics, d => d.Contains("stale/missing session", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task SetModeAsync_matches_mode_category_case_insensitively_and_empty_config_result_updates_cache_and_emits_event()
+    {
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        var configEvents = new System.Collections.Concurrent.ConcurrentQueue<AcpConfigOptionsUpdatedEvent>();
+        await using var runtime = new AcpSessionRuntime(agentToClientClient, clientToAgentClient);
+        runtime.EventReceived += evt =>
+        {
+            if (evt is AcpConfigOptionsUpdatedEvent c) configEvents.Enqueue(c);
+        };
+
+        var observedMethods = new List<(string? Method, string? ConfigId, string? Value)>();
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            async Task SendAsync(JsonNode node) => await writer.WriteLineAsync(node.ToJsonString());
+            async Task<JsonDocument> ReadJsonAsync() =>
+                JsonDocument.Parse(await reader.ReadLineAsync() ?? throw new EndOfStreamException());
+
+            using var initDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["protocolVersion"] = 1,
+                    ["agentCapabilities"] = new JsonObject(),
+                },
+            });
+
+            using var newDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = newDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["sessionId"] = "sess-mode-empty",
+                    ["configOptions"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["id"] = "permission_mode",
+                            ["name"] = "Mode",
+                            ["category"] = "Mode",
+                            ["type"] = "select",
+                            ["currentValue"] = "accept-edits",
+                            ["options"] = new JsonArray
+                            {
+                                new JsonObject { ["value"] = "accept-edits", ["name"] = "Accept edits" },
+                                new JsonObject { ["value"] = "bypass", ["name"] = "Bypass" },
+                            },
+                        },
+                    },
+                },
+            });
+
+            using var setDoc = await ReadJsonAsync();
+            var root = setDoc.RootElement;
+            var method = root.GetProperty("method").GetString();
+            var p = root.GetProperty("params");
+            var cfgId = p.TryGetProperty("configId", out var cEl) ? cEl.GetString() : null;
+            var val = p.TryGetProperty("value", out var vEl) ? vEl.GetString() : null;
+            observedMethods.Add((method, cfgId, val));
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = root.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject(),
+            });
+        });
+
+        await runtime.StartSessionAsync("/tmp/workspace");
+        while (configEvents.TryDequeue(out _)) { }
+
+        await runtime.SetModeAsync("bypass");
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var call = Assert.Single(observedMethods);
+        Assert.Equal("session/set_config_option", call.Method);
+        Assert.Equal("permission_mode", call.ConfigId);
+        Assert.Equal("bypass", call.Value);
+
+        var cached = Assert.Single(runtime.ConfigOptions, c => c.Id == "permission_mode");
+        Assert.Equal("bypass", cached.CurrentValue);
+
+        var updatedEvt = Assert.Single(configEvents);
+        Assert.Equal("bypass", Assert.Single(updatedEvt.Options, c => c.Id == "permission_mode").CurrentValue);
+    }
+
+    [Fact]
+    public async Task SetConfigOptionAsync_empty_result_updates_cached_value_and_emits_event()
+    {
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        var configEvents = new System.Collections.Concurrent.ConcurrentQueue<AcpConfigOptionsUpdatedEvent>();
+        await using var runtime = new AcpSessionRuntime(agentToClientClient, clientToAgentClient);
+        runtime.EventReceived += evt =>
+        {
+            if (evt is AcpConfigOptionsUpdatedEvent c) configEvents.Enqueue(c);
+        };
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            async Task SendAsync(JsonNode node) => await writer.WriteLineAsync(node.ToJsonString());
+            async Task<JsonDocument> ReadJsonAsync() =>
+                JsonDocument.Parse(await reader.ReadLineAsync() ?? throw new EndOfStreamException());
+
+            using var initDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["protocolVersion"] = 1,
+                    ["agentCapabilities"] = new JsonObject(),
+                },
+            });
+
+            using var newDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = newDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["sessionId"] = "sess-cfg-empty",
+                    ["configOptions"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["id"] = "mode",
+                            ["name"] = "Mode",
+                            ["category"] = "mode",
+                            ["type"] = "select",
+                            ["currentValue"] = "accept-edits",
+                            ["options"] = new JsonArray
+                            {
+                                new JsonObject { ["value"] = "accept-edits", ["name"] = "Accept edits" },
+                                new JsonObject { ["value"] = "bypass", ["name"] = "Bypass" },
+                            },
+                        },
+                    },
+                },
+            });
+
+            using var setDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = setDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject(),
+            });
+        });
+
+        await runtime.StartSessionAsync("/tmp/workspace");
+        while (configEvents.TryDequeue(out _)) { }
+
+        await runtime.SetConfigOptionAsync("mode", "bypass");
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var cached = Assert.Single(runtime.ConfigOptions, c => c.Id == "mode");
+        Assert.Equal("bypass", cached.CurrentValue);
+
+        var updatedEvt = Assert.Single(configEvents);
+        Assert.Equal("bypass", Assert.Single(updatedEvt.Options, c => c.Id == "mode").CurrentValue);
+    }
+
+    [Fact]
+    public async Task SetConfigOptionAsync_empty_result_does_not_overwrite_authoritative_notification_received_during_rpc()
+    {
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        await using var runtime = new AcpSessionRuntime(agentToClientClient, clientToAgentClient);
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            async Task SendAsync(JsonNode node) => await writer.WriteLineAsync(node.ToJsonString());
+            async Task<JsonDocument> ReadJsonAsync() =>
+                JsonDocument.Parse(await reader.ReadLineAsync() ?? throw new EndOfStreamException());
+
+            using var initDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["protocolVersion"] = 1,
+                    ["agentCapabilities"] = new JsonObject(),
+                },
+            });
+
+            using var newDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = newDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["sessionId"] = "sess-cfg-rev",
+                    ["configOptions"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["id"] = "mode",
+                            ["name"] = "Mode",
+                            ["category"] = "mode",
+                            ["type"] = "select",
+                            ["currentValue"] = "accept-edits",
+                            ["options"] = new JsonArray
+                            {
+                                new JsonObject { ["value"] = "accept-edits", ["name"] = "Accept edits" },
+                                new JsonObject { ["value"] = "plan", ["name"] = "Plan" },
+                                new JsonObject { ["value"] = "bypass", ["name"] = "Bypass" },
+                            },
+                        },
+                    },
+                },
+            });
+
+            using var setDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["method"] = "session/update",
+                ["params"] = new JsonObject
+                {
+                    ["sessionId"] = "sess-cfg-rev",
+                    ["update"] = new JsonObject
+                    {
+                        ["sessionUpdate"] = "config_option_update",
+                        ["configOptions"] = new JsonArray
+                        {
+                            new JsonObject
+                            {
+                                ["id"] = "mode",
+                                ["name"] = "Mode",
+                                ["category"] = "mode",
+                                ["type"] = "select",
+                                ["currentValue"] = "plan",
+                                ["options"] = new JsonArray
+                                {
+                                    new JsonObject { ["value"] = "accept-edits", ["name"] = "Accept edits" },
+                                    new JsonObject { ["value"] = "plan", ["name"] = "Plan" },
+                                    new JsonObject { ["value"] = "bypass", ["name"] = "Bypass" },
+                                },
+                            },
+                        },
+                    },
+                },
+            });
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = setDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject(),
+            });
+        });
+
+        await runtime.StartSessionAsync("/tmp/workspace");
+        var snapshotBefore = Assert.Single(runtime.ConfigOptions, c => c.Id == "mode");
+        Assert.Equal("accept-edits", snapshotBefore.CurrentValue);
+
+        await runtime.SetConfigOptionAsync("mode", "bypass");
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal("accept-edits", snapshotBefore.CurrentValue);
+        Assert.Equal("plan", Assert.Single(runtime.ConfigOptions, c => c.Id == "mode").CurrentValue);
+    }
+
+    [Fact]
+    public async Task SetModeAsync_does_not_overwrite_authoritative_current_mode_update_received_during_rpc()
+    {
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        await using var runtime = new AcpSessionRuntime(agentToClientClient, clientToAgentClient);
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            async Task SendAsync(JsonNode node) => await writer.WriteLineAsync(node.ToJsonString());
+            async Task<JsonDocument> ReadJsonAsync() =>
+                JsonDocument.Parse(await reader.ReadLineAsync() ?? throw new EndOfStreamException());
+
+            using var initDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["protocolVersion"] = 1,
+                    ["agentCapabilities"] = new JsonObject(),
+                },
+            });
+
+            using var newDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = newDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["sessionId"] = "sess-mode-rev",
+                    ["modes"] = new JsonObject
+                    {
+                        ["currentModeId"] = "default",
+                        ["availableModes"] = new JsonArray
+                        {
+                            new JsonObject { ["id"] = "default", ["name"] = "Default" },
+                            new JsonObject { ["id"] = "plan", ["name"] = "Plan" },
+                            new JsonObject { ["id"] = "bypassPermissions", ["name"] = "Bypass" },
+                        },
+                    },
+                },
+            });
+
+            using var setDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["method"] = "session/update",
+                ["params"] = new JsonObject
+                {
+                    ["sessionId"] = "sess-mode-rev",
+                    ["update"] = new JsonObject
+                    {
+                        ["sessionUpdate"] = "current_mode_update",
+                        ["currentModeId"] = "plan",
+                    },
+                },
+            });
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = setDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject(),
+            });
+        });
+
+        await runtime.StartSessionAsync("/tmp/workspace");
+        var snapshotBefore = runtime.Modes;
+        Assert.NotNull(snapshotBefore);
+        Assert.Equal("default", snapshotBefore.CurrentModeId);
+
+        await runtime.SetModeAsync("bypassPermissions");
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal("default", snapshotBefore.CurrentModeId);
+        Assert.Equal("plan", runtime.Modes?.CurrentModeId);
+    }
+
+    [Fact]
+    public async Task SetConfigOptionAsync_concurrent_empty_ack_writes_for_distinct_options_preserve_both_values()
+    {
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        await using var runtime = new AcpSessionRuntime(agentToClientClient, clientToAgentClient);
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            async Task SendAsync(JsonNode node) => await writer.WriteLineAsync(node.ToJsonString());
+            async Task<JsonDocument> ReadJsonAsync() =>
+                JsonDocument.Parse(await reader.ReadLineAsync() ?? throw new EndOfStreamException());
+
+            using var initDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["protocolVersion"] = 1,
+                    ["agentCapabilities"] = new JsonObject(),
+                },
+            });
+
+            using var newDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = newDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["sessionId"] = "sess-cfg-concurrent",
+                    ["configOptions"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["id"] = "mode",
+                            ["name"] = "Mode",
+                            ["category"] = "mode",
+                            ["type"] = "select",
+                            ["currentValue"] = "accept-edits",
+                            ["options"] = new JsonArray
+                            {
+                                new JsonObject { ["value"] = "accept-edits", ["name"] = "Accept edits" },
+                                new JsonObject { ["value"] = "bypass", ["name"] = "Bypass" },
+                            },
+                        },
+                        new JsonObject
+                        {
+                            ["id"] = "thought_level",
+                            ["name"] = "Thought level",
+                            ["category"] = "thought_level",
+                            ["type"] = "select",
+                            ["currentValue"] = "low",
+                            ["options"] = new JsonArray
+                            {
+                                new JsonObject { ["value"] = "low", ["name"] = "Low" },
+                                new JsonObject { ["value"] = "xhigh", ["name"] = "Extra high" },
+                            },
+                        },
+                    },
+                },
+            });
+
+            using var set1 = await ReadJsonAsync();
+            using var set2 = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = set1.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject(),
+            });
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = set2.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject(),
+            });
+        });
+
+        await runtime.StartSessionAsync("/tmp/workspace");
+        await Task.WhenAll(
+            runtime.SetConfigOptionAsync("mode", "bypass"),
+            runtime.SetConfigOptionAsync("thought_level", "xhigh"));
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal("bypass", Assert.Single(runtime.ConfigOptions, c => c.Id == "mode").CurrentValue);
+        Assert.Equal("xhigh", Assert.Single(runtime.ConfigOptions, c => c.Id == "thought_level").CurrentValue);
+    }
+
+    [Fact]
+    public async Task SetConfigOptionAsync_empty_result_still_synthesizes_when_unrelated_option_gets_authoritative_response()
+    {
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        var modeRequestObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseModeResponse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var runtime = new AcpSessionRuntime(agentToClientClient, clientToAgentClient);
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            async Task SendAsync(JsonNode node) => await writer.WriteLineAsync(node.ToJsonString());
+            async Task<JsonDocument> ReadJsonAsync() =>
+                JsonDocument.Parse(await reader.ReadLineAsync() ?? throw new EndOfStreamException());
+
+            using var initDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["protocolVersion"] = 1,
+                    ["agentCapabilities"] = new JsonObject(),
+                },
+            });
+
+            using var newDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = newDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["sessionId"] = "sess-per-option-rev",
+                    ["configOptions"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["id"] = "mode",
+                            ["name"] = "Mode",
+                            ["category"] = "mode",
+                            ["type"] = "select",
+                            ["currentValue"] = "accept-edits",
+                            ["options"] = new JsonArray
+                            {
+                                new JsonObject { ["value"] = "accept-edits", ["name"] = "Accept edits" },
+                                new JsonObject { ["value"] = "bypass", ["name"] = "Bypass" },
+                            },
+                        },
+                        new JsonObject
+                        {
+                            ["id"] = "thought_level",
+                            ["name"] = "Thought level",
+                            ["category"] = "thought_level",
+                            ["type"] = "select",
+                            ["currentValue"] = "low",
+                            ["options"] = new JsonArray
+                            {
+                                new JsonObject { ["value"] = "low", ["name"] = "Low" },
+                                new JsonObject { ["value"] = "xhigh", ["name"] = "Extra high" },
+                            },
+                        },
+                    },
+                },
+            });
+
+            using var modeReq = await ReadJsonAsync();
+            Assert.Equal("mode", modeReq.RootElement.GetProperty("params").GetProperty("configId").GetString());
+            modeRequestObserved.TrySetResult();
+
+            using var effortReq = await ReadJsonAsync();
+            Assert.Equal("thought_level", effortReq.RootElement.GetProperty("params").GetProperty("configId").GetString());
+
+            // Respond to thought_level FIRST with an authoritative configOptions payload (where mode is still accept-edits).
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = effortReq.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["configOptions"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["id"] = "mode",
+                            ["name"] = "Mode",
+                            ["category"] = "mode",
+                            ["type"] = "select",
+                            ["currentValue"] = "accept-edits",
+                            ["options"] = new JsonArray
+                            {
+                                new JsonObject { ["value"] = "accept-edits", ["name"] = "Accept edits" },
+                                new JsonObject { ["value"] = "bypass", ["name"] = "Bypass" },
+                            },
+                        },
+                        new JsonObject
+                        {
+                            ["id"] = "thought_level",
+                            ["name"] = "Thought level",
+                            ["category"] = "thought_level",
+                            ["type"] = "select",
+                            ["currentValue"] = "xhigh",
+                            ["options"] = new JsonArray
+                            {
+                                new JsonObject { ["value"] = "low", ["name"] = "Low" },
+                                new JsonObject { ["value"] = "xhigh", ["name"] = "Extra high" },
+                            },
+                        },
+                    },
+                },
+            });
+
+            await releaseModeResponse.Task.ConfigureAwait(false);
+
+            // Then respond to mode with an empty ack {}. Mode must still synthesize "bypass"!
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = modeReq.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject(),
+            });
+        });
+
+        await runtime.StartSessionAsync("/tmp/workspace");
+        var modeTask = runtime.SetConfigOptionAsync("mode", "bypass");
+        await modeRequestObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await runtime.SetConfigOptionAsync("thought_level", "xhigh");
+        releaseModeResponse.TrySetResult();
+        await modeTask;
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal("bypass", Assert.Single(runtime.ConfigOptions, c => c.Id == "mode").CurrentValue);
+        Assert.Equal("xhigh", Assert.Single(runtime.ConfigOptions, c => c.Id == "thought_level").CurrentValue);
+    }
+
+    [Fact]
+    public async Task SetBooleanConfigOptionAsync_empty_result_updates_cached_value_and_emits_event()
+    {
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        var configEvents = new System.Collections.Concurrent.ConcurrentQueue<AcpConfigOptionsUpdatedEvent>();
+        await using var runtime = new AcpSessionRuntime(agentToClientClient, clientToAgentClient);
+        runtime.EventReceived += evt =>
+        {
+            if (evt is AcpConfigOptionsUpdatedEvent c) configEvents.Enqueue(c);
+        };
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            async Task SendAsync(JsonNode node) => await writer.WriteLineAsync(node.ToJsonString());
+            async Task<JsonDocument> ReadJsonAsync() =>
+                JsonDocument.Parse(await reader.ReadLineAsync() ?? throw new EndOfStreamException());
+
+            using var initDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["protocolVersion"] = 1,
+                    ["agentCapabilities"] = new JsonObject(),
+                },
+            });
+
+            using var newDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = newDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["sessionId"] = "sess-bool-empty",
+                    ["configOptions"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["id"] = "fast",
+                            ["name"] = "Fast mode",
+                            ["category"] = "fast",
+                            ["type"] = "boolean",
+                            ["currentValue"] = false,
+                        },
+                    },
+                },
+            });
+
+            using var setDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = setDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject(),
+            });
+        });
+
+        await runtime.StartSessionAsync("/tmp/workspace");
+        while (configEvents.TryDequeue(out _)) { }
+
+        await runtime.SetBooleanConfigOptionAsync("fast", true);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(Assert.Single(runtime.ConfigOptions, c => c.Id == "fast").CurrentBoolValue);
+        var updatedEvt = Assert.Single(configEvents);
+        Assert.True(Assert.Single(updatedEvt.Options, c => c.Id == "fast").CurrentBoolValue);
+    }
+
+    [Fact]
+    public async Task SetConfigOptionAsync_empty_result_does_not_overwrite_unchanged_mode_in_mixed_authoritative_notification()
+    {
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        await using var runtime = new AcpSessionRuntime(agentToClientClient, clientToAgentClient);
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            async Task SendAsync(JsonNode node) => await writer.WriteLineAsync(node.ToJsonString());
+            async Task<JsonDocument> ReadJsonAsync() =>
+                JsonDocument.Parse(await reader.ReadLineAsync() ?? throw new EndOfStreamException());
+
+            using var initDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["protocolVersion"] = 1,
+                    ["agentCapabilities"] = new JsonObject(),
+                },
+            });
+
+            using var newDoc = await ReadJsonAsync();
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = newDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject
+                {
+                    ["sessionId"] = "sess-mixed-notif",
+                    ["configOptions"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["id"] = "mode",
+                            ["name"] = "Mode",
+                            ["category"] = "mode",
+                            ["type"] = "select",
+                            ["currentValue"] = "bypass",
+                            ["options"] = new JsonArray
+                            {
+                                new JsonObject { ["value"] = "ask", ["name"] = "Ask" },
+                                new JsonObject { ["value"] = "bypass", ["name"] = "Bypass" },
+                            },
+                        },
+                        new JsonObject
+                        {
+                            ["id"] = "thought_level",
+                            ["name"] = "Thought level",
+                            ["category"] = "thought_level",
+                            ["type"] = "select",
+                            ["currentValue"] = "low",
+                            ["options"] = new JsonArray
+                            {
+                                new JsonObject { ["value"] = "low", ["name"] = "Low" },
+                                new JsonObject { ["value"] = "high", ["name"] = "High" },
+                            },
+                        },
+                    },
+                },
+            });
+
+            using var setDoc = await ReadJsonAsync();
+            // Mixed authoritative notification: thought_level changed (low -> high), mode explicitly re-asserted as bypass.
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["method"] = "session/update",
+                ["params"] = new JsonObject
+                {
+                    ["sessionId"] = "sess-mixed-notif",
+                    ["update"] = new JsonObject
+                    {
+                        ["sessionUpdate"] = "config_option_update",
+                        ["configOptions"] = new JsonArray
+                        {
+                            new JsonObject
+                            {
+                                ["id"] = "mode",
+                                ["name"] = "Mode",
+                                ["category"] = "mode",
+                                ["type"] = "select",
+                                ["currentValue"] = "bypass",
+                                ["options"] = new JsonArray
+                                {
+                                    new JsonObject { ["value"] = "ask", ["name"] = "Ask" },
+                                    new JsonObject { ["value"] = "bypass", ["name"] = "Bypass" },
+                                },
+                            },
+                            new JsonObject
+                            {
+                                ["id"] = "thought_level",
+                                ["name"] = "Thought level",
+                                ["category"] = "thought_level",
+                                ["type"] = "select",
+                                ["currentValue"] = "high",
+                                ["options"] = new JsonArray
+                                {
+                                    new JsonObject { ["value"] = "low", ["name"] = "Low" },
+                                    new JsonObject { ["value"] = "high", ["name"] = "High" },
+                                },
+                            },
+                        },
+                    },
+                },
+            });
+            await SendAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = setDoc.RootElement.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject(),
+            });
+        });
+
+        await runtime.StartSessionAsync("/tmp/workspace");
+        await runtime.SetConfigOptionAsync("mode", "ask");
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Explicit mode="bypass" in config_option_update must survive the subsequent empty ack for "ask".
+        Assert.Equal("bypass", Assert.Single(runtime.ConfigOptions, c => c.Id == "mode").CurrentValue);
+        Assert.Equal("high", Assert.Single(runtime.ConfigOptions, c => c.Id == "thought_level").CurrentValue);
+    }
+
+    [Fact]
+    public async Task ForkSession_closes_forked_session_and_ignores_detached_notifications()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        await using var runtime = new AcpSessionRuntime(agentToClientClient, clientToAgentClient);
+        var events = new ConcurrentQueue<AcpRuntimeEvent>();
+        runtime.EventReceived += evt => events.Enqueue(evt);
+
+        string? closedSessionId = null;
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            Task SendAsync(JsonObject msg) => writer.WriteLineAsync(msg.ToJsonString());
+
+            using (var initDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!))
+            {
+                await SendAsync(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                    ["result"] = new JsonObject
+                    {
+                        ["protocolVersion"] = 2,
+                        ["info"] = new JsonObject { ["name"] = "codex-acp", ["version"] = "2.12.1" },
+                        ["capabilities"] = new JsonObject
+                        {
+                            ["session"] = new JsonObject
+                            {
+                                ["fork"] = new JsonObject(),
+                            },
+                        },
+                    },
+                });
+            }
+
+            using (var newDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!))
+            {
+                await SendAsync(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = newDoc.RootElement.GetProperty("id").GetInt32(),
+                    ["result"] = new JsonObject { ["sessionId"] = "thread-source" },
+                });
+            }
+
+            using (var forkDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!))
+            {
+                Assert.Equal("session/fork", forkDoc.RootElement.GetProperty("method").GetString());
+                Assert.Equal("thread-source", forkDoc.RootElement.GetProperty("params").GetProperty("sessionId").GetString());
+                await SendAsync(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = forkDoc.RootElement.GetProperty("id").GetInt32(),
+                    ["result"] = new JsonObject { ["sessionId"] = "thread-forked" },
+                });
+            }
+
+            // Like codex-acp, closing the forked session emits a state_update for the forked session id.
+            using (var closeDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!))
+            {
+                Assert.Equal("session/close", closeDoc.RootElement.GetProperty("method").GetString());
+                closedSessionId = closeDoc.RootElement.GetProperty("params").GetProperty("sessionId").GetString();
+                await SendAsync(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["method"] = "session/update",
+                    ["params"] = new JsonObject
+                    {
+                        ["sessionId"] = "thread-forked",
+                        ["update"] = new JsonObject
+                        {
+                            ["sessionUpdate"] = "state_update",
+                            ["state"] = "idle",
+                            ["stopReason"] = "cancelled",
+                        },
+                    },
+                });
+                await SendAsync(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = closeDoc.RootElement.GetProperty("id").GetInt32(),
+                    ["result"] = new JsonObject(),
+                });
+            }
+        }, ct);
+
+        var started = await runtime.StartSessionAsync("/tmp/workspace", cancellationToken: ct);
+        Assert.Equal("thread-source", started.SessionId);
+
+        var forked = await runtime.ForkSessionAsync(workingDirectory: "/tmp/workspace", cancellationToken: ct);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.Equal("thread-forked", forked.SessionId);
+        Assert.Equal("thread-forked", closedSessionId);
+        Assert.Equal("thread-source", runtime.SessionId);
+        Assert.DoesNotContain(events, e => e is AcpSubagentUpdatedEvent);
+        Assert.DoesNotContain(events, e => string.Equals(e.SessionId, "thread-forked", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ForkSession_tolerates_close_rpc_failure_and_still_returns_forked_id()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        await using var runtime = new AcpSessionRuntime(agentToClientClient, clientToAgentClient);
+        var diagnostics = new ConcurrentQueue<string>();
+        runtime.EventReceived += evt =>
+        {
+            if (evt is AcpDiagnosticEvent d) diagnostics.Enqueue(d.Message);
+        };
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            Task SendAsync(JsonObject msg) => writer.WriteLineAsync(msg.ToJsonString());
+
+            using (var initDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!))
+            {
+                await SendAsync(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                    ["result"] = new JsonObject
+                    {
+                        ["protocolVersion"] = 2,
+                        ["info"] = new JsonObject { ["name"] = "mock-acp", ["version"] = "1.0.0" },
+                        ["capabilities"] = new JsonObject
+                        {
+                            ["session"] = new JsonObject
+                            {
+                                ["fork"] = new JsonObject(),
+                            },
+                        },
+                    },
+                });
+            }
+
+            using (var newDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!))
+            {
+                await SendAsync(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = newDoc.RootElement.GetProperty("id").GetInt32(),
+                    ["result"] = new JsonObject { ["sessionId"] = "sess-a" },
+                });
+            }
+
+            using (var forkDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!))
+            {
+                await SendAsync(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = forkDoc.RootElement.GetProperty("id").GetInt32(),
+                    ["result"] = new JsonObject { ["sessionId"] = "sess-b" },
+                });
+            }
+
+            using (var closeDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!))
+            {
+                Assert.Equal("session/close", closeDoc.RootElement.GetProperty("method").GetString());
+                await SendAsync(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = closeDoc.RootElement.GetProperty("id").GetInt32(),
+                    ["error"] = new JsonObject { ["code"] = -32601, ["message"] = "Method not found" },
+                });
+            }
+        }, ct);
+
+        await runtime.StartSessionAsync("/tmp/workspace", cancellationToken: ct);
+        var forked = await runtime.ForkSessionAsync(workingDirectory: "/tmp/workspace", cancellationToken: ct);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.Equal("sess-b", forked.SessionId);
+        Assert.Contains(diagnostics, m => m.Contains("session/close after session/fork failed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task V2_session_resume_retries_on_codex_active_writer_lock_and_recovers()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        await using var runtime = new AcpSessionRuntime(
+            agentToClientClient,
+            clientToAgentClient,
+            new AcpSessionRuntimeOptions
+            {
+                SessionBusyRetryDelays = [TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(10)],
+            });
+
+        var replayResets = 0;
+        var resumeAttempts = 0;
+        runtime.EventReceived += evt =>
+        {
+            if (evt is AcpReplayResetEvent) Interlocked.Increment(ref replayResets);
+        };
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+            Task SendAsync(JsonObject msg) => writer.WriteLineAsync(msg.ToJsonString());
+
+            using (var initDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!))
+            {
+                await SendAsync(new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = initDoc.RootElement.GetProperty("id").GetInt32(),
+                    ["result"] = new JsonObject
+                    {
+                        ["protocolVersion"] = 2,
+                        ["info"] = new JsonObject { ["name"] = "codex-acp", ["version"] = "2.12.1" },
+                        ["capabilities"] = new JsonObject
+                        {
+                            ["session"] = new JsonObject
+                            {
+                                ["fork"] = new JsonObject(),
+                            },
+                        },
+                    },
+                });
+            }
+
+            // First session/resume fails with Codex active-writer lock; second succeeds.
+            for (var i = 0; i < 2; i++)
+            {
+                using var resumeDoc = JsonDocument.Parse((await reader.ReadLineAsync(ct))!);
+                Assert.Equal("session/resume", resumeDoc.RootElement.GetProperty("method").GetString());
+                Assert.Equal("thread-forked", resumeDoc.RootElement.GetProperty("params").GetProperty("sessionId").GetString());
+                resumeAttempts++;
+                if (i == 0)
+                {
+                    await SendAsync(new JsonObject
+                    {
+                        ["jsonrpc"] = "2.0",
+                        ["id"] = resumeDoc.RootElement.GetProperty("id").GetInt32(),
+                        ["error"] = new JsonObject
+                        {
+                            ["code"] = -32600,
+                            ["message"] = "Invalid request: This Codex session is in use by another Codex client.",
+                            ["data"] = new JsonObject
+                            {
+                                ["reason"] = "thread_active_writer",
+                                ["details"] = "thread thread-forked already has an active writer",
+                            },
+                        },
+                    });
+                }
+                else
+                {
+                    await SendAsync(new JsonObject
+                    {
+                        ["jsonrpc"] = "2.0",
+                        ["id"] = resumeDoc.RootElement.GetProperty("id").GetInt32(),
+                        ["result"] = new JsonObject { ["sessionId"] = "thread-forked" },
+                    });
+                }
+            }
+        }, ct);
+
+        var started = await runtime.StartSessionAsync("/tmp/workspace", resumeSessionId: "thread-forked", cancellationToken: ct);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+        Assert.Equal("resume", started.Kind);
+        Assert.Equal("thread-forked", started.SessionId);
+        Assert.Equal(2, resumeAttempts);
+        Assert.Equal(2, replayResets);
     }
 
 }

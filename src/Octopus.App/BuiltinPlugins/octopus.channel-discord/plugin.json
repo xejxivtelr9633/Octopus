@@ -1,0 +1,107 @@
+{
+  "schema": 1,
+  "id": "octopus.channel-discord",
+  "name": "Discord Channel",
+  "version": "1.0.0",
+  "description": "Official Discord Bot channel using Gateway v10 WebSocket, edit streaming (2000 chars), interactive button approvals, and file attachments.",
+  "publisher": "Octopus",
+  "icon": "lucide:gamepad-2",
+  "engines": {
+    "api": 0,
+    "engine": ">=2.0.0"
+  },
+  "main": "main.js",
+  "builtin": true,
+  "activation": [
+    "onChannel:discord"
+  ],
+  "permissions": {
+    "channels": true,
+    "net": {
+      "hosts": [
+        "discord.com",
+        "cdn.discordapp.com",
+        "media.discordapp.net"
+      ],
+      "sockets": [
+        "*.discord.gg",
+        "gateway.discord.gg"
+      ],
+      "requestsPerMinute": 300
+    }
+  },
+  "contributes": {
+    "channels": [
+      {
+        "id": "discord",
+        "title": "Discord",
+        "icon": "lucide:gamepad-2",
+        "description": "Connect your Bot to Discord via Gateway v10 (enable MESSAGE CONTENT intent for server channels).",
+        "auth": {
+          "kind": "form",
+          "fields": [
+            {
+              "key": "token",
+              "type": "secret",
+              "label": "Bot Token",
+              "placeholder": "MTIzNDU2Nzg5MDEyMzQ1Njc4.XXXXXX...",
+              "help": "Create a Discord Application, enable Bot + MESSAGE CONTENT Intent, and paste the Bot Token.",
+              "helpUrl": "https://discord.com/developers/applications",
+              "localized": {
+                "zh-CN": {
+                  "label": "Bot Token",
+                  "help": "在 Discord Developer Portal 创建应用，开启 Bot 与 MESSAGE CONTENT 权限意图后粘贴 Bot Token。"
+                }
+              }
+            }
+          ]
+        },
+        "settings": [],
+        "capabilities": {
+          "conversations": ["dm", "group", "thread"],
+          "ingress": "socket",
+          "text": {
+            "format": "markdown",
+            "maxLength": 2000
+          },
+          "streaming": {
+            "mode": "edit",
+            "update": "full",
+            "minIntervalMs": 1200,
+            "groupMinIntervalMs": 1500,
+            "maxUpdates": 150,
+            "maxDurationSec": 540,
+            "idleExpireSec": 0
+          },
+          "deliveryReceipts": "confirmed",
+          "ackDeadlineMs": 3000,
+          "typing": true,
+          "edit": true,
+          "delete": true,
+          "replyTo": true,
+          "reactions": true,
+          "buttons": {
+            "callback": true,
+            "maxPerRow": 3
+          },
+          "media": {
+            "inbound": ["image", "file", "audio", "video"],
+            "outbound": ["image", "file"],
+            "maxUploadBytes": 26214400,
+            "maxDownloadBytes": 26214400
+          },
+          "voice": "audio",
+          "mentions": true,
+          "proactive": "any",
+          "replyWindowSec": 0
+        },
+        "localized": {
+          "zh-CN": {
+            "title": "Discord",
+            "description": "通过 Discord Gateway v10 接入 Bot，支持编辑流式回复、组件按钮审批与文件收发。"
+          }
+        }
+      }
+    ]
+  }
+}

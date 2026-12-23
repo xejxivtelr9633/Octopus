@@ -33,22 +33,67 @@ public sealed class ModelProviderService : IModelProviderService
     private readonly ISecretStore _secrets;
     private readonly HttpClient? _httpClient;
     private readonly Func<ICoWorkProviderBridge?>? _coworkAccessor;
+    private readonly Func<ITeamProviderBridge?>? _teamBridgeAccessor;
+    private int _migrating;
 
     public ModelProviderService(
         IProviderStore store,
         ISecretStore secrets,
         HttpClient? httpClient = null,
         ICoWorkProviderBridge? cowork = null,
-        Func<ICoWorkProviderBridge?>? coworkFactory = null)
+        Func<ICoWorkProviderBridge?>? coworkFactory = null,
+        ITeamProviderBridge? teamBridge = null,
+        Func<ITeamProviderBridge?>? teamBridgeFactory = null)
     {
         _store = store;
         _secrets = secrets;
         _httpClient = httpClient;
         _coworkAccessor = coworkFactory ?? (cowork is null ? null : () => cowork);
-        _store.Changed += (_, _) => Changed?.Invoke(this, EventArgs.Empty);
+        _teamBridgeAccessor = teamBridgeFactory ?? (teamBridge is null ? null : () => teamBridge);
+        _store.Changed += OnStoreChanged;
+        EnsureLegacyModelEffortsMigrated();
+    }
+
+    private void OnStoreChanged(object? sender, EventArgs e)
+    {
+        if (Volatile.Read(ref _migrating) == 0)
+        {
+            EnsureLegacyModelEffortsMigrated();
+        }
+        Changed?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void EnsureLegacyModelEffortsMigrated()
+    {
+        var current = _store.Current;
+        if (current.Version >= ProvidersDocument.CurrentVersion || current.Providers.Count == 0)
+        {
+            return;
+        }
+        if (Interlocked.CompareExchange(ref _migrating, 1, 0) != 0)
+        {
+            return;
+        }
+        try
+        {
+            _store.Update(doc =>
+            {
+                if (doc.Version >= ProvidersDocument.CurrentVersion)
+                {
+                    return;
+                }
+                ModelEffortInference.MigrateLegacyModelEfforts(doc);
+                doc.Version = ProvidersDocument.CurrentVersion;
+            });
+        }
+        finally
+        {
+            Volatile.Write(ref _migrating, 0);
+        }
     }
 
     private ICoWorkProviderBridge? Cowork => _coworkAccessor?.Invoke();
+    private ITeamProviderBridge? TeamBridge => _teamBridgeAccessor?.Invoke();
 
     public event EventHandler? Changed;
 
@@ -73,7 +118,9 @@ public sealed class ModelProviderService : IModelProviderService
     public ModelProviderRecord? Find(string providerId)
     {
         if (string.IsNullOrWhiteSpace(providerId)) return null;
-        var match = _store.Current.Providers.FirstOrDefault(p => string.Equals(p.Id, providerId.Trim(), StringComparison.Ordinal));
+        var trimmed = providerId.Trim();
+        var match = _store.Current.Providers.FirstOrDefault(p => string.Equals(p.Id, trimmed, StringComparison.Ordinal))
+            ?? _store.Current.Providers.FirstOrDefault(p => string.Equals(p.Id, trimmed, StringComparison.OrdinalIgnoreCase));
         return match is null ? null : CloneProvider(match);
     }
 
@@ -118,6 +165,11 @@ public sealed class ModelProviderService : IModelProviderService
 
         _store.Update(doc =>
         {
+            if (doc.Version < ProvidersDocument.CurrentVersion)
+            {
+                ModelEffortInference.MigrateLegacyModelEfforts(doc);
+                doc.Version = ProvidersDocument.CurrentVersion;
+            }
             var idx = doc.Providers.FindIndex(p => string.Equals(p.Id, copy.Id, StringComparison.Ordinal));
             if (idx >= 0)
             {
@@ -137,7 +189,10 @@ public sealed class ModelProviderService : IModelProviderService
     {
         if (string.IsNullOrWhiteSpace(providerId)) return;
         var trimmed = providerId.Trim();
-        await _secrets.DeleteAsync(SecretServiceName, trimmed, cancellationToken).ConfigureAwait(false);
+        if (_secrets.IsAvailable)
+        {
+            await _secrets.DeleteAsync(SecretServiceName, trimmed, cancellationToken).ConfigureAwait(false);
+        }
 
         var providerRef = AgentBackendRefs.Provider(trimmed);
         var tunnelRef = AgentBackendRefs.Tunnel(trimmed);
@@ -169,7 +224,7 @@ public sealed class ModelProviderService : IModelProviderService
 
     public async Task<string?> ReadSecretAsync(string providerId, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(providerId)) return null;
+        if (string.IsNullOrWhiteSpace(providerId) || !_secrets.IsAvailable) return null;
         return await _secrets.GetAsync(SecretServiceName, providerId.Trim(), cancellationToken).ConfigureAwait(false);
     }
 
@@ -183,7 +238,26 @@ public sealed class ModelProviderService : IModelProviderService
         {
             var effective = record;
             string? apiKey;
-            if (overrideApiKey is null && CoWorkProviderIds.IsCoWorkProvider(record.Id) && Cowork is { } cowork)
+            if (overrideApiKey is null && TeamProviderIds.TryParse(record.Id, out var teamId, out var teamProtocol))
+            {
+                if (TeamBridge is not { } teamBridge)
+                {
+                    sw.Stop();
+                    return new ProviderTestResult(false, (int)sw.ElapsedMilliseconds, "Octopus Team provider bridge is unavailable.");
+                }
+
+                var runtime = await teamBridge.ResolveRuntimeEndpointAsync(teamId, teamProtocol, cancellationToken).ConfigureAwait(false);
+                if (runtime is null)
+                {
+                    sw.Stop();
+                    return new ProviderTestResult(false, (int)sw.ElapsedMilliseconds, "Octopus Team session is signed out or unavailable.");
+                }
+
+                effective = CloneProvider(record);
+                effective.BaseUrl = runtime.BaseUrl;
+                apiKey = runtime.LocalApiKey;
+            }
+            else if (overrideApiKey is null && CoWorkProviderIds.IsCoWorkProvider(record.Id) && Cowork is { } cowork)
             {
                 var runtime = await cowork.ResolveRuntimeEndpointAsync(record.Protocol, cancellationToken).ConfigureAwait(false);
                 if (runtime is null)
@@ -223,7 +297,24 @@ public sealed class ModelProviderService : IModelProviderService
     {
         var effective = record;
         string? apiKey;
-        if (overrideApiKey is null && CoWorkProviderIds.IsCoWorkProvider(record.Id) && Cowork is { } cowork)
+        if (overrideApiKey is null && TeamProviderIds.TryParse(record.Id, out var teamId, out var teamProtocol))
+        {
+            if (TeamBridge is not { } teamBridge)
+            {
+                return [];
+            }
+
+            var runtime = await teamBridge.ResolveRuntimeEndpointAsync(teamId, teamProtocol, cancellationToken).ConfigureAwait(false);
+            if (runtime is null)
+            {
+                return [];
+            }
+
+            effective = CloneProvider(record);
+            effective.BaseUrl = runtime.BaseUrl;
+            apiKey = runtime.LocalApiKey;
+        }
+        else if (overrideApiKey is null && CoWorkProviderIds.IsCoWorkProvider(record.Id) && Cowork is { } cowork)
         {
             var runtime = await cowork.ResolveRuntimeEndpointAsync(record.Protocol, cancellationToken).ConfigureAwait(false);
             if (runtime is null)
@@ -350,7 +441,7 @@ public sealed class ModelProviderService : IModelProviderService
             : [$"{baseUrl}/v1/models", $"{baseUrl}/models"];
     }
 
-    private static void ApplyAuthHeaders(HttpRequestMessage req, ModelProviderRecord record, string? apiKey)
+    internal static void ApplyAuthHeaders(HttpRequestMessage req, ModelProviderRecord record, string? apiKey)
     {
         foreach (var (k, v) in record.Headers)
         {
@@ -389,20 +480,94 @@ public sealed class ModelProviderService : IModelProviderService
     {
         if (protocol is ProviderProtocol.Gemini or ProviderProtocol.GeminiOfficialKey)
         {
-            var gemini = ParseGeminiModels(json);
+            var gemini = ParseGeminiModels(json, protocol);
             if (gemini.Count > 0) return gemini;
         }
 
-        var options = ThirdPartyModelDiscovery.ParseGatewayModelsJson(json);
-        return options.Select(o => new ManagedModelSpec
-        {
-            Id = o.Id,
-            DisplayName = o.Label,
-            Enabled = true,
-        }).ToList();
+        return ParseGatewayManagedModels(protocol, json);
     }
 
-    private static IReadOnlyList<ManagedModelSpec> ParseGeminiModels(string json)
+    private static IReadOnlyList<ManagedModelSpec> ParseGatewayManagedModels(ProviderProtocol protocol, string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return [];
+
+            // 1. Codex catalog / Magpie shape: { "models": [{ "slug", "display_name", "visibility", "priority", "supported_reasoning_levels" }] }
+            if (root.TryGetProperty("models", out var modelsEl) && modelsEl.ValueKind == JsonValueKind.Array)
+            {
+                var entries = new List<(int Priority, int Order, ManagedModelSpec Spec)>();
+                HashSet<string> seen = [with(StringComparer.Ordinal)];
+                var index = 0;
+                foreach (var item in modelsEl.EnumerateArray())
+                {
+                    index++;
+                    if (item.ValueKind != JsonValueKind.Object) continue;
+                    var visibility = TryJsonStr(item, "visibility");
+                    if (string.Equals(visibility, "hide", StringComparison.OrdinalIgnoreCase)) continue;
+                    var id = TryJsonStr(item, "slug") ?? TryJsonStr(item, "id") ?? TryJsonStr(item, "model");
+                    if (string.IsNullOrWhiteSpace(id) || !seen.Add(id)) continue;
+                    var label = TryJsonStr(item, "display_name") ?? TryJsonStr(item, "displayName") ?? TryJsonStr(item, "name");
+                    if (!ModelCapabilityFilter.IsChatCapable(id, label, item)) continue;
+                    var priority = item.TryGetProperty("priority", out var pEl) && pEl.TryGetInt32(out var p) ? p : int.MaxValue;
+                    entries.Add((priority, index, new ManagedModelSpec
+                    {
+                        Id = id,
+                        DisplayName = string.IsNullOrWhiteSpace(label) ? null : label,
+                        Enabled = true,
+                        SupportedEfforts = ModelEffortInference.InferEfforts(id, protocol, item),
+                        ContextWindow = ModelEffortInference.TryExtractContextWindow(item),
+                    }));
+                }
+                entries.Sort((a, b) =>
+                {
+                    var cmp = a.Priority.CompareTo(b.Priority);
+                    return cmp != 0 ? cmp : a.Order.CompareTo(b.Order);
+                });
+                return entries.Select(e => e.Spec).ToList();
+            }
+
+            // 2. OpenAI / Anthropic / OpenRouter / NewAPI standard shape: { "data": [{ "id", "display_name"|"name", ... }] }
+            if (root.TryGetProperty("data", out var dataEl) && dataEl.ValueKind == JsonValueKind.Array)
+            {
+                var list = new List<ManagedModelSpec>();
+                HashSet<string> seen = [with(StringComparer.Ordinal)];
+                foreach (var item in dataEl.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object) continue;
+                    if (item.TryGetProperty("hidden", out var hiddenEl) && hiddenEl.ValueKind == JsonValueKind.True) continue;
+                    var id = TryJsonStr(item, "id") ?? TryJsonStr(item, "model") ?? TryJsonStr(item, "slug");
+                    if (string.IsNullOrWhiteSpace(id) || !seen.Add(id)) continue;
+                    var label = TryJsonStr(item, "display_name") ?? TryJsonStr(item, "displayName") ?? TryJsonStr(item, "name");
+                    if (!ModelCapabilityFilter.IsChatCapable(id, label, item)) continue;
+                    list.Add(new ManagedModelSpec
+                    {
+                        Id = id,
+                        DisplayName = string.IsNullOrWhiteSpace(label) ? null : label,
+                        Enabled = true,
+                        SupportedEfforts = ModelEffortInference.InferEfforts(id, protocol, item),
+                        ContextWindow = ModelEffortInference.TryExtractContextWindow(item),
+                    });
+                }
+                return list;
+            }
+
+            return [];
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
+    }
+
+    private static string? TryJsonStr(JsonElement obj, string prop) =>
+        obj.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.String
+            ? el.GetString()
+            : null;
+
+    private static IReadOnlyList<ManagedModelSpec> ParseGeminiModels(string json, ProviderProtocol protocol)
     {
         try
         {
@@ -415,7 +580,7 @@ public sealed class ModelProviderService : IModelProviderService
             }
 
             var list = new List<ManagedModelSpec>();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> seen = [with(StringComparer.Ordinal)];
             foreach (var item in modelsEl.EnumerateArray())
             {
                 if (item.ValueKind != JsonValueKind.Object) continue;
@@ -430,6 +595,8 @@ public sealed class ModelProviderService : IModelProviderService
                     Id = id,
                     DisplayName = string.IsNullOrWhiteSpace(display) ? null : display,
                     Enabled = true,
+                    SupportedEfforts = ModelEffortInference.InferEfforts(id, protocol, item),
+                    ContextWindow = ModelEffortInference.TryExtractContextWindow(item),
                 });
             }
             return list;
@@ -446,6 +613,7 @@ public sealed class ModelProviderService : IModelProviderService
     {
         Id = p.Id,
         Name = p.Name,
+        ModelVendor = string.IsNullOrWhiteSpace(p.ModelVendor) ? null : p.ModelVendor.Trim().ToLowerInvariant(),
         Protocol = p.Protocol,
         BaseUrl = p.BaseUrl,
         AuthEnvPreference = p.AuthEnvPreference,

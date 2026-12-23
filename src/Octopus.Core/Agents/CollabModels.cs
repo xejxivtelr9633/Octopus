@@ -61,6 +61,12 @@ public sealed class CollabSettings
     public bool AllowRemoteFullAccess { get; set; } = true;
 
     /// <summary>
+    /// Automatically fetches completed remote device worktrees into local <c>refs/heads/octopus/device/&lt;host&gt;/&lt;branch&gt;</c>
+    /// when a delegated task finishes cleanly (never merges automatically).
+    /// </summary>
+    public bool AutoFetchDeviceWorkspaces { get; set; } = true;
+
+    /// <summary>
     /// Per paired device (key: its device id): whether the device and its agents are offered in <c>@</c> mentions and
     /// accept delegations that make a branch workspace there (design/27-跨设备分支工作区与设备智能体.md §7.1).
     /// A device not listed is off.
@@ -105,4 +111,36 @@ public static class CollabMentionKinds
         agentId = target[(slash + 1)..];
         return true;
     }
+}
+
+/// <summary>
+/// Search aliases of the coding agents users may <c>@</c>-mention. Shared by the desktop collaboration bus, the
+/// headless host's mention targets, and remote clients so <c>@反重力</c> and <c>@antigravity</c> mean the same session
+/// everywhere.
+/// </summary>
+public static class CollabAgentAliases
+{
+    private static readonly Dictionary<string, string[]> Aliases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["claude"] = ["claude", "cc", "claude-code", "claudecode", "克劳德"],
+        ["codex"] = ["codex", "codex-cli", "openai"],
+        ["agy"] = ["agy", "antigravity", "antigravity-cli", "反重力", "反重力cli"],
+        ["gemini"] = ["gemini", "gemini-cli"],
+        ["cursor"] = ["cursor", "cursor-agent"],
+        ["opencode"] = ["opencode"],
+        ["copilot"] = ["copilot", "github-copilot"],
+        ["qwen"] = ["qwen", "qwen-code", "通义"],
+        ["kimi"] = ["kimi", "kimi-code"],
+        ["minimax"] = ["minimax", "mcode", "minimax-code"],
+        ["doubao"] = ["doubao", "doubao-cli", "豆包", "豆包cli"],
+        ["deepseek-harness"] = ["deepseek-harness", "dsh", "deepseek", "深度求索"],
+        ["rpi"] = ["rpi", "pi-rust", "rust-pi"],
+    };
+
+    /// <summary>Aliases of <paramref name="agentId"/>; empty when the agent has none.</summary>
+    public static IReadOnlyList<string> For(string? agentId) =>
+        !string.IsNullOrWhiteSpace(agentId) && Aliases.TryGetValue(agentId, out var aliases) ? aliases : [];
+
+    /// <summary>All agent aliases, keyed by agent id.</summary>
+    public static IReadOnlyDictionary<string, string[]> All => Aliases;
 }

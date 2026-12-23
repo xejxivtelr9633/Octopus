@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Octopus.Core.Projects;
 
 /// <summary>
@@ -26,6 +28,13 @@ public sealed class ProjectRunConfiguration
     /// </summary>
     public List<string> SecretEnvKeys { get; set; } = [];
 
+    /// <summary>Runtime-only source tag (e.g. <c>"team"</c> for entries loaded from <c>.octopus/team.json</c>); never written to <c>projects.json</c>.</summary>
+    [JsonIgnore]
+    public string? Origin { get; set; }
+
+    [JsonIgnore]
+    public bool IsTeamSourced => string.Equals(Origin, ConfigOrigins.Team, StringComparison.OrdinalIgnoreCase);
+
     public ProjectRunConfiguration Clone()
     {
         var secretKeys = SecretEnvKeys is null
@@ -36,7 +45,7 @@ public sealed class ProjectRunConfiguration
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
         var secretSet = new HashSet<string>(secretKeys, StringComparer.Ordinal);
-        var env = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> env = [with(StringComparer.Ordinal)];
         if (Env is not null)
         {
             foreach (var (k, v) in Env)
@@ -55,6 +64,7 @@ public sealed class ProjectRunConfiguration
             WorkingDirectory = WorkingDirectory,
             Env = env,
             SecretEnvKeys = secretKeys,
+            Origin = Origin,
         };
     }
 }

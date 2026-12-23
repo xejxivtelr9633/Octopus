@@ -22,6 +22,7 @@ import hashlib
 import http.client
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -117,13 +118,30 @@ def main() -> int:
     return 0
 
 
-MANIFEST_ATTEMPTS = 8
+MANIFEST_ATTEMPTS = 12
 
 
 def merge_manifest(server: str, tag: str, repo: str, staging: str, key: str, token: str) -> None:
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "make-update-manifest.py")
     quoted_tag = urllib.parse.quote(tag, safe="")
     with tempfile.TemporaryDirectory(prefix="octopus-server-manifest-") as tmp:
+        # Check whether this job contributes any manifest entries before touching the server's update.json.
+        mine_dir = os.path.join(tmp, "mine")
+        subprocess.run([
+            sys.executable, script,
+            "--tag", tag,
+            "--dist", staging,
+            "--out", mine_dir,
+            "--repo", repo,
+            "--download-base-url", f"{server}/releases/download/{tag}",
+            "--prefer-zip",
+        ], check=True)
+        with open(os.path.join(mine_dir, "update.json"), encoding="utf-8") as f:
+            mine_assets = json.load(f).get("assets", {})
+        if not mine_assets:
+            print("no manifest entries for this job; leaving server update.json untouched")
+            return
+
         for attempt in range(1, MANIFEST_ATTEMPTS + 1):
             current = fetch_manifest(server, tag)
             expected = hashlib.sha256(current).hexdigest() if current else "none"
@@ -175,7 +193,7 @@ def merge_manifest(server: str, tag: str, repo: str, staging: str, key: str, tok
                                        body_bytes=b"{}", headers={"Content-Type": "application/json"})
                 except RuntimeError:
                     pass
-                time.sleep(attempt)
+                time.sleep(random.uniform(0.5, 1.5) * min(attempt, 5))
 
 
 def fetch_manifest(server: str, tag: str) -> bytes | None:
@@ -292,7 +310,16 @@ def request_with_retry(
             resp_body = resp.read().decode("utf-8", errors="replace")
             if 200 <= resp.status < 300:
                 return resp_body
-            if 400 <= resp.status < 500 and resp.status != 429:
+            # A concurrent job can transition the release from draft to published while this PUT is streaming;
+            # retrying hits the server's AppendAssetAsync path and succeeds for new assets.
+            is_publish_race = (
+                resp.status == 409
+                and method == "PUT"
+                and "/assets/" in path
+                and "already_published" in resp_body
+                and attempt < 3
+            )
+            if 400 <= resp.status < 500 and resp.status != 429 and not is_publish_race:
                 raise RuntimeError(f"{method} {path} failed with HTTP {resp.status}: {resp_body}")
             last_error = RuntimeError(f"{method} {path} failed with HTTP {resp.status}: {resp_body}")
         except (OSError, http.client.HTTPException) as exc:

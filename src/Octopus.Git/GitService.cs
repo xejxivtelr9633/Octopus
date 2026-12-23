@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using Octopus.Platform;
 
@@ -23,17 +24,104 @@ public sealed partial class GitService(IProcessRunner runner, IExecutableLocator
 
     private readonly ConcurrentDictionary<string, bool> _slowRepositories = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, GitDirectories> _gitDirectoriesCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, CachedRepoRoot> _repoRootCache = new(StringComparer.Ordinal);
+    private readonly Lock _gitLookupGate = new();
+    private Task<string?>? _findGitTask;
     private const int MaxCachedGitDirectories = 128;
-    private string? _git;
-    private bool _looked;
+    private const int MaxCachedRepoRoots = 128;
+    private static readonly TimeSpan RepoRootCacheTtl = TimeSpan.FromSeconds(30);
+
+    private readonly record struct CachedRepoRoot(string? Root, long CachedAtTimestamp);
 
     public async Task<string?> FindRepositoryRootAsync(string directory, CancellationToken cancellationToken = default)
     {
         if (!Directory.Exists(directory)) return null;
+        var key = NormalizeDirectoryKey(directory);
+
+        if (_repoRootCache.TryGetValue(key, out var cached)
+            && Stopwatch.GetElapsedTime(cached.CachedAtTimestamp) < RepoRootCacheTtl)
+        {
+            if (cached.Root is not null)
+            {
+                if (Directory.Exists(cached.Root) && HasGitMarker(cached.Root))
+                {
+                    return cached.Root;
+                }
+            }
+            else if (!HasGitMarkerInDirectoryOrAncestors(key))
+            {
+                return null;
+            }
+        }
+
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("GIT_DIR"))
+            && !HasGitMarkerInDirectoryOrAncestors(key))
+        {
+            CacheRepoRoot(key, null);
+            return null;
+        }
+
         var result = await RunAsync(["-C", directory, "rev-parse", "--show-toplevel"], null, cancellationToken).ConfigureAwait(false);
-        if (result is not { Succeeded: true }) return null;
-        var root = result.StandardOutput.Trim();
-        return root.Length == 0 ? null : Path.GetFullPath(root);
+        if (result is not { Succeeded: true })
+        {
+            CacheRepoRoot(key, null);
+            return null;
+        }
+        var rawRoot = result.StandardOutput.Trim();
+        if (rawRoot.Length == 0)
+        {
+            CacheRepoRoot(key, null);
+            return null;
+        }
+        var root = NormalizeDirectoryKey(rawRoot);
+        CacheRepoRoot(key, root);
+        if (!string.Equals(root, key, StringComparison.Ordinal))
+        {
+            CacheRepoRoot(root, root);
+        }
+        return root;
+    }
+
+    private void CacheRepoRoot(string key, string? root)
+    {
+        if (_repoRootCache.Count >= MaxCachedRepoRoots && !_repoRootCache.ContainsKey(key))
+        {
+            _repoRootCache.Clear();
+        }
+        _repoRootCache[key] = new CachedRepoRoot(root, Stopwatch.GetTimestamp());
+    }
+
+    private static string NormalizeDirectoryKey(string directory)
+    {
+        var full = Path.GetFullPath(directory);
+        var rootLength = Path.GetPathRoot(full)?.Length ?? 0;
+        while (full.Length > rootLength && Path.EndsInDirectorySeparator(full))
+        {
+            full = Path.TrimEndingDirectorySeparator(full);
+        }
+        return full;
+    }
+
+    private static bool HasGitMarker(string directory)
+    {
+        var dotGit = Path.Combine(directory, ".git");
+        return Directory.Exists(dotGit) || File.Exists(dotGit);
+    }
+
+    private static bool HasGitMarkerInDirectoryOrAncestors(string directory)
+    {
+        var current = directory;
+        while (!string.IsNullOrEmpty(current))
+        {
+            if (HasGitMarker(current)) return true;
+            var parent = Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.Ordinal))
+            {
+                break;
+            }
+            current = parent;
+        }
+        return false;
     }
 
     public async Task<GitStatus?> GetStatusAsync(string repositoryRoot, CancellationToken cancellationToken = default)
@@ -60,7 +148,7 @@ public sealed partial class GitService(IProcessRunner runner, IExecutableLocator
     public async Task<IReadOnlyList<GitCommit>> GetLogPageAsync(string repositoryRoot, int count, int skip, CancellationToken cancellationToken = default)
     {
         if (count <= 0) return [];
-        var args = new List<string>(8) { "-C", repositoryRoot, "log" };
+        List<string> args = [with(capacity: 8), "-C", repositoryRoot, "log"];
         if (skip > 0) args.Add("--skip=" + skip.ToString(CultureInfo.InvariantCulture));
         args.Add("-n");
         args.Add(count.ToString(CultureInfo.InvariantCulture));
@@ -233,6 +321,101 @@ public sealed partial class GitService(IProcessRunner runner, IExecutableLocator
         }
     }
 
+    public async Task<GitObjectReadResult> ReadObjectTextAsync(
+        string repositoryRoot,
+        string gitRef,
+        string relativePath,
+        int maxBytes = 2 * 1024 * 1024,
+        CancellationToken cancellationToken = default)
+    {
+        if (!TryBuildObjectSpec(gitRef, relativePath, out var objectSpec))
+        {
+            return GitObjectReadResult.InvalidSpec;
+        }
+
+        var boundedMax = Math.Clamp(maxBytes, 1024L, MaxFileBytes);
+        var sizeResult = await RunAsync(["-C", repositoryRoot, "cat-file", "-s", objectSpec], null, cancellationToken).ConfigureAwait(false);
+        if (sizeResult is not { Succeeded: true })
+        {
+            return GitObjectReadResult.NotFound;
+        }
+        if (long.TryParse(sizeResult.StandardOutput.Trim(), CultureInfo.InvariantCulture, out var bytes) && bytes > boundedMax)
+        {
+            return GitObjectReadResult.TooLarge;
+        }
+
+        var show = await RunAsync(["-C", repositoryRoot, "show", objectSpec], null, cancellationToken).ConfigureAwait(false);
+        if (show is not { Succeeded: true })
+        {
+            return GitObjectReadResult.NotFound;
+        }
+
+        var text = show.StandardOutput;
+        if (text.AsSpan(0, Math.Min(text.Length, 8192)).IndexOf('\0') >= 0)
+        {
+            return GitObjectReadResult.Binary;
+        }
+        return new GitObjectReadResult(GitObjectReadStatus.Found, text);
+    }
+
+    public async Task<GitCommandResult> StagePatchAsync(string repositoryRoot, string unifiedPatch, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrEmpty(unifiedPatch))
+        {
+            return new GitCommandResult(false, "Empty patch.");
+        }
+        var git = await FindGitAsync(cancellationToken).ConfigureAwait(false);
+        if (git is null) return new GitCommandResult(false, "git was not found.");
+        try
+        {
+            var payload = System.Text.Encoding.UTF8.GetBytes(unifiedPatch);
+            string[] arguments = ["-c", "core.quotepath=false", "-C", repositoryRoot, "apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "-"];
+            var result = await runner.RunWithInputAsync(git, arguments, payload, Timeout, cancellationToken).ConfigureAwait(false);
+            return Failure(result) ?? GitCommandResult.Ok;
+        }
+        catch (NotSupportedException e)
+        {
+            return new GitCommandResult(false, e.Message);
+        }
+    }
+
+    private static bool TryBuildObjectSpec(string? gitRef, string? relativePath, out string objectSpec)
+    {
+        objectSpec = "";
+        if (string.IsNullOrWhiteSpace(gitRef) || string.IsNullOrWhiteSpace(relativePath)) return false;
+
+        var trimmedRef = gitRef.Trim();
+        string refPrefix;
+        if (string.Equals(trimmedRef, "INDEX", StringComparison.OrdinalIgnoreCase))
+        {
+            refPrefix = ":0";
+        }
+        else
+        {
+            if (trimmedRef.StartsWith('-') || trimmedRef.Contains("..", StringComparison.Ordinal)) return false;
+            foreach (var c in trimmedRef)
+            {
+                var valid = char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '/' or '-' or '~' or '^' or '@' or '{' or '}';
+                if (!valid) return false;
+            }
+            refPrefix = trimmedRef;
+        }
+
+        var normalizedPath = relativePath.Replace('\\', '/').Trim();
+        if (normalizedPath.Length == 0 || normalizedPath.StartsWith('/') || normalizedPath.StartsWith(':')) return false;
+        foreach (var c in normalizedPath)
+        {
+            if (c == '\0' || c == '\r' || c == '\n') return false;
+        }
+        foreach (var segment in normalizedPath.Split('/'))
+        {
+            if (segment is "" or "." or "..") return false;
+        }
+
+        objectSpec = $"{refPrefix}:{normalizedPath}";
+        return true;
+    }
+
     private async Task<string?> ReadGitObjectTextAsync(string repositoryRoot, string objectSpec, CancellationToken cancellationToken)
     {
         var sizeResult = await RunAsync(["-C", repositoryRoot, "cat-file", "-s", objectSpec], null, cancellationToken).ConfigureAwait(false);
@@ -305,11 +488,58 @@ public sealed partial class GitService(IProcessRunner runner, IExecutableLocator
     public async Task<GitDirectories?> GetGitDirectoriesAsync(string directory, CancellationToken cancellationToken = default)
     {
         if (!Directory.Exists(directory)) return null;
-        var key = Path.GetFullPath(directory);
+        var key = NormalizeDirectoryKey(directory);
         if (_gitDirectoriesCache.TryGetValue(key, out var cached) && Directory.Exists(cached.GitDirectory))
         {
             return cached;
         }
+        if (_repoRootCache.TryGetValue(key, out var rootEntry)
+            && rootEntry.Root is { Length: > 0 } knownRoot
+            && _gitDirectoriesCache.TryGetValue(knownRoot, out var cachedByRoot)
+            && Directory.Exists(cachedByRoot.GitDirectory))
+        {
+            StoreGitDirectoriesCache(key, cachedByRoot);
+            return cachedByRoot;
+        }
+        var resolved = await QueryGitDirectoriesAsync(directory, key, cancellationToken).ConfigureAwait(false);
+        if (resolved is null) return null;
+        StoreGitDirectoriesCache(key, resolved);
+        if (_repoRootCache.TryGetValue(key, out var resolvedRootEntry)
+            && resolvedRootEntry.Root is { Length: > 0 } cachedRoot
+            && !string.Equals(cachedRoot, key, StringComparison.Ordinal))
+        {
+            StoreGitDirectoriesCache(cachedRoot, resolved);
+        }
+        if (string.Equals(Path.GetFileName(resolved.GitDirectory), ".git", StringComparison.OrdinalIgnoreCase)
+            && Path.GetDirectoryName(resolved.GitDirectory) is { Length: > 0 } inferredRoot)
+        {
+            var normalizedInferred = NormalizeDirectoryKey(inferredRoot);
+            if (!string.Equals(normalizedInferred, key, StringComparison.Ordinal))
+            {
+                StoreGitDirectoriesCache(normalizedInferred, resolved);
+            }
+        }
+        return resolved;
+    }
+
+    private void StoreGitDirectoriesCache(string key, GitDirectories directories)
+    {
+        if (_gitDirectoriesCache.Count >= MaxCachedGitDirectories && !_gitDirectoriesCache.ContainsKey(key))
+        {
+            _gitDirectoriesCache.Clear();
+        }
+        _gitDirectoriesCache[key] = directories;
+    }
+
+    public Task<GitDirectories?> GetGitDirectoriesUncachedAsync(string directory, CancellationToken cancellationToken = default)
+    {
+        return !Directory.Exists(directory)
+            ? Task.FromResult<GitDirectories?>(null)
+            : QueryGitDirectoriesAsync(directory, Path.GetFullPath(directory), cancellationToken);
+    }
+
+    private async Task<GitDirectories?> QueryGitDirectoriesAsync(string directory, string key, CancellationToken cancellationToken)
+    {
         // --path-format=absolute (git 2.31) makes both answers absolute; older git prints the common one relative to the directory.
         var result = await RunAsync(["-C", directory, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], null, cancellationToken).ConfigureAwait(false);
         if (result is not { Succeeded: true })
@@ -322,13 +552,7 @@ public sealed partial class GitService(IProcessRunner runner, IExecutableLocator
         var gitDir = Path.GetFullPath(lines[0]);
         // --git-common-dir may be relative to the directory the command ran in.
         var common = lines.Length > 1 ? Path.GetFullPath(lines[1], key) : gitDir;
-        var resolved = new GitDirectories(gitDir, common);
-        if (_gitDirectoriesCache.Count >= MaxCachedGitDirectories)
-        {
-            _gitDirectoriesCache.Clear();
-        }
-        _gitDirectoriesCache[key] = resolved;
-        return resolved;
+        return new GitDirectories(gitDir, common);
     }
 
     /// <summary>Hooks (a formatter, a test run) may take long; past this the commit is given up.</summary>
@@ -336,6 +560,128 @@ public sealed partial class GitService(IProcessRunner runner, IExecutableLocator
 
     /// <summary>Paths are given to git in batches, so a long list never exceeds the command line limit.</summary>
     private const int PathBatch = 200;
+
+    public async Task<GitCommandResult> WriteWorktreePatchAsync(string repositoryRoot, string outputPath, bool staged, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(outputPath)) return new GitCommandResult(false, "An output path is required.");
+        var args = staged
+            ? new[] { "-C", repositoryRoot, "diff", "--cached", "--binary", "--full-index", "--output=" + outputPath, "HEAD", "--" }
+            : new[] { "-C", repositoryRoot, "diff", "--binary", "--full-index", "--output=" + outputPath, "--" };
+        var result = await RunAsync(args, null, cancellationToken).ConfigureAwait(false);
+        if (Failure(result) is { } failure) return failure;
+        try
+        {
+            // git creates an empty output file for an empty diff, but keep that contract explicit for older versions.
+            if (!File.Exists(outputPath)) await File.WriteAllBytesAsync(outputPath, [], cancellationToken).ConfigureAwait(false);
+            return GitCommandResult.Ok;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return new GitCommandResult(false, e.Message);
+        }
+    }
+
+    public async Task<string?> ListUntrackedFilesNulAsync(string repositoryRoot, CancellationToken cancellationToken = default)
+    {
+        var result = await RunAsync(["-C", repositoryRoot, "ls-files", "--others", "--exclude-standard", "-z"], null, cancellationToken).ConfigureAwait(false);
+        return result is { Succeeded: true } ? result.StandardOutput : null;
+    }
+
+    public async Task<string?> ListIndexEntriesNulAsync(string repositoryRoot, CancellationToken cancellationToken = default)
+    {
+        var result = await RunAsync(["-C", repositoryRoot, "ls-files", "--stage", "-z"], null, cancellationToken).ConfigureAwait(false);
+        return result is { Succeeded: true } ? result.StandardOutput : null;
+    }
+
+    public async Task<long?> GetBlobSizeAsync(string repositoryRoot, string objectId, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(objectId)) return null;
+        var sizes = await GetBlobSizesAsync(repositoryRoot, [objectId], cancellationToken).ConfigureAwait(false);
+        return sizes is not null && sizes.TryGetValue(objectId, out var size) ? size : null;
+    }
+
+    public async Task<IReadOnlyDictionary<string, long>?> GetBlobSizesAsync(string repositoryRoot, IReadOnlyList<string> objectIds, CancellationToken cancellationToken = default)
+    {
+        var ids = objectIds.Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (ids.Length == 0) return new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        var executable = await FindGitAsync(cancellationToken).ConfigureAwait(false);
+        if (executable is null) return null;
+        var input = System.Text.Encoding.UTF8.GetBytes(string.Concat(ids.Select(id => id + '\n')));
+        string[] arguments = ["-c", "core.quotepath=false", "-C", repositoryRoot, "cat-file", "--batch-check"];
+        var result = await runner.RunWithInputAsync(executable, arguments, input, Timeout, cancellationToken).ConfigureAwait(false);
+        if (!result.Succeeded) return null;
+        var sizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        foreach (var line in result.StandardOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (fields.Length < 3 || !long.TryParse(fields[2], out var size)) return null;
+            sizes[fields[0]] = size;
+        }
+        return ids.All(sizes.ContainsKey) ? sizes : null;
+    }
+
+    public async Task<string?> ListWorktreeDiffRawNulAsync(string repositoryRoot, bool staged, CancellationToken cancellationToken = default)
+    {
+        var args = staged
+            ? new[] { "-C", repositoryRoot, "diff", "--cached", "--raw", "-z", "--full-index", "--abbrev=40", "--no-renames", "HEAD", "--" }
+            : new[] { "-C", repositoryRoot, "diff", "--raw", "-z", "--full-index", "--abbrev=40", "--no-renames", "--" };
+        var result = await RunAsync(args, null, cancellationToken).ConfigureAwait(false);
+        return result is { Succeeded: true } ? result.StandardOutput : null;
+    }
+
+    public async Task<GitSnapshotInputMetadata?> ListSnapshotInputMetadataAsync(string repositoryRoot, CancellationToken cancellationToken = default)
+    {
+        var tree = await ListHeadTreeEntriesNulAsync(repositoryRoot, cancellationToken).ConfigureAwait(false);
+        var index = await ListIndexEntriesNulAsync(repositoryRoot, cancellationToken).ConfigureAwait(false);
+        var untracked = await ListUntrackedFilesNulAsync(repositoryRoot, cancellationToken).ConfigureAwait(false);
+        return tree is null || index is null || untracked is null ? null : new GitSnapshotInputMetadata(tree, index, untracked);
+    }
+
+    public async Task<IReadOnlySet<string>?> FilterIgnoredPathsAsync(string repositoryRoot, IReadOnlyList<string> paths, CancellationToken cancellationToken = default)
+    {
+        if (paths.Count == 0) return new HashSet<string>(StringComparer.Ordinal);
+        var git = await FindGitAsync(cancellationToken).ConfigureAwait(false);
+        if (git is null) return null;
+        var input = System.Text.Encoding.UTF8.GetBytes(string.Concat(paths.Select(path => path + '\0')));
+        string[] arguments = ["-c", "core.quotepath=false", "-C", repositoryRoot, "check-ignore", "-z", "--stdin"];
+        var result = await runner.RunWithInputAsync(git, arguments, input, Timeout, cancellationToken).ConfigureAwait(false);
+        // check-ignore exits 1 when no path is ignored; that is a valid empty answer, while anything above 1 is an error.
+        if (result.TimedOut || result.ExitCode > 1) return null;
+        return result.StandardOutput.Split('\0', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
+    }
+
+    public async Task<string?> ListHeadTreeEntriesNulAsync(string repositoryRoot, CancellationToken cancellationToken = default)
+    {
+        var result = await RunAsync(["-C", repositoryRoot, "ls-tree", "-r", "-z", "HEAD"], null, cancellationToken).ConfigureAwait(false);
+        return result is { Succeeded: true } ? result.StandardOutput : null;
+    }
+
+    public async Task<GitCommandResult> ReplaceIndexEntriesAsync(string repositoryRoot, ReadOnlyMemory<byte> indexEntriesNul, CancellationToken cancellationToken = default)
+    {
+        var empty = await RunAsync(["-C", repositoryRoot, "read-tree", "--empty"], null, cancellationToken).ConfigureAwait(false);
+        if (Failure(empty) is { } emptyFailure) return emptyFailure;
+        var git = await FindGitAsync(cancellationToken).ConfigureAwait(false);
+        if (git is null) return new GitCommandResult(false, "git was not found.");
+        try
+        {
+            string[] arguments = ["-c", "core.quotepath=false", "-C", repositoryRoot, "update-index", "-z", "--index-info"];
+            var result = await runner.RunWithInputAsync(git, arguments, indexEntriesNul, Timeout, cancellationToken).ConfigureAwait(false);
+            return Failure(result) ?? GitCommandResult.Ok;
+        }
+        catch (NotSupportedException e)
+        {
+            return new GitCommandResult(false, e.Message);
+        }
+    }
+
+    public async Task<GitCommandResult> ApplyPatchAsync(string repositoryRoot, string patchPath, bool updateIndex, CancellationToken cancellationToken = default)
+    {
+        var args = updateIndex
+            ? new[] { "-C", repositoryRoot, "apply", "--index", "--whitespace=nowarn", "--binary", patchPath }
+            : new[] { "-C", repositoryRoot, "apply", "--whitespace=nowarn", "--binary", patchPath };
+        var result = await RunAsync(args, null, cancellationToken).ConfigureAwait(false);
+        return Failure(result) ?? GitCommandResult.Ok;
+    }
 
     public Task<GitCommandResult> StageAsync(string repositoryRoot, IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
         ChangeIndexAsync(repositoryRoot, ["add", "-A"], paths, cancellationToken);
@@ -414,13 +760,32 @@ public sealed partial class GitService(IProcessRunner runner, IExecutableLocator
         return await runner.RunAsync(git, full, environment ?? GitEnvironment, workingDirectory, timeout ?? Timeout, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<string?> FindGitAsync(CancellationToken cancellationToken)
+    private Task<string?> FindGitAsync(CancellationToken cancellationToken)
     {
-        if (_looked) return _git;
-        var environment = await loginEnvironment.GetAsync(cancellationToken).ConfigureAwait(false);
-        environment.TryGetValue("PATH", out var path);
-        _git = locator.FindAll("git", path).FirstOrDefault();
-        _looked = true;
-        return _git;
+        Task<string?> task;
+        lock (_gitLookupGate)
+        {
+            task = _findGitTask ??= ResolveGitCoreAsync();
+        }
+        if (task.IsCompletedSuccessfully) return task;
+        return cancellationToken.CanBeCanceled ? task.WaitAsync(cancellationToken) : task;
+    }
+
+    private async Task<string?> ResolveGitCoreAsync()
+    {
+        try
+        {
+            var environment = await loginEnvironment.GetAsync(CancellationToken.None).ConfigureAwait(false);
+            environment.TryGetValue("PATH", out var path);
+            return locator.FindAll("git", path).FirstOrDefault();
+        }
+        catch
+        {
+            lock (_gitLookupGate)
+            {
+                _findGitTask = null;
+            }
+            throw;
+        }
     }
 }
