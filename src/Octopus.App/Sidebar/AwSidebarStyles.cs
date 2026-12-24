@@ -24,6 +24,7 @@ public static partial class AwSidebarStyles
     public const long MaxCachedIconBytes = 16L * 1024 * 1024;
     private const long MaxSingleIconBytes = 4L * 1024 * 1024;
     private const long IconPathCacheTtlMs = 15_000;
+    private static IconRoot? s_iconDataDirectory;
     private const int MaxIconPathCacheEntries = 512;
 
     private static int s_registered;
@@ -43,6 +44,8 @@ public static partial class AwSidebarStyles
         IconCache.Clear();
         IconPathCache.Clear();
     }
+
+    private sealed record IconRoot(IAppPaths Paths, string Directory);
 
     public static void InvalidateIconPathCache(string? entityId = null)
     {
@@ -341,9 +344,25 @@ public static partial class AwSidebarStyles
         return string.IsNullOrEmpty(resolvedPath) ? null : IconCache.TryLoad(resolvedPath);
     }
 
+    /// <summary>
+    /// <see cref="IAppPaths.DataDirectory"/> creates the folder on every read, which touches the disk; the rail asks once per icon on
+    /// every rebuild, on the UI thread.
+    /// </summary>
+    private static string? IconDataDirectory()
+    {
+        if (!AwAppHost.IsInitialized || AwAppHost.TryGetExisting<IAppPaths>() is not { } paths) return null;
+        var known = s_iconDataDirectory;
+        if (known is null || !ReferenceEquals(known.Paths, paths))
+        {
+            s_iconDataDirectory = known = new IconRoot(paths, paths.DataDirectory);
+        }
+
+        return known.Directory;
+    }
+
     private static string? ResolveIconFilePath(string? explicitPath, string? entityId)
     {
-        var dataDir = AwAppHost.IsInitialized ? AwAppHost.TryGetExisting<IAppPaths>()?.DataDirectory : null;
+        var dataDir = IconDataDirectory();
 
         if (!string.IsNullOrWhiteSpace(explicitPath))
         {
