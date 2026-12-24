@@ -4,6 +4,7 @@ using Octopus.Cli.Control;
 using Octopus.Cli.Runtime;
 using Octopus.Cli.Service;
 using Octopus.Core.Updates;
+using Octopus.Updates;
 
 namespace Octopus.Cli.Commands;
 
@@ -128,14 +129,13 @@ internal static class MaintenanceCommands
         try
         {
             var package = offer.Asset;
-            var archivePath = Path.Combine(tempDir, package.Name);
             ctx.Output.Info($"Downloading {package.Name}...");
-            await ctx.UpdateDownloader.DownloadAsync(package, archivePath, progress: null, ct).ConfigureAwait(false);
-            ctx.Output.Ok($"Verified ECDSA signature and SHA-256 for v{offer.Version}.");
-
-            var extractDir = Path.Combine(tempDir, "extract");
-            Directory.CreateDirectory(extractDir);
-            await ExtractArchiveAsync(archivePath, extractDir, ct).ConfigureAwait(false);
+            var extractDir = await DownloadAndExtractAsync(
+                ctx.UpdateDownloader,
+                package,
+                tempDir,
+                () => ctx.Output.Ok($"Verified ECDSA signature and SHA-256 for v{offer.Version}."),
+                ct).ConfigureAwait(false);
 
             var exeName = OperatingSystem.IsWindows() ? "octopus.exe" : "octopus";
             var foundExe = Directory.EnumerateFiles(extractDir, exeName, SearchOption.AllDirectories).FirstOrDefault();
@@ -187,6 +187,23 @@ internal static class MaintenanceCommands
         {
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
+    }
+
+    /// <summary>Downloads the package into <paramref name="tempDir"/>, unpacks it there and returns the folder with its files.</summary>
+    internal static async Task<string> DownloadAndExtractAsync(
+        UpdateDownloader downloader,
+        UpdateAsset package,
+        string tempDir,
+        Action onVerified,
+        CancellationToken ct)
+    {
+        // The downloader takes the folder and names the file itself (#490).
+        var archivePath = await downloader.DownloadAsync(package, tempDir, progress: null, ct).ConfigureAwait(false);
+        onVerified();
+        var extractDir = Path.Combine(tempDir, "extract");
+        Directory.CreateDirectory(extractDir);
+        await ExtractArchiveAsync(archivePath, extractDir, ct).ConfigureAwait(false);
+        return extractDir;
     }
 
     private static async Task ExtractArchiveAsync(string archivePath, string destination, CancellationToken ct)
