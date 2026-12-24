@@ -36,6 +36,7 @@ internal sealed class CloudDesktopManager : ICloudDesktopHostService
     private int _width = 1280;
     private int _height = 800;
     private DateTimeOffset _lastAttachmentActivityUtc = DateTimeOffset.UtcNow;
+    private long _keepAliveUntilTicks;
     private int _disposed;
 
     public CloudDesktopManager()
@@ -322,12 +323,40 @@ internal sealed class CloudDesktopManager : ICloudDesktopHostService
         }
     }
 
+    public void KeepAlive(TimeSpan duration)
+    {
+        if (duration <= TimeSpan.Zero) return;
+        var until = (DateTimeOffset.UtcNow + duration).UtcTicks;
+        long current;
+        // Monotonic max: a later short request must not cut an earlier long keep-alive.
+        while (until > (current = Interlocked.Read(ref _keepAliveUntilTicks)))
+        {
+            if (Interlocked.CompareExchange(ref _keepAliveUntilTicks, until, current) == current) break;
+        }
+    }
+
+    public async Task<string?> WaitForBrowserAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        var deadline = DateTimeOffset.UtcNow + timeout;
+        while (true)
+        {
+            if (await IsPortOpenAsync(CdpPort, cancellationToken).ConfigureAwait(false))
+            {
+                return $"http://127.0.0.1:{CdpPort.ToString(CultureInfo.InvariantCulture)}";
+            }
+
+            if (DateTimeOffset.UtcNow >= deadline) return null;
+            await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     private async Task ReclaimIfIdleAsync()
     {
         if (Volatile.Read(ref _disposed) != 0) return;
         if (!IsProcessAlive(_xvncProcess)) return;
         if (!_attachments.IsEmpty) return;
         if (DateTimeOffset.UtcNow - _lastAttachmentActivityUtc < IdleReclaimTimeout) return;
+        if (DateTimeOffset.UtcNow.UtcTicks < Interlocked.Read(ref _keepAliveUntilTicks)) return;
 
         // Avoid killing Chromium while an agent is actively driving CDP.
         if (await HasActiveCdpClientAsync().ConfigureAwait(false)) return;

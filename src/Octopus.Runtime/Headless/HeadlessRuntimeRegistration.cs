@@ -355,6 +355,7 @@ public static class HeadlessRuntimeRegistration
             crossHostDelegation: () => sp.GetService<CrossHostBotDelegationService>())
         {
             GroupServiceProvider = () => sp.GetService<IBotGroupService>(),
+            CloudDesktopProvider = () => sp.GetService<Octopus.Runtime.Remote.ICloudDesktopHostService>(),
         });
 
         // Project-level scheduled tasks

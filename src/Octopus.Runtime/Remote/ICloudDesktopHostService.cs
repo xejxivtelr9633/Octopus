@@ -25,4 +25,17 @@ public interface ICloudDesktopHostService : IAsyncDisposable
     Task StopAsync(CancellationToken cancellationToken = default);
 
     Task<DesktopStatusMessage> OpenUrlAsync(DesktopOpenUrlMessage request, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Keeps the desktop and its browser alive for at least <paramref name="duration"/> even with no Remote Desktop pane
+    /// attached, so a Bot that is mid-task (or waiting for the owner to log in) does not lose the browser to idle reclaim.
+    /// Never shortens an earlier keep-alive.
+    /// </summary>
+    void KeepAlive(TimeSpan duration);
+
+    /// <summary>
+    /// Waits until the visible browser accepts Chrome DevTools Protocol connections and returns its HTTP endpoint,
+    /// or null when it did not come up within <paramref name="timeout"/>. Used by agents (not by the remote protocol).
+    /// </summary>
+    Task<string?> WaitForBrowserAsync(TimeSpan timeout, CancellationToken cancellationToken = default);
 }

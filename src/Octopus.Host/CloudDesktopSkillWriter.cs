@@ -59,10 +59,11 @@ internal static class CloudDesktopSkillWriter
 
         ## Rules
 
+        - The desktop and Chromium are **not running by default**: they start on demand when someone opens the Remote Desktop pane. If you are an Octopus Bot (the `octopus-bot` MCP server is available), call its `desktop_ensure` tool first. It starts the desktop and browser, keeps them from being reclaimed as idle, and returns the CDP endpoint.
+        - Without that tool, check `curl -s http://127.0.0.1:9222/json/version`. If nothing answers, the X display `:1` may not exist either, so ask the user to open the Remote Desktop pane once instead of launching Chromium yourself.
         - Prefer reusing the visible Chromium browser instead of launching an invisible headless browser whenever the user may need to observe or take over.
-        - The visible Chromium listens for Chrome DevTools Protocol (CDP) on `http://127.0.0.1:9222`. Connect with Playwright (`chromium.connectOverCDP("http://127.0.0.1:9222")`) or CDP tooling.
-        - If Chromium is not yet running, launch it on `DISPLAY=:1` using `/usr/local/bin/octopus-chrome <url>` (ensure `DISPLAY=:1` is set).
-        - Whenever a page requires login, QR scan, 2FA, CAPTCHA, or human confirmation, pause and ask the user to complete it directly in the **Remote Desktop** pane (desktop right panel or mobile full-screen desktop), then continue once they confirm.
-        - Cookies and logged-in sessions persist under `/home/octo/.octopus/browser-profile` across hibernation and image upgrades.
+        - The visible Chromium listens for Chrome DevTools Protocol (CDP) on `http://127.0.0.1:9222`. Connect with Playwright (`chromium.connectOverCDP("http://127.0.0.1:9222")`) or CDP tooling, and reuse the existing browser context (`browser.contexts()[0]`) so the logged-in profile is kept.
+        - Whenever a page requires login, QR scan, 2FA, CAPTCHA, or human confirmation, pause and hand over to the user. As an Octopus Bot call `desktop_request_takeover` (reason + login URL), then tell the user in the chat or IM channel they are using to open the **Remote Desktop** pane of this Cloud machine (desktop right panel or mobile full-screen desktop) and reply once done. End your turn and continue after they reply. Never type their passwords or codes for them.
+        - Cookies and logged-in sessions persist under `/home/octo/.octopus/browser-profile` across hibernation and image upgrades, so after one login later runs usually need no takeover.
         """;
 }

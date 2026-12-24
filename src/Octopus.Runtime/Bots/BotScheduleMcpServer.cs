@@ -39,7 +39,10 @@ public sealed partial class BotScheduleMcpServer : ICollabToolHandler, IDisposab
         "and bot_read_chat to inspect a target bot's working session status and latest reply without moving it into your workspace. " +
         "Cross-host delegation: use bot_discover_remote to list paired remote/Cloud hosts and Bots with authorization status, " +
         "bot_delegate_remote to delegate an authorized task with automatic redacted result return, bot_delegation_status to inspect status/reports, " +
-        "and bot_delegation_cancel to cancel an in-flight remote task.";
+        "and bot_delegation_cancel to cancel an in-flight remote task. " +
+        "Browser on Octopus Cloud: the visible Chromium is not running unless someone has the Remote Desktop pane open, so call desktop_ensure before " +
+        "any browser work (then drive it over CDP as described in the octopus-desktop skill) and desktop_request_takeover when the owner must log in, " +
+        "scan a QR code, pass 2FA or solve a CAPTCHA.";
 
     private readonly object _gate = new();
     private Dictionary<string, string> _openChatOwners = new(StringComparer.Ordinal);
@@ -412,6 +415,8 @@ public sealed partial class BotScheduleMcpServer : ICollabToolHandler, IDisposab
                 "bot_delegate_remote" => DelegateRemoteBotAsync(bot, callerItemId, args, ct),
                 "bot_delegation_status" => Task.FromResult(GetRemoteDelegationStatus(bot, args)),
                 "bot_delegation_cancel" => CancelRemoteDelegationAsync(args, ct),
+                "desktop_ensure" => DesktopEnsureAsync(args, ct),
+                "desktop_request_takeover" => DesktopRequestTakeoverAsync(bot, callerItemId, args, ct),
                 _ => Task.FromResult(Error($"Unknown tool: {toolName}")),
             };
         }
@@ -1901,6 +1906,10 @@ public sealed partial class BotScheduleMcpServer : ICollabToolHandler, IDisposab
                 ["required"] = new JsonArray("target_bot", "chat_id"),
             }));
         foreach (var schema in BuildCrossHostDelegationToolSchemas())
+        {
+            tools.Add((JsonNode)schema);
+        }
+        foreach (var schema in BuildCloudDesktopToolSchemas())
         {
             tools.Add((JsonNode)schema);
         }
