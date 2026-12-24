@@ -1344,6 +1344,7 @@
     <unit id="DeviceStatusRelay"><segment><source>Relay</source><target state="translated">经中转</target></segment></unit>
     <unit id="DeviceStatusOffline"><segment><source>Offline</source><target state="translated">离线</target></segment></unit>
     <unit id="DeviceStatusConnecting"><segment><source>Connecting</source><target state="translated">连接中</target></segment></unit>
+    <unit id="DeviceStatusRelayUnreachable"><segment><source>Relay unreachable, retrying…</source><target state="translated">连不上中继，正在重试…</target></segment></unit>
     <unit id="DeviceChangeIcon"><segment><source>Change device icon…</source><target state="translated">修改设备图标…</target></segment></unit>
     <unit id="DeviceAppearanceTitle"><segment><source>Device icon</source><target state="translated">设备图标</target></segment></unit>
     <unit id="DeviceAppearanceDescription"><segment><source>Choose the icon, color or picture shown on the sidebar rail for this device.</source><target state="translated">选择要在左侧轨道中显示的图标、颜色或图片。</target></segment></unit>

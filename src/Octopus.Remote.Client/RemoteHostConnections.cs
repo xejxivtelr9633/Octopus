@@ -48,6 +48,7 @@ public partial class RemoteHostConnections : IDisposable
         public Task<RemoteHostClient>? Connecting;
         public CancellationTokenSource? ConnectingCts;
         public string? Error;
+        public RelayFailure? RelayFailure;
         public IReadOnlyList<AgentMessage> Agents = [];
         public bool AgentsLoading;
         public bool AgentsRescanning;
@@ -170,6 +171,12 @@ public partial class RemoteHostConnections : IDisposable
     public string? ErrorOf(string hostId)
     {
         lock (_gate) return _links.GetValueOrDefault(hostId)?.Error;
+    }
+
+    /// <summary>What the relay (or the way to it) had against the last attempt; null when it worked or failed otherwise.</summary>
+    public RelayFailure? RelayFailureOf(string hostId)
+    {
+        lock (_gate) return _links.GetValueOrDefault(hostId)?.RelayFailure;
     }
 
     /// <summary>The live connection to a host, or null.</summary>
@@ -723,6 +730,7 @@ public partial class RemoteHostConnections : IDisposable
                     link.ConnectingCts = null;
                 }
                 link.Error = e.Message;
+                link.RelayFailure = (e as RelayException)?.Failure;
                 retry = link.Wanted && !link.Retrying && !link.Closed && !_disposed && _links.ContainsKey(hostId);
                 if (retry) link.Retrying = true;
             }
@@ -936,6 +944,7 @@ public partial class RemoteHostConnections : IDisposable
     {
         // Off the caller's thread: the first await may be the keystore.
         await Task.Yield();
+        RelayFailure? relayFailure = null;
         using var all = new CancellationTokenSource();
         lock (_gate)
         {
@@ -986,6 +995,8 @@ public partial class RemoteHostConnections : IDisposable
                 if (!done.IsCompletedSuccessfully)
                 {
                     last = done.IsCanceled ? new OperationCanceledException() : done.Exception!.InnerException;
+                    // Kept apart from the last error: a dead local address may fail after the relay did.
+                    if (last is RelayException refused) relayFailure = refused.Failure;
                     continue;
                 }
                 var (client, text, address) = done.Result;
@@ -1057,6 +1068,7 @@ public partial class RemoteHostConnections : IDisposable
                     link.ConnectingCts = null;
                 }
                 link.Error = e.Message;
+                link.RelayFailure = relayFailure;
                 retry = link.Wanted && !link.Retrying && !link.Closed && !_disposed && _links.ContainsKey(hostId);
                 if (retry) link.Retrying = true;
             }
@@ -1103,6 +1115,7 @@ public partial class RemoteHostConnections : IDisposable
             link.ThroughRelay = throughRelay;
             link.Connecting = null;
             link.Error = null;
+            link.RelayFailure = null;
             link.Retrying = false;
             initialGeneration = ++link.AgentsRefreshGeneration;
             link.AgentsLoading = true;

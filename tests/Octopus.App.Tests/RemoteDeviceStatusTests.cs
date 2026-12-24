@@ -13,6 +13,7 @@ using Octopus.Platform;
 using Octopus.Remote.Client;
 using Octopus.Remote.Host;
 using Octopus.Remote.Protocol;
+using Octopus.Remote.Relay;
 using Octopus.Remote.Security;
 using Octopus.Remote.Transport;
 using Xunit;
@@ -300,6 +301,61 @@ public sealed class RemoteDeviceStatusTests
         }
     }
 
+    [Fact]
+    public void BuildDeviceEntries_says_the_relay_is_unreachable_until_the_link_is_back()
+    {
+        using var session = AwTestApp.Fresh();
+        var ct = TestContext.Current.CancellationToken;
+        using var hostIdentity = DeviceIdentity.Create();
+        var hostService = new RemoteHostService(
+            hostIdentity,
+            () => new DeviceDescription("Cloud", DeviceKind.Desktop),
+            new PairedPeerStore(null),
+            new StubHostWorkspace("Cloud"),
+            new HelloMessage
+            {
+                MinProtocol = RemoteProtocol.Version,
+                MaxProtocol = RemoteProtocol.LatestVersion,
+                AppVersion = "2.0.0-test",
+                Capabilities = [RemoteMethods.CapabilityWorkspace],
+            });
+        hostService.OpenPairing(TimeSpan.FromMinutes(2));
+        var identityProvider = new RemoteIdentityProvider(session.Paths, new FileSecretStore(session.Paths));
+        using var clientRuntime = new RemoteClientRuntime(identityProvider, session.Settings);
+        using var bridge = new AwRemoteHostBridge(hostService, "Local-Mac", clientRuntime: clientRuntime, dispatcher: session.PlatformServices.Dispatcher);
+        var serveTasks = new List<Task>();
+        Task<IMessageTransport> Serve()
+        {
+            var (clientTransport, hostTransport) = InMemoryTransport.CreatePair();
+            serveTasks.Add(hostService.ServeAsync(hostTransport, cancellationToken: ct));
+            return Task.FromResult<IMessageTransport>(clientTransport);
+        }
+
+        clientRuntime.Dial = (_, _) => Serve();
+        try
+        {
+            var link = hostService.CreatePairingLink(["ws://192.168.1.25:47600/"])!.ToString();
+            var peer = WaitFor(clientRuntime.PairAsync(link, null, ct), session, TimeSpan.FromSeconds(10), ct);
+            WaitFor(clientRuntime.DisconnectAsync(peer.Id), session, TimeSpan.FromSeconds(5), ct);
+
+            clientRuntime.Dial = (_, _) => throw new RelayException(RelayFailure.Unreachable, "The relay cannot be reached.");
+            Assert.Throws<IOException>(() => { _ = WaitFor(clientRuntime.ConnectAsync(peer.Id), session, TimeSpan.FromSeconds(10), ct); });
+            var down = Assert.Single(bridge.BuildDeviceEntries(), e => e.Id == peer.Id);
+            Assert.Equal(AwDeviceConnectionStatus.Connecting, down.Status);
+            Assert.Equal(AppLangResources.Get(AppLangResourceKind.DeviceStatusRelayUnreachable), down.StatusText);
+
+            clientRuntime.Dial = (_, _) => Serve();
+            WaitFor(clientRuntime.ReconnectAsync(peer.Id), session, TimeSpan.FromSeconds(10), ct);
+            var up = Assert.Single(bridge.BuildDeviceEntries(), e => e.Id == peer.Id);
+            Assert.Equal(AwDeviceConnectionStatus.Online, up.Status);
+            Assert.False(up.IsRelayUnreachable);
+        }
+        finally
+        {
+            WaitFor(hostService.DisposeAsync().AsTask(), session, TimeSpan.FromSeconds(5), ct);
+        }
+    }
+
     [Theory]
     [InlineData("zh-CN")]
     [InlineData("en-US")]
@@ -335,6 +391,18 @@ public sealed class RemoteDeviceStatusTests
 
             var startingConnecting = hibernated with { Status = AwDeviceConnectionStatus.Connecting, CloudState = "starting" };
             Assert.Equal(AppLangResources.Get(AppLangResourceKind.DeviceCloudStarting), startingConnecting.StatusText);
+
+            // Up, or not known yet: the connection is being made, the machine is not waking.
+            var runningConnecting = startingConnecting with { CloudState = "running" };
+            Assert.Equal(AppLangResources.Get(AppLangResourceKind.DeviceStatusConnecting), runningConnecting.StatusText);
+            Assert.Equal(AppLangResources.Get(AppLangResourceKind.DeviceStatusConnecting), (startingConnecting with { CloudState = null }).StatusText);
+
+            // Without the relay the last known cloud state says nothing, whatever it was.
+            foreach (var state in new[] { "running", "starting", null })
+            {
+                var unreachable = startingConnecting with { CloudState = state, CloudWakeStage = "waiting_host", IsRelayUnreachable = true };
+                Assert.Equal(AppLangResources.Get(AppLangResourceKind.DeviceStatusRelayUnreachable), unreachable.StatusText);
+            }
 
             var provisioningOffline = hibernated with { CloudState = "provisioning" };
             Assert.Equal(AppLangResources.Get(AppLangResourceKind.DeviceCloudProvisioning), provisioningOffline.StatusText);

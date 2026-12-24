@@ -16,6 +16,10 @@ namespace Octopus.App.Remote;
 /// </summary>
 public sealed class AwCloudAutoStartService : IDisposable
 {
+    internal const int FastPolls = 60;
+    private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(1500);
+    private static readonly TimeSpan SlowPollInterval = TimeSpan.FromSeconds(10);
+
     private readonly ISettingsStore _settings;
     private readonly RelayAccess _relay;
     private readonly RemoteClientRuntime? _clientRuntime;
@@ -386,7 +390,7 @@ public sealed class AwCloudAutoStartService : IDisposable
         }
 
         var machineId = machine.Id;
-        _ = Task.Run(() => PollUntilSettledAsync(machineId, cts.Token), CancellationToken.None);
+        _ = Task.Run(() => PollMachineAsync(machineId, cts), CancellationToken.None);
     }
 
     private void StopPolling()
@@ -410,37 +414,72 @@ public sealed class AwCloudAutoStartService : IDisposable
         }
     }
 
-    private async Task PollUntilSettledAsync(string machineId, CancellationToken cancellationToken)
+    private async Task PollMachineAsync(string machineId, CancellationTokenSource owner)
     {
         try
         {
-            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(1500));
-            for (var i = 0; i < 60 && await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false); i++)
+            var token = owner.Token;
+            var settled = await PollUntilSettledAsync(
+                ct => CallRelayAsync(ep => RelayCloudClient.GetMachineAsync(ep, machineId, ct), ct),
+                updated => UpdateSnapshot(enabled: true, machine: updated),
+                PollInterval,
+                SlowPollInterval,
+                token).ConfigureAwait(false);
+            if (string.Equals(settled.State, "running", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(settled.DeviceId))
             {
-                var updated = await CallRelayAsync(
-                    ep => RelayCloudClient.GetMachineAsync(ep, machineId, cancellationToken),
-                    cancellationToken).ConfigureAwait(false);
-                UpdateSnapshot(enabled: true, machine: updated);
-                if (updated.State is not ("provisioning" or "starting" or "stopping"))
-                {
-                    if (string.Equals(updated.State, "running", StringComparison.OrdinalIgnoreCase)
-                        && !string.IsNullOrWhiteSpace(updated.DeviceId))
-                    {
-                        _ = ConnectAndImportBestEffortAsync(updated.DeviceId);
-                    }
-
-                    break;
-                }
+                _ = ConnectAndImportBestEffortAsync(settled.DeviceId);
             }
         }
-        catch (Exception e) when (e is OperationCanceledException or RelayException or IOException)
+        catch (Exception e) when (e is OperationCanceledException or ObjectDisposedException or RelayException)
         {
+            // Stopped, signed out, or the machine is gone: the next refresh starts over.
         }
         finally
         {
-            StopPolling();
+            // Only this poll's own source: by now a newer poll may have taken its place.
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _pollCts, null, owner), owner))
+            {
+                owner.Dispose();
+            }
         }
     }
+
+    /// <summary>
+    /// Asks for the machine until it is no longer changing state. An unreachable relay does not end it, or the last
+    /// "starting" would be shown for good; after <see cref="FastPolls"/> rounds it only asks less often.
+    /// </summary>
+    internal static async Task<CloudMachineInfo> PollUntilSettledAsync(
+        Func<CancellationToken, Task<CloudMachineInfo>> get,
+        Action<CloudMachineInfo> onUpdated,
+        TimeSpan interval,
+        TimeSpan slowInterval,
+        CancellationToken cancellationToken)
+    {
+        for (var round = 0; ; round++)
+        {
+            await Task.Delay(round < FastPolls ? interval : slowInterval, cancellationToken).ConfigureAwait(false);
+            CloudMachineInfo updated;
+            try
+            {
+                updated = await get(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception e) when (IsTransient(e) && !cancellationToken.IsCancellationRequested)
+            {
+                continue;
+            }
+
+            onUpdated(updated);
+            if (updated.State is not ("provisioning" or "starting" or "stopping"))
+            {
+                return updated;
+            }
+        }
+    }
+
+    private static bool IsTransient(Exception e) => e is RelayException relay
+        ? relay.Failure is RelayFailure.Unreachable or RelayFailure.Busy
+        : e is IOException or OperationCanceledException;
 
     private async Task<T> CallRelayAsync<T>(Func<RelayEndpoint, Task<T>> call, CancellationToken cancellationToken)
     {

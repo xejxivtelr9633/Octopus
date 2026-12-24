@@ -6,6 +6,7 @@ using Octopus.App.Sidebar;
 using Octopus.Remote.Client;
 using Octopus.Remote.Host;
 using Octopus.Remote.Protocol;
+using Octopus.Remote.Relay;
 using Octopus.Remote.Security;
 using Octopus.Remote.Transport;
 using Octopus.Storage;
@@ -479,7 +480,8 @@ public sealed partial class AwRemoteHostBridge : ObservableObject, IDisposable
                     Kind: isCloud ? AwDeviceKind.Cloud : AwDeviceKind.Remote,
                     Status: MapConnectionStatus(state),
                     BackgroundHex: isCloud ? "#0284C7" : "#6366F1",
-                    IsThroughRelay: throughRelay));
+                    IsThroughRelay: throughRelay,
+                    IsRelayUnreachable: _clientRuntime.RelayFailureOf(peer.Id) == RelayFailure.Unreachable));
             }
         }
 

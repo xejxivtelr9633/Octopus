@@ -1343,6 +1343,7 @@
     <unit id="DeviceStatusRelay"><segment><source>Relay</source></segment></unit>
     <unit id="DeviceStatusOffline"><segment><source>Offline</source></segment></unit>
     <unit id="DeviceStatusConnecting"><segment><source>Connecting</source></segment></unit>
+    <unit id="DeviceStatusRelayUnreachable"><segment><source>Relay unreachable, retrying…</source></segment></unit>
     <unit id="DeviceChangeIcon"><segment><source>Change device icon…</source></segment></unit>
     <unit id="DeviceAppearanceTitle"><segment><source>Device icon</source></segment></unit>
     <unit id="DeviceAppearanceDescription"><segment><source>Choose the icon, color or picture shown on the sidebar rail for this device.</source></segment></unit>

@@ -70,6 +70,8 @@ public sealed record AwDeviceEntry(
     bool IsThroughRelay = false,
     string? CloudState = null,
     string? CloudWakeStage = null,
+    // The last attempt never got as far as the relay, so nothing newer is known about the device itself.
+    bool IsRelayUnreachable = false,
     // Null for a device agents cannot be sent to at all (this computer, SSH hosts).
     bool? IsCollabAllowed = null)
 {
@@ -95,6 +97,11 @@ public sealed record AwDeviceEntry(
             if (Kind == AwDeviceKind.Local)
             {
                 return AppLangResources.Get(AppLangResourceKind.DeviceStatusLocal);
+            }
+
+            if (Status == AwDeviceConnectionStatus.Connecting && IsRelayUnreachable)
+            {
+                return AppLangResources.Get(AppLangResourceKind.DeviceStatusRelayUnreachable);
             }
 
             if (Kind == AwDeviceKind.Cloud)
@@ -135,7 +142,9 @@ public sealed record AwDeviceEntry(
                 {
                     "provisioning" => AppLangResources.Get(AppLangResourceKind.DeviceCloudProvisioning),
                     "stopping" => AppLangResources.Get(AppLangResourceKind.DeviceCloudStopping),
-                    _ => AppLangResources.Get(AppLangResourceKind.DeviceCloudStarting),
+                    "starting" or "hibernated" => AppLangResources.Get(AppLangResourceKind.DeviceCloudStarting),
+                    // A machine that is up, or of unknown state, is only being connected to: nothing is waking.
+                    _ => AppLangResources.Get(AppLangResourceKind.DeviceStatusConnecting),
                 },
             _ => normalizedState switch
             {
