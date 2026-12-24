@@ -229,6 +229,86 @@ public sealed class AcpCancelAndFollowUpTests
     }
 
     [Fact]
+    public async Task Prompt_right_after_cancel_retries_opencode_active_acp_prompt_error_and_succeeds()
+    {
+        using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);
+        using var clientToAgentClient = new AnonymousPipeClientStream(PipeDirection.Out, clientToAgentServer.ClientSafePipeHandle);
+        using var agentToClientServer = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var agentToClientClient = new AnonymousPipeClientStream(PipeDirection.In, agentToClientServer.ClientSafePipeHandle);
+
+        var turn1Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var prompt2Attempts = 0;
+
+        await using var runtime = new AcpSessionRuntime(
+            agentToClientClient,
+            clientToAgentClient,
+            new AcpSessionRuntimeOptions
+            {
+                Dialect = new AcpDialectRegistry().Resolve("opencode"),
+                PostCancelRetryDelays = [TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(10)],
+            });
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var reader = new StreamReader(clientToAgentServer, Encoding.UTF8);
+            await using var writer = new StreamWriter(agentToClientServer, new UTF8Encoding(false)) { AutoFlush = true };
+
+            await PerformHandshakeAsync(reader, writer, "ses_d5a091a04ffe06zHyhP28zQC6B");
+
+            var p1 = await ReadMessageAsync(reader);
+            var p1Id = p1.GetProperty("id").GetInt32();
+            turn1Started.TrySetResult();
+
+            var cancel = await ReadMessageAsync(reader);
+            Assert.Equal("session/cancel", cancel.GetProperty("method").GetString());
+            await writer.WriteLineAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = p1Id,
+                ["result"] = new JsonObject { ["stopReason"] = "cancelled" },
+            }.ToJsonString());
+
+            // OpenCode keeps its per-session active-prompt guard set until the cancelled turn finishes unwinding.
+            var p2First = await ReadMessageAsync(reader);
+            Assert.Equal("session/prompt", p2First.GetProperty("method").GetString());
+            prompt2Attempts++;
+            await writer.WriteLineAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = p2First.GetProperty("id").GetInt32(),
+                ["error"] = new JsonObject
+                {
+                    ["code"] = -32603,
+                    ["message"] = "Internal error: Session already has an active ACP prompt: ses_d5a091a04ffe06zHyhP28zQC6B",
+                },
+            }.ToJsonString());
+
+            var p2Second = await ReadMessageAsync(reader);
+            Assert.Equal("session/prompt", p2Second.GetProperty("method").GetString());
+            prompt2Attempts++;
+            await writer.WriteLineAsync(new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = p2Second.GetProperty("id").GetInt32(),
+                ["result"] = new JsonObject { ["stopReason"] = "end_turn" },
+            }.ToJsonString());
+        });
+
+        await runtime.StartSessionAsync("/tmp/ws");
+
+        var turn1Task = runtime.PromptAsync("first");
+        await turn1Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await runtime.CancelAsync();
+        var turn1Result = await turn1Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("cancelled", turn1Result.StopReason);
+
+        var turn2Result = await runtime.PromptAsync("edited").WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("end_turn", turn2Result.StopReason);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(2, prompt2Attempts);
+    }
+
+    [Fact]
     public async Task Prompt_waits_for_locally_aborted_prior_prompt_server_reply_and_suppresses_late_prior_turn_events()
     {
         using var clientToAgentServer = new AnonymousPipeServerStream(PipeDirection.In);

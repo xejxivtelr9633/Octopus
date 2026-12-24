@@ -2732,8 +2732,11 @@ public sealed class AcpSessionRuntime : IAsyncDisposable
             return true;
         }
         var combined = ExtractDetailedErrorMessage(ex);
-        return combined.Contains("already has an active prompt", StringComparison.OrdinalIgnoreCase)
-            || combined.Contains("already has an active turn", StringComparison.OrdinalIgnoreCase)
+        // OpenCode words this as "already has an active ACP prompt: <sessionId>", so match the
+        // components instead of requiring "active" and "prompt"/"turn" to be adjacent.
+        return (combined.Contains("already has an active", StringComparison.OrdinalIgnoreCase)
+                && (combined.Contains("prompt", StringComparison.OrdinalIgnoreCase)
+                    || combined.Contains("turn", StringComparison.OrdinalIgnoreCase)))
             || combined.Contains("prompt already in progress", StringComparison.OrdinalIgnoreCase)
             || combined.Contains("turn already in progress", StringComparison.OrdinalIgnoreCase)
             || combined.Contains("session is busy", StringComparison.OrdinalIgnoreCase)
