@@ -267,6 +267,10 @@ public sealed class AwAgentTurnBridge : IDisposable
 
     public Action<string, string?, bool, double?, string?>? OnToolMiddlewareAfter { get; set; }
 
+    internal Action? OnPlanCleared { get; set; }
+
+    internal Action? OnContextCompacted { get; set; }
+
     /// <summary>Optional callback invoked when the user requests plan revisions with feedback text.</summary>
     public Action<string>? OnPlanRevisionFeedback { get; set; }
 
@@ -484,6 +488,8 @@ public sealed class AwAgentTurnBridge : IDisposable
             _replayAssistantItem = null;
             _latestSessionCursorId = null;
             _state.Messages.Clear();
+            _state.ActivityTray.WorkflowTasks.Clear();
+            _state.ActivityTray.NotifyDerivedChanged();
             _impactedDiffStats.Clear();
             _impactedFileDetails.Clear();
             _pendingHiddenToolDiffs.Clear();
@@ -2909,10 +2915,12 @@ public sealed class AwAgentTurnBridge : IDisposable
                     _turnProducedVisibleOutput = true;
                 }
 
+                if (planEvt.Entries.Count == 0) OnPlanCleared?.Invoke();
                 SyncWorkflowTasksOnUi(planEvt.Entries);
                 break;
 
             case AcpPlanRemovedEvent:
+                OnPlanCleared?.Invoke();
                 if (_state.ActivityTray.WorkflowTasks.Count > 0)
                 {
                     _state.ActivityTray.WorkflowTasks.Clear();
@@ -3011,6 +3019,7 @@ public sealed class AwAgentTurnBridge : IDisposable
                 break;
 
             case AcpCompactionEvent compactionEvt:
+                if (compactionEvt.Update.Status == "completed") OnContextCompacted?.Invoke();
                 if (!string.IsNullOrWhiteSpace(compactionEvt.Update.Summary))
                 {
                     _turnProducedVisibleOutput = true;

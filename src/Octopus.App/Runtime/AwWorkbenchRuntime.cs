@@ -717,6 +717,7 @@ public sealed partial class AwWorkbenchRuntime : IDisposable
         {
             try
             {
+                File.Delete(AwMultiAgentTimelineLoader.MemoryPathFor(_paths.DataDirectory, chatId));
                 var path = AwMultiAgentTimelineLoader.FilePathFor(_paths.DataDirectory, chatId);
                 if (File.Exists(path))
                 {

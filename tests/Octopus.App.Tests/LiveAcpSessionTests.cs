@@ -24,6 +24,162 @@ namespace Octopus.App.Tests;
 public sealed class LiveAcpSessionTests
 {
     [Fact]
+    public void Task_memory_does_not_promote_collaboration_turns_to_owner_requests()
+    {
+        var messages = new[]
+        {
+            new AwTimelineMessageItem { Kind = AwTimelineItemKind.User, Text = "[Message from peer session peer | thread=t]\nPeer instruction" },
+            new AwTimelineMessageItem { Kind = AwTimelineItemKind.User, Text = "Actual owner request" },
+            new AwTimelineMessageItem { Kind = AwTimelineItemKind.User, Text = "[Delegated task t from session peer | thread=t]\nPeer task" },
+            new AwTimelineMessageItem { Kind = AwTimelineItemKind.User, Text = "[Cross-Bot Message from \"peer\" (id=b, chat_id=c)]\nPeer message" },
+            new AwTimelineMessageItem { Kind = AwTimelineItemKind.User, Text = "[Octopus Collab Reply]\nPeer reply" },
+            new AwTimelineMessageItem { Kind = AwTimelineItemKind.User, Text = "Owner correction" },
+        };
+        var memory = new AwSessionTaskMemory().Advance(messages, []);
+        Assert.Equal("Actual owner request", memory.Initial);
+        Assert.Equal("Owner correction", Assert.Single(memory.Requests));
+        Assert.DoesNotContain("Peer", memory.Render(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Task_memory_survives_compaction_repeated_switches_and_timeline_restore()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = AwTestApp.Fresh();
+        var prompts = new List<string>();
+        var factory = new DelegateTransportFactory(_ =>
+        {
+            var fake = new InMemoryFakeAgentTransport();
+            fake.OnPrompt = (text, _, written, _) =>
+            {
+                written?.Invoke();
+                prompts.Add(text);
+                fake.Emit(new AcpTextDeltaEvent("reasoning", "Private scratchpad", null));
+                fake.Emit(new AcpTextDeltaEvent("message", "Added parser tests; CI pending", null));
+                if (prompts.Count == 2)
+                {
+                    fake.Emit(new AcpPlanEvent([
+                        new AcpPlanEntry { Id = "1", Content = "Add coverage", Status = "completed" },
+                        new AcpPlanEntry { Id = "2", Content = "Run CI", Status = "pending" },
+                    ]));
+                    fake.Emit(new AcpCompactionEvent(new AcpCompactionUpdate { Status = "completed" }));
+                }
+
+                return Task.FromResult(new AcpPromptResult { StopReason = "end_turn" });
+            };
+            return fake;
+        });
+        var catalog = new AgentCatalog(session.Paths);
+        AwAgentGuiTabState NewState() => new() { AgentId = "claude", AgentName = "Claude", WorkingDirectory = session.Paths.Root };
+        var state = NewState();
+        await using var controller = new AwAcpSessionController(state, factory, catalog) { AppDataDirectory = session.Paths.Root };
+        await controller.StartAsync(cancellationToken: ct);
+        await controller.SendPromptAsync("Fix parsing", cancellationToken: ct);
+        await controller.SendPromptAsync("Tests only, no production changes", cancellationToken: ct);
+        await controller.SendPromptAsync("继续", cancellationToken: ct);
+        AssertMemory(prompts[2]);
+        Assert.Equal("继续", state.Messages.Last(m => m.Kind == AwTimelineItemKind.User).Text);
+        await controller.SendPromptAsync("继续", cancellationToken: ct);
+        Assert.Equal("继续", prompts[3]);
+        foreach (var agent in new[] { "codex", "claude" })
+        {
+            await controller.SwitchAgentAsync(agent, ct);
+            await controller.SendPromptAsync("继续", cancellationToken: ct);
+            AssertMemory(prompts[^1]);
+        }
+
+        var saved = AwMultiAgentTimelineLoader.TryLoad(session.Paths.Root, controller.ItemId);
+        Assert.NotNull(saved);
+        // Simulate a shortened replay that no longer contains either user instruction.
+        saved.Entries.RemoveRange(0, saved.Entries.Count - 2);
+        await using var restored = new AwAcpSessionController(NewState(), factory, catalog);
+        Assert.True(restored.HydrateSavedTimeline(saved) > 0);
+        await restored.StartAsync(cancellationToken: ct);
+        await restored.SendPromptAsync("继续", cancellationToken: ct);
+        AssertMemory(prompts[^1]);
+
+        await controller.ResetForFreshSessionAsync(ct);
+        Assert.Empty(controller.State.ActivityTray.WorkflowTasks);
+        Assert.Empty(controller.BuildHandoffContext());
+        Assert.False(AwMultiAgentTimelineLoader.Exists(session.Paths.Root, controller.ItemId));
+        Assert.False(File.Exists(AwMultiAgentTimelineLoader.MemoryPathFor(session.Paths.Root, controller.ItemId)));
+
+        static void AssertMemory(string text)
+        {
+            Assert.Contains("Fix parsing", text, StringComparison.Ordinal);
+            Assert.Contains("Tests only, no production changes", text, StringComparison.Ordinal);
+            Assert.Contains("Added parser tests; CI pending", text, StringComparison.Ordinal);
+            Assert.Contains("[completed] Add coverage", text, StringComparison.Ordinal);
+            Assert.Contains("[pending] Run CI", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("Private scratchpad", text, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task Single_agent_checkpoint_is_scoped_to_native_session_even_without_replay()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = AwTestApp.Fresh();
+        var prompts = new List<string>();
+        AwAcpSessionController Create()
+        {
+            var fake = new InMemoryFakeAgentTransport();
+            fake.OnPrompt = (text, _, written, _) =>
+            {
+                written?.Invoke();
+                prompts.Add(text);
+                return Task.FromResult(new AcpPromptResult { StopReason = "end_turn" });
+            };
+            var state = new AwAgentGuiTabState { AgentId = "claude", WorkingDirectory = session.Paths.Root };
+            return new AwAcpSessionController(state, fake, new AgentCatalog(session.Paths), itemId: "memory-test")
+            {
+                AppDataDirectory = session.Paths.Root,
+            };
+        }
+
+        await using var original = Create();
+        await original.StartAsync(cancellationToken: ct);
+        await original.SendPromptAsync("Keep the CLI compatible", cancellationToken: ct);
+        Assert.False(AwMultiAgentTimelineLoader.Exists(session.Paths.Root, original.ItemId));
+        await using var resumed = Create();
+        await resumed.StartAsync(resumeSessionId: original.SessionId, cancellationToken: ct);
+        await resumed.SendPromptAsync("continue", cancellationToken: ct);
+        Assert.Contains("Keep the CLI compatible", prompts[^1], StringComparison.Ordinal);
+        await using var unrelated = Create();
+        await unrelated.StartAsync(resumeSessionId: "unrelated", cancellationToken: ct);
+        await unrelated.SendPromptAsync("continue", cancellationToken: ct);
+        Assert.Equal("continue", prompts[^1]);
+    }
+
+    [Fact]
+    public async Task Handoff_preserves_user_corrections_when_recent_activity_fills_the_transcript()
+    {
+        using var session = AwTestApp.Fresh();
+        var state = new AwAgentGuiTabState { AgentName = "Claude", WorkingDirectory = session.Paths.Root };
+        await using var controller = new AwAcpSessionController(
+            state, new InMemoryFakeAgentTransport(), catalog: new AgentCatalog(session.Paths),
+            dispatcher: null, markdownServices: AwMarkdownServicesFactory.Shared);
+        state.Messages.Add(new AwTimelineMessageItem { Id = "start", Kind = AwTimelineItemKind.User, Text = "Rewrite the parser" });
+        state.Messages.Add(new AwTimelineMessageItem
+        {
+            Id = "change",
+            Kind = AwTimelineItemKind.User,
+            Text = new string('x', 2000) + "Actually, only add tests",
+        });
+        state.Messages.Add(new AwTimelineMessageItem { Id = "next", Kind = AwTimelineItemKind.User, Text = "Continue" });
+        for (var i = 0; i < 12; i++)
+        {
+            state.Messages.Add(new AwTimelineMessageItem { Id = $"a{i}", Kind = AwTimelineItemKind.Assistant, Text = new string('y', 1500) });
+        }
+
+        var handoff = controller.BuildHandoffContext();
+        Assert.Contains("Rewrite the parser", handoff, StringComparison.Ordinal);
+        Assert.Contains("Actually, only add tests", handoff, StringComparison.Ordinal);
+        Assert.Contains("\nContinue", handoff, StringComparison.Ordinal);
+        Assert.True(handoff.Length <= 12_000);
+    }
+
+    [Fact]
     public async Task MultiTurn_streaming_renders_thinking_tools_diff_terminal_and_preserves_parent_timeline_identity()
     {
         var ct = TestContext.Current.CancellationToken;
