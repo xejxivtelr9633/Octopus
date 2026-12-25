@@ -2,7 +2,6 @@
 @using System.ComponentModel
 @using System.Text.Json.Nodes
 @using AwAUI.Graphics
-@using AwAUI.Imaging
 @using AwAUI.Platform
 @using ArcButton = global::AwA.Arc.Button
 @using NativeTextArea = global::AwAUI.UI.TextArea
@@ -2042,18 +2041,16 @@
         }
 
         var clipboard = Root?.Input.Clipboard;
-        var imgTask = ReadClipboardImageAsync is not null
-            ? ReadClipboardImageAsync()
-            : clipboard?.GetImageAsync();
+        var imgTask = ReadPastedImageAsync(clipboard);
 
         if (imgTask is not null)
         {
             if (imgTask.IsCompletedSuccessfully)
             {
-                if (imgTask.Result is { } bmp)
+                if (imgTask.Result is { } image)
                 {
                     e.PreventDefault();
-                    AttachPastedBitmap(bmp);
+                    AttachPastedImage(image);
                     return;
                 }
             }
@@ -2557,19 +2554,17 @@
         }
 
         var clipboard = Root?.Input.Clipboard;
-        var imageTask = ReadClipboardImageAsync is not null
-            ? ReadClipboardImageAsync()
-            : clipboard?.GetImageAsync();
+        var imageTask = ReadPastedImageAsync(clipboard);
 
         if (imageTask is not null)
         {
             if (imageTask.IsCompletedSuccessfully)
             {
-                if (imageTask.Result is { } syncBitmap)
+                if (imageTask.Result is { } image)
                 {
                     e.PreventDefault();
                     e.StopPropagation();
-                    AttachPastedBitmap(syncBitmap);
+                    AttachPastedImage(image);
                     return;
                 }
             }
@@ -2603,12 +2598,22 @@
         }
     }
 
-    private async Task HandleAsyncClipboardImagePasteAsync(Task<Bitmap?> imageTask)
+    private Task<AwPastedImage?>? ReadPastedImageAsync(Clipboard? clipboard)
+    {
+        if (ReadClipboardImageAsync is { } read)
+        {
+            return AwPastedImages.FromBitmapAsync(read());
+        }
+
+        return clipboard is null ? null : AwPastedImages.ReadAsync(clipboard);
+    }
+
+    private async Task HandleAsyncClipboardImagePasteAsync(Task<AwPastedImage?> imageTask)
     {
         try
         {
-            var bitmap = await imageTask.ConfigureAwait(false);
-            if (bitmap is null)
+            var image = await imageTask.ConfigureAwait(false);
+            if (image is null)
             {
                 return;
             }
@@ -2617,11 +2622,11 @@
             {
                 if (IsMounted)
                 {
-                    AttachPastedBitmap(bitmap);
+                    AttachPastedImage(image);
                 }
                 else
                 {
-                    bitmap.Dispose();
+                    image.Dispose();
                 }
             });
         }
@@ -2702,13 +2707,13 @@
         Root?.RequestAfterLayout(ApplyFocus);
     }
 
-    private void AttachPastedBitmap(Bitmap bitmap)
+    private void AttachPastedImage(AwPastedImage image)
     {
         try
         {
-            using (bitmap)
+            using (image)
             {
-                var pngBytes = PngCodec.Encode(bitmap);
+                var pngBytes = image.GetPngBytes();
                 if (pngBytes.Length == 0)
                 {
                     return;
