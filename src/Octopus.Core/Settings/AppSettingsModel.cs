@@ -710,6 +710,9 @@ public sealed class AgentSettings
     public string? NpmRegistry { get; set; }
     public Dictionary<string, AgentProfile> Profiles { get; set; } = [];
 
+    /// <summary>Agent ids in the order the user dragged them in the agents settings list; agents not named here follow in catalog order.</summary>
+    public List<string> ListOrder { get; set; } = [];
+
     /// <summary>
     /// Favorite (pinned) models in the engine picker, keyed by <see cref="PinnedModelKey"/> so the same model id
     /// offered by two agents does not collide. Persisted so favorites survive picker rebuilds and app restarts.

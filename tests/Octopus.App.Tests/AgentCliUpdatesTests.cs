@@ -380,6 +380,103 @@ public sealed class AgentCliUpdatesTests
     }
 
     [Fact]
+    public void Agent_list_shows_enabled_agents_in_saved_order_and_disabled_ones_last()
+    {
+        using var session = AwTestApp.Fresh();
+        session.Settings.Update(s =>
+        {
+            s.Agents.ListOrder = ["claude", "codex"];
+            s.Agents.Profiles["claude"] = new AgentProfile { Enabled = false };
+        });
+        using var handle = MountAgentsPage(session, out _);
+        Assert.Equal(["codex", "claude"], ListedAgentIds(handle));
+
+        session.Settings.Update(s => s.Agents.Profiles["claude"].Enabled = true);
+        using var reloaded = MountAgentsPage(session, out _);
+        Assert.Equal(["claude", "codex"], ListedAgentIds(reloaded));
+    }
+
+    [Fact]
+    public void Dragging_an_enabled_agent_reorders_the_list_and_saves_the_order()
+    {
+        using var session = AwTestApp.Fresh();
+        using var handle = MountAgentsPage(session, out _);
+        Assert.Equal(["codex", "claude"], ListedAgentIds(handle));
+
+        var claude = Find(handle.Root.RootElement, "claude", "data-agent-id");
+        var codex = Find(handle.Root.RootElement, "codex", "data-agent-id");
+        Assert.NotNull(claude);
+        Assert.NotNull(codex);
+        var from = claude.GetBoundingRect();
+        var to = codex.GetBoundingRect();
+        var start = new Point(from.X + (from.Width * 0.5f), from.Y + (from.Height * 0.5f));
+        var end = new Point(to.X + (to.Width * 0.5f), to.Y + 2f);
+        SendPointer(handle, RawPointerEventType.Down, start, PointerButtons.Left);
+        SendPointer(handle, RawPointerEventType.Move, new Point(start.X, start.Y - 10f), PointerButtons.Left);
+        SendPointer(handle, RawPointerEventType.Move, end, PointerButtons.Left);
+        session.PumpFrames(2);
+        SendPointer(handle, RawPointerEventType.Up, end, PointerButtons.None);
+        session.PumpFrames(3);
+
+        Assert.Equal(["claude", "codex"], ListedAgentIds(handle));
+        Assert.Equal(["claude", "codex"], session.Settings.Current.Agents.ListOrder);
+    }
+
+    [Fact]
+    public void Disabled_agents_cannot_be_dragged()
+    {
+        using var session = AwTestApp.Fresh();
+        session.Settings.Update(s => s.Agents.Profiles["claude"] = new AgentProfile { Enabled = false });
+        using var handle = MountAgentsPage(session, out _);
+        var claude = Find(handle.Root.RootElement, "claude", "data-agent-id");
+        Assert.NotNull(claude);
+        Assert.Equal("false", claude.GetAttribute("data-agent-reorder"));
+    }
+
+    private static AwMountedNodeHandle MountAgentsPage(AwTestSession session, out AgentCliUpdates updates)
+    {
+        var catalog = new TwoAgentCatalog();
+        var scanner = new Scanner();
+        var installer = new Installer(scanner);
+        updates = new AgentCliUpdates(catalog, scanner, installer, session.Settings,
+            new AwDialogCoordinator(), session.PlatformServices.Dispatcher, TimeProvider.System);
+        var page = new AwAgentsPageView
+        {
+            Settings = session.Settings,
+            Catalog = catalog,
+            Scanner = scanner,
+            Installer = installer,
+            Updates = updates,
+        };
+        var handle = session.MountNode(page, new Size(1024, 680));
+        session.PumpFrames(3);
+        return handle;
+    }
+
+    private static List<string> ListedAgentIds(AwMountedNodeHandle handle)
+    {
+        var ids = new List<string>();
+        Collect(handle.Root.RootElement);
+        return ids;
+
+        void Collect(Element node)
+        {
+            if (node.GetAttribute("data-slot") == "agent-list-item" && node.GetAttribute("data-agent-id") is { } id)
+            {
+                ids.Add(id);
+            }
+            foreach (var child in node.Children) Collect(child);
+        }
+    }
+
+    private static void SendPointer(AwMountedNodeHandle handle, RawPointerEventType type, Point at, PointerButtons buttons)
+    {
+        var raw = new RawPointerEvent(type, PointerType.Mouse, 1, at, PointerButtons.Left, buttons, KeyModifiers.None,
+            TimeSpan.FromMilliseconds(10));
+        handle.Window.SendPointer(in raw);
+    }
+
+    [Fact]
     public async Task A_populated_startup_cache_does_not_hide_a_newly_installed_agent()
     {
         using var session = AwTestApp.Fresh();

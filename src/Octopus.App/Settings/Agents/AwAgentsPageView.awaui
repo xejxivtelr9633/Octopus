@@ -392,7 +392,11 @@
                                          Size="ControlSize.Small" />
                 </div>
 
-                <div class="octo-agents-list-scroll">
+                <div class="octo-agents-list-scroll"
+                     @ref="_listRef"
+                     @onpointermove="OnListPointerMove"
+                     @onpointerup="OnListPointerUp"
+                     @onpointercancel="OnListPointerCancel">
                     @if (attention.Count > 0)
                     {
                         <div class="octo-agents-group-header" data-slot="agents-group-attention">
@@ -471,10 +475,12 @@
                             var isPinned = _updates?.IsPinned(captured.Id) == true;
                             var isSel = selected is not null && string.Equals(selected.Id, captured.Id, StringComparison.OrdinalIgnoreCase);
                             <div @key="@($"ins-{captured.Id}")"
-                                 class="@ListItemClass(isSel, captured.Enabled)"
+                                 class="@InstalledItemClass(isSel, captured)"
                                  data-slot="agent-list-item"
                                  data-agent-id="@captured.Id"
-                                 @onclick="@(() => SelectAgent(captured.Id))">
+                                 data-agent-reorder="@(CanReorder(captured) ? "true" : "false")"
+                                 @onpointerdown="@(e => BeginAgentDrag(captured, e))"
+                                 @onclick="@(() => OnInstalledRowClick(captured.Id))">
                                 <AgentIcon AgentId="@captured.Id" AgentName="@captured.Name" Size="17" />
                                 <text class="octo-agents-list-item-name">@captured.Name</text>
                                 <div class="octo-agents-list-item-right">
@@ -1301,6 +1307,21 @@
     private bool _isNotInstalledExpanded;
 
     [State]
+    private string _dragAgentId = "";
+
+    [State]
+    private string _dropTargetId = "";
+
+    [State]
+    private bool _dropAfter;
+
+    private const double AgentDragThreshold = 6.0;
+    private readonly global::AwAUI.UI.Ref<global::AwAUI.UI.Element> _listRef = new();
+    private string? _dragPressId;
+    private double _dragStartY;
+    private string _suppressClickId = "";
+
+    [State]
     private bool _isLoadingReleases;
 
     [State]
@@ -1908,6 +1929,7 @@
                     IsCustom: isCustom,
                     Enabled: profile?.Enabled ?? true));
             }
+            SortAgents();
         }
         else if (profiles is { Count: > 0 })
         {
@@ -1929,8 +1951,178 @@
                     IsCustom: false,
                     Enabled: profile.Enabled));
             }
+            SortAgents();
         }
         Revision++;
+    }
+
+    private bool CanReorder(AgentCatalogRow a) => a.Enabled && a.Installed && string.IsNullOrWhiteSpace(SearchQuery);
+
+    private string InstalledItemClass(bool isSelected, AgentCatalogRow a)
+    {
+        var cls = ListItemClass(isSelected, a.Enabled);
+        if (string.Equals(DragAgentId, a.Id, StringComparison.Ordinal))
+        {
+            return cls + " dragging";
+        }
+        if (string.Equals(DropTargetId, a.Id, StringComparison.Ordinal))
+        {
+            return cls + (DropAfter ? " drop-after" : " drop-before");
+        }
+        return cls;
+    }
+
+    // Enabled agents first in the dragged order, disabled ones last.
+    private void SortAgents()
+    {
+        var order = EffectiveSettings?.Current.Agents.ListOrder ?? [];
+        var sorted = AgentListOrdering.Arrange(_agents, static a => a.Id, static a => a.Enabled, order);
+        _agents.Clear();
+        _agents.AddRange(sorted);
+    }
+
+    private void BeginAgentDrag(AgentCatalogRow row, global::AwAUI.UI.PointerEvent e)
+    {
+        _suppressClickId = "";
+        _dragPressId = null;
+        if (!CanReorder(row))
+        {
+            return;
+        }
+        if (e.PointerType == global::AwAUI.Platform.PointerType.Mouse
+            && !e.Buttons.HasFlag(global::AwAUI.Platform.PointerButtons.Left)
+            && e.Button != global::AwAUI.Platform.PointerButtons.Left)
+        {
+            return;
+        }
+        _dragPressId = row.Id;
+        _dragStartY = e.Position.Y;
+    }
+
+    private void OnListPointerMove(global::AwAUI.UI.PointerEvent e)
+    {
+        if (_dragPressId is null)
+        {
+            return;
+        }
+        if (DragAgentId.Length == 0)
+        {
+            if (e.PointerType == global::AwAUI.Platform.PointerType.Mouse && !e.Buttons.HasFlag(global::AwAUI.Platform.PointerButtons.Left))
+            {
+                _dragPressId = null;
+                return;
+            }
+            if (Math.Abs(e.Position.Y - _dragStartY) < AgentDragThreshold)
+            {
+                return;
+            }
+            DragAgentId = _dragPressId;
+            // The click that ends a drag must not also select the row.
+            _suppressClickId = _dragPressId;
+            e.CurrentTarget?.SetPointerCapture(e.PointerId);
+        }
+        UpdateDropTarget(e.Position.Y);
+        e.StopPropagation();
+    }
+
+    private void OnListPointerUp(global::AwAUI.UI.PointerEvent e)
+    {
+        if (DragAgentId.Length == 0)
+        {
+            _dragPressId = null;
+            return;
+        }
+        e.CurrentTarget?.ReleasePointerCapture(e.PointerId);
+        var source = DragAgentId;
+        var target = DropTargetId;
+        var after = DropAfter;
+        EndAgentDrag();
+        if (target.Length > 0)
+        {
+            var order = AgentListOrdering.Move([.. _agents.Select(static a => a.Id)], source, target, after);
+            EffectiveSettings?.Update(s => s.Agents.ListOrder = order);
+            SortAgents();
+            Revision++;
+        }
+        e.StopPropagation();
+    }
+
+    private void OnListPointerCancel(global::AwAUI.UI.PointerEvent e)
+    {
+        if (DragAgentId.Length > 0)
+        {
+            e.CurrentTarget?.ReleasePointerCapture(e.PointerId);
+        }
+        EndAgentDrag();
+    }
+
+    private void EndAgentDrag()
+    {
+        _dragPressId = null;
+        DragAgentId = "";
+        DropTargetId = "";
+        DropAfter = false;
+    }
+
+    private void OnInstalledRowClick(string agentId)
+    {
+        if (string.Equals(_suppressClickId, agentId, StringComparison.Ordinal))
+        {
+            _suppressClickId = "";
+            return;
+        }
+        SelectAgent(agentId);
+    }
+
+    private void UpdateDropTarget(double pointerY)
+    {
+        var rows = new List<(string Id, double Top, double Bottom)>();
+        if (_listRef.Current is { } host)
+        {
+            CollectReorderRows(host, rows);
+        }
+
+        // Each row owns the pointer up to its midpoint, so there is no dead zone between rows.
+        var target = "";
+        var after = false;
+        foreach (var (id, top, bottom) in rows)
+        {
+            if (pointerY < (top + bottom) / 2.0)
+            {
+                target = id;
+                break;
+            }
+        }
+        if (target.Length == 0 && rows.Count > 0)
+        {
+            target = rows[^1].Id;
+            after = true;
+        }
+        if (string.Equals(target, DragAgentId, StringComparison.Ordinal))
+        {
+            target = "";
+            after = false;
+        }
+        DropTargetId = target;
+        DropAfter = after;
+    }
+
+    private static void CollectReorderRows(global::AwAUI.UI.Element node, List<(string Id, double Top, double Bottom)> rows)
+    {
+        if (string.Equals(node.GetAttribute("data-agent-reorder"), "true", StringComparison.Ordinal))
+        {
+            var bounds = node.GetBoundingRect();
+            if (node.GetAttribute("data-agent-id") is { Length: > 0 } id && bounds.Height > 0)
+            {
+                rows.Add((id, bounds.Top, bounds.Bottom));
+            }
+            return;
+        }
+        var children = node.ElementChildren;
+        for (var i = 0; i < children.Count; i++)
+        {
+            CollectReorderRows(children[i], rows);
+        }
     }
 
     private static string ListItemClass(bool isSelected, bool enabled) =>
@@ -2250,6 +2442,7 @@
         if (idx >= 0)
         {
             _agents[idx] = _agents[idx] with { Enabled = enabled };
+            SortAgents();
             Revision++;
         }
     }

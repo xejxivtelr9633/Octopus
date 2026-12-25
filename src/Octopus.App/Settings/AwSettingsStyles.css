@@ -1671,6 +1671,18 @@
     opacity: 0.55;
 }
 
+.octo-agents-list-item.dragging {
+    opacity: 0.45;
+}
+
+.octo-agents-list-item.drop-before {
+    box-shadow: 0 -2px 0 0 var(--arc-accent-strong, var(--arc-accent));
+}
+
+.octo-agents-list-item.drop-after {
+    box-shadow: 0 2px 0 0 var(--arc-accent-strong, var(--arc-accent));
+}
+
 .octo-agents-list-item-name {
     flex: 1;
     min-width: 0;
